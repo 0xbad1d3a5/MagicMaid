@@ -849,4 +849,137 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("maintains separate persistent sessions and role-based permissions per user", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-roles-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const recorded: Array<{ userId: string; cwd: string; args: string[]; sessionId: string }> = [];
+
+      const legacySessionId = "legacy-admin-session-1111";
+      writeFileSync(path.join(tmpDir, "copilot-session-id"), `${legacySessionId}\n`, "utf8");
+
+      const config = makeConfig(tmpDir, {
+        mode: "cli",
+        allowedUserIds: [ALLOWED_USER, OTHER_USER],
+        userRoles: {
+          [ALLOWED_USER]: "admin",
+          [OTHER_USER]: "user",
+        },
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+      });
+
+      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+        const sid = req.args[req.args.indexOf("--session-id") + 1];
+        const prompt = req.args[req.args.indexOf("-p") + 1];
+        const uid = prompt.includes(OTHER_USER) ? OTHER_USER : ALLOWED_USER;
+        recorded.push({ userId: uid, cwd: req.cwd, args: req.args, sessionId: sid });
+        return { stdout: `ok:${uid}:${sid}`, stderr: "", exitCode: 0, timedOut: false };
+      };
+
+      const bridge1 = new CopilotBridge({ config, client, cliRunner: runner });
+
+      // Admin inherits legacy session; non-admin gets its own distinct session ID
+      const st1 = bridge1.getStatus();
+      assert.equal(st1.allowed_user_count, 2);
+      const adminStatus = st1.users.find((u) => u.user_id === ALLOWED_USER)!;
+      const userStatus = st1.users.find((u) => u.user_id === OTHER_USER)!;
+      assert.equal(adminStatus.role, "admin");
+      assert.equal(adminStatus.session_id, legacySessionId);
+      assert.equal(userStatus.role, "user");
+      assert.ok(userStatus.session_id && userStatus.session_id !== legacySessionId);
+
+      // Both users send prompts
+      bridge1.handleEvent(makeEvent({ id: "600000000000000070", content: `<@${BOT_ID}> hi admin` }), BOT_ID);
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000071",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> hi user`,
+        }),
+        BOT_ID,
+      );
+      await bridge1.waitForIdle();
+
+      const adminRun = recorded.find((r) => r.userId === ALLOWED_USER)!;
+      const userRun = recorded.find((r) => r.userId === OTHER_USER)!;
+
+      // Admin gets full permissions and main cwd
+      assert.equal(adminRun.cwd, tmpDir);
+      assert.ok(adminRun.args.includes("--allow-all"));
+      assert.equal(adminRun.args.includes("--deny-tool"), false);
+
+      // Restricted user gets isolated sandbox cwd, lockdown flags, and NO allow-all / allow-all-tools / allow-tool
+      assert.notEqual(userRun.cwd, tmpDir);
+      assert.ok(userRun.cwd.includes(OTHER_USER));
+      assert.ok(existsSync(userRun.cwd));
+      assert.equal(userRun.args.includes("--allow-all"), false);
+      assert.equal(userRun.args.includes("--allow-all-tools"), false);
+      assert.equal(userRun.args.includes("--allow-tool"), false);
+      assert.ok(userRun.args.includes("--disallow-temp-dir"));
+      assert.ok(userRun.args.includes("--no-custom-instructions"));
+      assert.ok(userRun.args.includes("--disable-builtin-mcps"));
+      assert.ok(userRun.args.includes("--disable-mcp-server"));
+      assert.ok(userRun.args.includes("computer-use"));
+      assert.ok(userRun.args.includes("browser-use"));
+      assert.ok(userRun.args.includes("discord"));
+      assert.ok(userRun.args.includes("--available-tools"));
+      assert.ok(userRun.args.includes("sql"));
+      assert.ok(userRun.args.includes("--deny-tool"));
+      assert.ok(userRun.args.includes("shell"));
+      assert.ok(userRun.args.includes("write"));
+      assert.ok(userRun.args.includes("read"));
+
+      // Restricted user cannot mutate !model, and !status only shows their own session
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000072",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !model gpt-5`,
+        }),
+        BOT_ID,
+      );
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000073",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !status`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const deniedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
+      assert.match(deniedMsg?.content ?? "", /Only admins/i);
+      const userStatusMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
+      assert.ok(userStatusMsg?.content.includes(userStatus.session_id!));
+      assert.equal(userStatusMsg?.content.includes(legacySessionId), false);
+
+      // !reset by restricted user rotates ONLY their session, not admin's
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000074",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !reset`,
+        }),
+        BOT_ID,
+      );
+      await bridge1.waitForIdle();
+      const stAfterReset = bridge1.getStatus();
+      assert.equal(stAfterReset.users.find((u) => u.user_id === ALLOWED_USER)?.session_id, legacySessionId);
+      const rotatedUserSid = stAfterReset.users.find((u) => u.user_id === OTHER_USER)?.session_id!;
+      assert.notEqual(rotatedUserSid, userStatus.session_id);
+      bridge1.stop();
+
+      // Restart preserves both per-user sessions
+      const bridge2 = new CopilotBridge({ config, client, cliRunner: runner });
+      const st2 = bridge2.getStatus();
+      assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.session_id, legacySessionId);
+      assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.session_id, rotatedUserSid);
+      bridge2.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

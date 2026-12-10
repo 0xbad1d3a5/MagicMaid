@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  DEFAULT_USER_AVAILABLE_TOOLS,
+  DEFAULT_USER_DENY_TOOLS,
+  DEFAULT_USER_DISABLED_MCPS,
   parseContextTier,
   parseReasoningEffort,
   redactToken,
@@ -12,13 +15,41 @@ import {
   type CopilotBridgeConfig,
   type CopilotBridgeMode,
   type ReasoningEffort,
+  type UserRole,
 } from "./config.js";
-import { CopilotAcpClient, type AcpProgressUpdate } from "./copilot-acp.js";
+import {
+  CopilotAcpClient,
+  type AcpProgressUpdate,
+  type CopilotAcpRestrictionOptions,
+} from "./copilot-acp.js";
 import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
 import type { DiscordEventRecord } from "./events.js";
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const DEFAULT_TYPING_INTERVAL_MS = 8_000;
+
+export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
+  role: UserRole;
+  allowAll: boolean;
+  allowAllTools: boolean;
+  autoApprovePermissions: boolean;
+  canManageModel: boolean;
+  canViewAllUsers: boolean;
+  cwd: string;
+}
+
+export interface CopilotBridgeUserStatus {
+  user_id: string;
+  role: UserRole;
+  session_id: string | null;
+  acp_connected: boolean;
+  acp_pid: number | null;
+  busy: boolean;
+  queue_length: number;
+  processed_count: number;
+  last_run_at: string | null;
+  last_error: string | null;
+}
 
 export interface CopilotBridgeStatus {
   enabled: boolean;
@@ -37,6 +68,7 @@ export interface CopilotBridgeStatus {
   last_error: string | null;
   mentions_only: boolean;
   allowed_user_count: number;
+  users: CopilotBridgeUserStatus[];
 }
 
 interface PersistedBridgeSettings {
@@ -76,6 +108,7 @@ export interface CopilotBridgeOptions {
   tokenProvider?: () => string | undefined;
   cliRunner?: CopilotCliRunner;
   acpClient?: CopilotAcpClient;
+  acpClientFactory?: (userId: string, permissions: RolePermissionProfile) => CopilotAcpClient;
   typingIntervalMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
   onLog?: (message: string) => void;
@@ -94,6 +127,52 @@ type QueueItem =
   | {
       kind: "apply_settings";
     };
+
+export function resolveRolePermissions(
+  role: UserRole,
+  config: CopilotBridgeConfig,
+  userId: string,
+): RolePermissionProfile {
+  if (role === "admin") {
+    return {
+      role: "admin",
+      allowAll: config.allowAll,
+      allowAllTools: config.allowAllTools,
+      autoApprovePermissions: config.allowAll || config.allowAllTools,
+      canManageModel: true,
+      canViewAllUsers: true,
+      restricted: false,
+      disallowTempDir: false,
+      noCustomInstructions: false,
+      disableBuiltinMcps: false,
+      disableMcpServers: [],
+      availableTools: [],
+      denyTools: [],
+      cwd: config.cwd,
+    };
+  }
+
+  const safeUserDir = userId.replace(/[^A-Za-z0-9_-]/g, "_") || "user";
+  const sandboxRoot =
+    config.sandboxRootDir ?? path.join(path.dirname(config.sessionIdFilePath), "sandboxes");
+
+  return {
+    role: "user",
+    allowAll: false,
+    allowAllTools: false,
+    autoApprovePermissions: false,
+    canManageModel: false,
+    canViewAllUsers: false,
+    restricted: true,
+    disallowTempDir: true,
+    noCustomInstructions: true,
+    disableBuiltinMcps: true,
+    disableMcpServers: [...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)],
+    availableTools: [...(config.userAvailableTools ?? DEFAULT_USER_AVAILABLE_TOOLS)],
+    denyTools: [...(config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)],
+    cwd: path.join(sandboxRoot, safeUserDir),
+  };
+}
 
 export function resolveCopilotCliInvocation(
   cliPath?: string,
@@ -125,15 +204,17 @@ export function resolveCopilotCliInvocation(
   return { command: "copilot", prefixArgs: [] };
 }
 
-export function buildCopilotCliArgs(options: {
-  sessionId: string;
-  prompt: string;
-  model?: string | null;
-  reasoningEffort?: ReasoningEffort | null;
-  contextTier?: ContextTier | null;
-  allowAll?: boolean;
-  allowAllTools: boolean;
-}): string[] {
+export function buildCopilotCliArgs(
+  options: {
+    sessionId: string;
+    prompt: string;
+    model?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    contextTier?: ContextTier | null;
+    allowAll?: boolean;
+    allowAllTools: boolean;
+  } & CopilotAcpRestrictionOptions,
+): string[] {
   const args = [
     "--session-id",
     options.sessionId,
@@ -144,12 +225,43 @@ export function buildCopilotCliArgs(options: {
     "--secret-env-vars=DISCORD_BOT_TOKEN",
   ];
 
-  if (options.allowAll) {
+  if (options.restricted) {
+    // Restricted roles never receive --allow-all, --allow-all-tools, or --allow-tool discord.
+  } else if (options.allowAll) {
     args.push("--allow-all");
   } else if (options.allowAllTools) {
     args.push("--allow-all-tools");
   } else {
     args.push("--allow-tool", "discord");
+  }
+
+  if (options.disallowTempDir) {
+    args.push("--disallow-temp-dir");
+  }
+  if (options.noCustomInstructions) {
+    args.push("--no-custom-instructions");
+  }
+  if (options.disableBuiltinMcps) {
+    args.push("--disable-builtin-mcps");
+  }
+  if (options.disableMcpServers && options.disableMcpServers.length > 0) {
+    for (const serverName of options.disableMcpServers) {
+      if (serverName.trim()) {
+        args.push("--disable-mcp-server", serverName.trim());
+      }
+    }
+  }
+  if (options.availableTools && options.availableTools.length > 0) {
+    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
+    if (tools.length > 0) {
+      args.push("--available-tools", ...tools);
+    }
+  }
+  if (options.denyTools && options.denyTools.length > 0) {
+    const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
+    if (denied.length > 0) {
+      args.push("--deny-tool", ...denied);
+    }
   }
 
   if (options.model) {
@@ -209,13 +321,18 @@ export function stripBotMention(
   return result.replace(/[ \t]{2,}/g, " ").trim();
 }
 
-export function formatBridgePrompt(event: DiscordEventRecord, cleanedText: string): string {
+export function formatBridgePrompt(
+  event: DiscordEventRecord,
+  cleanedText: string,
+  role?: UserRole,
+): string {
   const authorLabel = event.author.global_name
     ? `${event.author.global_name} (@${event.author.username})`
     : `@${event.author.username}`;
 
+  const roleTag = role ? `, role=${role}` : "";
   const lines = [
-    `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}), message_id=${event.id}]`,
+    `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}${roleTag}), message_id=${event.id}]`,
   ];
 
   if (cleanedText) {
@@ -539,10 +656,13 @@ export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRu
       }, 3_000);
     };
 
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      killChild();
-    }, req.timeoutMs);
+    const timeoutTimer =
+      req.timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            killChild();
+          }, req.timeoutMs)
+        : null;
 
     const onAbort = () => {
       killChild();
@@ -556,7 +676,9 @@ export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRu
     }
 
     const cleanup = () => {
-      clearTimeout(timeoutTimer);
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+      }
       if (killTimer !== null) {
         clearTimeout(killTimer);
         killTimer = null;
@@ -599,31 +721,45 @@ export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRu
   });
 }
 
+interface UserRuntime {
+  userId: string;
+  role: UserRole;
+  permissions: RolePermissionProfile;
+  sessionId: string | null;
+  acpClient: CopilotAcpClient | null;
+  queue: QueueItem[];
+  busy: boolean;
+  draining: boolean;
+  processedCount: number;
+  lastRunAt: string | null;
+  lastError: string | null;
+  activeAbortController: AbortController | null;
+}
+
 export class CopilotBridge {
   private readonly config: CopilotBridgeConfig;
   private readonly client: CopilotBridgeDiscordClient;
   private readonly tokenProvider?: () => string | undefined;
   private readonly cliRunner: CopilotCliRunner;
-  private readonly acpClient: CopilotAcpClient | null;
+  private readonly injectedAcpClient?: CopilotAcpClient;
+  private readonly acpClientFactory?: (
+    userId: string,
+    permissions: RolePermissionProfile,
+  ) => CopilotAcpClient;
   private readonly typingIntervalMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly onLog?: (message: string) => void;
 
-  private readonly allowedUserIds: Set<string>;
   private readonly channelIds: Set<string>;
-  private readonly queue: QueueItem[] = [];
+  private readonly sessionsFilePath: string;
+  private readonly userRuntimes = new Map<string, UserRuntime>();
+  private readonly primaryUserId: string | null;
 
-  private sessionId: string | null = null;
   private activeModel: string | null = null;
   private activeReasoningEffort: ReasoningEffort | null = null;
   private activeContextTier: ContextTier | null = null;
-  private busy = false;
-  private draining = false;
   private disposed = false;
-  private processedCount = 0;
-  private lastRunAt: string | null = null;
-  private lastError: string | null = null;
-  private activeAbortController: AbortController | null = null;
+  private bridgeError: string | null = null;
   private idleResolvers: Array<() => void> = [];
 
   constructor(options: CopilotBridgeOptions) {
@@ -631,116 +767,177 @@ export class CopilotBridge {
     this.client = options.client;
     this.tokenProvider = options.tokenProvider;
     this.cliRunner = options.cliRunner ?? spawnCopilotCli;
+    this.injectedAcpClient = options.acpClient;
+    this.acpClientFactory = options.acpClientFactory;
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
     this.baseEnv = options.baseEnv ?? process.env;
     this.onLog = options.onLog;
 
-    this.allowedUserIds = new Set(options.config.allowedUserIds);
     this.channelIds = new Set(options.config.channelIds);
+    this.sessionsFilePath =
+      options.config.sessionsFilePath ??
+      path.join(path.dirname(options.config.sessionIdFilePath), "copilot-sessions.json");
 
     this.activeModel = this.config.model ?? null;
     this.activeReasoningEffort = this.config.reasoningEffort ?? null;
     this.activeContextTier = this.config.contextTier ?? null;
 
+    const resolvedRoles = this.resolveConfiguredUserRoles();
+    const userEntries = Object.entries(resolvedRoles);
+    const firstAdmin = userEntries.find(([, role]) => role === "admin")?.[0] ?? null;
+    this.primaryUserId = firstAdmin ?? userEntries[0]?.[0] ?? null;
+
     if (this.config.enabled) {
       this.loadPersistedSettings();
-      if (this.config.mode === "acp") {
-        this.sessionId = this.loadExistingSessionId();
-        if (options.acpClient) {
-          this.acpClient = options.acpClient;
-        } else {
-          const invocation = resolveCopilotCliInvocation(
-            this.config.cliPath,
-            process.platform,
-            this.baseEnv,
-          );
-          this.acpClient = new CopilotAcpClient({
-            command: invocation.command,
-            prefixArgs: invocation.prefixArgs,
-            cwd: this.config.cwd,
-            env: buildSanitizedChildEnv(this.baseEnv),
-            allowAll: this.config.allowAll,
-            allowAllTools: this.config.allowAllTools,
-            initialModel: this.activeModel,
-            initialReasoningEffort: this.activeReasoningEffort,
-            initialContextTier: this.activeContextTier,
-            tokenProvider: this.tokenProvider,
-            onSessionIdChanged: (newSessionId) => {
-              this.sessionId = newSessionId;
-              this.persistSessionId(newSessionId);
-            },
-            onLog: (msg) => this.log(msg),
-          });
+      const persistedSessions = this.loadPersistedSessionsMap();
+      const legacySessionId = this.loadLegacySessionId();
+      let sessionsDirty = false;
+
+      for (const [userId, role] of userEntries) {
+        const permissions = resolveRolePermissions(role, this.config, userId);
+        let sessionId = persistedSessions[userId] ?? null;
+
+        if (!sessionId && userId === this.primaryUserId && legacySessionId) {
+          sessionId = legacySessionId;
+          persistedSessions[userId] = sessionId;
+          sessionsDirty = true;
         }
-      } else {
-        this.acpClient = null;
-        this.sessionId = this.loadOrCreateSessionId();
+
+        if (this.config.mode === "cli" && !sessionId) {
+          sessionId = randomUUID();
+          persistedSessions[userId] = sessionId;
+          sessionsDirty = true;
+        }
+
+        const runtime: UserRuntime = {
+          userId,
+          role,
+          permissions,
+          sessionId,
+          acpClient: null,
+          queue: [],
+          busy: false,
+          draining: false,
+          processedCount: 0,
+          lastRunAt: null,
+          lastError: null,
+          activeAbortController: null,
+        };
+
+        if (this.config.mode === "acp") {
+          runtime.acpClient = this.createAcpClientForUser(runtime);
+        }
+
+        this.userRuntimes.set(userId, runtime);
       }
 
-      if (this.allowedUserIds.size === 0) {
-        this.lastError =
-          "COPILOT_BRIDGE_ENABLED=true but COPILOT_BRIDGE_ALLOWED_USER_IDS is empty; ignoring all messages (fail closed).";
-        this.log(this.lastError);
+      if (sessionsDirty) {
+        this.persistAllSessions();
+      }
+
+      if (this.userRuntimes.size === 0) {
+        this.bridgeError =
+          "COPILOT_BRIDGE_ENABLED=true but COPILOT_BRIDGE_ALLOWED_USER_IDS / COPILOT_BRIDGE_USER_ROLES is empty; ignoring all messages (fail closed).";
+        this.log(this.bridgeError);
       } else {
+        const roleSummary = Array.from(this.userRuntimes.values())
+          .map((u) => `${u.userId}:${u.role}`)
+          .join(", ");
         this.log(
-          `Copilot CLI bridge enabled (mode=${this.config.mode}, session_id=${this.sessionId ?? "pending"}, allowed_users=${this.allowedUserIds.size}, mentions_only=${this.config.mentionsOnly})`,
+          `Copilot CLI bridge enabled (mode=${this.config.mode}, users=[${roleSummary}], mentions_only=${this.config.mentionsOnly})`,
         );
       }
-    } else {
-      this.acpClient = null;
     }
   }
 
   getStatus(): CopilotBridgeStatus {
+    const users: CopilotBridgeUserStatus[] = Array.from(this.userRuntimes.values()).map((u) => ({
+      user_id: u.userId,
+      role: u.role,
+      session_id: u.sessionId,
+      acp_connected: u.acpClient ? u.acpClient.connected : false,
+      acp_pid: u.acpClient ? u.acpClient.pid : null,
+      busy: u.busy,
+      queue_length: u.queue.length,
+      processed_count: u.processedCount,
+      last_run_at: u.lastRunAt,
+      last_error: u.lastError,
+    }));
+
+    const primary = this.primaryUserId ? this.userRuntimes.get(this.primaryUserId) ?? null : null;
+    const totalProcessed = users.reduce((acc, u) => acc + u.processed_count, 0);
+    const totalQueue = users.reduce((acc, u) => acc + u.queue_length, 0);
+    const anyBusy = users.some((u) => u.busy);
+
+    let latestRunAt: string | null = null;
+    for (const u of users) {
+      if (u.last_run_at && (!latestRunAt || u.last_run_at > latestRunAt)) {
+        latestRunAt = u.last_run_at;
+      }
+    }
+
+    const latestError =
+      this.bridgeError ??
+      primary?.lastError ??
+      users.find((u) => u.last_error)?.last_error ??
+      null;
+
     return {
       enabled: this.config.enabled,
       mode: this.config.mode,
-      acp_connected: this.acpClient ? this.acpClient.connected : false,
-      acp_pid: this.acpClient ? this.acpClient.pid : null,
-      session_id: this.sessionId,
+      acp_connected: primary?.acpClient ? primary.acpClient.connected : false,
+      acp_pid: primary?.acpClient ? primary.acpClient.pid : null,
+      session_id: primary?.sessionId ?? null,
       model: this.activeModel,
       reasoning_effort: this.activeReasoningEffort,
       context_tier: this.activeContextTier,
       allow_all: this.config.allowAll,
-      busy: this.busy,
-      queue_length: this.queue.length,
-      processed_count: this.processedCount,
-      last_run_at: this.lastRunAt,
-      last_error: this.lastError,
+      busy: anyBusy,
+      queue_length: totalQueue,
+      processed_count: totalProcessed,
+      last_run_at: latestRunAt,
+      last_error: latestError,
       mentions_only: this.config.mentionsOnly,
-      allowed_user_count: this.allowedUserIds.size,
+      allowed_user_count: this.userRuntimes.size,
+      users,
     };
   }
 
   async warmUp(): Promise<void> {
-    if (
-      !this.config.enabled ||
-      this.disposed ||
-      this.allowedUserIds.size === 0 ||
-      this.config.mode !== "acp" ||
-      !this.acpClient
-    ) {
+    if (!this.config.enabled || this.disposed || this.userRuntimes.size === 0 || this.config.mode !== "acp") {
       return;
     }
-    try {
-      const sid = await this.acpClient.ensureReady(this.sessionId);
-      if (sid && sid !== this.sessionId) {
-        this.sessionId = sid;
-        this.persistSessionId(sid);
+
+    // Pre-warm admin runtimes (or the sole configured user) so primary turns have zero cold start.
+    // Non-admin users lazily warm their own isolated ACP process on their first message.
+    const targets = Array.from(this.userRuntimes.values()).filter(
+      (u) => u.role === "admin" || this.userRuntimes.size === 1,
+    );
+
+    for (const runtime of targets) {
+      if (!runtime.acpClient || this.disposed) {
+        continue;
       }
-      this.lastError = null;
-    } catch (err) {
-      const safe = redactToken(
-        err instanceof Error ? err.message : String(err),
-        this.tokenProvider?.(),
-      );
-      this.lastError = `Failed to pre-warm Copilot ACP: ${safe}`;
-      this.log(this.lastError);
+      try {
+        const sid = await runtime.acpClient.ensureReady(runtime.sessionId);
+        if (sid && sid !== runtime.sessionId) {
+          runtime.sessionId = sid;
+          this.persistAllSessions();
+        }
+        runtime.lastError = null;
+      } catch (err) {
+        const safe = redactToken(
+          err instanceof Error ? err.message : String(err),
+          this.tokenProvider?.(),
+        );
+        runtime.lastError = `Failed to pre-warm Copilot ACP: ${safe}`;
+        this.log(`[user:${runtime.userId}] ${runtime.lastError}`);
+      }
     }
   }
 
   waitForIdle(): Promise<void> {
-    if (!this.draining && !this.busy && this.queue.length === 0) {
+    if (this.isAllIdle()) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -758,7 +955,7 @@ export class CopilotBridge {
     }
 
     // Fail closed if no allowlisted users are configured
-    if (this.allowedUserIds.size === 0) {
+    if (this.userRuntimes.size === 0) {
       return;
     }
 
@@ -767,7 +964,8 @@ export class CopilotBridge {
       return;
     }
 
-    if (!this.allowedUserIds.has(event.author.id)) {
+    const runtime = this.userRuntimes.get(event.author.id);
+    if (!runtime) {
       return;
     }
 
@@ -783,17 +981,17 @@ export class CopilotBridge {
     const lowerCmd = cleanedText.toLowerCase();
 
     if (lowerCmd === "!status") {
-      void this.replyStatus(event);
+      void this.replyStatus(event, runtime);
       return;
     }
 
     if (lowerCmd === "!model" || lowerCmd.startsWith("!model ")) {
-      this.handleModelCommand(event, cleanedText);
+      this.handleModelCommand(event, runtime, cleanedText);
       return;
     }
 
     if (lowerCmd === "!reset") {
-      this.enqueue({ kind: "reset", event });
+      this.enqueue(runtime, { kind: "reset", event });
       return;
     }
 
@@ -806,7 +1004,7 @@ export class CopilotBridge {
       return;
     }
 
-    if (this.queue.length >= this.config.maxQueueSize) {
+    if (runtime.queue.length >= this.config.maxQueueSize) {
       void this.safeSendReply(
         event.channel_id,
         `Bridge queue is full (${this.config.maxQueueSize} pending). Please wait for current tasks to finish.`,
@@ -815,25 +1013,109 @@ export class CopilotBridge {
       return;
     }
 
-    this.enqueue({ kind: "prompt", event, cleanedText });
+    this.enqueue(runtime, { kind: "prompt", event, cleanedText });
   }
 
   stop(): void {
     this.disposed = true;
-    this.queue.length = 0;
-    if (this.activeAbortController) {
-      this.activeAbortController.abort();
-      this.activeAbortController = null;
+    for (const runtime of this.userRuntimes.values()) {
+      runtime.queue.length = 0;
+      if (runtime.activeAbortController) {
+        runtime.activeAbortController.abort();
+        runtime.activeAbortController = null;
+      }
+      runtime.acpClient?.stop();
     }
-    this.acpClient?.stop();
     this.resolveIdleWaiters();
+  }
+
+  private resolveConfiguredUserRoles(): Record<string, UserRole> {
+    if (this.config.userRoles && Object.keys(this.config.userRoles).length > 0) {
+      const merged: Record<string, UserRole> = { ...this.config.userRoles };
+      for (const userId of this.config.allowedUserIds) {
+        if (!(userId in merged)) {
+          merged[userId] = "user";
+        }
+      }
+      return merged;
+    }
+
+    const legacy: Record<string, UserRole> = {};
+    for (const userId of this.config.allowedUserIds) {
+      legacy[userId] = "admin";
+    }
+    return legacy;
+  }
+
+  private ensureUserWorkingDir(permissions: RolePermissionProfile): string {
+    if (permissions.restricted) {
+      try {
+        mkdirSync(permissions.cwd, { recursive: true });
+      } catch (err) {
+        this.log(
+          `Failed to create sandbox directory ${permissions.cwd}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return permissions.cwd;
+  }
+
+  private createAcpClientForUser(runtime: UserRuntime): CopilotAcpClient {
+    if (this.injectedAcpClient && runtime.userId === this.primaryUserId) {
+      return this.injectedAcpClient;
+    }
+    if (this.acpClientFactory) {
+      return this.acpClientFactory(runtime.userId, runtime.permissions);
+    }
+
+    const invocation = resolveCopilotCliInvocation(
+      this.config.cliPath,
+      process.platform,
+      this.baseEnv,
+    );
+    const cwd = this.ensureUserWorkingDir(runtime.permissions);
+
+    return new CopilotAcpClient({
+      command: invocation.command,
+      prefixArgs: invocation.prefixArgs,
+      cwd,
+      env: buildSanitizedChildEnv(this.baseEnv),
+      allowAll: runtime.permissions.allowAll,
+      allowAllTools: runtime.permissions.allowAllTools,
+      autoApprovePermissions: runtime.permissions.autoApprovePermissions,
+      restricted: runtime.permissions.restricted,
+      disallowTempDir: runtime.permissions.disallowTempDir,
+      noCustomInstructions: runtime.permissions.noCustomInstructions,
+      disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
+      disableMcpServers: runtime.permissions.disableMcpServers,
+      availableTools: runtime.permissions.availableTools,
+      denyTools: runtime.permissions.denyTools,
+      initialModel: this.activeModel,
+      initialReasoningEffort: this.activeReasoningEffort,
+      initialContextTier: this.activeContextTier,
+      tokenProvider: this.tokenProvider,
+      onSessionIdChanged: (newSessionId) => {
+        runtime.sessionId = newSessionId;
+        this.persistAllSessions();
+      },
+      onLog: (msg) => this.log(`[user:${runtime.userId}/${runtime.role}] ${msg}`),
+    });
+  }
+
+  private isAllIdle(): boolean {
+    for (const runtime of this.userRuntimes.values()) {
+      if (runtime.draining || runtime.busy || runtime.queue.length > 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private log(message: string): void {
     this.onLog?.(redactToken(message, this.tokenProvider?.()));
   }
 
-  private loadExistingSessionId(): string | null {
+  private loadLegacySessionId(): string | null {
     if (this.config.sessionId) {
       return this.config.sessionId;
     }
@@ -854,26 +1136,60 @@ export class CopilotBridge {
     return null;
   }
 
-  private loadOrCreateSessionId(): string {
-    const existing = this.loadExistingSessionId();
-    if (existing) {
-      return existing;
-    }
-
-    const generated = randomUUID();
-    this.persistSessionId(generated);
-    return generated;
-  }
-
-  private persistSessionId(sessionId: string): void {
+  private loadPersistedSessionsMap(): Record<string, string> {
+    const map: Record<string, string> = {};
     try {
-      const dir = path.dirname(this.config.sessionIdFilePath);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(this.config.sessionIdFilePath, `${sessionId}\n`, "utf8");
+      if (!existsSync(this.sessionsFilePath)) {
+        return map;
+      }
+      const raw = readFileSync(this.sessionsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return map;
+      }
+      for (const [userId, sid] of Object.entries(parsed)) {
+        if (typeof sid === "string" && sid.trim()) {
+          map[userId] = sid.trim();
+        }
+      }
     } catch (err) {
       this.log(
-        `Failed to persist session ID: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to read sessions map file: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+    return map;
+  }
+
+  private persistAllSessions(): void {
+    const payload: Record<string, string> = {};
+    for (const [userId, runtime] of this.userRuntimes.entries()) {
+      if (runtime.sessionId) {
+        payload[userId] = runtime.sessionId;
+      }
+    }
+
+    try {
+      const dir = path.dirname(this.sessionsFilePath);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(this.sessionsFilePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    } catch (err) {
+      this.log(
+        `Failed to persist sessions map: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    // Keep legacy single-session file updated for primary user (backwards compatibility)
+    const primary = this.primaryUserId ? this.userRuntimes.get(this.primaryUserId) : null;
+    if (primary?.sessionId) {
+      try {
+        const legacyDir = path.dirname(this.config.sessionIdFilePath);
+        mkdirSync(legacyDir, { recursive: true });
+        writeFileSync(this.config.sessionIdFilePath, `${primary.sessionId}\n`, "utf8");
+      } catch (err) {
+        this.log(
+          `Failed to persist legacy session ID: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 
@@ -944,7 +1260,11 @@ export class CopilotBridge {
     }
   }
 
-  private handleModelCommand(event: DiscordEventRecord, cleanedText: string): void {
+  private handleModelCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    cleanedText: string,
+  ): void {
     const tokens = cleanedText.trim().split(/\s+/);
     const args = tokens.slice(1);
 
@@ -954,9 +1274,20 @@ export class CopilotBridge {
         `- Model: \`${this.activeModel ?? "CLI default"}\``,
         `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
         `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
-        `Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``,
       ];
+      if (runtime.permissions.canManageModel) {
+        lines.push(`Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
+      }
       void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    if (!runtime.permissions.canManageModel) {
+      void this.safeSendReply(
+        event.channel_id,
+        "⛔ Only admins can change Copilot model settings.",
+        event.id,
+      );
       return;
     }
 
@@ -965,9 +1296,7 @@ export class CopilotBridge {
       this.activeModel = this.config.model ?? null;
       this.activeReasoningEffort = this.config.reasoningEffort ?? null;
       this.activeContextTier = this.config.contextTier ?? null;
-      if (this.acpClient) {
-        this.enqueue({ kind: "apply_settings" });
-      }
+      this.enqueueSettingsSyncForAllUsers();
       this.log("Reset Copilot bridge model settings to environment defaults");
       const lines = [
         "Reset Copilot model settings to environment defaults:",
@@ -1034,9 +1363,7 @@ export class CopilotBridge {
     this.activeReasoningEffort = nextEffort;
     this.activeContextTier = nextContext;
     this.persistSettings();
-    if (this.acpClient) {
-      this.enqueue({ kind: "apply_settings" });
-    }
+    this.enqueueSettingsSyncForAllUsers();
     this.log(
       `Updated Copilot bridge model settings: model=${this.activeModel}, reasoning_effort=${this.activeReasoningEffort ?? "default"}, context_tier=${this.activeContextTier ?? "default"}`,
     );
@@ -1050,51 +1377,59 @@ export class CopilotBridge {
     void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
   }
 
-  private enqueue(item: QueueItem): void {
-    this.queue.push(item);
-    if (!this.draining) {
-      void this.drainQueue();
+  private enqueueSettingsSyncForAllUsers(): void {
+    for (const runtime of this.userRuntimes.values()) {
+      if (runtime.acpClient) {
+        this.enqueue(runtime, { kind: "apply_settings" });
+      }
     }
   }
 
-  private async drainQueue(): Promise<void> {
-    if (this.draining) {
+  private enqueue(runtime: UserRuntime, item: QueueItem): void {
+    runtime.queue.push(item);
+    if (!runtime.draining) {
+      void this.drainUserQueue(runtime);
+    }
+  }
+
+  private async drainUserQueue(runtime: UserRuntime): Promise<void> {
+    if (runtime.draining) {
       return;
     }
-    this.draining = true;
+    runtime.draining = true;
 
     try {
-      while (!this.disposed && this.queue.length > 0) {
-        const item = this.queue.shift()!;
-        this.busy = true;
+      while (!this.disposed && runtime.queue.length > 0) {
+        const item = runtime.queue.shift()!;
+        runtime.busy = true;
         try {
           if (item.kind === "reset") {
-            await this.executeReset(item.event);
+            await this.executeReset(runtime, item.event);
           } else if (item.kind === "apply_settings") {
-            await this.executeApplySettings();
+            await this.executeApplySettings(runtime);
           } else {
-            await this.executePrompt(item.event, item.cleanedText);
+            await this.executePrompt(runtime, item.event, item.cleanedText);
           }
         } catch (err) {
           const safe = redactToken(
             err instanceof Error ? err.message : String(err),
             this.tokenProvider?.(),
           );
-          this.lastError = safe;
-          this.log(`Unexpected bridge turn error: ${safe}`);
+          runtime.lastError = safe;
+          this.log(`[user:${runtime.userId}] Unexpected bridge turn error: ${safe}`);
         } finally {
-          this.busy = false;
+          runtime.busy = false;
         }
       }
     } finally {
-      this.draining = false;
-      this.busy = false;
+      runtime.draining = false;
+      runtime.busy = false;
       this.resolveIdleWaiters();
     }
   }
 
   private resolveIdleWaiters(): void {
-    if (!this.draining && !this.busy && this.queue.length === 0) {
+    if (this.isAllIdle()) {
       const resolvers = this.idleResolvers.splice(0, this.idleResolvers.length);
       for (const resolve of resolvers) {
         resolve();
@@ -1102,50 +1437,67 @@ export class CopilotBridge {
     }
   }
 
-  private async replyStatus(event: DiscordEventRecord): Promise<void> {
-    const status = this.getStatus();
+  private async replyStatus(event: DiscordEventRecord, runtime: UserRuntime): Promise<void> {
+    const connected = runtime.acpClient ? runtime.acpClient.connected : false;
+    const pid = runtime.acpClient ? runtime.acpClient.pid : null;
+    const accessSummary =
+      runtime.role === "admin"
+        ? runtime.permissions.allowAll
+          ? "full (`--allow-all`)"
+          : runtime.permissions.allowAllTools
+            ? "admin (`--allow-all-tools`)"
+            : "admin"
+        : "restricted (no local shell/files/host MCP)";
+
     const lines = [
       `**Copilot Bridge Status**`,
-      `- Mode: \`${status.mode}\`${status.mode === "acp" ? ` (connected: \`${status.acp_connected}\`, pid: \`${status.acp_pid ?? "none"}\`)` : ""}`,
-      `- Session ID: \`${status.session_id ?? "none"}\``,
-      `- Model: \`${status.model ?? "CLI default"}\``,
-      `- Reasoning effort: \`${status.reasoning_effort ?? "CLI default"}\``,
-      `- Context tier: \`${status.context_tier ?? "CLI default"}\``,
-      `- Allow all: \`${status.allow_all}\``,
-      `- Busy: \`${status.busy}\``,
-      `- Queue length: \`${status.queue_length}\``,
-      `- Processed turns: \`${status.processed_count}\``,
+      `- Role: \`${runtime.role}\` — ${accessSummary}`,
+      `- Mode: \`${this.config.mode}\`${this.config.mode === "acp" ? ` (connected: \`${connected}\`, pid: \`${pid ?? "none"}\`)` : ""}`,
+      `- Session ID: \`${runtime.sessionId ?? "none"}\``,
+      `- Model: \`${this.activeModel ?? "CLI default"}\``,
+      `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
+      `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+      `- Allow all: \`${runtime.permissions.allowAll}\``,
+      `- Busy: \`${runtime.busy}\``,
+      `- Queue length: \`${runtime.queue.length}\``,
+      `- Processed turns: \`${runtime.processedCount}\``,
     ];
-    if (status.last_error) {
-      lines.push(`- Last error: ${status.last_error.slice(0, 200)}`);
+    if (runtime.lastError) {
+      lines.push(`- Last error: ${runtime.lastError.slice(0, 200)}`);
+    }
+    if (runtime.permissions.canViewAllUsers && this.userRuntimes.size > 1) {
+      const userList = Array.from(this.userRuntimes.values())
+        .map((u) => `\`${u.userId}\` (${u.role}, session: \`${u.sessionId ?? "pending"}\`)`)
+        .join(", ");
+      lines.push(`- Users (${this.userRuntimes.size}): ${userList}`);
     }
     await this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
   }
 
-  private async executeApplySettings(): Promise<void> {
-    if (!this.acpClient) {
+  private async executeApplySettings(runtime: UserRuntime): Promise<void> {
+    if (!runtime.acpClient) {
       return;
     }
-    await this.acpClient.applyModelSettings({
+    await runtime.acpClient.applyModelSettings({
       model: this.activeModel,
       reasoningEffort: this.activeReasoningEffort,
       contextTier: this.activeContextTier,
     });
   }
 
-  private async executeReset(event: DiscordEventRecord): Promise<void> {
+  private async executeReset(runtime: UserRuntime, event: DiscordEventRecord): Promise<void> {
     let newSessionId: string;
-    if (this.config.mode === "acp" && this.acpClient) {
-      newSessionId = await this.acpClient.resetSession();
-      this.sessionId = newSessionId;
-      this.persistSessionId(newSessionId);
+    if (this.config.mode === "acp" && runtime.acpClient) {
+      newSessionId = await runtime.acpClient.resetSession();
+      runtime.sessionId = newSessionId;
+      this.persistAllSessions();
     } else {
       newSessionId = randomUUID();
-      this.sessionId = newSessionId;
-      this.persistSessionId(newSessionId);
+      runtime.sessionId = newSessionId;
+      this.persistAllSessions();
     }
-    this.lastError = null;
-    this.log(`Rotated Copilot bridge session to ${newSessionId}`);
+    runtime.lastError = null;
+    this.log(`[user:${runtime.userId}] Rotated Copilot bridge session to ${newSessionId}`);
     await this.safeSendReply(
       event.channel_id,
       `Started a fresh Copilot session: \`${newSessionId}\`.`,
@@ -1153,14 +1505,19 @@ export class CopilotBridge {
     );
   }
 
-  private async executePrompt(event: DiscordEventRecord, cleanedText: string): Promise<void> {
-    if (this.config.mode === "acp" && this.acpClient) {
-      await this.executePromptViaAcp(event, cleanedText);
+  private async executePrompt(
+    runtime: UserRuntime,
+    event: DiscordEventRecord,
+    cleanedText: string,
+  ): Promise<void> {
+    if (this.config.mode === "acp" && runtime.acpClient) {
+      await this.executePromptViaAcp(runtime, event, cleanedText);
       return;
     }
 
-    if (!this.sessionId) {
-      this.sessionId = this.loadOrCreateSessionId();
+    if (!runtime.sessionId) {
+      runtime.sessionId = randomUUID();
+      this.persistAllSessions();
     }
 
     // Best-effort 👀 acknowledgement
@@ -1174,7 +1531,7 @@ export class CopilotBridge {
     const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
 
     const abortController = new AbortController();
-    this.activeAbortController = abortController;
+    runtime.activeAbortController = abortController;
 
     const progress = new TurnProgressTracker({
       client: this.client,
@@ -1182,7 +1539,7 @@ export class CopilotBridge {
       triggerMessageId: event.id,
       intervalMs: this.config.progressIntervalMs,
       tokenProvider: this.tokenProvider,
-      onLog: (m) => this.log(m),
+      onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
     progress.start();
 
@@ -1191,17 +1548,25 @@ export class CopilotBridge {
       process.platform,
       this.baseEnv,
     );
-    const prompt = formatBridgePrompt(event, cleanedText);
+    const cwd = this.ensureUserWorkingDir(runtime.permissions);
+    const prompt = formatBridgePrompt(event, cleanedText, runtime.role);
     const cliArgs = [
       ...invocation.prefixArgs,
       ...buildCopilotCliArgs({
-        sessionId: this.sessionId,
+        sessionId: runtime.sessionId,
         prompt,
         model: this.activeModel,
         reasoningEffort: this.activeReasoningEffort,
         contextTier: this.activeContextTier,
-        allowAll: this.config.allowAll,
-        allowAllTools: this.config.allowAllTools,
+        allowAll: runtime.permissions.allowAll,
+        allowAllTools: runtime.permissions.allowAllTools,
+        restricted: runtime.permissions.restricted,
+        disallowTempDir: runtime.permissions.disallowTempDir,
+        noCustomInstructions: runtime.permissions.noCustomInstructions,
+        disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
+        disableMcpServers: runtime.permissions.disableMcpServers,
+        availableTools: runtime.permissions.availableTools,
+        denyTools: runtime.permissions.denyTools,
       }),
     ];
     const childEnv = buildSanitizedChildEnv(this.baseEnv);
@@ -1210,7 +1575,7 @@ export class CopilotBridge {
       const result = await this.cliRunner({
         command: invocation.command,
         args: cliArgs,
-        cwd: this.config.cwd,
+        cwd,
         env: childEnv,
         timeoutMs: this.config.timeoutMs,
         signal: abortController.signal,
@@ -1218,8 +1583,8 @@ export class CopilotBridge {
 
       const progressMessageId = await progress.finish();
 
-      this.lastRunAt = new Date().toISOString();
-      this.processedCount += 1;
+      runtime.lastRunAt = new Date().toISOString();
+      runtime.processedCount += 1;
 
       if (this.disposed) {
         return;
@@ -1228,8 +1593,8 @@ export class CopilotBridge {
       if (result.timedOut) {
         const timeoutSeconds = Math.round(this.config.timeoutMs / 1000);
         const msg = `Copilot CLI timed out after ${timeoutSeconds}s.`;
-        this.lastError = msg;
-        this.log(msg);
+        runtime.lastError = msg;
+        this.log(`[user:${runtime.userId}] ${msg}`);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
@@ -1242,14 +1607,14 @@ export class CopilotBridge {
         const msg = sanitized
           ? `Copilot CLI failed (exit ${result.exitCode ?? "unknown"}): ${sanitized}`
           : `Copilot CLI failed (exit ${result.exitCode ?? "unknown"}).`;
-        this.lastError = msg;
-        this.log(msg);
+        runtime.lastError = msg;
+        this.log(`[user:${runtime.userId}] ${msg}`);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
       }
 
-      this.lastError = null;
+      runtime.lastError = null;
       const sanitizedOut = redactToken(result.stdout.trim(), this.tokenProvider?.());
       if (!sanitizedOut) {
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
@@ -1265,31 +1630,32 @@ export class CopilotBridge {
       if (this.disposed) {
         return;
       }
-      this.lastRunAt = new Date().toISOString();
-      this.processedCount += 1;
+      runtime.lastRunAt = new Date().toISOString();
+      runtime.processedCount += 1;
       const safeErr = redactToken(
         err instanceof Error ? err.message : String(err),
         this.tokenProvider?.(),
       ).slice(0, 300);
       const msg = `Failed to run Copilot CLI: ${safeErr}`;
-      this.lastError = msg;
-      this.log(msg);
+      runtime.lastError = msg;
+      this.log(`[user:${runtime.userId}] ${msg}`);
       void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
       await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
     } finally {
       await progress.finish();
       clearInterval(typingTimer);
-      if (this.activeAbortController === abortController) {
-        this.activeAbortController = null;
+      if (runtime.activeAbortController === abortController) {
+        runtime.activeAbortController = null;
       }
     }
   }
 
   private async executePromptViaAcp(
+    runtime: UserRuntime,
     event: DiscordEventRecord,
     cleanedText: string,
   ): Promise<void> {
-    if (!this.acpClient) {
+    if (!runtime.acpClient) {
       return;
     }
 
@@ -1307,28 +1673,31 @@ export class CopilotBridge {
       triggerMessageId: event.id,
       intervalMs: this.config.progressIntervalMs,
       tokenProvider: this.tokenProvider,
-      onLog: (m) => this.log(m),
+      onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
     progress.start();
 
-    const prompt = formatBridgePrompt(event, cleanedText);
+    const prompt = formatBridgePrompt(event, cleanedText, runtime.role);
 
     try {
-      const result = await this.acpClient.prompt(prompt, {
-        preferredSessionId: this.sessionId,
+      const result = await runtime.acpClient.prompt(prompt, {
+        preferredSessionId: runtime.sessionId,
         timeoutMs: this.config.timeoutMs,
         onProgress: (update) => progress.record(update),
       });
 
       const progressMessageId = await progress.finish();
 
-      if (this.acpClient.currentSessionId && this.acpClient.currentSessionId !== this.sessionId) {
-        this.sessionId = this.acpClient.currentSessionId;
-        this.persistSessionId(this.sessionId);
+      if (
+        runtime.acpClient.currentSessionId &&
+        runtime.acpClient.currentSessionId !== runtime.sessionId
+      ) {
+        runtime.sessionId = runtime.acpClient.currentSessionId;
+        this.persistAllSessions();
       }
 
-      this.lastRunAt = new Date().toISOString();
-      this.processedCount += 1;
+      runtime.lastRunAt = new Date().toISOString();
+      runtime.processedCount += 1;
 
       if (this.disposed) {
         return;
@@ -1337,14 +1706,14 @@ export class CopilotBridge {
       if (result.timedOut) {
         const timeoutSeconds = Math.round(this.config.timeoutMs / 1000);
         const msg = `Copilot ACP timed out after ${timeoutSeconds}s.`;
-        this.lastError = msg;
-        this.log(msg);
+        runtime.lastError = msg;
+        this.log(`[user:${runtime.userId}] ${msg}`);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
       }
 
-      this.lastError = null;
+      runtime.lastError = null;
       const sanitizedOut = redactToken(result.text.trim(), this.tokenProvider?.());
       if (!sanitizedOut) {
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
@@ -1360,15 +1729,15 @@ export class CopilotBridge {
       if (this.disposed) {
         return;
       }
-      this.lastRunAt = new Date().toISOString();
-      this.processedCount += 1;
+      runtime.lastRunAt = new Date().toISOString();
+      runtime.processedCount += 1;
       const safeErr = redactToken(
         err instanceof Error ? err.message : String(err),
         this.tokenProvider?.(),
       ).slice(0, 300);
       const msg = `Failed to run Copilot ACP: ${safeErr}`;
-      this.lastError = msg;
-      this.log(msg);
+      runtime.lastError = msg;
+      this.log(`[user:${runtime.userId}] ${msg}`);
       void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
       await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
     } finally {

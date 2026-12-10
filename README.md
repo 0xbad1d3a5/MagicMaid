@@ -226,20 +226,24 @@ In any Copilot Project or chat, ask Copilot to:
 | `DISCORD_GATEWAY_URL` | No | *(via `/gateway/bot`)* | Override Discord Gateway WebSocket URL (useful for local testing). |
 | `DISCORD_EVENT_BUFFER_SIZE` | No | `500` | Maximum number of guild messages retained in the ring buffer. |
 | `DISCORD_EVENT_STORE_PATH` | No | `.data/events.json` | Path for debounced event buffer persistence (set `none` or empty to disable). |
-| `COPILOT_BRIDGE_ENABLED` | No | `false` | Enable the integrated single-session Discord → Copilot CLI bridge in HTTP mode. |
-| `COPILOT_BRIDGE_MODE` | No | `acp` | Bridge execution mode: `acp` (single warm persistent `copilot --acp` process) or `cli` (one-shot `copilot -p` per turn). |
-| `COPILOT_BRIDGE_ALLOWED_USER_IDS` | When bridge enabled | *(none)* | Comma-separated Discord user IDs allowed to trigger Copilot CLI (fail-closed if empty). |
+| `COPILOT_BRIDGE_ENABLED` | No | `false` | Enable the integrated multi-user Discord → Copilot CLI bridge in HTTP mode. |
+| `COPILOT_BRIDGE_MODE` | No | `acp` | Bridge execution mode: `acp` (warm persistent `copilot --acp` per user) or `cli` (one-shot `copilot -p` per turn). |
+| `COPILOT_BRIDGE_USER_ROLES` | When bridge enabled | *(none)* | Comma-separated `userId:role` pairs (or JSON map) with roles `admin` (full access) or `user` (sandboxed, no local shell/files/host MCP). |
+| `COPILOT_BRIDGE_ADMIN_USER_IDS` | No | *(none)* | Optional comma-separated Discord user IDs granted the `admin` role. |
+| `COPILOT_BRIDGE_ALLOWED_USER_IDS` | When bridge enabled | *(none)* | Comma-separated allowed Discord user IDs (defaults to `user` when roles are configured, or legacy `admin` if no role vars are set). |
 | `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
 | `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
-| `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID in `.data/copilot-session-id`)* | Explicit persistent Copilot CLI session UUID. |
+| `COPILOT_BRIDGE_SESSIONS_FILE` | No | `.data/copilot-sessions.json` | Persistent per-user session ID map (auto-migrates legacy `.data/copilot-session-id` for the primary admin). |
+| `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for isolated per-user sandbox working directories (`user` role). |
+| `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
-| `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for spawned Copilot CLI runs. |
+| `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for `admin` Copilot CLI runs. |
 | `COPILOT_BRIDGE_MODEL` | No | *(CLI default)* | Optional Copilot CLI `--model` override. |
 | `COPILOT_BRIDGE_REASONING_EFFORT` | No | *(CLI default)* | Optional `--reasoning-effort` override (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `COPILOT_BRIDGE_CONTEXT_TIER` | No | *(CLI default)* | Optional `--context` override (`default`, `long_context`). |
-| `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) instead of `--allow-all-tools`. |
-| `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` when `COPILOT_BRIDGE_ALLOW_ALL` is `false` (`false` restricts to `--allow-tool discord`). |
-| `COPILOT_BRIDGE_TIMEOUT_MS` | No | `300000` | Timeout per Copilot CLI turn in milliseconds (default 5 minutes). |
+| `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) for `admin` users. |
+| `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` for `admin` users when `COPILOT_BRIDGE_ALLOW_ALL` is `false`. |
+| `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
 | `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Interval in ms for sending/editing a live 1–2 sentence progress reply on long turns (`0` disables). |
 
 ---

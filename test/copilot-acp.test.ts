@@ -733,4 +733,148 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+
+  it("isolates admin and restricted user into separate ACP processes, sessions, and permission policies", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-multirole-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const OTHER_USER = "222222222222222222";
+      const sent: Array<{ content: string; replyTo?: string }> = [];
+      const fakeDiscord: CopilotBridgeDiscordClient = {
+        async sendMessage(channelId, content, opts) {
+          sent.push({ content, replyTo: opts?.replyToMessageId });
+          return {
+            id: `5000000000000000${sent.length}`,
+            channel_id: channelId,
+            author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+            content,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            edited_timestamp: null,
+            reply_to_message_id: opts?.replyToMessageId ?? null,
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          };
+        },
+        async editMessage(channelId, messageId, content) {
+          return {
+            id: messageId,
+            channel_id: channelId,
+            author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+            content,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            edited_timestamp: "2026-01-01T00:00:01.000Z",
+            reply_to_message_id: null,
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          };
+        },
+        async addReaction(channelId, messageId, emoji) {
+          return { added: true, channel_id: channelId, message_id: messageId, emoji };
+        },
+        async triggerTyping() {},
+      };
+
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER, OTHER_USER],
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
+        channelIds: [],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        sandboxRootDir: path.join(tmpDir, "sandboxes"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+
+      const bridge = new CopilotBridge({ config, client: fakeDiscord });
+      try {
+        await bridge.warmUp();
+        const afterWarm = bridge.getStatus();
+        // Admin pre-warms; restricted user remains lazy until first message
+        assert.equal(afterWarm.users.find((u) => u.user_id === ALLOWED_USER)?.acp_connected, true);
+        assert.equal(afterWarm.users.find((u) => u.user_id === OTHER_USER)?.acp_connected, false);
+
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000090",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> NEED_PERMISSION admin`,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000091",
+            author: { id: OTHER_USER, username: "user", global_name: "User", bot: false },
+            content: `<@${BOT_ID}> NEED_PERMISSION user`,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        const adminReply = sent.find((m) => m.replyTo === "600000000000000090")!.content;
+        const userReply = sent.find((m) => m.replyTo === "600000000000000091")!.content;
+
+        // Admin auto-approved; restricted user cancelled
+        assert.ok(adminReply.includes("PERM=selected"));
+        assert.ok(userReply.includes("PERM=cancelled"));
+
+        // Separate ACP PIDs and separate session IDs
+        const finalStatus = bridge.getStatus();
+        const adminSt = finalStatus.users.find((u) => u.user_id === ALLOWED_USER)!;
+        const userSt = finalStatus.users.find((u) => u.user_id === OTHER_USER)!;
+        assert.ok(adminSt.acp_pid && userSt.acp_pid && adminSt.acp_pid !== userSt.acp_pid);
+        assert.ok(adminSt.session_id && userSt.session_id && adminSt.session_id !== userSt.session_id);
+
+        // Verify restricted ACP args never include --allow-all and include lockdown flags
+        const restrictedArgs = buildCopilotAcpArgs({
+          allowAll: false,
+          allowAllTools: false,
+          restricted: true,
+          disallowTempDir: true,
+          noCustomInstructions: true,
+          disableBuiltinMcps: true,
+          disableMcpServers: ["computer-use", "browser-use", "discord"],
+          availableTools: ["sql"],
+          denyTools: ["shell", "write", "read"],
+        });
+        assert.equal(restrictedArgs.includes("--allow-all"), false);
+        assert.equal(restrictedArgs.includes("--allow-all-tools"), false);
+        assert.equal(restrictedArgs.includes("--allow-tool"), false);
+        assert.ok(restrictedArgs.includes("--disallow-temp-dir"));
+        assert.ok(restrictedArgs.includes("--disable-builtin-mcps"));
+        assert.ok(restrictedArgs.includes("--available-tools"));
+        assert.ok(restrictedArgs.includes("--deny-tool"));
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });

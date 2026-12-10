@@ -7,7 +7,7 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 3847;
 export const DEFAULT_EVENT_BUFFER_SIZE = 500;
-export const DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS = 300_000;
+export const DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS = 0;
 export const DEFAULT_COPILOT_BRIDGE_MAX_QUEUE = 20;
 export const DEFAULT_COPILOT_BRIDGE_PROGRESS_INTERVAL_MS = 5_000;
 
@@ -37,16 +37,43 @@ export const VALID_BRIDGE_MODES = ["acp", "cli"] as const;
 
 export type CopilotBridgeMode = (typeof VALID_BRIDGE_MODES)[number];
 
+export const VALID_USER_ROLES = ["admin", "user"] as const;
+
+export type UserRole = (typeof VALID_USER_ROLES)[number];
+
+export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = ["sql"];
+
+export const DEFAULT_USER_DENY_TOOLS: readonly string[] = [
+  "shell",
+  "write",
+  "read",
+  "memory",
+  "url",
+  "computer-use",
+  "browser-use",
+  "discord",
+  "github-mcp-server",
+];
+
+export const DEFAULT_USER_DISABLED_MCPS: readonly string[] = [
+  "computer-use",
+  "browser-use",
+  "discord",
+];
+
 export type TokenSource = "env" | "dotenv" | "missing";
 
 export interface CopilotBridgeConfig {
   enabled: boolean;
   mode: CopilotBridgeMode;
   allowedUserIds: string[];
+  userRoles?: Record<string, UserRole>;
   channelIds: string[];
   mentionsOnly: boolean;
   sessionId?: string;
   sessionIdFilePath: string;
+  sessionsFilePath?: string;
+  sandboxRootDir?: string;
   settingsFilePath: string;
   cliPath?: string;
   cwd: string;
@@ -55,6 +82,9 @@ export interface CopilotBridgeConfig {
   contextTier?: ContextTier;
   allowAll: boolean;
   allowAllTools: boolean;
+  userAvailableTools?: string[];
+  userDenyTools?: string[];
+  userDisabledMcps?: string[];
   timeoutMs: number;
   progressIntervalMs: number;
   maxQueueSize: number;
@@ -219,6 +249,56 @@ export function parseBridgeMode(raw: string | undefined): CopilotBridgeMode {
   return normalized === "cli" ? "cli" : "acp";
 }
 
+export function parseUserRole(raw: string | undefined): UserRole | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return (VALID_USER_ROLES as readonly string[]).includes(normalized)
+    ? (normalized as UserRole)
+    : undefined;
+}
+
+export function parseUserRoles(raw: string | undefined): Record<string, UserRole> {
+  const roles: Record<string, UserRole> = {};
+  if (!raw || !raw.trim()) {
+    return roles;
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [userId, roleVal] of Object.entries(parsed)) {
+          const cleanId = userId.trim();
+          const role = typeof roleVal === "string" ? parseUserRole(roleVal) : undefined;
+          if (cleanId && role) {
+            roles[cleanId] = role;
+          }
+        }
+      }
+    } catch {
+      // Fail closed on malformed JSON
+    }
+    return roles;
+  }
+
+  for (const entry of trimmed.split(",")) {
+    const part = entry.trim();
+    if (!part) continue;
+    const sep = part.indexOf(":");
+    if (sep <= 0) continue;
+    const userId = part.slice(0, sep).trim();
+    const role = parseUserRole(part.slice(sep + 1));
+    if (userId && role) {
+      roles[userId] = role;
+    }
+  }
+
+  return roles;
+}
+
 function parseCsvList(raw: string | undefined): string[] {
   if (!raw) {
     return [];
@@ -322,6 +402,20 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawSessionFile)
     : path.join(getProjectRoot(), ".data", "copilot-session-id");
 
+  const rawSessionsFile = readSetting("COPILOT_BRIDGE_SESSIONS_FILE")?.trim();
+  const sessionsFilePath = rawSessionsFile
+    ? path.isAbsolute(rawSessionsFile)
+      ? rawSessionsFile
+      : path.resolve(getProjectRoot(), rawSessionsFile)
+    : path.join(getProjectRoot(), ".data", "copilot-sessions.json");
+
+  const rawSandboxDir = readSetting("COPILOT_BRIDGE_SANDBOX_DIR")?.trim();
+  const sandboxRootDir = rawSandboxDir
+    ? path.isAbsolute(rawSandboxDir)
+      ? rawSandboxDir
+      : path.resolve(getProjectRoot(), rawSandboxDir)
+    : path.join(getProjectRoot(), ".data", "sandboxes");
+
   const rawSettingsFile = readSetting("COPILOT_BRIDGE_SETTINGS_FILE")?.trim();
   const settingsFilePath = rawSettingsFile
     ? path.isAbsolute(rawSettingsFile)
@@ -336,14 +430,59 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawBridgeCwd)
     : getProjectRoot();
 
+  const rawAllowedIds = parseCsvList(readSetting("COPILOT_BRIDGE_ALLOWED_USER_IDS"));
+  const rawAdminIds = parseCsvList(readSetting("COPILOT_BRIDGE_ADMIN_USER_IDS"));
+  const rawUserRolesSetting = readSetting("COPILOT_BRIDGE_USER_ROLES");
+  const explicitUserRoles = parseUserRoles(rawUserRolesSetting);
+  const hasExplicitRoleConfig =
+    Boolean(rawUserRolesSetting && rawUserRolesSetting.trim().length > 0) ||
+    rawAdminIds.length > 0;
+
+  const userRoles: Record<string, UserRole> = {};
+  for (const [userId, role] of Object.entries(explicitUserRoles)) {
+    userRoles[userId] = role;
+  }
+  for (const adminId of rawAdminIds) {
+    userRoles[adminId] = "admin";
+  }
+  for (const userId of rawAllowedIds) {
+    if (!(userId in userRoles)) {
+      // Backwards compatibility: if no explicit role config exists, legacy ALLOWED_USER_IDS are admins;
+      // once role config is present, unspecified users fail closed to the restricted "user" role.
+      userRoles[userId] = hasExplicitRoleConfig ? "user" : "admin";
+    }
+  }
+  const allowedUserIds = Object.keys(userRoles);
+
+  const rawUserAvailableTools = readSetting("COPILOT_BRIDGE_USER_AVAILABLE_TOOLS");
+  const userAvailableTools =
+    rawUserAvailableTools !== undefined
+      ? parseCsvList(rawUserAvailableTools)
+      : [...DEFAULT_USER_AVAILABLE_TOOLS];
+
+  const rawUserDenyTools = readSetting("COPILOT_BRIDGE_USER_DENY_TOOLS");
+  const userDenyTools =
+    rawUserDenyTools !== undefined
+      ? parseCsvList(rawUserDenyTools)
+      : [...DEFAULT_USER_DENY_TOOLS];
+
+  const rawUserDisabledMcps = readSetting("COPILOT_BRIDGE_USER_DISABLED_MCPS");
+  const userDisabledMcps =
+    rawUserDisabledMcps !== undefined
+      ? parseCsvList(rawUserDisabledMcps)
+      : [...DEFAULT_USER_DISABLED_MCPS];
+
   const copilotBridge: CopilotBridgeConfig = {
     enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
     mode: parseBridgeMode(readSetting("COPILOT_BRIDGE_MODE")),
-    allowedUserIds: parseCsvList(readSetting("COPILOT_BRIDGE_ALLOWED_USER_IDS")),
+    allowedUserIds,
+    userRoles,
     channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),
     mentionsOnly: parseBoolean(readSetting("COPILOT_BRIDGE_MENTIONS_ONLY"), true),
     sessionId: readSetting("COPILOT_BRIDGE_SESSION_ID")?.trim() || undefined,
     sessionIdFilePath,
+    sessionsFilePath,
+    sandboxRootDir,
     settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
     cwd: bridgeCwd,
@@ -352,7 +491,10 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     contextTier: parseContextTier(readSetting("COPILOT_BRIDGE_CONTEXT_TIER")),
     allowAll: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL"), false),
     allowAllTools: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL_TOOLS"), true),
-    timeoutMs: parsePositiveInt(
+    userAvailableTools,
+    userDenyTools,
+    userDisabledMcps,
+    timeoutMs: parseNonNegativeInt(
       readSetting("COPILOT_BRIDGE_TIMEOUT_MS"),
       DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS,
     ),

@@ -114,8 +114,47 @@ describe("loadConfig", () => {
     assert.equal(cfg.copilotBridge.contextTier, undefined);
     assert.equal(cfg.copilotBridge.allowAll, false);
     assert.equal(cfg.copilotBridge.allowAllTools, true);
-    assert.equal(cfg.copilotBridge.timeoutMs, 300_000);
+    assert.equal(cfg.copilotBridge.timeoutMs, 0);
     assert.equal(cfg.copilotBridge.progressIntervalMs, 5_000);
+  });
+
+  it("parses user roles, admin IDs, and fails closed to restricted user role when roles are configured", () => {
+    const cfg = loadConfig({
+      env: {
+        DISCORD_ENV_FILE: "",
+        COPILOT_BRIDGE_ENABLED: "true",
+        COPILOT_BRIDGE_USER_ROLES: "111111111111111111:admin,222222222222222222:user,333333333333333333:superadmin",
+        COPILOT_BRIDGE_ALLOWED_USER_IDS: "111111111111111111,222222222222222222,444444444444444444",
+      },
+    });
+    assert.deepEqual(cfg.copilotBridge.userRoles, {
+      "111111111111111111": "admin",
+      "222222222222222222": "user",
+      "444444444444444444": "user",
+    });
+    assert.equal("333333333333333333" in (cfg.copilotBridge.userRoles ?? {}), false);
+    assert.deepEqual(cfg.copilotBridge.allowedUserIds.sort(), [
+      "111111111111111111",
+      "222222222222222222",
+      "444444444444444444",
+    ]);
+
+    const jsonCfg = loadConfig({
+      env: {
+        DISCORD_ENV_FILE: "",
+        COPILOT_BRIDGE_USER_ROLES: '{"111111111111111111":"admin","222222222222222222":"user"}',
+        COPILOT_BRIDGE_USER_AVAILABLE_TOOLS: "sql",
+        COPILOT_BRIDGE_USER_DENY_TOOLS: "shell,write,read",
+        COPILOT_BRIDGE_USER_DISABLED_MCPS: "computer-use,browser-use,discord",
+      },
+    });
+    assert.deepEqual(jsonCfg.copilotBridge.userRoles, {
+      "111111111111111111": "admin",
+      "222222222222222222": "user",
+    });
+    assert.deepEqual(jsonCfg.copilotBridge.userAvailableTools, ["sql"]);
+    assert.deepEqual(jsonCfg.copilotBridge.userDenyTools, ["shell", "write", "read"]);
+    assert.deepEqual(jsonCfg.copilotBridge.userDisabledMcps, ["computer-use", "browser-use", "discord"]);
   });
 
   it("parses COPILOT_BRIDGE_* configuration overrides", () => {

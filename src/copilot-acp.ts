@@ -38,13 +38,24 @@ export interface AcpProgressUpdate {
   toolStatus?: string;
 }
 
-export interface CopilotAcpClientOptions {
+export interface CopilotAcpRestrictionOptions {
+  restricted?: boolean;
+  disallowTempDir?: boolean;
+  noCustomInstructions?: boolean;
+  disableBuiltinMcps?: boolean;
+  disableMcpServers?: readonly string[];
+  availableTools?: readonly string[];
+  denyTools?: readonly string[];
+}
+
+export interface CopilotAcpClientOptions extends CopilotAcpRestrictionOptions {
   command: string;
   prefixArgs: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
   allowAll: boolean;
   allowAllTools: boolean;
+  autoApprovePermissions?: boolean;
   initialModel?: string | null;
   initialReasoningEffort?: ReasoningEffort | null;
   initialContextTier?: ContextTier | null;
@@ -87,13 +98,15 @@ interface PromptAccumulator {
   onProgress?: (update: AcpProgressUpdate) => void;
 }
 
-export function buildCopilotAcpArgs(options: {
-  allowAll: boolean;
-  allowAllTools: boolean;
-  model?: string | null;
-  reasoningEffort?: ReasoningEffort | null;
-  contextTier?: ContextTier | null;
-}): string[] {
+export function buildCopilotAcpArgs(
+  options: {
+    allowAll: boolean;
+    allowAllTools: boolean;
+    model?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    contextTier?: ContextTier | null;
+  } & CopilotAcpRestrictionOptions,
+): string[] {
   const args = [
     "--acp",
     "--no-auto-update",
@@ -101,12 +114,43 @@ export function buildCopilotAcpArgs(options: {
     "--secret-env-vars=DISCORD_BOT_TOKEN",
   ];
 
-  if (options.allowAll) {
+  if (options.restricted) {
+    // Restricted roles never receive --allow-all, --allow-all-tools, or --allow-tool discord.
+  } else if (options.allowAll) {
     args.push("--allow-all");
   } else if (options.allowAllTools) {
     args.push("--allow-all-tools");
   } else {
     args.push("--allow-tool", "discord");
+  }
+
+  if (options.disallowTempDir) {
+    args.push("--disallow-temp-dir");
+  }
+  if (options.noCustomInstructions) {
+    args.push("--no-custom-instructions");
+  }
+  if (options.disableBuiltinMcps) {
+    args.push("--disable-builtin-mcps");
+  }
+  if (options.disableMcpServers && options.disableMcpServers.length > 0) {
+    for (const serverName of options.disableMcpServers) {
+      if (serverName.trim()) {
+        args.push("--disable-mcp-server", serverName.trim());
+      }
+    }
+  }
+  if (options.availableTools && options.availableTools.length > 0) {
+    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
+    if (tools.length > 0) {
+      args.push("--available-tools", ...tools);
+    }
+  }
+  if (options.denyTools && options.denyTools.length > 0) {
+    const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
+    if (denied.length > 0) {
+      args.push("--deny-tool", ...denied);
+    }
   }
 
   if (options.model) {
@@ -149,6 +193,8 @@ export class CopilotAcpClient {
   private readonly env: NodeJS.ProcessEnv;
   private readonly allowAll: boolean;
   private readonly allowAllTools: boolean;
+  private readonly autoApprovePermissions: boolean;
+  private readonly restrictions: CopilotAcpRestrictionOptions;
   private readonly rpcTimeoutMs: number;
   private readonly cancelGraceMs: number;
   private readonly tokenProvider?: () => string | undefined;
@@ -173,8 +219,21 @@ export class CopilotAcpClient {
     this.prefixArgs = options.prefixArgs;
     this.cwd = options.cwd;
     this.env = options.env;
-    this.allowAll = options.allowAll;
-    this.allowAllTools = options.allowAllTools;
+    this.allowAll = options.restricted ? false : options.allowAll;
+    this.allowAllTools = options.restricted ? false : options.allowAllTools;
+    this.autoApprovePermissions =
+      options.restricted
+        ? false
+        : (options.autoApprovePermissions ?? (this.allowAll || this.allowAllTools));
+    this.restrictions = {
+      restricted: options.restricted,
+      disallowTempDir: options.disallowTempDir,
+      noCustomInstructions: options.noCustomInstructions,
+      disableBuiltinMcps: options.disableBuiltinMcps,
+      disableMcpServers: options.disableMcpServers ? [...options.disableMcpServers] : undefined,
+      availableTools: options.availableTools ? [...options.availableTools] : undefined,
+      denyTools: options.denyTools ? [...options.denyTools] : undefined,
+    };
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.cancelGraceMs = options.cancelGraceMs ?? CANCEL_GRACE_MS;
     this.tokenProvider = options.tokenProvider;
@@ -259,16 +318,18 @@ export class CopilotAcpClient {
 
     try {
       const result = await new Promise<{ stopReason?: string } | null>((resolve, reject) => {
-        timeoutTimer = setTimeout(() => {
-          timedOut = true;
-          this.log(`ACP session/prompt timed out after ${options.timeoutMs}ms; sending session/cancel`);
-          this.sendNotification("session/cancel", { sessionId: sid });
-          cancelKillTimer = setTimeout(() => {
-            this.log("ACP did not settle after session/cancel; recycling ACP process");
-            this.terminateProcess();
-            resolve(null);
-          }, this.cancelGraceMs);
-        }, options.timeoutMs);
+        if (options.timeoutMs > 0) {
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            this.log(`ACP session/prompt timed out after ${options.timeoutMs}ms; sending session/cancel`);
+            this.sendNotification("session/cancel", { sessionId: sid });
+            cancelKillTimer = setTimeout(() => {
+              this.log("ACP did not settle after session/cancel; recycling ACP process");
+              this.terminateProcess();
+              resolve(null);
+            }, this.cancelGraceMs);
+          }, options.timeoutMs);
+        }
 
         rpcPromise.then(
           (res) => resolve(res),
@@ -485,6 +546,7 @@ export class CopilotAcpClient {
       ...buildCopilotAcpArgs({
         allowAll: this.allowAll,
         allowAllTools: this.allowAllTools,
+        ...this.restrictions,
         model: this.desiredSettings.model,
         reasoningEffort: this.desiredSettings.reasoningEffort,
         contextTier: this.desiredSettings.contextTier,
@@ -666,7 +728,7 @@ export class CopilotAcpClient {
         ? (params.options as Array<{ optionId?: string; kind?: string }>)
         : [];
 
-      if (this.allowAll || this.allowAllTools) {
+      if (this.autoApprovePermissions) {
         const allowOpt =
           options.find((o) => o.kind === "allow_once") ??
           options.find((o) => o.kind === "allow_always") ??
