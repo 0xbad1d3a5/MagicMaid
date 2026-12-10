@@ -1425,17 +1425,14 @@ export class CopilotBridge {
           if (resolvedFiles.length > 0) {
             // Post each banner file as its own consecutive silent message so images and videos
             // stack cleanly full-width instead of Discord collapsing multiple attachments side-by-side.
-            for (let i = 0; i < resolvedFiles.length; i++) {
-              await this.client.sendMessage(
-                result.new_channel_id,
-                i === 0 ? bannerText : "",
-                {
-                  silent: true,
-                  files: [resolvedFiles[i]],
-                },
-              );
+            for (const file of resolvedFiles) {
+              await this.client.sendMessage(result.new_channel_id, "", {
+                silent: true,
+                files: [file],
+              });
             }
-          } else if (bannerText.length > 0) {
+          }
+          if (bannerText.length > 0) {
             await this.client.sendMessage(result.new_channel_id, bannerText, {
               silent: true,
             });

@@ -1405,8 +1405,10 @@ describe("CopilotBridge behavior", () => {
 
       const bannerImgPath = path.join(tmpDir, "magic-maid-banner.png");
       const bannerVideoPath = path.join(tmpDir, "magic-maid.mp4");
+      const bannerTextPath = path.join(tmpDir, "banner-footer.txt");
       writeFileSync(bannerImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       writeFileSync(bannerVideoPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
+      writeFileSync(bannerTextPath, "今日は魔法にかかったメイド\n", "utf8");
 
       const bridge = new CopilotBridge({
         config: makeConfig(tmpDir, {
@@ -1414,6 +1416,7 @@ describe("CopilotBridge behavior", () => {
           userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
           channelIds: [CHANNEL_ID],
           nukeBannerFilePaths: [bannerImgPath, bannerVideoPath],
+          nukeBannerTextFilePath: bannerTextPath,
         }),
         client,
         clearNoticeAutoDeleteMs: 30,
@@ -1446,8 +1449,8 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 60));
       const newChanMessages = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      assert.equal(newChanMessages.length, 3);
-      // First two messages are sequential permanent silent banner PNG + video
+      assert.equal(newChanMessages.length, 4);
+      // First three messages are sequential permanent silent banner PNG + video + caption text
       assert.equal(newChanMessages[0].content, "");
       assert.equal(newChanMessages[0].silent, true);
       assert.deepEqual(newChanMessages[0].files, [
@@ -1458,10 +1461,14 @@ describe("CopilotBridge behavior", () => {
       assert.deepEqual(newChanMessages[1].files, [
         { filename: "magic-maid.mp4", size: 4, contentType: "video/mp4" },
       ]);
+      assert.equal(newChanMessages[2].content, "今日は魔法にかかったメイド");
+      assert.equal(newChanMessages[2].silent, true);
+      assert.equal(newChanMessages[2].files, undefined);
       assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[0].id), false);
       assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[1].id), false);
-      // Third message is the auto-deleting nuke notice
-      const nukeNotice = newChanMessages[2];
+      assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[2].id), false);
+      // Fourth message is the auto-deleting nuke notice
+      const nukeNotice = newChanMessages[3];
       assert.match(nukeNotice.content, /Channel nuked/);
       assert.equal(nukeNotice.silent, true);
       assert.equal(calls.deleted.some((d) => d.messageId === nukeNotice.id), true);
