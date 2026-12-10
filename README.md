@@ -166,7 +166,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
-- `@Bot !nuke` — Instantly clears the channel by cloning it with all permission overwrites preserved and deleting the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
+- `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
 

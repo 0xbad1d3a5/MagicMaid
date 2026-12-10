@@ -1681,4 +1681,161 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports !nuke <instructions> to carry over selected attachments and notes into the new channel before deleting the old channel", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-keep-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const NEW_CHANNEL = "444444444444444522";
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+      const timeline: string[] = [];
+
+      const fakeFetch: typeof fetch = async (input) => {
+        timeline.push(`download:${String(input)}`);
+        return new Response(fakePng, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      };
+
+      client.getMessages = async (channelId) => ({
+        channel_id: channelId,
+        count: 3,
+        messages: [
+          {
+            id: "600000000000000505",
+            channel_id: channelId,
+            author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+            content: `<@${BOT_ID}> !nuke keep the clean Teto PNG and the deploy command`,
+            timestamp: "2026-12-10T11:55:00.000Z",
+            edited_timestamp: null,
+            reply_to_message_id: "600000000000000503",
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          },
+          {
+            id: "600000000000000503",
+            channel_id: channelId,
+            author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+            content: "",
+            timestamp: "2026-12-10T11:51:00.000Z",
+            edited_timestamp: null,
+            reply_to_message_id: null,
+            attachments: [
+              {
+                id: "99",
+                filename: "magic-maid-teto-clean-onepass.png",
+                url: "https://cdn.discordapp.com/attachments/1/2/magic-maid-teto-clean-onepass.png",
+                content_type: "image/png",
+                size: fakePng.byteLength,
+              },
+            ],
+            embed_count: 0,
+            reactions: [],
+          },
+          {
+            id: "600000000000000501",
+            channel_id: channelId,
+            author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+            content: "Deploy with ./deployment/deploy.ps1",
+            timestamp: "2026-12-10T11:45:00.000Z",
+            edited_timestamp: null,
+            reply_to_message_id: null,
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          },
+        ],
+      });
+
+      client.nukeChannel = async (channelId, opts) => {
+        const created = {
+          old_channel_id: channelId,
+          new_channel_id: NEW_CHANNEL,
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 2,
+        };
+        if (opts?.beforeDelete) {
+          await opts.beforeDelete(created);
+        }
+        timeline.push(`delete:${channelId}`);
+        return created;
+      };
+
+      const seenPrompts: string[] = [];
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          nukeSummaryEnabled: true,
+          nukeSummaryModel: "claude-haiku-4.5",
+        }),
+        client,
+        fetchFn: fakeFetch,
+        clearNoticeAutoDeleteMs: 25,
+        cliRunner: async (req) => {
+          const prompt = req.args[req.args.indexOf("-p") + 1] ?? "";
+          seenPrompts.push(prompt);
+          if (prompt.includes("<keep_instructions>")) {
+            return {
+              stdout: JSON.stringify({
+                items: [
+                  {
+                    index: 2,
+                    keep_text: false,
+                    keep_attachments: true,
+                    label: "Clean one-pass Teto PNG",
+                  },
+                ],
+                notes: "Deploy command: `./deployment/deploy.ps1`",
+              }),
+              stderr: "",
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            stdout: "Welcome back, Goshujin-sama! All packed and tidy!",
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      });
+
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000505",
+          reply_to_message_id: "600000000000000503",
+          content: `<@${BOT_ID}> !nuke keep the clean Teto PNG and the deploy command`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Verify selector prompt tagged the replied-to message and downloaded the attachment BEFORE deleting the old channel
+      assert.ok(seenPrompts[0].includes("[REPLIED_TO]"));
+      assert.ok(seenPrompts[0].includes("magic-maid-teto-clean-onepass.png"));
+      assert.equal(
+        timeline[0],
+        "download:https://cdn.discordapp.com/attachments/1/2/magic-maid-teto-clean-onepass.png",
+      );
+      assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
+
+      // Verify carried-over attachment + notes were posted cleanly in the new channel
+      const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
+      const carriedFileMsg = newMsgs.find(
+        (m) => m.files?.some((f) => f.filename === "magic-maid-teto-clean-onepass.png"),
+      );
+      assert.ok(carriedFileMsg);
+      assert.match(carriedFileMsg.content, /Carried Over/);
+      assert.match(carriedFileMsg.content, /Clean one-pass Teto PNG/);
+      const notesMsg = newMsgs.find((m) => m.content.includes("./deployment/deploy.ps1"));
+      assert.ok(notesMsg);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
