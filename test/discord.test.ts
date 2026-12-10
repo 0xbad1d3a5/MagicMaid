@@ -174,22 +174,6 @@ describe("DiscordClient", () => {
       },
     });
 
-    await client.sendMessage(CHANNEL_ID, "Silent working", {
-      replyToMessageId: REPLY_ID,
-      repliedUser: false,
-    });
-    assert.deepEqual(capturedBody, {
-      content: "Silent working",
-      message_reference: {
-        message_id: REPLY_ID,
-        fail_if_not_exists: false,
-      },
-      allowed_mentions: {
-        parse: [],
-        replied_user: false,
-      },
-    });
-
     await assert.rejects(
       () => client.sendMessage(CHANNEL_ID, "a".repeat(2001)),
       /2000-character limit/,

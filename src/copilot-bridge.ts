@@ -134,7 +134,6 @@ export type CopilotCliRunner = (req: CopilotCliRunRequest) => Promise<CopilotCli
 export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
   editMessage: DiscordClient["editMessage"];
-  deleteMessage?: DiscordClient["deleteMessage"];
   addReaction: DiscordClient["addReaction"];
   triggerTyping: DiscordClient["triggerTyping"];
 }
@@ -730,7 +729,6 @@ class TurnProgressTracker {
         if (!this.progressMessageId) {
           const sent = await this.client.sendMessage(this.channelId, text, {
             replyToMessageId: this.triggerMessageId,
-            repliedUser: false,
           });
           this.progressMessageId = sent.id;
         } else {
@@ -2015,27 +2013,6 @@ export class CopilotBridge {
     }
 
     if (progressMessageId) {
-      // Delete the silent temporary progress message and send a fresh reply so Discord pings
-      // the user right when the final answer arrives (message edits never trigger notifications).
-      let deleted = false;
-      if (this.client.deleteMessage) {
-        try {
-          await this.client.deleteMessage(channelId, progressMessageId);
-          deleted = true;
-        } catch (err) {
-          this.log(
-            `Failed to delete progress message; falling back to in-place edit: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-
-      if (deleted) {
-        for (let i = 0; i < chunks.length; i++) {
-          await this.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
-        }
-        return;
-      }
-
       let edited = false;
       try {
         await this.client.editMessage(channelId, progressMessageId, chunks[0]);
