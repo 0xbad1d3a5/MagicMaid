@@ -42,6 +42,14 @@ while ($true) {
         }
     }
 
+    # Ensure User PATH entries (e.g. npm, python, gh) are appended under S4U boot sessions
+    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($userPath) {
+        $combined = @($machinePath, $userPath) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd(";") }
+        [Environment]::SetEnvironmentVariable("Path", ($combined -join ";"), "Process")
+    }
+
     if (-not (Test-Path -LiteralPath $entrypoint)) {
         Write-ServiceLog "ERROR: $entrypoint not found. Retrying in ${RestartDelaySeconds}s..."
         Start-Sleep -Seconds $RestartDelaySeconds
