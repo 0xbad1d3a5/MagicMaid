@@ -99,6 +99,7 @@ export interface CopilotBridgeConfig {
   timeoutMs: number;
   progressIntervalMs: number;
   maxQueueSize: number;
+  interruptOnNewMessage?: boolean;
 }
 
 export interface DiscordMcpConfig {
@@ -531,6 +532,10 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     maxQueueSize: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_MAX_QUEUE"),
       DEFAULT_COPILOT_BRIDGE_MAX_QUEUE,
+    ),
+    interruptOnNewMessage: parseBoolean(
+      readSetting("COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE"),
+      true,
     ),
   };
 

@@ -29,6 +29,7 @@ export interface AcpPromptResult {
   text: string;
   stopReason?: string;
   timedOut: boolean;
+  cancelled?: boolean;
 }
 
 export interface AcpProgressUpdate {
@@ -320,10 +321,18 @@ export class CopilotAcpClient {
     options: {
       preferredSessionId?: string | null;
       timeoutMs: number;
+      signal?: AbortSignal;
       onProgress?: (update: AcpProgressUpdate) => void;
     },
   ): Promise<AcpPromptResult> {
+    if (options.signal?.aborted) {
+      return { text: "", stopReason: "cancelled", timedOut: false, cancelled: true };
+    }
+
     const sid = await this.ensureReady(options.preferredSessionId);
+    if (options.signal?.aborted) {
+      return { text: "", stopReason: "cancelled", timedOut: false, cancelled: true };
+    }
 
     const accumulator: PromptAccumulator = {
       sessionId: sid,
@@ -334,8 +343,10 @@ export class CopilotAcpClient {
     this.activeAccumulator = accumulator;
 
     let timedOut = false;
+    let cancelled = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelKillTimer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
 
     const rpcPromise = this.sendRequest<{ stopReason?: string }>(
       "session/prompt",
@@ -343,28 +354,49 @@ export class CopilotAcpClient {
         sessionId: sid,
         prompt: [{ type: "text", text: promptText }],
       },
-      null, // Timeout handled explicitly below so we can send session/cancel first
+      null, // Timeout and abort handled explicitly below so we can send session/cancel first
     );
 
     try {
       const result = await new Promise<{ stopReason?: string } | null>((resolve, reject) => {
-        if (options.timeoutMs > 0) {
-          timeoutTimer = setTimeout(() => {
+        const triggerCancel = (reason: "timeout" | "abort") => {
+          if (timedOut || cancelled) {
+            return;
+          }
+          if (reason === "timeout") {
             timedOut = true;
-            this.log(`ACP session/prompt timed out after ${options.timeoutMs}ms; sending session/cancel`);
-            this.sendNotification("session/cancel", { sessionId: sid });
-            cancelKillTimer = setTimeout(() => {
-              this.log("ACP did not settle after session/cancel; recycling ACP process");
-              this.terminateProcess();
-              resolve(null);
-            }, this.cancelGraceMs);
-          }, options.timeoutMs);
+            this.log(
+              `ACP session/prompt timed out after ${options.timeoutMs}ms; sending session/cancel`,
+            );
+          } else {
+            cancelled = true;
+            this.log("ACP session/prompt interrupted; sending session/cancel");
+          }
+          this.sendNotification("session/cancel", { sessionId: sid });
+          cancelKillTimer = setTimeout(() => {
+            this.log("ACP did not settle after session/cancel; recycling ACP process");
+            this.terminateProcess();
+            resolve(null);
+          }, this.cancelGraceMs);
+        };
+
+        if (options.timeoutMs > 0) {
+          timeoutTimer = setTimeout(() => triggerCancel("timeout"), options.timeoutMs);
+        }
+
+        if (options.signal) {
+          onAbort = () => triggerCancel("abort");
+          if (options.signal.aborted) {
+            onAbort();
+          } else {
+            options.signal.addEventListener("abort", onAbort, { once: true });
+          }
         }
 
         rpcPromise.then(
           (res) => resolve(res),
           (err) => {
-            if (timedOut) {
+            if (timedOut || cancelled) {
               resolve(null);
             } else {
               reject(err);
@@ -374,7 +406,11 @@ export class CopilotAcpClient {
       });
 
       if (timedOut) {
-        return { text: "", timedOut: true };
+        return { text: "", timedOut: true, cancelled: false };
+      }
+
+      if (cancelled || result?.stopReason === "cancelled") {
+        return { text: "", stopReason: "cancelled", timedOut: false, cancelled: true };
       }
 
       const text = this.assemblePromptText(accumulator);
@@ -382,6 +418,7 @@ export class CopilotAcpClient {
         text,
         stopReason: result?.stopReason,
         timedOut: false,
+        cancelled: false,
       };
     } finally {
       if (timeoutTimer !== null) {
@@ -389,6 +426,9 @@ export class CopilotAcpClient {
       }
       if (cancelKillTimer !== null) {
         clearTimeout(cancelKillTimer);
+      }
+      if (options.signal && onAbort) {
+        options.signal.removeEventListener("abort", onAbort);
       }
       if (this.activeAccumulator === accumulator) {
         this.activeAccumulator = null;

@@ -30,6 +30,7 @@ const SECRET_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.BRIDGE.SECRETTOKEN99999";
 interface RecordedDiscordCalls {
   sent: Array<{ id: string; channelId: string; content: string; replyToMessageId?: string }>;
   edited: Array<{ channelId: string; messageId: string; content: string }>;
+  deleted: Array<{ channelId: string; messageId: string }>;
   reactions: Array<{ channelId: string; messageId: string; emoji: string }>;
   typings: string[];
 }
@@ -41,6 +42,7 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
   const calls: RecordedDiscordCalls = {
     sent: [],
     edited: [],
+    deleted: [],
     reactions: [],
     typings: [],
   };
@@ -84,6 +86,10 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         embed_count: 0,
         reactions: [],
       };
+    },
+    async deleteMessage(channelId, messageId) {
+      calls.deleted.push({ channelId, messageId });
+      return { deleted: true, channel_id: channelId, message_id: messageId };
     },
     async addReaction(channelId, messageId, emoji) {
       calls.reactions.push({ channelId, messageId, emoji });
@@ -329,7 +335,7 @@ describe("CopilotBridge behavior", () => {
         return { stdout: `Reply for ${tag}`, stderr: "", exitCode: 0, timedOut: false };
       };
 
-      const config = makeConfig(tmpDir);
+      const config = makeConfig(tmpDir, { interruptOnNewMessage: false });
       const bridge1 = new CopilotBridge({
         config,
         client,
@@ -1008,6 +1014,113 @@ describe("CopilotBridge behavior", () => {
       assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.model, "gpt-5");
       assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.reasoning_effort, "low");
       bridge2.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("interrupts an in-flight turn by default, deletes its progress message, and supports !stop and !queue", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-interrupt-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const started: string[] = [];
+
+      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+        const prompt = req.args[req.args.indexOf("-p") + 1];
+        const tag = prompt.includes("LONG_TASK")
+          ? "long"
+          : prompt.includes("STEER_TASK")
+            ? "steer"
+            : prompt.includes("QUEUED_TASK")
+              ? "queued"
+              : "stop_target";
+        started.push(tag);
+
+        if (tag === "long" || tag === "stop_target") {
+          return new Promise<CopilotCliRunResult>((resolve) => {
+            const finish = () =>
+              resolve({ stdout: "", stderr: "aborted", exitCode: 1, timedOut: false });
+            if (req.signal?.aborted) {
+              finish();
+              return;
+            }
+            const timer = setTimeout(() => {
+              resolve({ stdout: `Completed ${tag}`, stderr: "", exitCode: 0, timedOut: false });
+            }, 5_000);
+            req.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                finish();
+              },
+              { once: true },
+            );
+          });
+        }
+
+        await new Promise((r) => setTimeout(r, 25));
+        return { stdout: `Reply for ${tag}`, stderr: "", exitCode: 0, timedOut: false };
+      };
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          mode: "cli",
+          progressIntervalMs: 5_000,
+          interruptOnNewMessage: true,
+        }),
+        client,
+        cliRunner: runner,
+      });
+
+      // 1. Start LONG_TASK (sends progress P1), then interrupt with STEER_TASK
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000080", content: `<@${BOT_ID}> LONG_TASK` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(calls.sent.length, 1);
+      const p1Id = calls.sent[0].id;
+      assert.equal(calls.sent[0].content, "⏳ Working…");
+
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000081", content: `<@${BOT_ID}> STEER_TASK` }),
+        BOT_ID,
+      );
+      // 2. Also explicitly !queue QUEUED_TASK right behind STEER_TASK (must NOT interrupt STEER_TASK)
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000082", content: `<@${BOT_ID}> !queue QUEUED_TASK` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.deepEqual(started, ["long", "steer", "queued"]);
+      // P1 from interrupted LONG_TASK was deleted, and no error/❌ was posted for LONG_TASK
+      assert.equal(calls.deleted.some((d) => d.messageId === p1Id), true);
+      assert.equal(calls.reactions.some((r) => r.emoji === "❌"), false);
+      // Both STEER_TASK and QUEUED_TASK completed cleanly via their own edited progress messages
+      assert.equal(calls.edited.some((e) => e.content === "Reply for steer"), true);
+      assert.equal(calls.edited.some((e) => e.content === "Reply for queued"), true);
+
+      // 3. !stop interrupts in-flight turn and deletes its progress message
+      calls.sent.length = 0;
+      calls.deleted.length = 0;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000083", content: `<@${BOT_ID}> STOP_TARGET` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const stopTargetProgressId = calls.sent[0].id;
+
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000084", content: `<@${BOT_ID}> !stop` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.equal(calls.deleted.some((d) => d.messageId === stopTargetProgressId), true);
+      assert.equal(calls.sent.some((m) => m.content === "⏹ Stopped."), true);
+
+      bridge.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

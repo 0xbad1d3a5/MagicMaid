@@ -134,6 +134,7 @@ export type CopilotCliRunner = (req: CopilotCliRunRequest) => Promise<CopilotCli
 export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
   editMessage: DiscordClient["editMessage"];
+  deleteMessage?: DiscordClient["deleteMessage"];
   addReaction: DiscordClient["addReaction"];
   triggerTyping: DiscordClient["triggerTyping"];
 }
@@ -643,6 +644,7 @@ class TurnProgressTracker {
   private progressMessageId: string | null = null;
   private inFlight: Promise<void> | null = null;
   private stopped = false;
+  private dismissed = false;
 
   constructor(options: {
     client: CopilotBridgeDiscordClient;
@@ -712,6 +714,16 @@ class TurnProgressTracker {
       await this.inFlight;
     }
     return this.progressMessageId;
+  }
+
+  async dismiss(): Promise<string | null> {
+    const msgId = await this.finish();
+    if (this.dismissed) {
+      return null;
+    }
+    this.dismissed = true;
+    this.progressMessageId = null;
+    return msgId;
   }
 
   private async tick(immediate = false): Promise<void> {
@@ -856,6 +868,14 @@ export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRu
   });
 }
 
+interface ActivePromptTurn {
+  channelId: string;
+  abortController: AbortController;
+  progress: TurnProgressTracker;
+  interrupted: boolean;
+  cleanupPromise: Promise<void> | null;
+}
+
 interface UserRuntime {
   userId: string;
   role: UserRole;
@@ -872,7 +892,7 @@ interface UserRuntime {
   processedCount: number;
   lastRunAt: string | null;
   lastError: string | null;
-  activeAbortController: AbortController | null;
+  activeTurn: ActivePromptTurn | null;
 }
 
 export class CopilotBridge {
@@ -974,7 +994,7 @@ export class CopilotBridge {
           processedCount: 0,
           lastRunAt: null,
           lastError: null,
-          activeAbortController: null,
+          activeTurn: null,
         };
 
         if (this.config.mode === "acp") {
@@ -1149,7 +1169,18 @@ export class CopilotBridge {
     }
 
     if (lowerCmd === "!reset") {
+      this.interruptActiveTurn(runtime);
+      this.dropQueuedPrompts(runtime);
       this.enqueue(runtime, { kind: "reset", event });
+      return;
+    }
+
+    if (lowerCmd === "!stop" || lowerCmd === "!cancel") {
+      const hadActive = this.interruptActiveTurn(runtime);
+      const dropped = this.dropQueuedPrompts(runtime);
+      const replyText =
+        hadActive || dropped > 0 ? "⏹ Stopped." : "Nothing is currently running.";
+      void this.safeSendReply(event.channel_id, replyText, event.id);
       return;
     }
 
@@ -1158,13 +1189,39 @@ export class CopilotBridge {
       return;
     }
 
-    if (!cleanedText && event.attachments.length === 0) {
+    let promptText = cleanedText;
+    let forceQueue = false;
+    if (lowerCmd === "!queue" || lowerCmd.startsWith("!queue ")) {
+      forceQueue = true;
+      promptText = cleanedText.slice("!queue".length).trim();
+      if (!promptText && event.attachments.length === 0) {
+        void this.safeSendReply(
+          event.channel_id,
+          "Usage: `!queue <message>` to queue a turn behind the current one without interrupting.",
+          event.id,
+        );
+        return;
+      }
+    }
+
+    if (!promptText && event.attachments.length === 0) {
       void this.safeSendReply(
         event.channel_id,
-        "Mention me with a message, or use `!status`, `!model`, or `!reset`.",
+        "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, or `!reset`.",
         event.id,
       );
       return;
+    }
+
+    const interruptByDefault = this.config.interruptOnNewMessage !== false;
+    if (!forceQueue && interruptByDefault) {
+      const hadActive = this.interruptActiveTurn(runtime);
+      const dropped = this.dropQueuedPrompts(runtime);
+      if (hadActive || dropped > 0) {
+        this.log(
+          `[user:${runtime.userId}] Interrupted in-flight turn (dropped=${dropped}) with new message ${event.id}`,
+        );
+      }
     }
 
     if (runtime.queue.length >= this.config.maxQueueSize) {
@@ -1176,20 +1233,59 @@ export class CopilotBridge {
       return;
     }
 
-    this.enqueue(runtime, { kind: "prompt", event, cleanedText });
+    this.enqueue(runtime, { kind: "prompt", event, cleanedText: promptText });
   }
 
   stop(): void {
     this.disposed = true;
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
-      if (runtime.activeAbortController) {
-        runtime.activeAbortController.abort();
-        runtime.activeAbortController = null;
+      if (runtime.activeTurn) {
+        runtime.activeTurn.interrupted = true;
+        runtime.activeTurn.abortController.abort();
+        runtime.activeTurn = null;
       }
       runtime.acpClient?.stop();
     }
     this.resolveIdleWaiters();
+  }
+
+  private dropQueuedPrompts(runtime: UserRuntime): number {
+    let dropped = 0;
+    for (let i = runtime.queue.length - 1; i >= 0; i--) {
+      if (runtime.queue[i].kind === "prompt") {
+        runtime.queue.splice(i, 1);
+        dropped += 1;
+      }
+    }
+    return dropped;
+  }
+
+  private interruptActiveTurn(runtime: UserRuntime): boolean {
+    const turn = runtime.activeTurn;
+    if (!turn || turn.interrupted) {
+      return false;
+    }
+    turn.interrupted = true;
+    turn.abortController.abort();
+    if (!turn.cleanupPromise) {
+      turn.cleanupPromise = this.deleteInterruptedProgress(turn);
+    }
+    return true;
+  }
+
+  private async deleteInterruptedProgress(turn: ActivePromptTurn): Promise<void> {
+    const progressMessageId = await turn.progress.dismiss();
+    if (!progressMessageId || !this.client.deleteMessage) {
+      return;
+    }
+    try {
+      await this.client.deleteMessage(turn.channelId, progressMessageId);
+    } catch (err) {
+      this.log(
+        `Failed to delete interrupted progress message ${progressMessageId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private resolveConfiguredUserRoles(): Record<string, UserRole> {
@@ -1778,7 +1874,6 @@ export class CopilotBridge {
     const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
 
     const abortController = new AbortController();
-    runtime.activeAbortController = abortController;
 
     const progress = new TurnProgressTracker({
       client: this.client,
@@ -1788,6 +1883,14 @@ export class CopilotBridge {
       tokenProvider: this.tokenProvider,
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
+    const activeTurn: ActivePromptTurn = {
+      channelId: event.channel_id,
+      abortController,
+      progress,
+      interrupted: false,
+      cleanupPromise: null,
+    };
+    runtime.activeTurn = activeTurn;
     progress.start();
 
     const invocation = resolveCopilotCliInvocation(
@@ -1834,6 +1937,11 @@ export class CopilotBridge {
         signal: abortController.signal,
       });
 
+      if (activeTurn.interrupted) {
+        await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
+        return;
+      }
+
       const progressMessageId = await progress.finish();
 
       runtime.lastRunAt = new Date().toISOString();
@@ -1879,6 +1987,10 @@ export class CopilotBridge {
       const chunks = splitDiscordMessage(sanitizedOut, MAX_MESSAGE_LENGTH);
       await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
     } catch (err) {
+      if (activeTurn.interrupted) {
+        await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
+        return;
+      }
       const progressMessageId = await progress.finish();
       if (this.disposed) {
         return;
@@ -1897,8 +2009,8 @@ export class CopilotBridge {
     } finally {
       await progress.finish();
       clearInterval(typingTimer);
-      if (runtime.activeAbortController === abortController) {
-        runtime.activeAbortController = null;
+      if (runtime.activeTurn === activeTurn) {
+        runtime.activeTurn = null;
       }
     }
   }
@@ -1918,6 +2030,7 @@ export class CopilotBridge {
     triggerTypingSafe();
     const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
 
+    const abortController = new AbortController();
     const progress = new TurnProgressTracker({
       client: this.client,
       channelId: event.channel_id,
@@ -1926,6 +2039,14 @@ export class CopilotBridge {
       tokenProvider: this.tokenProvider,
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
+    const activeTurn: ActivePromptTurn = {
+      channelId: event.channel_id,
+      abortController,
+      progress,
+      interrupted: false,
+      cleanupPromise: null,
+    };
+    runtime.activeTurn = activeTurn;
     progress.start();
 
     const prompt = formatBridgePrompt(
@@ -1939,10 +2060,9 @@ export class CopilotBridge {
       const result = await runtime.acpClient.prompt(prompt, {
         preferredSessionId: runtime.sessionId,
         timeoutMs: this.config.timeoutMs,
+        signal: abortController.signal,
         onProgress: (update) => progress.record(update),
       });
-
-      const progressMessageId = await progress.finish();
 
       if (
         runtime.acpClient.currentSessionId &&
@@ -1951,6 +2071,13 @@ export class CopilotBridge {
         runtime.sessionId = runtime.acpClient.currentSessionId;
         this.persistAllSessions();
       }
+
+      if (activeTurn.interrupted || result.cancelled) {
+        await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
+        return;
+      }
+
+      const progressMessageId = await progress.finish();
 
       runtime.lastRunAt = new Date().toISOString();
       runtime.processedCount += 1;
@@ -1981,6 +2108,10 @@ export class CopilotBridge {
       const chunks = splitDiscordMessage(sanitizedOut, MAX_MESSAGE_LENGTH);
       await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
     } catch (err) {
+      if (activeTurn.interrupted) {
+        await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
+        return;
+      }
       const progressMessageId = await progress.finish();
       if (this.disposed) {
         return;
@@ -1999,6 +2130,9 @@ export class CopilotBridge {
     } finally {
       await progress.finish();
       clearInterval(typingTimer);
+      if (runtime.activeTurn === activeTurn) {
+        runtime.activeTurn = null;
+      }
     }
   }
 

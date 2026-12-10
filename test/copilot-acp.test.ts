@@ -540,6 +540,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         timeoutMs: 10_000,
         progressIntervalMs: 0,
         maxQueueSize: 20,
+        interruptOnNewMessage: false,
       };
 
       const bridge = new CopilotBridge({
@@ -869,6 +870,138 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.ok(restrictedArgs.includes("--disable-builtin-mcps"));
         assert.ok(restrictedArgs.includes("--available-tools"));
         assert.ok(restrictedArgs.includes("--deny-tool"));
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("interrupts an in-flight ACP turn via session/cancel on a new message, deletes old progress, and keeps warm PID", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-interrupt-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const sent: Array<{ id: string; content: string; replyTo?: string }> = [];
+      const edited: Array<{ id: string; content: string }> = [];
+      const deleted: string[] = [];
+
+      const fakeDiscord: CopilotBridgeDiscordClient = {
+        async sendMessage(channelId, content, opts) {
+          const id = `5000000000000000${sent.length + 1}`;
+          sent.push({ id, content, replyTo: opts?.replyToMessageId });
+          return {
+            id,
+            channel_id: channelId,
+            author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+            content,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            edited_timestamp: null,
+            reply_to_message_id: opts?.replyToMessageId ?? null,
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          };
+        },
+        async editMessage(channelId, messageId, content) {
+          edited.push({ id: messageId, content });
+          return {
+            id: messageId,
+            channel_id: channelId,
+            author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+            content,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            edited_timestamp: "2026-01-01T00:00:01.000Z",
+            reply_to_message_id: null,
+            attachments: [],
+            embed_count: 0,
+            reactions: [],
+          };
+        },
+        async deleteMessage(channelId, messageId) {
+          deleted.push(messageId);
+          return { deleted: true, channel_id: channelId, message_id: messageId };
+        },
+        async addReaction(channelId, messageId, emoji) {
+          return { added: true, channel_id: channelId, message_id: messageId, emoji };
+        },
+        async triggerTyping() {},
+      };
+
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 5_000,
+        maxQueueSize: 10,
+        interruptOnNewMessage: true,
+      };
+
+      const bridge = new CopilotBridge({ config, client: fakeDiscord });
+      try {
+        await bridge.warmUp();
+        const pidBefore = bridge.getStatus().acp_pid!;
+        const sidBefore = bridge.getStatus().session_id!;
+
+        // 1. Start a slow turn (SLOW_TIMEOUT takes 10s unless cancelled)
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000101",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> SLOW_TIMEOUT original task`,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(sent.length, 1);
+        const firstProgressId = sent[0].id;
+        assert.equal(sent[0].content, "⏳ Working…");
+
+        // 2. Interrupt with a new prompt -> cancels SLOW_TIMEOUT via session/cancel, deletes firstProgressId, replies on new message
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000102",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> quick steering follow-up`,
+            timestamp: "2026-01-01T00:00:01.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        assert.equal(deleted.includes(firstProgressId), true);
+        const finalEdit = edited[edited.length - 1];
+        assert.ok(finalEdit?.content.includes(`PID=${pidBefore}`));
+        assert.ok(finalEdit?.content.includes(`SID=${sidBefore}`));
+        assert.equal(bridge.getStatus().acp_pid, pidBefore);
+
+        const st = JSON.parse(readFileSync(statePath, "utf8"));
+        assert.equal(st.cancels, 1);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
