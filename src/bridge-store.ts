@@ -14,6 +14,18 @@ export interface PersistedUserModelSettings {
   context_tier?: ContextTier | null;
 }
 
+export type PendingNukePhase = "creating" | "staging" | "revealed";
+
+export interface PersistedPendingNuke {
+  guild_id: string;
+  old_channel_id: string;
+  new_channel_id: string | null;
+  name: string;
+  parent_id: string | null;
+  phase: PendingNukePhase;
+  started_at: string;
+}
+
 interface PersistedBridgeSettings extends PersistedUserModelSettings {
   users?: Record<string, PersistedUserModelSettings>;
 }
@@ -47,6 +59,7 @@ export class BridgeStore {
   private readonly sessionsFilePath: string;
   private readonly settingsFilePath: string;
   private readonly activeProgressFilePath: string;
+  private readonly pendingNukesFilePath: string;
   private readonly onLog: (message: string) => void;
 
   constructor(options: {
@@ -55,6 +68,7 @@ export class BridgeStore {
     sessionsFilePath: string;
     settingsFilePath: string;
     activeProgressFilePath: string;
+    pendingNukesFilePath?: string;
     onLog: (message: string) => void;
   }) {
     this.legacySessionIdFilePath = options.legacySessionIdFilePath;
@@ -62,6 +76,9 @@ export class BridgeStore {
     this.sessionsFilePath = options.sessionsFilePath;
     this.settingsFilePath = options.settingsFilePath;
     this.activeProgressFilePath = options.activeProgressFilePath;
+    this.pendingNukesFilePath =
+      options.pendingNukesFilePath ??
+      path.join(path.dirname(options.activeProgressFilePath), "pending-nukes.json");
     this.onLog = options.onLog;
   }
 
@@ -230,6 +247,65 @@ export class BridgeStore {
     } catch (err) {
       this.onLog(
         `Failed to persist active progress file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  readPendingNukes(): PersistedPendingNuke[] {
+    try {
+      if (!existsSync(this.pendingNukesFilePath)) {
+        return [];
+      }
+      const raw = readFileSync(this.pendingNukesFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { entries?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.entries)) {
+        return [];
+      }
+      const out: PersistedPendingNuke[] = [];
+      for (const item of parsed.entries) {
+        if (!item || typeof item !== "object") {
+          continue;
+        }
+        const entry = item as Partial<PersistedPendingNuke>;
+        if (
+          typeof entry.guild_id === "string" &&
+          typeof entry.old_channel_id === "string" &&
+          typeof entry.name === "string" &&
+          (entry.phase === "creating" || entry.phase === "staging" || entry.phase === "revealed")
+        ) {
+          out.push({
+            guild_id: entry.guild_id,
+            old_channel_id: entry.old_channel_id,
+            new_channel_id: typeof entry.new_channel_id === "string" ? entry.new_channel_id : null,
+            name: entry.name,
+            parent_id: typeof entry.parent_id === "string" ? entry.parent_id : null,
+            phase: entry.phase,
+            started_at: typeof entry.started_at === "string" ? entry.started_at : "",
+          });
+        }
+      }
+      return out;
+    } catch (err) {
+      this.onLog(
+        `Failed to read pending nukes file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  persistPendingNukes(entries: PersistedPendingNuke[]): void {
+    if (entries.length === 0) {
+      this.removeFileIfExists(this.pendingNukesFilePath, "pending nukes file");
+      return;
+    }
+    try {
+      atomicWriteFileSync(
+        this.pendingNukesFilePath,
+        `${JSON.stringify({ entries }, null, 2)}\n`,
+      );
+    } catch (err) {
+      this.onLog(
+        `Failed to persist pending nukes file: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

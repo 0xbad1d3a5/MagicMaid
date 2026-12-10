@@ -80,6 +80,7 @@ export interface DiscordGatewayOptions {
   maxReconnectDelayMs?: number;
   invalidSessionDelayMs?: number;
   onMessageCreate?: (event: DiscordEventRecord) => void;
+  onReady?: () => void;
   onLog?: (message: string) => void;
 }
 
@@ -170,6 +171,7 @@ export class DiscordGateway {
   private readonly maxReconnectDelayMs: number;
   private readonly invalidSessionDelayMs: number;
   private readonly onMessageCreate?: (event: DiscordEventRecord) => void;
+  private readonly onReady?: () => void;
   private readonly onLog?: (message: string) => void;
 
   private ws: GatewayWebSocketLike | null = null;
@@ -203,6 +205,7 @@ export class DiscordGateway {
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
     this.invalidSessionDelayMs = options.invalidSessionDelayMs ?? 1_500;
     this.onMessageCreate = options.onMessageCreate;
+    this.onReady = options.onReady;
     this.onLog = options.onLog;
 
     if (!this.enabled) {
@@ -596,6 +599,13 @@ export class DiscordGateway {
       this.reconnectAttempt = 0;
       this.connectedAtMs = Date.now();
       this.log(`Gateway READY as ${this.botUser?.username ?? "bot"}`);
+      if (this.onReady) {
+        try {
+          this.onReady();
+        } catch (err) {
+          this.log(`onReady callback error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       return;
     }
 

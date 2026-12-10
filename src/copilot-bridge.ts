@@ -29,7 +29,11 @@ import {
   type RolePermissionProfile,
   type RoleSandboxConfig,
 } from "./bridge-roles.js";
-import { BridgeStore, type PersistedUserModelSettings } from "./bridge-store.js";
+import {
+  BridgeStore,
+  type PersistedPendingNuke,
+  type PersistedUserModelSettings,
+} from "./bridge-store.js";
 import {
   parseContextTier,
   parseReasoningEffort,
@@ -198,6 +202,8 @@ export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
   editMessage: DiscordClient["editMessage"];
   deleteMessage?: DiscordClient["deleteMessage"];
+  deleteChannel?: DiscordClient["deleteChannel"];
+  listChannels?: DiscordClient["listChannels"];
   getMessages?: DiscordClient["getMessages"];
   nukeChannel?: DiscordClient["nukeChannel"];
   addReaction: DiscordClient["addReaction"];
@@ -438,10 +444,12 @@ export class CopilotBridge {
   private readonly channelIds: Set<string>;
   private readonly store: BridgeStore;
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
+  private readonly pendingNukes = new Map<string, PersistedPendingNuke>();
   private readonly nukingChannels = new Set<string>();
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly userRuntimes = new Map<string, UserRuntime>();
   private readonly primaryUserId: string | null;
+  private recoveringNukesPromise: Promise<number> | null = null;
 
   private acceptingNewEvents = true;
   private disposed = false;
@@ -479,12 +487,16 @@ export class CopilotBridge {
     const activeProgressFilePath =
       options.config.activeProgressFilePath ??
       path.join(path.dirname(options.config.sessionIdFilePath), "active-progress.json");
+    const pendingNukesFilePath =
+      options.config.pendingNukesFilePath ??
+      path.join(path.dirname(options.config.sessionIdFilePath), "pending-nukes.json");
     this.store = new BridgeStore({
       legacySessionIdFilePath: options.config.sessionIdFilePath,
       explicitLegacySessionId: options.config.sessionId,
       sessionsFilePath,
       settingsFilePath: options.config.settingsFilePath,
       activeProgressFilePath,
+      pendingNukesFilePath,
       onLog: (m) => this.log(m),
     });
 
@@ -699,10 +711,205 @@ export class CopilotBridge {
     return cleaned;
   }
 
+  private upsertPendingNuke(entry: PersistedPendingNuke): void {
+    this.pendingNukes.set(entry.old_channel_id, entry);
+    this.store.persistPendingNukes(Array.from(this.pendingNukes.values()));
+  }
+
+  private clearPendingNuke(oldChannelId: string): void {
+    if (this.pendingNukes.delete(oldChannelId)) {
+      this.store.persistPendingNukes(Array.from(this.pendingNukes.values()));
+    }
+  }
+
+  private static decodeSnowflakeTimestampMs(id: string): number | null {
+    if (!/^\d{17,22}$/.test(id)) {
+      return null;
+    }
+    try {
+      const DISCORD_EPOCH = 1420070400000n;
+      return Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Reconciles any in-flight `!nuke` channel swaps interrupted by a power cut or hard crash
+   * so duplicate channels are never left behind:
+   * - `creating` / `staging` (clone not revealed yet): deletes the unfinished/hidden clone and keeps the old channel.
+   * - `revealed` (new channel already revealed with original permissions): deletes the old channel and updates channel allowlist.
+   * Transient network/DNS errors keep the journal entry intact so Gateway READY retries automatically.
+   */
+  async recoverPendingNukes(): Promise<number> {
+    if (!this.config.enabled || this.disposed) {
+      return 0;
+    }
+    if (this.recoveringNukesPromise) {
+      return this.recoveringNukesPromise;
+    }
+    const run = (async (): Promise<number> => {
+      const persisted = this.store.readPendingNukes();
+      if (persisted.length === 0) {
+        return 0;
+      }
+
+      const listChannels = this.client.listChannels;
+      const deleteChannel = this.client.deleteChannel;
+      if (!listChannels || !deleteChannel) {
+        return 0;
+      }
+
+      const remaining: PersistedPendingNuke[] = [];
+      let reconciled = 0;
+
+      for (const entry of persisted) {
+        if (this.nukingChannels.has(entry.old_channel_id)) {
+          remaining.push(entry);
+          continue;
+        }
+
+        let channels: Awaited<ReturnType<DiscordClient["listChannels"]>>;
+        try {
+          channels = await listChannels.call(this.client, entry.guild_id);
+        } catch (err) {
+          // Transient boot network/DNS error: keep entry on disk to retry when Gateway connects
+          this.log(
+            `Deferring pending !nuke recovery for #${entry.name} (${entry.old_channel_id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+          remaining.push(entry);
+          continue;
+        }
+
+        const oldExists = channels.some((c) => c.id === entry.old_channel_id);
+        let newChannelId = entry.new_channel_id;
+        let newExists = newChannelId ? channels.some((c) => c.id === newChannelId) : false;
+
+        // Power cut mid-POST (phase="creating", new_channel_id=null): detect any orphaned clone created right around started_at
+        if (!newChannelId && entry.phase === "creating") {
+          const startedMs = Date.parse(entry.started_at);
+          const oldIdBig = /^\d{17,22}$/.test(entry.old_channel_id)
+            ? BigInt(entry.old_channel_id)
+            : null;
+          const orphan = channels.find((c) => {
+            if (c.id === entry.old_channel_id) return false;
+            if (c.type !== 0 && c.type !== 5) return false;
+            if (c.name !== entry.name) return false;
+            if ((c.category_id ?? null) !== (entry.parent_id ?? null)) return false;
+            if (oldIdBig !== null && /^\d{17,22}$/.test(c.id) && BigInt(c.id) <= oldIdBig) {
+              return false;
+            }
+            if (Number.isFinite(startedMs)) {
+              const createdMs = CopilotBridge.decodeSnowflakeTimestampMs(c.id);
+              if (
+                createdMs === null ||
+                createdMs < startedMs - 60_000 ||
+                createdMs > startedMs + 300_000
+              ) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (orphan) {
+            newChannelId = orphan.id;
+            newExists = true;
+          }
+        }
+
+        const deleteIgnoring404 = async (targetChannelId: string): Promise<boolean> => {
+          try {
+            await deleteChannel.call(this.client, targetChannelId);
+            return true;
+          } catch (err) {
+            const status =
+              err instanceof DiscordApiError
+                ? err.status
+                : typeof (err as { status?: unknown })?.status === "number"
+                  ? (err as { status: number }).status
+                  : 0;
+            if (status === 404) {
+              return true;
+            }
+            this.log(
+              `Failed to delete duplicate channel ${targetChannelId} during !nuke recovery: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return false;
+          }
+        };
+
+        if (oldExists && newExists && newChannelId) {
+          if (entry.phase === "revealed") {
+            // New channel is already populated and visible: finish cutover by deleting old channel
+            const ok = await deleteIgnoring404(entry.old_channel_id);
+            if (!ok) {
+              remaining.push(entry);
+              continue;
+            }
+            if (this.channelIds.has(entry.old_channel_id)) {
+              this.channelIds.delete(entry.old_channel_id);
+              this.channelIds.add(newChannelId);
+            }
+            this.log(
+              `Recovered interrupted !nuke (phase=revealed) for #${entry.name}: deleted duplicate old channel ${entry.old_channel_id}, kept ${newChannelId}`,
+            );
+            reconciled += 1;
+          } else {
+            // Unfinished/hidden clone: roll back by deleting the clone, keeping original channel intact
+            const ok = await deleteIgnoring404(newChannelId);
+            if (!ok) {
+              remaining.push({ ...entry, new_channel_id: newChannelId });
+              continue;
+            }
+            this.log(
+              `Recovered interrupted !nuke (phase=${entry.phase}) for #${entry.name}: deleted duplicate staged clone ${newChannelId}, kept ${entry.old_channel_id}`,
+            );
+            reconciled += 1;
+          }
+        } else if (!oldExists && newExists && newChannelId) {
+          // Old channel was already deleted before crash: just sync allowlist and clear WAL
+          if (this.channelIds.has(entry.old_channel_id)) {
+            this.channelIds.delete(entry.old_channel_id);
+            this.channelIds.add(newChannelId);
+          }
+          this.log(
+            `Finalized completed !nuke journal for #${entry.name} (${entry.old_channel_id} -> ${newChannelId})`,
+          );
+          reconciled += 1;
+        } else {
+          // Only old exists (or neither): already clean
+          this.log(`Cleared stale !nuke journal entry for #${entry.name} (${entry.old_channel_id})`);
+        }
+      }
+
+      // Preserve any live in-memory pending nukes alongside any deferred recovery entries
+      const merged = new Map<string, PersistedPendingNuke>();
+      for (const r of remaining) {
+        merged.set(r.old_channel_id, r);
+      }
+      for (const [k, v] of this.pendingNukes.entries()) {
+        merged.set(k, v);
+      }
+      this.store.persistPendingNukes(Array.from(merged.values()));
+      return reconciled;
+    })().finally(() => {
+      this.recoveringNukesPromise = null;
+    });
+
+    this.recoveringNukesPromise = run;
+    return run;
+  }
+
   async warmUp(): Promise<void> {
     if (!this.config.enabled || this.disposed) {
       return;
     }
+
+    await this.recoverPendingNukes().catch((err) => {
+      this.log(
+        `Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 
     await this.cleanupStrandedProgressMessages().catch((err) => {
       this.log(
@@ -1569,13 +1776,50 @@ export class CopilotBridge {
       };
 
       let stagedPopulated = false;
+      const nukeStartedAt = new Date().toISOString();
       const result = await this.client.nukeChannel(event.channel_id, {
         stageHiddenForBotId: botUserId || undefined,
+        onBeforeCreate: (source) => {
+          this.upsertPendingNuke({
+            guild_id: source.guild_id,
+            old_channel_id: source.old_channel_id,
+            new_channel_id: null,
+            name: source.name,
+            parent_id: source.parent_id,
+            phase: "creating",
+            started_at: nukeStartedAt,
+          });
+        },
         beforeDelete: async (created) => {
           stagedPopulated = true;
+          this.upsertPendingNuke({
+            guild_id: created.guild_id,
+            old_channel_id: created.old_channel_id,
+            new_channel_id: created.new_channel_id,
+            name: created.name,
+            parent_id: created.parent_id ?? null,
+            phase: "staging",
+            started_at: nukeStartedAt,
+          });
           await stageHeaderInNewChannel(created.new_channel_id);
         },
+        onAfterReveal: (created) => {
+          this.upsertPendingNuke({
+            guild_id: created.guild_id,
+            old_channel_id: created.old_channel_id,
+            new_channel_id: created.new_channel_id,
+            name: created.name,
+            parent_id: created.parent_id ?? null,
+            phase: "revealed",
+            started_at: nukeStartedAt,
+          });
+        },
+        onRollbackComplete: () => {
+          this.clearPendingNuke(event.channel_id);
+        },
       });
+
+      this.clearPendingNuke(event.channel_id);
 
       // Fallback for custom/mock Discord clients that ignore beforeDelete
       if (!stagedPopulated) {

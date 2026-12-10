@@ -819,17 +819,44 @@ export class DiscordClient {
     };
   }
 
+  async deleteChannel(
+    channelId: string,
+  ): Promise<{ deleted: true; channel_id: string }> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    await this.request<void>("DELETE", `/channels/${safeChannelId}`);
+    return {
+      deleted: true,
+      channel_id: safeChannelId,
+    };
+  }
+
   async nukeChannel(
     channelId: string,
     options: {
       stageHiddenForBotId?: string;
+      onBeforeCreate?: (source: {
+        old_channel_id: string;
+        guild_id: string;
+        name: string;
+        parent_id: string | null;
+      }) => void | Promise<void>;
       beforeDelete?: (created: {
         old_channel_id: string;
         new_channel_id: string;
         name: string;
         guild_id: string;
         overwrites_copied: number;
+        parent_id?: string | null;
       }) => Promise<void>;
+      onAfterReveal?: (created: {
+        old_channel_id: string;
+        new_channel_id: string;
+        name: string;
+        guild_id: string;
+        overwrites_copied: number;
+        parent_id?: string | null;
+      }) => void | Promise<void>;
+      onRollbackComplete?: () => void;
     } = {},
   ): Promise<{
     old_channel_id: string;
@@ -873,8 +900,11 @@ export class DiscordClient {
         ]
       : overwrites;
 
+    const channelName = existing.name || "channel";
+    const parentId = existing.parent_id ?? null;
+
     const createBody: Record<string, unknown> = {
-      name: existing.name || "channel",
+      name: channelName,
       type: existing.type,
       nsfw: Boolean(existing.nsfw),
       rate_limit_per_user: existing.rate_limit_per_user ?? 0,
@@ -893,34 +923,74 @@ export class DiscordClient {
       createBody.default_auto_archive_duration = existing.default_auto_archive_duration;
     }
 
+    // Journal intent BEFORE creating the clone so even a power cut mid-POST is recoverable.
+    if (options.onBeforeCreate) {
+      await options.onBeforeCreate({
+        old_channel_id: safeChannelId,
+        guild_id: existing.guild_id,
+        name: channelName,
+        parent_id: parentId,
+      });
+    }
+
     // Create the cloned channel FIRST so the original channel is never lost if permissions are missing.
-    const created = await this.request<DiscordChannel>(
-      "POST",
-      `/guilds/${existing.guild_id}/channels`,
-      { body: createBody },
-    );
+    let created: DiscordChannel;
+    try {
+      created = await this.request<DiscordChannel>(
+        "POST",
+        `/guilds/${existing.guild_id}/channels`,
+        { body: createBody },
+      );
+    } catch (postErr) {
+      // Definitive 4xx rejection means Discord did not create a clone; network/5xx errors keep WAL for recovery
+      if (postErr instanceof DiscordApiError && postErr.status >= 400 && postErr.status < 500) {
+        options.onRollbackComplete?.();
+      }
+      throw postErr;
+    }
 
     const summary = {
       old_channel_id: safeChannelId,
       new_channel_id: created.id,
-      name: created.name ?? existing.name ?? "channel",
+      name: created.name ?? channelName,
       guild_id: existing.guild_id,
       overwrites_copied: overwrites.length,
     };
+    const callbackMeta = { ...summary, parent_id: parentId };
 
     try {
       if (options.beforeDelete) {
-        await options.beforeDelete(summary);
+        await options.beforeDelete(callbackMeta);
       }
       if (stageHidden) {
         await this.request<DiscordChannel>("PATCH", `/channels/${created.id}`, {
           body: { permission_overwrites: overwrites },
         });
       }
-      await this.request<void>("DELETE", `/channels/${safeChannelId}`);
+      if (options.onAfterReveal) {
+        await options.onAfterReveal(callbackMeta);
+      }
+      try {
+        await this.request<void>("DELETE", `/channels/${safeChannelId}`);
+      } catch (deleteErr) {
+        if (!(deleteErr instanceof DiscordApiError && deleteErr.status === 404)) {
+          throw deleteErr;
+        }
+      }
     } catch (err) {
       // Best-effort rollback of the duplicate clone if staging, reveal, or deleting the original failed
-      await this.request<void>("DELETE", `/channels/${created.id}`).catch(() => {});
+      let rollbackOk = false;
+      try {
+        await this.request<void>("DELETE", `/channels/${created.id}`);
+        rollbackOk = true;
+      } catch (rbErr) {
+        if (rbErr instanceof DiscordApiError && rbErr.status === 404) {
+          rollbackOk = true;
+        }
+      }
+      if (rollbackOk) {
+        options.onRollbackComplete?.();
+      }
       throw err;
     }
 

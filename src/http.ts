@@ -156,6 +156,14 @@ export async function startDiscordHttpServer(
           gateway.getBotRoleIds(event.guild_id),
         );
       },
+      onReady: () => {
+        void copilotBridge.recoverPendingNukes().catch((err) => {
+          log(`Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        void copilotBridge.cleanupStrandedProgressMessages().catch((err) => {
+          log(`Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      },
       onLog: log,
     });
 

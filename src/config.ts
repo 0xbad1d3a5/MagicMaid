@@ -82,6 +82,7 @@ export interface CopilotBridgeConfig {
   sessionIdFilePath: string;
   sessionsFilePath?: string;
   activeProgressFilePath?: string;
+  pendingNukesFilePath?: string;
   sandboxRootDir?: string;
   sandboxMode?: SandboxMode;
   sandboxDockerBackend?: SandboxDockerBackend;
@@ -460,6 +461,13 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawActiveProgressFile)
     : path.join(getProjectRoot(), ".data", "active-progress.json");
 
+  const rawPendingNukesFile = readSetting("COPILOT_BRIDGE_PENDING_NUKES_FILE")?.trim();
+  const pendingNukesFilePath = rawPendingNukesFile
+    ? path.isAbsolute(rawPendingNukesFile)
+      ? rawPendingNukesFile
+      : path.resolve(getProjectRoot(), rawPendingNukesFile)
+    : path.join(getProjectRoot(), ".data", "pending-nukes.json");
+
   const rawSandboxDir = readSetting("COPILOT_BRIDGE_SANDBOX_DIR")?.trim();
   const sandboxRootDir = rawSandboxDir
     ? path.isAbsolute(rawSandboxDir)
@@ -534,6 +542,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sessionIdFilePath,
     sessionsFilePath,
     activeProgressFilePath,
+    pendingNukesFilePath,
     sandboxRootDir,
     sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),
     sandboxDockerBackend: parseSandboxDockerBackend(

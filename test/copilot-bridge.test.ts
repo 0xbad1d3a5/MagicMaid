@@ -1838,4 +1838,132 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("recovers cleanly from power-cut duplicate channels across creating, staging, revealed, and boot-offline phases", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-recovery-"));
+    try {
+      const pendingNukesFile = path.join(tmpDir, "pending-nukes.json");
+      const DISCORD_EPOCH = 1420070400000n;
+      const makeSnowflakeAt = (ms: number, seq = 0n) =>
+        String(((BigInt(ms) - DISCORD_EPOCH) << 22n) + seq);
+
+      const t0 = Date.parse("2026-12-10T18:06:00.000Z");
+      const OLD_STAGING = makeSnowflakeAt(t0 - 600_000, 1n);
+      const NEW_STAGING = makeSnowflakeAt(t0 + 500, 2n);
+      const OLD_REVEALED = makeSnowflakeAt(t0 - 600_000, 3n);
+      const NEW_REVEALED = makeSnowflakeAt(t0 + 1_000, 4n);
+      const OLD_CREATING = makeSnowflakeAt(t0 - 600_000, 5n);
+      const ORPHAN_CREATING = makeSnowflakeAt(t0 + 2_000, 6n);
+      const UNRELATED_OLD = makeSnowflakeAt(t0 - 86_400_000, 7n);
+
+      // Simulate 3 interrupted !nukes persisted on disk before a sudden power cut
+      writeFileSync(
+        pendingNukesFile,
+        JSON.stringify(
+          {
+            entries: [
+              {
+                guild_id: GUILD_ID,
+                old_channel_id: OLD_STAGING,
+                new_channel_id: NEW_STAGING,
+                name: "magic-maid",
+                parent_id: "333333333333333300",
+                phase: "staging",
+                started_at: new Date(t0).toISOString(),
+              },
+              {
+                guild_id: GUILD_ID,
+                old_channel_id: OLD_REVEALED,
+                new_channel_id: NEW_REVEALED,
+                name: "other-room",
+                parent_id: "333333333333333300",
+                phase: "revealed",
+                started_at: new Date(t0).toISOString(),
+              },
+              {
+                guild_id: GUILD_ID,
+                old_channel_id: OLD_CREATING,
+                new_channel_id: null,
+                name: "orphan-room",
+                parent_id: "333333333333333300",
+                phase: "creating",
+                started_at: new Date(t0).toISOString(),
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const { client } = createFakeDiscordClient();
+      let networkDown = true;
+      const deletedChannels: string[] = [];
+      const liveChannels = [
+        { id: OLD_STAGING, name: "magic-maid", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 0, topic: null, nsfw: false },
+        { id: NEW_STAGING, name: "magic-maid", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 0, topic: null, nsfw: false },
+        { id: OLD_REVEALED, name: "other-room", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 1, topic: null, nsfw: false },
+        { id: NEW_REVEALED, name: "other-room", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 1, topic: null, nsfw: false },
+        { id: OLD_CREATING, name: "orphan-room", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 2, topic: null, nsfw: false },
+        { id: ORPHAN_CREATING, name: "orphan-room", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 2, topic: null, nsfw: false },
+        { id: UNRELATED_OLD, name: "orphan-room", type: 0, type_name: "text", category_id: "333333333333333300", category_name: "Internal", position: 3, topic: null, nsfw: false },
+      ];
+
+      client.listChannels = async () => {
+        if (networkDown) {
+          throw new Error("Network error: ENOTFOUND discord.com");
+        }
+        return liveChannels.filter((c) => !deletedChannels.includes(c.id));
+      };
+      client.deleteChannel = async (channelId) => {
+        deletedChannels.push(channelId);
+        return { deleted: true, channel_id: channelId };
+      };
+
+      let cliRuns = 0;
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          pendingNukesFilePath: pendingNukesFile,
+          channelIds: [OLD_REVEALED],
+        }),
+        client,
+        cliRunner: async () => {
+          cliRuns += 1;
+          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // 1. First warmUp() right after boot while DNS/network is down: journal MUST stay on disk!
+      await bridge.warmUp();
+      assert.equal(deletedChannels.length, 0);
+      assert.equal(existsSync(pendingNukesFile), true);
+
+      // 2. Network comes back (Gateway READY triggers recoverPendingNukes):
+      networkDown = false;
+      const reconciled = await bridge.recoverPendingNukes();
+      assert.equal(reconciled, 3);
+      // staging -> deleted hidden clone NEW_STAGING (kept OLD_STAGING)
+      // revealed -> deleted OLD_REVEALED (kept NEW_REVEALED & updated allowlist)
+      // creating -> discovered & deleted ORPHAN_CREATING (kept OLD_CREATING & UNRELATED_OLD untouched!)
+      assert.deepEqual(deletedChannels.sort(), [NEW_STAGING, OLD_REVEALED, ORPHAN_CREATING].sort());
+      assert.equal(existsSync(pendingNukesFile), false);
+
+      // Verify channelIds allowlist migrated OLD_REVEALED -> NEW_REVEALED
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000701",
+          channel_id: NEW_REVEALED,
+          content: `<@${BOT_ID}> hello after recovery`,
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      assert.equal(cliRuns, 1);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
