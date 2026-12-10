@@ -32,10 +32,15 @@ export const VALID_CONTEXT_TIERS = ["default", "long_context"] as const;
 
 export type ContextTier = (typeof VALID_CONTEXT_TIERS)[number];
 
+export const VALID_BRIDGE_MODES = ["acp", "cli"] as const;
+
+export type CopilotBridgeMode = (typeof VALID_BRIDGE_MODES)[number];
+
 export type TokenSource = "env" | "dotenv" | "missing";
 
 export interface CopilotBridgeConfig {
   enabled: boolean;
+  mode: CopilotBridgeMode;
   allowedUserIds: string[];
   channelIds: string[];
   mentionsOnly: boolean;
@@ -193,6 +198,14 @@ export function parseContextTier(raw: string | undefined): ContextTier | undefin
     : undefined;
 }
 
+export function parseBridgeMode(raw: string | undefined): CopilotBridgeMode {
+  if (!raw) {
+    return "acp";
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "cli" ? "cli" : "acp";
+}
+
 function parseCsvList(raw: string | undefined): string[] {
   if (!raw) {
     return [];
@@ -312,6 +325,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
 
   const copilotBridge: CopilotBridgeConfig = {
     enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
+    mode: parseBridgeMode(readSetting("COPILOT_BRIDGE_MODE")),
     allowedUserIds: parseCsvList(readSetting("COPILOT_BRIDGE_ALLOWED_USER_IDS")),
     channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),
     mentionsOnly: parseBoolean(readSetting("COPILOT_BRIDGE_MENTIONS_ONLY"), true),

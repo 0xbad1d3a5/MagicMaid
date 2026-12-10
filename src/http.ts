@@ -299,6 +299,11 @@ export async function startDiscordHttpServer(
     log(`Gateway startup error: ${err instanceof Error ? err.message : String(err)}`);
   });
 
+  // Pre-warm Copilot ACP AFTER HTTP server is listening on /mcp so ACP can connect back to it
+  void copilotBridge.warmUp().catch((err) => {
+    log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);
+  });
+
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) {

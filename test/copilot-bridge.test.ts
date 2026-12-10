@@ -90,6 +90,7 @@ function makeEvent(overrides: Partial<DiscordEventRecord> & { id: string }): Dis
 function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}): CopilotBridgeConfig {
   return {
     enabled: true,
+    mode: "cli",
     allowedUserIds: [ALLOWED_USER],
     channelIds: [],
     mentionsOnly: true,
