@@ -108,6 +108,7 @@ export interface CopilotBridgeConfig {
   userDisabledMcps?: string[];
   timeoutMs: number;
   progressIntervalMs: number;
+  progressEmoji?: string;
   maxQueueSize: number;
   interruptOnNewMessage?: boolean;
   nukeBannerFilePath?: string;
@@ -576,6 +577,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       readSetting("COPILOT_BRIDGE_PROGRESS_INTERVAL_MS"),
       DEFAULT_COPILOT_BRIDGE_PROGRESS_INTERVAL_MS,
     ),
+    progressEmoji: readSetting("COPILOT_BRIDGE_PROGRESS_EMOJI")?.trim() || undefined,
     maxQueueSize: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_MAX_QUEUE"),
       DEFAULT_COPILOT_BRIDGE_MAX_QUEUE,

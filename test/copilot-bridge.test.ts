@@ -776,6 +776,22 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls2.edited.length, 0);
       assert.equal(calls2.deleted.length, 0);
       bridgeDisabled.stop();
+
+      // With custom animated progressEmoji configured, uses it in place of the static hourglass
+      const { client: client3, calls: calls3 } = createFakeDiscordClient();
+      const customEmoji = "<a:hourglass_spin:1580660000000000043>";
+      const bridgeCustomEmoji = new CopilotBridge({
+        config: makeConfig(tmpDir, { progressIntervalMs: 10_000, progressEmoji: customEmoji }),
+        client: client3,
+        cliRunner: async () => ({ stdout: "Custom emoji answer", stderr: "", exitCode: 0, timedOut: false }),
+      });
+
+      bridgeCustomEmoji.handleEvent(makeEvent({ id: "600000000000000070" }), BOT_ID);
+      await bridgeCustomEmoji.waitForIdle();
+
+      assert.equal(calls3.sent[0].content, `${customEmoji} Working…`);
+      assert.equal(calls3.sent[1].content, "Custom emoji answer");
+      bridgeCustomEmoji.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

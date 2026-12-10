@@ -202,10 +202,13 @@ export function extractConciseSentences(rawText: string, maxChars = 220): string
   return `${cut.trimEnd()}…`;
 }
 
+export const DEFAULT_PROGRESS_EMOJI = "⏳";
+
 export function formatProgressMessage(
   state: ProgressState,
   elapsedSeconds: number,
   token?: string,
+  emoji?: string,
 ): string {
   const msgSummary = extractConciseSentences(state.latestMessageText, 190);
   const toolLabel = state.activeTool ? redactToken(state.activeTool, token).slice(0, 80) : null;
@@ -228,13 +231,14 @@ export function formatProgressMessage(
     body = "Working…";
   }
 
+  const prefixEmoji = emoji?.trim() || DEFAULT_PROGRESS_EMOJI;
   const sanitized = redactToken(body, token);
   const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
   if (elapsedSeconds <= 0) {
-    return `⏳ ${clamped}`;
+    return `${prefixEmoji} ${clamped}`;
   }
   const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
-  return `⏳ ${clamped} (${safeElapsed}s)`;
+  return `${prefixEmoji} ${clamped} (${safeElapsed}s)`;
 }
 
 export class TurnProgressTracker {
@@ -242,6 +246,7 @@ export class TurnProgressTracker {
   private readonly channelId: string;
   private readonly triggerMessageId: string;
   private readonly intervalMs: number;
+  private readonly emoji?: string;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
@@ -265,6 +270,7 @@ export class TurnProgressTracker {
     channelId: string;
     triggerMessageId: string;
     intervalMs: number;
+    emoji?: string;
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
@@ -273,6 +279,7 @@ export class TurnProgressTracker {
     this.channelId = options.channelId;
     this.triggerMessageId = options.triggerMessageId;
     this.intervalMs = options.intervalMs;
+    this.emoji = options.emoji;
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
     this.onLog = options.onLog;
@@ -353,7 +360,12 @@ export class TurnProgressTracker {
     const elapsedSeconds = immediate
       ? 0
       : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
-    const text = formatProgressMessage(this.state, elapsedSeconds, this.tokenProvider?.());
+    const text = formatProgressMessage(
+      this.state,
+      elapsedSeconds,
+      this.tokenProvider?.(),
+      this.emoji,
+    );
 
     const op = (async () => {
       try {
