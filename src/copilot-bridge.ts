@@ -13,7 +13,7 @@ import {
   type CopilotBridgeMode,
   type ReasoningEffort,
 } from "./config.js";
-import { CopilotAcpClient } from "./copilot-acp.js";
+import { CopilotAcpClient, type AcpProgressUpdate } from "./copilot-acp.js";
 import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
 import type { DiscordEventRecord } from "./events.js";
 
@@ -65,6 +65,7 @@ export type CopilotCliRunner = (req: CopilotCliRunRequest) => Promise<CopilotCli
 
 export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
+  editMessage: DiscordClient["editMessage"];
   addReaction: DiscordClient["addReaction"];
   triggerTyping: DiscordClient["triggerTyping"];
 }
@@ -307,6 +308,196 @@ export function splitDiscordMessage(
   }
 
   return chunks;
+}
+
+export interface ProgressState {
+  latestMessageText: string;
+  activeTool: string | null;
+  lastCompletedTool: string | null;
+  sawThought: boolean;
+}
+
+export function extractConciseSentences(rawText: string, maxChars = 220): string {
+  // Strip fenced code blocks and collapse markdown/whitespace into clean prose
+  const withoutCodeBlocks = rawText.replace(/```[\s\S]*?```/g, " ");
+  const cleaned = withoutCodeBlocks
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/[*_~#>]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) {
+    return "";
+  }
+
+  // Keep at most the first 2 sentences
+  const sentenceMatch = cleaned.match(/^[^.!?]+[.!?](?:\s+[^.!?]+[.!?])?/);
+  const candidate = sentenceMatch ? sentenceMatch[0].trim() : cleaned;
+
+  if (candidate.length <= maxChars) {
+    return candidate;
+  }
+  const truncated = candidate.slice(0, maxChars - 1);
+  const lastSpace = truncated.lastIndexOf(" ");
+  const cut = lastSpace > Math.floor(maxChars * 0.5) ? truncated.slice(0, lastSpace) : truncated;
+  return `${cut.trimEnd()}…`;
+}
+
+export function formatProgressMessage(
+  state: ProgressState,
+  elapsedSeconds: number,
+  token?: string,
+): string {
+  const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
+  const msgSummary = extractConciseSentences(state.latestMessageText, 190);
+  const toolLabel = state.activeTool ? redactToken(state.activeTool, token).slice(0, 80) : null;
+  const completedLabel = state.lastCompletedTool
+    ? redactToken(state.lastCompletedTool, token).slice(0, 80)
+    : null;
+
+  let body: string;
+  if (msgSummary && toolLabel) {
+    body = `${msgSummary} — Running ${toolLabel}`;
+  } else if (msgSummary) {
+    body = msgSummary;
+  } else if (toolLabel) {
+    body = `Running ${toolLabel}…`;
+  } else if (completedLabel) {
+    body = `Finished ${completedLabel}; working…`;
+  } else if (state.sawThought) {
+    body = "Thinking…";
+  } else {
+    body = "Working…";
+  }
+
+  const sanitized = redactToken(body, token);
+  const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
+  return `⏳ ${clamped} (${safeElapsed}s)`;
+}
+
+class TurnProgressTracker {
+  private readonly client: CopilotBridgeDiscordClient;
+  private readonly channelId: string;
+  private readonly triggerMessageId: string;
+  private readonly intervalMs: number;
+  private readonly tokenProvider?: () => string | undefined;
+  private readonly onLog: (message: string) => void;
+
+  private readonly startedAtMs = Date.now();
+  private readonly state: ProgressState = {
+    latestMessageText: "",
+    activeTool: null,
+    lastCompletedTool: null,
+    sawThought: false,
+  };
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private progressMessageId: string | null = null;
+  private inFlight: Promise<void> | null = null;
+  private stopped = false;
+
+  constructor(options: {
+    client: CopilotBridgeDiscordClient;
+    channelId: string;
+    triggerMessageId: string;
+    intervalMs: number;
+    tokenProvider?: () => string | undefined;
+    onLog: (message: string) => void;
+  }) {
+    this.client = options.client;
+    this.channelId = options.channelId;
+    this.triggerMessageId = options.triggerMessageId;
+    this.intervalMs = options.intervalMs;
+    this.tokenProvider = options.tokenProvider;
+    this.onLog = options.onLog;
+  }
+
+  start(): void {
+    if (this.intervalMs <= 0 || this.stopped) {
+      return;
+    }
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.intervalMs);
+  }
+
+  record(update: AcpProgressUpdate): void {
+    if (this.stopped) {
+      return;
+    }
+    if (update.kind === "message" && update.text) {
+      this.state.latestMessageText = update.text;
+      return;
+    }
+    if (update.kind === "tool") {
+      const done =
+        update.toolStatus === "completed" ||
+        update.toolStatus === "failed" ||
+        update.toolStatus === "cancelled" ||
+        update.toolStatus === "done";
+      if (done) {
+        if (update.toolName) {
+          this.state.lastCompletedTool = update.toolName;
+        } else if (this.state.activeTool) {
+          this.state.lastCompletedTool = this.state.activeTool;
+        }
+        this.state.activeTool = null;
+      } else if (update.toolName) {
+        this.state.activeTool = update.toolName;
+      }
+      return;
+    }
+    if (update.kind === "thought") {
+      this.state.sawThought = true;
+    }
+  }
+
+  async finish(): Promise<string | null> {
+    this.stopped = true;
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.inFlight) {
+      await this.inFlight;
+    }
+    return this.progressMessageId;
+  }
+
+  private async tick(): Promise<void> {
+    if (this.stopped || this.inFlight !== null) {
+      return;
+    }
+
+    const elapsedSeconds = Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
+    const text = formatProgressMessage(this.state, elapsedSeconds, this.tokenProvider?.());
+
+    const op = (async () => {
+      try {
+        if (!this.progressMessageId) {
+          const sent = await this.client.sendMessage(this.channelId, text, {
+            replyToMessageId: this.triggerMessageId,
+          });
+          this.progressMessageId = sent.id;
+        } else {
+          await this.client.editMessage(this.channelId, this.progressMessageId, text);
+        }
+      } catch (err) {
+        this.onLog(
+          `Progress update failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
+
+    this.inFlight = op;
+    try {
+      await op;
+    } finally {
+      if (this.inFlight === op) {
+        this.inFlight = null;
+      }
+    }
+  }
 }
 
 export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRunResult> {
@@ -985,6 +1176,16 @@ export class CopilotBridge {
     const abortController = new AbortController();
     this.activeAbortController = abortController;
 
+    const progress = new TurnProgressTracker({
+      client: this.client,
+      channelId: event.channel_id,
+      triggerMessageId: event.id,
+      intervalMs: this.config.progressIntervalMs,
+      tokenProvider: this.tokenProvider,
+      onLog: (m) => this.log(m),
+    });
+    progress.start();
+
     const invocation = resolveCopilotCliInvocation(
       this.config.cliPath,
       process.platform,
@@ -1015,6 +1216,8 @@ export class CopilotBridge {
         signal: abortController.signal,
       });
 
+      const progressMessageId = await progress.finish();
+
       this.lastRunAt = new Date().toISOString();
       this.processedCount += 1;
 
@@ -1028,7 +1231,7 @@ export class CopilotBridge {
         this.lastError = msg;
         this.log(msg);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
-        await this.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
       }
 
@@ -1042,30 +1245,23 @@ export class CopilotBridge {
         this.lastError = msg;
         this.log(msg);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
-        await this.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
       }
 
       this.lastError = null;
       const sanitizedOut = redactToken(result.stdout.trim(), this.tokenProvider?.());
       if (!sanitizedOut) {
-        await this.safeSendReply(
-          event.channel_id,
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
           "(Copilot completed with no text output.)",
-          event.id,
-        );
+        ]);
         return;
       }
 
       const chunks = splitDiscordMessage(sanitizedOut, MAX_MESSAGE_LENGTH);
-      for (let i = 0; i < chunks.length; i++) {
-        await this.safeSendReply(
-          event.channel_id,
-          chunks[i],
-          i === 0 ? event.id : undefined,
-        );
-      }
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
     } catch (err) {
+      const progressMessageId = await progress.finish();
       if (this.disposed) {
         return;
       }
@@ -1079,8 +1275,9 @@ export class CopilotBridge {
       this.lastError = msg;
       this.log(msg);
       void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
-      await this.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
     } finally {
+      await progress.finish();
       clearInterval(typingTimer);
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
@@ -1104,13 +1301,26 @@ export class CopilotBridge {
     triggerTypingSafe();
     const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
 
+    const progress = new TurnProgressTracker({
+      client: this.client,
+      channelId: event.channel_id,
+      triggerMessageId: event.id,
+      intervalMs: this.config.progressIntervalMs,
+      tokenProvider: this.tokenProvider,
+      onLog: (m) => this.log(m),
+    });
+    progress.start();
+
     const prompt = formatBridgePrompt(event, cleanedText);
 
     try {
       const result = await this.acpClient.prompt(prompt, {
         preferredSessionId: this.sessionId,
         timeoutMs: this.config.timeoutMs,
+        onProgress: (update) => progress.record(update),
       });
+
+      const progressMessageId = await progress.finish();
 
       if (this.acpClient.currentSessionId && this.acpClient.currentSessionId !== this.sessionId) {
         this.sessionId = this.acpClient.currentSessionId;
@@ -1130,30 +1340,23 @@ export class CopilotBridge {
         this.lastError = msg;
         this.log(msg);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
-        await this.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
         return;
       }
 
       this.lastError = null;
       const sanitizedOut = redactToken(result.text.trim(), this.tokenProvider?.());
       if (!sanitizedOut) {
-        await this.safeSendReply(
-          event.channel_id,
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
           "(Copilot completed with no text output.)",
-          event.id,
-        );
+        ]);
         return;
       }
 
       const chunks = splitDiscordMessage(sanitizedOut, MAX_MESSAGE_LENGTH);
-      for (let i = 0; i < chunks.length; i++) {
-        await this.safeSendReply(
-          event.channel_id,
-          chunks[i],
-          i === 0 ? event.id : undefined,
-        );
-      }
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
     } catch (err) {
+      const progressMessageId = await progress.finish();
       if (this.disposed) {
         return;
       }
@@ -1167,9 +1370,44 @@ export class CopilotBridge {
       this.lastError = msg;
       this.log(msg);
       void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
-      await this.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [`⚠️ ${msg}`]);
     } finally {
+      await progress.finish();
       clearInterval(typingTimer);
+    }
+  }
+
+  private async postFinalChunks(
+    channelId: string,
+    triggerMessageId: string,
+    progressMessageId: string | null,
+    chunks: string[],
+  ): Promise<void> {
+    if (chunks.length === 0) {
+      return;
+    }
+
+    if (progressMessageId) {
+      let edited = false;
+      try {
+        await this.client.editMessage(channelId, progressMessageId, chunks[0]);
+        edited = true;
+      } catch (err) {
+        this.log(
+          `Failed to edit progress message with final reply; falling back to new reply: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!edited) {
+        await this.safeSendReply(channelId, chunks[0], triggerMessageId);
+      }
+      for (let i = 1; i < chunks.length; i++) {
+        await this.safeSendReply(channelId, chunks[i]);
+      }
+      return;
+    }
+
+    for (let i = 0; i < chunks.length; i++) {
+      await this.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
     }
   }
 

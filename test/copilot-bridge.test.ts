@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig } from "../dist/config.js";
+import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/copilot-acp.js";
 import {
   buildCopilotCliArgs,
   buildSanitizedChildEnv,
   CopilotBridge,
+  formatProgressMessage,
   spawnCopilotCli,
   splitDiscordMessage,
   stripBotMention,
@@ -26,36 +28,58 @@ const OTHER_CHANNEL = "444444444444444445";
 const SECRET_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.BRIDGE.SECRETTOKEN99999";
 
 interface RecordedDiscordCalls {
-  sent: Array<{ channelId: string; content: string; replyToMessageId?: string }>;
+  sent: Array<{ id: string; channelId: string; content: string; replyToMessageId?: string }>;
+  edited: Array<{ channelId: string; messageId: string; content: string }>;
   reactions: Array<{ channelId: string; messageId: string; emoji: string }>;
   typings: string[];
 }
 
-function createFakeDiscordClient(): {
+function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
   client: CopilotBridgeDiscordClient;
   calls: RecordedDiscordCalls;
 } {
   const calls: RecordedDiscordCalls = {
     sent: [],
+    edited: [],
     reactions: [],
     typings: [],
   };
   let seq = 1;
   const client: CopilotBridgeDiscordClient = {
-    async sendMessage(channelId, content, options) {
+    async sendMessage(channelId, content, sendOptions) {
+      const id = `50000000000000000${seq++}`;
       calls.sent.push({
+        id,
         channelId,
         content,
-        replyToMessageId: options?.replyToMessageId,
+        replyToMessageId: sendOptions?.replyToMessageId,
       });
       return {
-        id: `50000000000000000${seq++}`,
+        id,
         channel_id: channelId,
         author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
         content,
         timestamp: "2026-01-01T00:00:00.000Z",
         edited_timestamp: null,
-        reply_to_message_id: options?.replyToMessageId ?? null,
+        reply_to_message_id: sendOptions?.replyToMessageId ?? null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      };
+    },
+    async editMessage(channelId, messageId, content) {
+      if (options.editDelayMs) {
+        await new Promise((r) => setTimeout(r, options.editDelayMs));
+      }
+      calls.edited.push({ channelId, messageId, content });
+      return {
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+        content,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        edited_timestamp: "2026-01-01T00:00:01.000Z",
+        reply_to_message_id: null,
         attachments: [],
         embed_count: 0,
         reactions: [],
@@ -100,6 +124,7 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
     allowAll: false,
     allowAllTools: true,
     timeoutMs: 30_000,
+    progressIntervalMs: 5_000,
     maxQueueSize: 20,
     ...overrides,
   };
@@ -673,6 +698,153 @@ describe("CopilotBridge behavior", () => {
       const parsed = JSON.parse(result.stdout) as { prompt: string; hasToken: boolean };
       assert.equal(parsed.prompt, trickyPrompt);
       assert.equal(parsed.hasToken, false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not send progress messages for fast turns (< progressIntervalMs)", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-fast-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, { progressIntervalMs: 5_000 }),
+        client,
+        cliRunner: async () => ({ stdout: "Instant answer", stderr: "", exitCode: 0, timedOut: false }),
+      });
+
+      bridge.handleEvent(makeEvent({ id: "600000000000000060" }), BOT_ID);
+      await bridge.waitForIdle();
+
+      assert.equal(calls.sent.length, 1);
+      assert.equal(calls.sent[0].content, "Instant answer");
+      assert.equal(calls.sent[0].replyToMessageId, "600000000000000060");
+      assert.equal(calls.edited.length, 0);
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends one progress reply, edits it with live ACP updates, and replaces it cleanly on finalize", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-progress-acp-"));
+    try {
+      const { client, calls } = createFakeDiscordClient({ editDelayMs: 15 });
+
+      // Fake ACP client emitting thought -> tool -> message updates over a slow turn
+      const fakeAcp = {
+        connected: true,
+        pid: 4242,
+        currentSessionId: "sess-progress-1",
+        async ensureReady() {
+          return "sess-progress-1";
+        },
+        async prompt(
+          _text: string,
+          opts: { onProgress?: (u: AcpProgressUpdate) => void },
+        ) {
+          opts.onProgress?.({ kind: "thought" });
+          await new Promise((r) => setTimeout(r, 70));
+          opts.onProgress?.({ kind: "tool", toolName: "discord-get_messages", toolStatus: "running" });
+          await new Promise((r) => setTimeout(r, 70));
+          opts.onProgress?.({
+            kind: "message",
+            text: "Checking recent channel logs now. Found two relevant entries. Extra third sentence omitted.",
+          });
+          await new Promise((r) => setTimeout(r, 70));
+          return { text: "Final verified answer from ACP.", stopReason: "end_turn", timedOut: false };
+        },
+        async applyModelSettings() {},
+        async resetSession() {
+          return "sess-progress-2";
+        },
+        stop() {},
+      } as unknown as CopilotAcpClient;
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, { mode: "acp", progressIntervalMs: 45 }),
+        client,
+        acpClient: fakeAcp,
+      });
+
+      bridge.handleEvent(makeEvent({ id: "600000000000000061" }), BOT_ID);
+      await bridge.waitForIdle();
+
+      // Exactly ONE message sent (the initial progress reply)
+      assert.equal(calls.sent.length, 1);
+      assert.equal(calls.sent[0].replyToMessageId, "600000000000000061");
+      assert.match(calls.sent[0].content, /^⏳ /);
+      const progressMsgId = calls.sent[0].id;
+
+      // Subsequent ticks edited that SAME progress message, and final edit replaced it with final answer
+      assert.ok(calls.edited.length >= 2);
+      assert.ok(calls.edited.every((e) => e.messageId === progressMsgId));
+      const allProgressTexts = [calls.sent[0].content, ...calls.edited.slice(0, -1).map((e) => e.content)].join("\n");
+      assert.match(allProgressTexts, /Thinking|discord-get_messages|Checking recent channel logs/);
+
+      // Last edit MUST be the final answer (no late progress edit overwrote it)
+      const finalEdit = calls.edited[calls.edited.length - 1];
+      assert.equal(finalEdit.content, "Final verified answer from ACP.");
+
+      // Verify progress formatter never dumps >2 sentences and redacts tokens
+      const formatted = formatProgressMessage(
+        {
+          latestMessageText: `First sentence with ${SECRET_TOKEN}. Second sentence here. Third sentence excluded.`,
+          activeTool: "powershell",
+          lastCompletedTool: null,
+          sawThought: true,
+        },
+        10,
+        SECRET_TOKEN,
+      );
+      assert.equal(formatted.includes(SECRET_TOKEN), false);
+      assert.equal(formatted.includes("Third sentence"), false);
+      assert.match(formatted, /^⏳ First sentence.*Running powershell \(10s\)$/);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("edits progress message with chunk 1 and sends chunk 2+ for multi-chunk final replies", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-progress-chunks-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const longReply = Array.from(
+        { length: 220 },
+        (_, i) => `Section ${i}: detailed status line for discord chunking test.`,
+      ).join("\n");
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 35 }),
+        client,
+        cliRunner: async () => {
+          await new Promise((r) => setTimeout(r, 95));
+          return { stdout: longReply, stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      bridge.handleEvent(makeEvent({ id: "600000000000000062" }), BOT_ID);
+      await bridge.waitForIdle();
+
+      // First send was the progress message replying to trigger; remaining sends are chunk 2+
+      assert.ok(calls.sent.length >= 2);
+      assert.match(calls.sent[0].content, /^⏳ Working…/);
+      assert.equal(calls.sent[0].replyToMessageId, "600000000000000062");
+      const progressMsgId = calls.sent[0].id;
+
+      // Chunk 1 replaced the progress message via editMessage
+      const lastEdit = calls.edited[calls.edited.length - 1];
+      assert.equal(lastEdit.messageId, progressMsgId);
+      assert.ok(lastEdit.content.startsWith("Section 0:"));
+      assert.ok(lastEdit.content.length <= 2000);
+
+      // Chunk 2+ sent as follow-up messages (no replyToMessageId)
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
+      assert.ok(calls.sent[1].content.length <= 2000);
+
+      bridge.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

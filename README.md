@@ -137,7 +137,7 @@ The shared HTTP/Gateway server (`dist/http.js`) includes an optional **single-se
 - **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if `COPILOT_BRIDGE_ALLOWED_USER_IDS` is empty, all incoming messages are ignored so unauthorized server members can never trigger your local Copilot CLI.
 - **Strict serial FIFO queue:** Only one Copilot turn runs at a time (bounded queue of 20), preventing session lock races.
 - **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN`.
-- **Discord feedback & chunking:** Reacts with `👀` while running, keeps Discord's typing indicator active, splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
+- **Discord feedback & chunking:** Reacts with `👀` while running, keeps Discord's typing indicator active, sends a single progress message after `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` (default 5s) and edits it in place every 5s with a concise 1–2 sentence status summary (replaces it with the final answer when done, with no clutter for fast turns under 5s), splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
 
 ### Enable in `.env`
 
@@ -240,6 +240,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) instead of `--allow-all-tools`. |
 | `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` when `COPILOT_BRIDGE_ALLOW_ALL` is `false` (`false` restricts to `--allow-tool discord`). |
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `300000` | Timeout per Copilot CLI turn in milliseconds (default 5 minutes). |
+| `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Interval in ms for sending/editing a live 1–2 sentence progress reply on long turns (`0` disables). |
 
 ---
 

@@ -276,6 +276,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         allowAll: false,
         allowAllTools: true,
         timeoutMs: 30_000,
+        progressIntervalMs: 5_000,
         maxQueueSize: 20,
       },
     };

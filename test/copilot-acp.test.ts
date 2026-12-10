@@ -315,6 +315,21 @@ function createFakeDiscordClient(): {
           reactions: [],
         };
       },
+      async editMessage(channelId, messageId, content) {
+        sent.push({ channelId, content });
+        return {
+          id: messageId,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+          content,
+          timestamp: "2026-01-01T00:00:00.000Z",
+          edited_timestamp: "2026-01-01T00:00:01.000Z",
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
       async addReaction(_channelId, _messageId, emoji) {
         reactions.push({ emoji });
         return { added: true, channel_id: CHANNEL_ID, message_id: "1", emoji };
@@ -384,6 +399,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         allowAll: true,
         allowAllTools: true,
         timeoutMs: 10_000,
+        progressIntervalMs: 5_000,
         maxQueueSize: 20,
       };
 

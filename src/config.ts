@@ -9,6 +9,7 @@ export const DEFAULT_HTTP_PORT = 3847;
 export const DEFAULT_EVENT_BUFFER_SIZE = 500;
 export const DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS = 300_000;
 export const DEFAULT_COPILOT_BRIDGE_MAX_QUEUE = 20;
+export const DEFAULT_COPILOT_BRIDGE_PROGRESS_INTERVAL_MS = 5_000;
 
 const PLACEHOLDER_TOKENS = new Set([
   "your_discord_bot_token_here",
@@ -55,6 +56,7 @@ export interface CopilotBridgeConfig {
   allowAll: boolean;
   allowAllTools: boolean;
   timeoutMs: number;
+  progressIntervalMs: number;
   maxQueueSize: number;
 }
 
@@ -148,6 +150,17 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   }
   const parsed = Number.parseInt(raw.trim(), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
     return fallback;
   }
   return parsed;
@@ -342,6 +355,10 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     timeoutMs: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_TIMEOUT_MS"),
       DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS,
+    ),
+    progressIntervalMs: parseNonNegativeInt(
+      readSetting("COPILOT_BRIDGE_PROGRESS_INTERVAL_MS"),
+      DEFAULT_COPILOT_BRIDGE_PROGRESS_INTERVAL_MS,
     ),
     maxQueueSize: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_MAX_QUEUE"),

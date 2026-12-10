@@ -31,6 +31,13 @@ export interface AcpPromptResult {
   timedOut: boolean;
 }
 
+export interface AcpProgressUpdate {
+  kind: "message" | "tool" | "thought";
+  text?: string;
+  toolName?: string;
+  toolStatus?: string;
+}
+
 export interface CopilotAcpClientOptions {
   command: string;
   prefixArgs: string[];
@@ -71,6 +78,7 @@ interface PendingRpc {
 interface PromptAccumulator {
   sessionId: string;
   parts: Array<{ messageId: string | null; text: string }>;
+  onProgress?: (update: AcpProgressUpdate) => void;
 }
 
 export function buildCopilotAcpArgs(options: {
@@ -214,13 +222,18 @@ export class CopilotAcpClient {
 
   async prompt(
     promptText: string,
-    options: { preferredSessionId?: string | null; timeoutMs: number },
+    options: {
+      preferredSessionId?: string | null;
+      timeoutMs: number;
+      onProgress?: (update: AcpProgressUpdate) => void;
+    },
   ): Promise<AcpPromptResult> {
     const sid = await this.ensureReady(options.preferredSessionId);
 
     const accumulator: PromptAccumulator = {
       sessionId: sid,
       parts: [],
+      onProgress: options.onProgress,
     };
     this.activeAccumulator = accumulator;
 
@@ -692,17 +705,65 @@ export class CopilotAcpClient {
       return;
     }
 
-    if (
-      updateKind === "agent_message_chunk" &&
-      this.activeAccumulator &&
-      params.sessionId === this.activeAccumulator.sessionId
-    ) {
+    if (!this.activeAccumulator || params.sessionId !== this.activeAccumulator.sessionId) {
+      return;
+    }
+
+    if (updateKind === "agent_message_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
         const messageId = typeof update.messageId === "string" ? update.messageId : null;
         this.activeAccumulator.parts.push({ messageId, text: content.text });
+        if (this.activeAccumulator.onProgress) {
+          this.activeAccumulator.onProgress({
+            kind: "message",
+            text: this.getLatestSegmentText(this.activeAccumulator),
+          });
+        }
       }
+      return;
     }
+
+    if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+      if (this.activeAccumulator.onProgress) {
+        const rawToolName =
+          (typeof update.title === "string" && update.title.trim()) ||
+          (typeof update.toolName === "string" && update.toolName.trim()) ||
+          (typeof update.name === "string" && update.name.trim()) ||
+          (typeof update.kind === "string" && update.kind.trim()) ||
+          undefined;
+        const toolStatus =
+          typeof update.status === "string" && update.status.trim()
+            ? update.status.trim().toLowerCase()
+            : undefined;
+        this.activeAccumulator.onProgress({
+          kind: "tool",
+          toolName: rawToolName,
+          toolStatus,
+        });
+      }
+      return;
+    }
+
+    if (updateKind === "agent_thought_chunk") {
+      // Never forward internal thought text; only signal thinking activity.
+      this.activeAccumulator.onProgress?.({ kind: "thought" });
+    }
+  }
+
+  private getLatestSegmentText(accumulator: PromptAccumulator): string {
+    if (accumulator.parts.length === 0) {
+      return "";
+    }
+    const lastMessageId = accumulator.parts[accumulator.parts.length - 1].messageId;
+    let combined = "";
+    for (let i = accumulator.parts.length - 1; i >= 0; i--) {
+      if (lastMessageId !== null && accumulator.parts[i].messageId !== lastMessageId) {
+        break;
+      }
+      combined = accumulator.parts[i].text + combined;
+    }
+    return combined;
   }
 
   private assemblePromptText(accumulator: PromptAccumulator): string {

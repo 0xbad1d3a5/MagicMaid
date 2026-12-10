@@ -115,6 +115,7 @@ describe("loadConfig", () => {
     assert.equal(cfg.copilotBridge.allowAll, false);
     assert.equal(cfg.copilotBridge.allowAllTools, true);
     assert.equal(cfg.copilotBridge.timeoutMs, 300_000);
+    assert.equal(cfg.copilotBridge.progressIntervalMs, 5_000);
   });
 
   it("parses COPILOT_BRIDGE_* configuration overrides", () => {
@@ -133,6 +134,7 @@ describe("loadConfig", () => {
         COPILOT_BRIDGE_ALLOW_ALL: "true",
         COPILOT_BRIDGE_ALLOW_ALL_TOOLS: "false",
         COPILOT_BRIDGE_TIMEOUT_MS: "60000",
+        COPILOT_BRIDGE_PROGRESS_INTERVAL_MS: "0",
       },
     });
 
@@ -151,6 +153,7 @@ describe("loadConfig", () => {
     assert.equal(cfg.copilotBridge.allowAll, true);
     assert.equal(cfg.copilotBridge.allowAllTools, false);
     assert.equal(cfg.copilotBridge.timeoutMs, 60_000);
+    assert.equal(cfg.copilotBridge.progressIntervalMs, 0);
 
     const invalidCfg = loadConfig({
       env: {
