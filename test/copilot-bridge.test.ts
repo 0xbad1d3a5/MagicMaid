@@ -357,7 +357,7 @@ describe("CopilotBridge behavior", () => {
       assert.equal(maxConcurrentRuns, 1);
       assert.deepEqual(runOrder, ["start:first", "end:first", "start:second", "end:second"]);
       assert.deepEqual(observedSessionIds, [initialSessionId, initialSessionId]);
-      assert.equal(calls.reactions.filter((r) => r.emoji === "👀").length, 2);
+      assert.equal(calls.reactions.filter((r) => r.emoji === "👀").length, 0);
       assert.ok(calls.typings.length >= 2);
       assert.equal(calls.sent.length, 2);
       assert.equal(calls.sent[0].content, "Reply for first");

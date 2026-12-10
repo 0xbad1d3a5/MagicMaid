@@ -1764,9 +1764,6 @@ export class CopilotBridge {
       this.persistAllSessions();
     }
 
-    // Best-effort 👀 acknowledgement
-    void this.client.addReaction(event.channel_id, event.id, "👀").catch(() => {});
-
     // Best-effort typing indicator immediately and every ~8s
     const triggerTypingSafe = () => {
       void this.client.triggerTyping(event.channel_id).catch(() => {});
@@ -1908,8 +1905,6 @@ export class CopilotBridge {
     if (!runtime.acpClient) {
       return;
     }
-
-    void this.client.addReaction(event.channel_id, event.id, "👀").catch(() => {});
 
     const triggerTypingSafe = () => {
       void this.client.triggerTyping(event.channel_id).catch(() => {});
