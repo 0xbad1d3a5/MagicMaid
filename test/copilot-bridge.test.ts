@@ -777,19 +777,31 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls2.deleted.length, 0);
       bridgeDisabled.stop();
 
-      // With custom animated progressEmoji configured, uses it in place of the static hourglass
+      // With custom animated progressIntroEmoji -> progressEmoji handoff, starts with intro emoji then swaps cleanly
       const { client: client3, calls: calls3 } = createFakeDiscordClient();
-      const customEmoji = "<a:hourglass_spin:1580660000000000043>";
+      const introEmoji = "<a:tea_pour:1580664000000000082>";
+      const customEmoji = "<a:hourglass:1580672000000000044>";
       const bridgeCustomEmoji = new CopilotBridge({
-        config: makeConfig(tmpDir, { progressIntervalMs: 10_000, progressEmoji: customEmoji }),
+        config: makeConfig(tmpDir, {
+          progressIntervalMs: 10_000,
+          progressEmoji: customEmoji,
+          progressIntroEmoji: introEmoji,
+          progressIntroDurationMs: 40,
+        }),
         client: client3,
-        cliRunner: async () => ({ stdout: "Custom emoji answer", stderr: "", exitCode: 0, timedOut: false }),
+        cliRunner: async () => {
+          await new Promise((r) => setTimeout(r, 95));
+          return { stdout: "Custom emoji answer", stderr: "", exitCode: 0, timedOut: false };
+        },
       });
 
       bridgeCustomEmoji.handleEvent(makeEvent({ id: "600000000000000070" }), BOT_ID);
       await bridgeCustomEmoji.waitForIdle();
 
-      assert.equal(calls3.sent[0].content, `${customEmoji} Working…`);
+      assert.equal(calls3.sent[0].content, `${introEmoji} Working…`);
+      assert.equal(calls3.edited.length, 1);
+      assert.equal(calls3.edited[0].content, `${customEmoji} Working…`);
+      assert.equal(calls3.edited[0].repliedUser, false);
       assert.equal(calls3.sent[1].content, "Custom emoji answer");
       bridgeCustomEmoji.stop();
     } finally {

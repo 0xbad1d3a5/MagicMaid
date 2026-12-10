@@ -2090,6 +2090,7 @@ export class CopilotBridge {
         trimmed.startsWith("💥 Channel nuked") ||
         trimmed.startsWith("⏳") ||
         (this.config.progressEmoji && trimmed.startsWith(this.config.progressEmoji)) ||
+        (this.config.progressIntroEmoji && trimmed.startsWith(this.config.progressIntroEmoji)) ||
         trimmed.startsWith(NUKE_KEEP_ACK_PREFIX) ||
         NUKE_ACK_LINES.includes(trimmed)
       ) {
@@ -3108,6 +3109,8 @@ export class CopilotBridge {
       triggerMessageId: event.id,
       intervalMs: this.config.progressIntervalMs,
       emoji: this.config.progressEmoji,
+      introEmoji: this.config.progressIntroEmoji,
+      introDurationMs: this.config.progressIntroDurationMs,
       tokenProvider: this.tokenProvider,
       onMessageCreated: (msgId) =>
         this.registerActiveProgress(event.channel_id, msgId, runtime.userId),

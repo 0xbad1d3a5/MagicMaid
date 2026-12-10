@@ -247,6 +247,8 @@ export class TurnProgressTracker {
   private readonly triggerMessageId: string;
   private readonly intervalMs: number;
   private readonly emoji?: string;
+  private readonly introEmoji?: string;
+  private readonly introDurationMs: number;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
@@ -260,6 +262,8 @@ export class TurnProgressTracker {
   };
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private introTimer: ReturnType<typeof setTimeout> | null = null;
+  private inIntro: boolean;
   private progressMessageId: string | null = null;
   private inFlight: Promise<void> | null = null;
   private stopped = false;
@@ -271,6 +275,8 @@ export class TurnProgressTracker {
     triggerMessageId: string;
     intervalMs: number;
     emoji?: string;
+    introEmoji?: string;
+    introDurationMs?: number;
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
@@ -280,6 +286,9 @@ export class TurnProgressTracker {
     this.triggerMessageId = options.triggerMessageId;
     this.intervalMs = options.intervalMs;
     this.emoji = options.emoji;
+    this.introEmoji = options.introEmoji?.trim() || undefined;
+    this.introDurationMs = Math.max(0, options.introDurationMs ?? 1_800);
+    this.inIntro = Boolean(this.introEmoji && this.introDurationMs > 0);
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
     this.onLog = options.onLog;
@@ -332,6 +341,10 @@ export class TurnProgressTracker {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.introTimer !== null) {
+      clearTimeout(this.introTimer);
+      this.introTimer = null;
+    }
   }
 
   async finish(): Promise<string | null> {
@@ -352,6 +365,29 @@ export class TurnProgressTracker {
     return msgId;
   }
 
+  private scheduleIntroSwap(): void {
+    if (!this.inIntro || this.stopped || this.introTimer !== null) {
+      return;
+    }
+    this.introTimer = setTimeout(() => {
+      this.introTimer = null;
+      this.inIntro = false;
+      if (this.stopped || !this.progressMessageId) {
+        return;
+      }
+      if (this.inFlight) {
+        void this.inFlight.finally(() => {
+          if (!this.stopped && this.progressMessageId) {
+            void this.tick(true);
+          }
+        });
+      } else {
+        void this.tick(true);
+      }
+    }, this.introDurationMs);
+    this.introTimer.unref?.();
+  }
+
   private async tick(immediate = false): Promise<void> {
     if (this.stopped || this.inFlight !== null) {
       return;
@@ -360,11 +396,12 @@ export class TurnProgressTracker {
     const elapsedSeconds = immediate
       ? 0
       : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
+    const activeEmoji = this.inIntro && this.introEmoji ? this.introEmoji : this.emoji;
     const text = formatProgressMessage(
       this.state,
       elapsedSeconds,
       this.tokenProvider?.(),
-      this.emoji,
+      activeEmoji,
     );
 
     const op = (async () => {
@@ -377,6 +414,7 @@ export class TurnProgressTracker {
           });
           this.progressMessageId = sent.id;
           this.onMessageCreated?.(sent.id);
+          this.scheduleIntroSwap();
         } else {
           await this.client.editMessage(this.channelId, this.progressMessageId, text, {
             repliedUser: false,
