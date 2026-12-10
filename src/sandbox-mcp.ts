@@ -8,11 +8,14 @@ import { z } from "zod";
 import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_DISK_LIMIT_MB,
+  DEFAULT_SANDBOX_DOCKER_BACKEND,
   DEFAULT_SANDBOX_IMAGE,
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_WSL_DISTRO,
   DockerSandbox,
+  type SandboxDockerBackendType,
 } from "./docker-sandbox.js";
 
 export const SANDBOX_MCP_SERVER_NAME = "sandbox";
@@ -148,6 +151,9 @@ async function main(): Promise<void> {
 
   const parsedPids = Number.parseInt(process.env.SANDBOX_PIDS_LIMIT ?? "", 10);
   const parsedDiskMb = Number.parseInt(process.env.SANDBOX_DISK_LIMIT_MB ?? "", 10);
+  const rawBackend = process.env.SANDBOX_DOCKER_BACKEND?.trim().toLowerCase();
+  const dockerBackend: SandboxDockerBackendType =
+    rawBackend === "wsl" ? "wsl" : DEFAULT_SANDBOX_DOCKER_BACKEND;
   const sandbox = new DockerSandbox({
     userId,
     workspaceDir,
@@ -160,6 +166,9 @@ async function main(): Promise<void> {
       Number.isFinite(parsedDiskMb) && parsedDiskMb > 0
         ? parsedDiskMb
         : DEFAULT_SANDBOX_DISK_LIMIT_MB,
+    dockerBackend,
+    wslDistro: process.env.SANDBOX_WSL_DISTRO?.trim() || DEFAULT_SANDBOX_WSL_DISTRO,
+    dockerHost: process.env.SANDBOX_DOCKER_HOST?.trim() || undefined,
   });
 
   const server = createSandboxMcpServer(sandbox);

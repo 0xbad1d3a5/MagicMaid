@@ -10,6 +10,8 @@ import {
   getSandboxContainerName,
   measureDirectoryBytes,
   normalizeSandboxPath,
+  resolveDockerInvocation,
+  toWslPath,
   type DockerCommandRunner,
 } from "../dist/docker-sandbox.js";
 
@@ -190,5 +192,47 @@ describe("DockerSandbox helpers & container hardening", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("converts Windows paths to WSL paths and builds wsl.exe docker invocations for headless WSL2 backend", () => {
+    assert.equal(
+      toWslPath("C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace"),
+      "/mnt/c/DiscordMCP/.data/sandboxes/200000000000000002/workspace",
+    );
+    assert.equal(toWslPath("C:/Users/Test"), "/mnt/c/Users/Test");
+    assert.equal(toWslPath("/mnt/d/already/posix"), "/mnt/d/already/posix");
+
+    const inv = resolveDockerInvocation(["ps", "-q"], {
+      dockerBackend: "wsl",
+      wslDistro: "Ubuntu",
+    });
+    assert.equal(inv.command, "wsl.exe");
+    assert.deepEqual(inv.args, [
+      "-d",
+      "Ubuntu",
+      "--",
+      "docker",
+      "-H",
+      "unix:///run/discord-sandbox-docker.sock",
+      "ps",
+      "-q",
+    ]);
+
+    const wslArgs = buildDockerRunArgs({
+      containerName: getSandboxContainerName("200000000000000002"),
+      userId: "200000000000000002",
+      workspaceDir: "C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace",
+      image: "discord-mcp-sandbox:latest",
+      network: "none",
+      memory: "2g",
+      cpus: "2",
+      pidsLimit: 256,
+      dockerBackend: "wsl",
+    });
+    assert.ok(
+      wslArgs.includes(
+        "/mnt/c/DiscordMCP/.data/sandboxes/200000000000000002/workspace:/workspace:rw",
+      ),
+    );
   });
 });

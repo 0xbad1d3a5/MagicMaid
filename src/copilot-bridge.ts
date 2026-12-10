@@ -16,6 +16,7 @@ import {
   type CopilotBridgeConfig,
   type CopilotBridgeMode,
   type ReasoningEffort,
+  type SandboxDockerBackend,
   type SandboxMode,
   type UserRole,
 } from "./config.js";
@@ -29,10 +30,13 @@ import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
 import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_DISK_LIMIT_MB,
+  DEFAULT_SANDBOX_DOCKER_BACKEND,
   DEFAULT_SANDBOX_IMAGE,
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_WSL_DISTRO,
+  DEFAULT_SANDBOX_WSL_DOCKER_HOST,
   DockerSandbox,
   getSandboxContainerName,
   sanitizeSandboxUserId,
@@ -52,6 +56,9 @@ export interface RoleSandboxConfig {
   cpus: string;
   pidsLimit: number;
   diskLimitMb: number;
+  dockerBackend: SandboxDockerBackend;
+  wslDistro: string;
+  dockerHost?: string;
 }
 
 export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
@@ -216,24 +223,36 @@ export function resolveRolePermissions(
     const cpus = config.sandboxCpus ?? DEFAULT_SANDBOX_CPUS;
     const pidsLimit = config.sandboxPidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
     const diskLimitMb = config.sandboxDiskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB;
+    const dockerBackend: SandboxDockerBackend =
+      config.sandboxDockerBackend ?? DEFAULT_SANDBOX_DOCKER_BACKEND;
+    const wslDistro = config.sandboxWslDistro?.trim() || DEFAULT_SANDBOX_WSL_DISTRO;
+    const dockerHost =
+      config.sandboxDockerHost?.trim() ||
+      (dockerBackend === "wsl" ? DEFAULT_SANDBOX_WSL_DOCKER_HOST : undefined);
     const containerName = getSandboxContainerName(userId);
 
     const availableTools = Array.from(new Set([...baseTools, ...SANDBOX_MCP_TOOL_NAMES]));
+    const mcpEnv = [
+      { name: "SANDBOX_USER_ID", value: userId },
+      { name: "SANDBOX_WORKSPACE_DIR", value: workspaceDir },
+      { name: "SANDBOX_IMAGE", value: image },
+      { name: "SANDBOX_NETWORK", value: network },
+      { name: "SANDBOX_MEMORY", value: memory },
+      { name: "SANDBOX_CPUS", value: cpus },
+      { name: "SANDBOX_PIDS_LIMIT", value: String(pidsLimit) },
+      { name: "SANDBOX_DISK_LIMIT_MB", value: String(diskLimitMb) },
+      { name: "SANDBOX_DOCKER_BACKEND", value: dockerBackend },
+      { name: "SANDBOX_WSL_DISTRO", value: wslDistro },
+    ];
+    if (dockerHost) {
+      mcpEnv.push({ name: "SANDBOX_DOCKER_HOST", value: dockerHost });
+    }
     const mcpServers: AcpMcpServerSpec[] = [
       {
         name: SANDBOX_MCP_SERVER_NAME,
         command: process.execPath,
         args: [resolveSandboxMcpScriptPath()],
-        env: [
-          { name: "SANDBOX_USER_ID", value: userId },
-          { name: "SANDBOX_WORKSPACE_DIR", value: workspaceDir },
-          { name: "SANDBOX_IMAGE", value: image },
-          { name: "SANDBOX_NETWORK", value: network },
-          { name: "SANDBOX_MEMORY", value: memory },
-          { name: "SANDBOX_CPUS", value: cpus },
-          { name: "SANDBOX_PIDS_LIMIT", value: String(pidsLimit) },
-          { name: "SANDBOX_DISK_LIMIT_MB", value: String(diskLimitMb) },
-        ],
+        env: mcpEnv,
       },
     ];
 
@@ -249,6 +268,9 @@ export function resolveRolePermissions(
         cpus,
         pidsLimit,
         diskLimitMb,
+        dockerBackend,
+        wslDistro,
+        dockerHost,
       },
       mcpServers,
       allowAll: false,
@@ -1985,7 +2007,7 @@ export class CopilotBridge {
             ? "admin (`--allow-all-tools`)"
             : "admin"
         : runtime.permissions.sandboxMode === "docker" && runtime.permissions.sandbox
-          ? `docker sandbox (\`${runtime.permissions.sandbox.containerName}\`, network: \`${runtime.permissions.sandbox.network}\`, ${runtime.permissions.sandbox.cpus} CPU / ${runtime.permissions.sandbox.memory} RAM / ${runtime.permissions.sandbox.diskLimitMb} MB disk)`
+          ? `docker sandbox (${runtime.permissions.sandbox.dockerBackend === "wsl" ? `wsl:${runtime.permissions.sandbox.wslDistro}` : "desktop"}, \`${runtime.permissions.sandbox.containerName}\`, network: \`${runtime.permissions.sandbox.network}\`, ${runtime.permissions.sandbox.cpus} CPU / ${runtime.permissions.sandbox.memory} RAM / ${runtime.permissions.sandbox.diskLimitMb} MB disk)`
           : "restricted (no local shell/files/host MCP)";
 
     const lines = [
@@ -2063,6 +2085,9 @@ export class CopilotBridge {
       cpus: runtime.permissions.sandbox.cpus,
       pidsLimit: runtime.permissions.sandbox.pidsLimit,
       diskLimitMb: runtime.permissions.sandbox.diskLimitMb,
+      dockerBackend: runtime.permissions.sandbox.dockerBackend,
+      wslDistro: runtime.permissions.sandbox.wslDistro,
+      dockerHost: runtime.permissions.sandbox.dockerHost,
     });
     await sb.resetContainer();
     this.log(`[user:${runtime.userId}] Recreated Docker sandbox container ${sb.containerName}`);

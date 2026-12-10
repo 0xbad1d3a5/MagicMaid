@@ -45,6 +45,10 @@ export const VALID_SANDBOX_MODES = ["docker", "none"] as const;
 
 export type SandboxMode = (typeof VALID_SANDBOX_MODES)[number];
 
+export const VALID_SANDBOX_DOCKER_BACKENDS = ["desktop", "wsl"] as const;
+
+export type SandboxDockerBackend = (typeof VALID_SANDBOX_DOCKER_BACKENDS)[number];
+
 export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = ["sql"];
 
 export const DEFAULT_USER_DENY_TOOLS: readonly string[] = [
@@ -80,6 +84,9 @@ export interface CopilotBridgeConfig {
   activeProgressFilePath?: string;
   sandboxRootDir?: string;
   sandboxMode?: SandboxMode;
+  sandboxDockerBackend?: SandboxDockerBackend;
+  sandboxWslDistro?: string;
+  sandboxDockerHost?: string;
   sandboxImage?: string;
   sandboxNetwork?: string;
   sandboxMemory?: string;
@@ -278,6 +285,14 @@ export function parseSandboxMode(raw: string | undefined): SandboxMode {
   }
   const normalized = raw.trim().toLowerCase();
   return normalized === "none" ? "none" : "docker";
+}
+
+export function parseSandboxDockerBackend(raw: string | undefined): SandboxDockerBackend {
+  if (!raw) {
+    return "desktop";
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "wsl" ? "wsl" : "desktop";
 }
 
 export function parseUserRoles(raw: string | undefined): Record<string, UserRole> {
@@ -513,6 +528,11 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     activeProgressFilePath,
     sandboxRootDir,
     sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),
+    sandboxDockerBackend: parseSandboxDockerBackend(
+      readSetting("COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND"),
+    ),
+    sandboxWslDistro: readSetting("COPILOT_BRIDGE_SANDBOX_WSL_DISTRO")?.trim() || "Ubuntu",
+    sandboxDockerHost: readSetting("COPILOT_BRIDGE_SANDBOX_DOCKER_HOST")?.trim() || undefined,
     sandboxImage: readSetting("COPILOT_BRIDGE_SANDBOX_IMAGE")?.trim() || "discord-mcp-sandbox:latest",
     sandboxNetwork: readSetting("COPILOT_BRIDGE_SANDBOX_NETWORK")?.trim() || "none",
     sandboxMemory: readSetting("COPILOT_BRIDGE_SANDBOX_MEMORY")?.trim() || "2g",

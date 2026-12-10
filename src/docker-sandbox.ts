@@ -10,11 +10,16 @@ export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
 export const DEFAULT_SANDBOX_DISK_LIMIT_MB = 1024;
 export const DEFAULT_SANDBOX_TMP_SIZE = "256m";
 export const DEFAULT_SANDBOX_HOME_SIZE = "128m";
+export const DEFAULT_SANDBOX_DOCKER_BACKEND = "desktop" as const;
+export const DEFAULT_SANDBOX_WSL_DISTRO = "Ubuntu";
+export const DEFAULT_SANDBOX_WSL_DOCKER_HOST = "unix:///run/discord-sandbox-docker.sock";
 export const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 30_000;
 export const MAX_SANDBOX_EXEC_TIMEOUT_MS = 120_000;
 export const MAX_SANDBOX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_SANDBOX_WRITE_BYTES = 512 * 1024;
 const QUOTA_POLL_INTERVAL_MS = 400;
+
+export type SandboxDockerBackendType = "desktop" | "wsl";
 
 export interface DockerRunResult {
   stdout: string;
@@ -37,6 +42,9 @@ export interface DockerSandboxOptions {
   cpus?: string;
   pidsLimit?: number;
   diskLimitMb?: number;
+  dockerBackend?: SandboxDockerBackendType;
+  wslDistro?: string;
+  dockerHost?: string;
   dockerRunner?: DockerCommandRunner;
 }
 
@@ -55,6 +63,7 @@ export interface SandboxInfo {
   container_name: string;
   running: boolean;
   read_only_rootfs: boolean;
+  docker_backend: string;
   image: string;
   network: string;
   memory: string;
@@ -63,6 +72,46 @@ export interface SandboxInfo {
   disk_used_mb: number;
   disk_limit_mb: number;
   workspace: string;
+}
+
+export function toWslPath(hostPath: string): string {
+  const trimmed = hostPath.trim();
+  const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(trimmed);
+  if (driveMatch) {
+    const drive = driveMatch[1].toLowerCase();
+    const rest = driveMatch[2].replace(/\\/g, "/").replace(/^\/+/, "");
+    return rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`;
+  }
+  const driveRootMatch = /^([A-Za-z]):$/.exec(trimmed);
+  if (driveRootMatch) {
+    return `/mnt/${driveRootMatch[1].toLowerCase()}`;
+  }
+  return trimmed.replace(/\\/g, "/");
+}
+
+export function resolveDockerInvocation(
+  dockerArgs: readonly string[],
+  options: {
+    dockerBackend?: SandboxDockerBackendType;
+    wslDistro?: string;
+    dockerHost?: string;
+  } = {},
+): { command: string; args: string[] } {
+  const backend = options.dockerBackend ?? DEFAULT_SANDBOX_DOCKER_BACKEND;
+  if (backend === "wsl") {
+    const distro = options.wslDistro?.trim() || DEFAULT_SANDBOX_WSL_DISTRO;
+    const host = options.dockerHost?.trim() || DEFAULT_SANDBOX_WSL_DOCKER_HOST;
+    return {
+      command: "wsl.exe",
+      args: ["-d", distro, "--", "docker", "-H", host, ...dockerArgs],
+    };
+  }
+
+  const host = options.dockerHost?.trim();
+  return {
+    command: "docker",
+    args: host ? ["-H", host, ...dockerArgs] : [...dockerArgs],
+  };
 }
 
 export function measureDirectoryBytes(dirPath: string): number {
@@ -144,11 +193,14 @@ export function buildDockerRunArgs(options: {
   cpus: string;
   pidsLimit: number;
   diskLimitMb?: number;
+  dockerBackend?: SandboxDockerBackendType;
 }): string[] {
   const diskLimitBytes = Math.max(
     1,
     Math.round((options.diskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB) * 1024 * 1024),
   );
+  const mountSource =
+    options.dockerBackend === "wsl" ? toWslPath(options.workspaceDir) : options.workspaceDir;
   return [
     "run",
     "-d",
@@ -178,7 +230,7 @@ export function buildDockerRunArgs(options: {
     "--tmpfs",
     `/home/sandbox:rw,nosuid,nodev,uid=1000,gid=1000,size=${DEFAULT_SANDBOX_HOME_SIZE}`,
     "-v",
-    `${options.workspaceDir}:/workspace:rw`,
+    `${mountSource}:/workspace:rw`,
     "-w",
     "/workspace",
     "--label",
@@ -193,10 +245,22 @@ export function buildDockerRunArgs(options: {
 
 export function spawnDockerCommand(
   args: string[],
-  options: { input?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+  options: {
+    input?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    dockerBackend?: SandboxDockerBackendType;
+    wslDistro?: string;
+    dockerHost?: string;
+  } = {},
 ): Promise<DockerRunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", args, {
+    const invocation = resolveDockerInvocation(args, {
+      dockerBackend: options.dockerBackend,
+      wslDistro: options.wslDistro,
+      dockerHost: options.dockerHost,
+    });
+    const child = spawn(invocation.command, invocation.args, {
       shell: false,
       windowsHide: true,
       stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
@@ -367,6 +431,9 @@ export class DockerSandbox {
   readonly pidsLimit: number;
   readonly diskLimitMb: number;
   readonly diskLimitBytes: number;
+  readonly dockerBackend: SandboxDockerBackendType;
+  readonly wslDistro: string;
+  readonly dockerHost?: string;
   private readonly dockerRunner: DockerCommandRunner;
 
   constructor(options: DockerSandboxOptions) {
@@ -380,7 +447,20 @@ export class DockerSandbox {
     this.pidsLimit = options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
     this.diskLimitMb = options.diskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB;
     this.diskLimitBytes = Math.max(1, Math.round(this.diskLimitMb * 1024 * 1024));
-    this.dockerRunner = options.dockerRunner ?? spawnDockerCommand;
+    this.dockerBackend = options.dockerBackend ?? DEFAULT_SANDBOX_DOCKER_BACKEND;
+    this.wslDistro = options.wslDistro?.trim() || DEFAULT_SANDBOX_WSL_DISTRO;
+    this.dockerHost =
+      options.dockerHost?.trim() ||
+      (this.dockerBackend === "wsl" ? DEFAULT_SANDBOX_WSL_DOCKER_HOST : undefined);
+    this.dockerRunner =
+      options.dockerRunner ??
+      ((args, opts) =>
+        spawnDockerCommand(args, {
+          ...opts,
+          dockerBackend: this.dockerBackend,
+          wslDistro: this.wslDistro,
+          dockerHost: this.dockerHost,
+        }));
   }
 
   getWorkspaceUsageBytes(): number {
@@ -423,6 +503,7 @@ export class DockerSandbox {
       cpus: this.cpus,
       pidsLimit: this.pidsLimit,
       diskLimitMb: this.diskLimitMb,
+      dockerBackend: this.dockerBackend,
     });
 
     const created = await this.dockerRunner(runArgs, { timeoutMs: 30_000 });
@@ -452,6 +533,8 @@ export class DockerSandbox {
       container_name: this.containerName,
       running,
       read_only_rootfs: readOnlyRootfs,
+      docker_backend:
+        this.dockerBackend === "wsl" ? `wsl:${this.wslDistro}` : "desktop",
       image: this.image,
       network: this.network,
       memory: this.memory,

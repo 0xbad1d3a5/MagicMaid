@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -299,17 +300,76 @@ export async function startDiscordHttpServer(
     log(`Gateway startup error: ${err instanceof Error ? err.message : String(err)}`);
   });
 
+  // When WSL2 Docker backend is enabled, hold a lightweight WSL keep-alive so systemd and
+  // discord-sandbox-dockerd stay warm across headless pre-logon boot without auto-suspending.
+  let wslKeepAlive: ChildProcess | null = null;
+  let wslKeepAliveRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  const shouldKeepWslWarm =
+    process.platform === "win32" &&
+    config.copilotBridge.enabled &&
+    (config.copilotBridge.sandboxMode ?? "docker") === "docker" &&
+    config.copilotBridge.sandboxDockerBackend === "wsl";
+
+  const startWslKeepAlive = (): void => {
+    if (!shouldKeepWslWarm || closed) {
+      return;
+    }
+    const distro = config.copilotBridge.sandboxWslDistro?.trim() || "Ubuntu";
+    try {
+      const child = spawn("wsl.exe", ["-d", distro, "--", "sleep", "infinity"], {
+        shell: false,
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      wslKeepAlive = child;
+      log(`Started WSL2 keep-alive for distro '${distro}' (pid=${child.pid ?? "unknown"})`);
+      child.once("exit", (code) => {
+        if (wslKeepAlive === child) {
+          wslKeepAlive = null;
+        }
+        if (!closed) {
+          log(`WSL2 keep-alive exited (code=${code ?? "null"}); retrying in 5s`);
+          wslKeepAliveRetryTimer = setTimeout(() => {
+            wslKeepAliveRetryTimer = null;
+            startWslKeepAlive();
+          }, 5_000);
+          wslKeepAliveRetryTimer.unref();
+        }
+      });
+      child.once("error", (err) => {
+        log(`WSL2 keep-alive error: ${err.message}`);
+      });
+    } catch (err) {
+      log(`Failed to start WSL2 keep-alive: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  startWslKeepAlive();
+
   // Pre-warm Copilot ACP AFTER HTTP server is listening on /mcp so ACP can connect back to it
   void copilotBridge.warmUp().catch((err) => {
     log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  let closed = false;
   const close = async (closeOptions: { drainTimeoutMs?: number } = {}): Promise<void> => {
     if (closed) {
       return;
     }
     closed = true;
+
+    if (wslKeepAliveRetryTimer !== null) {
+      clearTimeout(wslKeepAliveRetryTimer);
+      wslKeepAliveRetryTimer = null;
+    }
+    if (wslKeepAlive && wslKeepAlive.exitCode === null && !wslKeepAlive.killed) {
+      try {
+        wslKeepAlive.kill("SIGTERM");
+      } catch {
+        // Ignore
+      }
+      wslKeepAlive = null;
+    }
 
     // Stop Gateway first so no new Discord messages start turns while draining
     gateway.stop();
