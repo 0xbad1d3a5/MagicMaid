@@ -421,6 +421,54 @@ describe("DiscordClient", () => {
     assert.equal(deleteCalled, false);
   });
 
+  it("uploads file attachments via multipart/form-data and allows empty text content when files are attached", async () => {
+    let capturedForm: FormData | undefined;
+    let capturedContentType: string | undefined;
+
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (_input, init) => {
+        capturedForm = init?.body instanceof FormData ? init.body : undefined;
+        capturedContentType = (init?.headers as Record<string, string> | undefined)?.[
+          "Content-Type"
+        ];
+        return jsonResponse({
+          id: MESSAGE_ID,
+          channel_id: CHANNEL_ID,
+          author: { id: "999", username: "Bot", discriminator: "0", bot: true },
+          content: "",
+          timestamp: "2026-12-10T00:00:00.000Z",
+          attachments: [
+            {
+              id: "1",
+              filename: "banner.mp4",
+              url: "https://cdn.discordapp.test/banner.mp4",
+              size: 4,
+              content_type: "video/mp4",
+            },
+          ],
+        });
+      },
+    });
+
+    const sent = await client.sendMessage(CHANNEL_ID, "", {
+      silent: true,
+      files: [{ filename: "banner.mp4", data: new Uint8Array([1, 2, 3, 4]), contentType: "video/mp4" }],
+    });
+
+    assert.equal(sent.id, MESSAGE_ID);
+    assert.equal(sent.attachments.length, 1);
+    assert.equal(capturedContentType, undefined);
+    assert.ok(capturedForm);
+    assert.deepEqual(JSON.parse(String(capturedForm.get("payload_json"))), { flags: 4096 });
+    const uploaded = capturedForm.get("files[0]");
+    assert.ok(uploaded instanceof File);
+    assert.equal(uploaded.name, "banner.mp4");
+    assert.equal(uploaded.type, "video/mp4");
+    assert.equal(uploaded.size, 4);
+  });
+
   it("retries short 429 rate limits and reports long 429 rate limits cleanly", async () => {
     let attempts = 0;
     const sleptMs: number[] = [];

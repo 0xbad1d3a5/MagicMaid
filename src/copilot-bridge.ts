@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
   extractConciseSentences,
@@ -1374,6 +1374,43 @@ export class CopilotBridge {
       this.log(
         `[user:${runtime.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied})`,
       );
+
+      const bannerFilePath = this.config.nukeBannerFilePath;
+      if (bannerFilePath) {
+        try {
+          if (existsSync(bannerFilePath)) {
+            const data = readFileSync(bannerFilePath);
+            const filename = path.basename(bannerFilePath);
+            const ext = path.extname(filename).toLowerCase();
+            const contentType =
+              ext === ".mp4"
+                ? "video/mp4"
+                : ext === ".webm"
+                  ? "video/webm"
+                  : ext === ".mov"
+                    ? "video/quicktime"
+                    : ext === ".gif"
+                      ? "image/gif"
+                      : ext === ".png"
+                        ? "image/png"
+                        : ext === ".jpg" || ext === ".jpeg"
+                          ? "image/jpeg"
+                          : ext === ".webp"
+                            ? "image/webp"
+                            : "application/octet-stream";
+            await this.client.sendMessage(result.new_channel_id, "", {
+              silent: true,
+              files: [{ filename, data, contentType }],
+            });
+          } else {
+            this.log(`!nuke banner file not found: ${bannerFilePath}`);
+          }
+        } catch (err) {
+          this.log(
+            `Failed to post !nuke banner file: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
 
       try {
         const notice = await this.client.sendMessage(

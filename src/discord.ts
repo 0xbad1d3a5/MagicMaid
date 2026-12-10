@@ -335,6 +335,8 @@ export class DiscordClient {
     options: {
       query?: Record<string, string | number | undefined>;
       body?: unknown;
+      formData?: FormData;
+      timeoutMs?: number;
       context?: string;
     } = {},
   ): Promise<T> {
@@ -355,29 +357,33 @@ export class DiscordClient {
       Accept: "application/json",
     };
 
-    let serializedBody: string | undefined;
-    if (options.body !== undefined) {
+    let requestBody: string | FormData | undefined;
+    if (options.formData !== undefined) {
+      requestBody = options.formData;
+    } else if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      serializedBody = JSON.stringify(options.body);
+      requestBody = JSON.stringify(options.body);
     }
+
+    const effectiveTimeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
 
     for (let attempt = 0; attempt <= this.maxRateLimitRetries; attempt++) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+      const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
       let response: Response;
       try {
         response = await this.fetchFn(url.toString(), {
           method,
           headers,
-          body: serializedBody,
+          body: requestBody,
           signal: controller.signal,
         });
       } catch (err) {
         clearTimeout(timeout);
         if (err instanceof Error && err.name === "AbortError") {
           throw new DiscordApiError(
-            `Discord API request timed out after ${this.requestTimeoutMs}ms (${method} ${endpoint}).`,
+            `Discord API request timed out after ${effectiveTimeoutMs}ms (${method} ${endpoint}).`,
             { status: 0 },
           );
         }
@@ -679,10 +685,16 @@ export class DiscordClient {
   async sendMessage(
     channelId: string,
     content: string,
-    options: { replyToMessageId?: string; repliedUser?: boolean; silent?: boolean } = {},
+    options: {
+      replyToMessageId?: string;
+      repliedUser?: boolean;
+      silent?: boolean;
+      files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
+    } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
-    if (!content || content.trim().length === 0) {
+    const hasFiles = Array.isArray(options.files) && options.files.length > 0;
+    if (!hasFiles && (!content || content.trim().length === 0)) {
       throw new Error("Message content must not be empty.");
     }
     if (content.length > MAX_MESSAGE_LENGTH) {
@@ -691,7 +703,10 @@ export class DiscordClient {
       );
     }
 
-    const payload: Record<string, unknown> = { content };
+    const payload: Record<string, unknown> = {};
+    if (content && content.length > 0) {
+      payload.content = content;
+    }
     if (options.replyToMessageId) {
       const safeReplyId = assertSnowflake(options.replyToMessageId, "reply_to_message_id");
       payload.message_reference = {
@@ -713,11 +728,33 @@ export class DiscordClient {
       payload.flags = DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG;
     }
 
-    const created = await this.request<DiscordMessage>(
-      "POST",
-      `/channels/${safeChannelId}/messages`,
-      { body: payload },
-    );
+    let created: DiscordMessage;
+    if (hasFiles && options.files) {
+      const formData = new FormData();
+      formData.append("payload_json", JSON.stringify(payload));
+      options.files.forEach((file, idx) => {
+        const bytes = new Uint8Array(file.data.byteLength);
+        bytes.set(file.data);
+        const blob = new Blob([bytes], {
+          type: file.contentType || "application/octet-stream",
+        });
+        formData.append(`files[${idx}]`, blob, file.filename);
+      });
+      created = await this.request<DiscordMessage>(
+        "POST",
+        `/channels/${safeChannelId}/messages`,
+        {
+          formData,
+          timeoutMs: Math.max(this.requestTimeoutMs, 60_000),
+        },
+      );
+    } else {
+      created = await this.request<DiscordMessage>(
+        "POST",
+        `/channels/${safeChannelId}/messages`,
+        { body: payload },
+      );
+    }
 
     return summarizeMessage(created);
   }

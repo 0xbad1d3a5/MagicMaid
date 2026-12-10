@@ -109,6 +109,7 @@ export interface CopilotBridgeConfig {
   progressIntervalMs: number;
   maxQueueSize: number;
   interruptOnNewMessage?: boolean;
+  nukeBannerFilePath?: string;
 }
 
 export interface DiscordMcpConfig {
@@ -568,6 +569,11 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       readSetting("COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE"),
       true,
     ),
+    nukeBannerFilePath: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_NUKE_BANNER_FILE")?.trim();
+      if (!raw) return undefined;
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
   };
 
   return {
