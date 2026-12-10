@@ -72,6 +72,7 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   canManageModel: boolean;
   canViewAllUsers: boolean;
   canClearChannel: boolean;
+  canNukeChannel: boolean;
   cwd: string;
 }
 
@@ -201,6 +202,7 @@ export function resolveRolePermissions(
       canManageModel: true,
       canViewAllUsers: true,
       canClearChannel: true,
+      canNukeChannel: true,
       restricted: false,
       disallowTempDir: false,
       noCustomInstructions: false,
@@ -284,6 +286,7 @@ export function resolveRolePermissions(
       canManageModel: true,
       canViewAllUsers: false,
       canClearChannel: false,
+      canNukeChannel: true,
       restricted: true,
       disallowTempDir: true,
       noCustomInstructions: true,
@@ -306,6 +309,7 @@ export function resolveRolePermissions(
     canManageModel: true,
     canViewAllUsers: false,
     canClearChannel: false,
+    canNukeChannel: true,
     restricted: true,
     disallowTempDir: true,
     noCustomInstructions: true,
@@ -2159,10 +2163,10 @@ export class CopilotBridge {
     event: DiscordEventRecord,
     runtime: UserRuntime,
   ): Promise<void> {
-    if (!runtime.permissions.canClearChannel) {
+    if (!runtime.permissions.canNukeChannel) {
       await this.safeSendReply(
         event.channel_id,
-        "⛔ Only admins can nuke a channel.",
+        "⛔ Your role does not have permission to nuke a channel.",
         event.id,
       );
       return;
