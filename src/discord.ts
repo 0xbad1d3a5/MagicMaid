@@ -983,7 +983,19 @@ export class DiscordClient {
     };
   }
 
-  async nukeChannel(channelId: string): Promise<{
+  async nukeChannel(
+    channelId: string,
+    options: {
+      stageHiddenForBotId?: string;
+      beforeDelete?: (created: {
+        old_channel_id: string;
+        new_channel_id: string;
+        name: string;
+        guild_id: string;
+        overwrites_copied: number;
+      }) => Promise<void>;
+    } = {},
+  ): Promise<{
     old_channel_id: string;
     new_channel_id: string;
     name: string;
@@ -1011,12 +1023,26 @@ export class DiscordClient {
         }))
       : [];
 
+    const stageHidden = Boolean(options.beforeDelete && options.stageHiddenForBotId);
+    const stagedOverwrites = stageHidden
+      ? [
+          // Hide from @everyone and block typing while staging the header media/lyrics/report
+          { id: existing.guild_id, type: 0, allow: "0", deny: "3072" }, // VIEW_CHANNEL (1024) | SEND_MESSAGES (2048)
+          {
+            id: assertSnowflake(options.stageHiddenForBotId!, "stageHiddenForBotId"),
+            type: 1,
+            allow: "3072",
+            deny: "0",
+          },
+        ]
+      : overwrites;
+
     const createBody: Record<string, unknown> = {
       name: existing.name || "channel",
       type: existing.type,
       nsfw: Boolean(existing.nsfw),
       rate_limit_per_user: existing.rate_limit_per_user ?? 0,
-      permission_overwrites: overwrites,
+      permission_overwrites: stagedOverwrites,
     };
     if (existing.topic !== undefined && existing.topic !== null) {
       createBody.topic = existing.topic;
@@ -1038,21 +1064,31 @@ export class DiscordClient {
       { body: createBody },
     );
 
-    try {
-      await this.request<void>("DELETE", `/channels/${safeChannelId}`);
-    } catch (err) {
-      // Best-effort rollback of the duplicate clone if deleting the original failed
-      await this.request<void>("DELETE", `/channels/${created.id}`).catch(() => {});
-      throw err;
-    }
-
-    return {
+    const summary = {
       old_channel_id: safeChannelId,
       new_channel_id: created.id,
       name: created.name ?? existing.name ?? "channel",
       guild_id: existing.guild_id,
       overwrites_copied: overwrites.length,
     };
+
+    try {
+      if (options.beforeDelete) {
+        await options.beforeDelete(summary);
+      }
+      if (stageHidden) {
+        await this.request<DiscordChannel>("PATCH", `/channels/${created.id}`, {
+          body: { permission_overwrites: overwrites },
+        });
+      }
+      await this.request<void>("DELETE", `/channels/${safeChannelId}`);
+    } catch (err) {
+      // Best-effort rollback of the duplicate clone if staging, reveal, or deleting the original failed
+      await this.request<void>("DELETE", `/channels/${created.id}`).catch(() => {});
+      throw err;
+    }
+
+    return summary;
   }
 
   async addReaction(

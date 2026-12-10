@@ -703,7 +703,7 @@ export class CopilotBridge {
     }
 
     if (lowerCmd === "!nuke") {
-      void this.handleNukeCommand(event, runtime);
+      void this.handleNukeCommand(event, runtime, botUserId);
       return;
     }
 
@@ -1320,6 +1320,7 @@ export class CopilotBridge {
   private async handleNukeCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
+    botUserId?: string | null,
   ): Promise<void> {
     if (!runtime.permissions.canNukeChannel) {
       await this.safeSendReply(
@@ -1404,7 +1405,93 @@ export class CopilotBridge {
         }
       }
 
-      const result = await this.client.nukeChannel(event.channel_id);
+      const populateNewChannel = async (newChannelId: string): Promise<void> => {
+        // Generate Teto's maid report IN PARALLEL while banner PNG + video upload so total staging stays fast
+        const summaryPromise =
+          this.config.nukeSummaryEnabled && summaryTranscript !== null
+            ? this.buildNukeSummaryMessage(summaryTranscript)
+            : null;
+
+        if (bannerFilePaths.length > 0 || bannerText.length > 0) {
+          try {
+            const resolvedFiles: Array<{ filename: string; data: Uint8Array; contentType: string }> =
+              [];
+            for (const bannerFilePath of bannerFilePaths) {
+              if (existsSync(bannerFilePath)) {
+                const data = readFileSync(bannerFilePath);
+                const filename = path.basename(bannerFilePath);
+                const ext = path.extname(filename).toLowerCase();
+                const contentType =
+                  ext === ".mp4"
+                    ? "video/mp4"
+                    : ext === ".webm"
+                      ? "video/webm"
+                      : ext === ".mov"
+                        ? "video/quicktime"
+                        : ext === ".gif"
+                          ? "image/gif"
+                          : ext === ".png"
+                            ? "image/png"
+                            : ext === ".jpg" || ext === ".jpeg"
+                              ? "image/jpeg"
+                              : ext === ".webp"
+                                ? "image/webp"
+                                : "application/octet-stream";
+                resolvedFiles.push({ filename, data, contentType });
+              } else {
+                this.log(`!nuke banner file not found: ${bannerFilePath}`);
+              }
+            }
+
+            if (resolvedFiles.length > 0) {
+              // Post each banner file as its own consecutive silent message so images and videos
+              // stack cleanly full-width instead of Discord collapsing multiple attachments side-by-side.
+              for (const file of resolvedFiles) {
+                await this.client.sendMessage(newChannelId, "", {
+                  silent: true,
+                  files: [file],
+                });
+              }
+            }
+            if (bannerText.length > 0) {
+              await this.client.sendMessage(newChannelId, bannerText, {
+                silent: true,
+              });
+            }
+          } catch (err) {
+            this.log(
+              `Failed to post !nuke banner: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+
+        if (summaryPromise) {
+          try {
+            const summaryMessage = await summaryPromise;
+            if (summaryMessage) {
+              await this.client.sendMessage(newChannelId, summaryMessage, { silent: true });
+            }
+          } catch (err) {
+            this.log(
+              `Failed to post !nuke summary report: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      };
+
+      let stagedPopulated = false;
+      const result = await this.client.nukeChannel(event.channel_id, {
+        stageHiddenForBotId: botUserId || undefined,
+        beforeDelete: async (created) => {
+          stagedPopulated = true;
+          await populateNewChannel(created.new_channel_id);
+        },
+      });
+
+      // Fallback for custom/mock Discord clients that ignore beforeDelete
+      if (!stagedPopulated) {
+        await populateNewChannel(result.new_channel_id);
+      }
 
       // Update in-memory channel allowlist if the old channel ID was explicitly listed
       if (this.channelIds.has(result.old_channel_id)) {
@@ -1427,63 +1514,6 @@ export class CopilotBridge {
       this.log(
         `[user:${runtime.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied})`,
       );
-
-      if (bannerFilePaths.length > 0 || bannerText.length > 0) {
-        try {
-          const resolvedFiles: Array<{ filename: string; data: Uint8Array; contentType: string }> =
-            [];
-          for (const bannerFilePath of bannerFilePaths) {
-            if (existsSync(bannerFilePath)) {
-              const data = readFileSync(bannerFilePath);
-              const filename = path.basename(bannerFilePath);
-              const ext = path.extname(filename).toLowerCase();
-              const contentType =
-                ext === ".mp4"
-                  ? "video/mp4"
-                  : ext === ".webm"
-                    ? "video/webm"
-                    : ext === ".mov"
-                      ? "video/quicktime"
-                      : ext === ".gif"
-                        ? "image/gif"
-                        : ext === ".png"
-                          ? "image/png"
-                          : ext === ".jpg" || ext === ".jpeg"
-                            ? "image/jpeg"
-                            : ext === ".webp"
-                              ? "image/webp"
-                              : "application/octet-stream";
-              resolvedFiles.push({ filename, data, contentType });
-            } else {
-              this.log(`!nuke banner file not found: ${bannerFilePath}`);
-            }
-          }
-
-          if (resolvedFiles.length > 0) {
-            // Post each banner file as its own consecutive silent message so images and videos
-            // stack cleanly full-width instead of Discord collapsing multiple attachments side-by-side.
-            for (const file of resolvedFiles) {
-              await this.client.sendMessage(result.new_channel_id, "", {
-                silent: true,
-                files: [file],
-              });
-            }
-          }
-          if (bannerText.length > 0) {
-            await this.client.sendMessage(result.new_channel_id, bannerText, {
-              silent: true,
-            });
-          }
-        } catch (err) {
-          this.log(
-            `Failed to post !nuke banner: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-
-      if (this.config.nukeSummaryEnabled && summaryTranscript !== null) {
-        await this.postNukeSummaryReport(result.new_channel_id, summaryTranscript);
-      }
 
       try {
         const notice = await this.client.sendMessage(
@@ -1632,38 +1662,9 @@ export class CopilotBridge {
     return kept.join("\n");
   }
 
-  private async postNukeSummaryReport(
-    newChannelId: string,
-    transcript: string,
-  ): Promise<void> {
+  private async buildNukeSummaryMessage(transcript: string): Promise<string> {
     if (!transcript.trim()) {
-      try {
-        await this.client.sendMessage(
-          newChannelId,
-          `${NUKE_SUMMARY_HEADER}\nWelcome back, Goshujin-sama! All clean and fresh—nothing much happened since the last tidy-up, so I just kept the parlor spotless and the tea warm for you. 🫖✨`,
-          { silent: true },
-        );
-      } catch (err) {
-        this.log(
-          `Failed to post empty !nuke summary: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      return;
-    }
-
-    let placeholderId: string | undefined;
-    try {
-      const placeholder = await this.client.sendMessage(
-        newChannelId,
-        `${NUKE_SUMMARY_HEADER}\n*Preparing my report for Goshujin-sama…* 🪶`,
-        { silent: true },
-      );
-      placeholderId = placeholder.id;
-    } catch (err) {
-      this.log(
-        `Failed to post !nuke summary placeholder: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return;
+      return `${NUKE_SUMMARY_HEADER}\nWelcome back, Goshujin-sama! All clean and fresh—nothing much happened since the last tidy-up, so I just kept the parlor spotless and the tea warm for you. 🫖✨`;
     }
 
     try {
@@ -1732,32 +1733,18 @@ export class CopilotBridge {
         const maxBody = MAX_MESSAGE_LENGTH - prefix.length;
         const body =
           rawSummary.length > maxBody ? `${rawSummary.slice(0, maxBody - 1)}…` : rawSummary;
-        await this.client.editMessage(newChannelId, placeholderId, `${prefix}${body}`);
-        return;
+        return `${prefix}${body}`;
       }
 
       this.log(
         `!nuke summary CLI did not succeed (timedOut=${res.timedOut}, exitCode=${res.exitCode ?? "null"})`,
       );
-      await this.client.editMessage(
-        newChannelId,
-        placeholderId,
-        `${NUKE_SUMMARY_HEADER}\nApologies, Goshujin-sama—my report ink smudged while tidying up, though the parlor is spotless and ready for you! 🫖`,
-      );
     } catch (err) {
       this.log(
         `Failed to generate !nuke summary: ${err instanceof Error ? err.message : String(err)}`,
       );
-      try {
-        await this.client.editMessage(
-          newChannelId,
-          placeholderId,
-          `${NUKE_SUMMARY_HEADER}\nApologies, Goshujin-sama—my report ink smudged while tidying up, though the parlor is spotless and ready for you! 🫖`,
-        );
-      } catch {
-        // Ignore follow-up edit errors
-      }
     }
+    return `${NUKE_SUMMARY_HEADER}\nApologies, Goshujin-sama—my report ink smudged while tidying up, though the parlor is spotless and ready for you! 🫖`;
   }
 
   private async replyStatus(event: DiscordEventRecord, runtime: UserRuntime): Promise<void> {

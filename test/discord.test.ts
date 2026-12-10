@@ -419,6 +419,66 @@ describe("DiscordClient", () => {
 
     await assert.rejects(() => client403.nukeChannel(CHANNEL_ID), /403|Missing Permissions/i);
     assert.equal(deleteCalled, false);
+
+    // Staged hidden nuke: GET -> POST hidden clone -> beforeDelete -> PATCH original overwrites -> DELETE old
+    const stageEvents: string[] = [];
+    let stagedPostOverwrites: unknown;
+    let patchedOverwrites: unknown;
+    const BOT_USER_ID = "999999999999999999";
+
+    const stagedClient = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (input, init) => {
+        const method = init?.method ?? "GET";
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        stageEvents.push(`${method} ${url.replace("https://mock.discord.test/api/v10", "")}`);
+
+        if (method === "GET" && url.endsWith(`/channels/${CHANNEL_ID}`)) {
+          return jsonResponse({
+            id: CHANNEL_ID,
+            guild_id: GUILD_ID,
+            type: 0,
+            name: "magic-maid",
+            permission_overwrites: overwrites,
+          });
+        }
+        if (method === "POST" && url.endsWith(`/guilds/${GUILD_ID}/channels`)) {
+          stagedPostOverwrites = body?.permission_overwrites;
+          return jsonResponse({ id: NEW_CHANNEL_ID, guild_id: GUILD_ID, type: 0, name: "magic-maid" });
+        }
+        if (method === "PATCH" && url.endsWith(`/channels/${NEW_CHANNEL_ID}`)) {
+          patchedOverwrites = body?.permission_overwrites;
+          return jsonResponse({ id: NEW_CHANNEL_ID, guild_id: GUILD_ID, type: 0, name: "magic-maid" });
+        }
+        if (method === "DELETE" && url.endsWith(`/channels/${CHANNEL_ID}`)) {
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse({ message: "unexpected" }, 500);
+      },
+    });
+
+    await stagedClient.nukeChannel(CHANNEL_ID, {
+      stageHiddenForBotId: BOT_USER_ID,
+      beforeDelete: async (created) => {
+        assert.equal(created.new_channel_id, NEW_CHANNEL_ID);
+        stageEvents.push("STAGE_UPLOAD_HEADER");
+      },
+    });
+
+    assert.deepEqual(stageEvents, [
+      `GET /channels/${CHANNEL_ID}`,
+      `POST /guilds/${GUILD_ID}/channels`,
+      "STAGE_UPLOAD_HEADER",
+      `PATCH /channels/${NEW_CHANNEL_ID}`,
+      `DELETE /channels/${CHANNEL_ID}`,
+    ]);
+    assert.deepEqual(stagedPostOverwrites, [
+      { id: GUILD_ID, type: 0, allow: "0", deny: "3072" },
+      { id: BOT_USER_ID, type: 1, allow: "3072", deny: "0" },
+    ]);
+    assert.deepEqual(patchedOverwrites, overwrites);
   });
 
   it("uploads file attachments via multipart/form-data and allows empty text content when files are attached", async () => {
