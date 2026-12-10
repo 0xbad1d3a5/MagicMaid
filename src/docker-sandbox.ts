@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_SANDBOX_IMAGE = "discord-mcp-sandbox:latest";
@@ -7,10 +7,14 @@ export const DEFAULT_SANDBOX_NETWORK = "none";
 export const DEFAULT_SANDBOX_MEMORY = "2g";
 export const DEFAULT_SANDBOX_CPUS = "2";
 export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+export const DEFAULT_SANDBOX_DISK_LIMIT_MB = 1024;
+export const DEFAULT_SANDBOX_TMP_SIZE = "256m";
+export const DEFAULT_SANDBOX_HOME_SIZE = "128m";
 export const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 30_000;
 export const MAX_SANDBOX_EXEC_TIMEOUT_MS = 120_000;
 export const MAX_SANDBOX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_SANDBOX_WRITE_BYTES = 512 * 1024;
+const QUOTA_POLL_INTERVAL_MS = 400;
 
 export interface DockerRunResult {
   stdout: string;
@@ -21,7 +25,7 @@ export interface DockerRunResult {
 
 export type DockerCommandRunner = (
   args: string[],
-  options?: { input?: string; timeoutMs?: number },
+  options?: { input?: string; timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<DockerRunResult>;
 
 export interface DockerSandboxOptions {
@@ -32,26 +36,71 @@ export interface DockerSandboxOptions {
   memory?: string;
   cpus?: string;
   pidsLimit?: number;
+  diskLimitMb?: number;
   dockerRunner?: DockerCommandRunner;
 }
 
 export interface SandboxExecResult {
   exit_code: number | null;
   timed_out: boolean;
+  quota_exceeded: boolean;
   workdir: string;
   stdout: string;
   stderr: string;
+  disk_used_mb: number;
+  disk_limit_mb: number;
 }
 
 export interface SandboxInfo {
   container_name: string;
   running: boolean;
+  read_only_rootfs: boolean;
   image: string;
   network: string;
   memory: string;
   cpus: string;
   pids_limit: number;
+  disk_used_mb: number;
+  disk_limit_mb: number;
   workspace: string;
+}
+
+export function measureDirectoryBytes(dirPath: string): number {
+  if (!existsSync(dirPath)) {
+    return 0;
+  }
+  let total = 0;
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry.name);
+      try {
+        const stat = lstatSync(fullPath);
+        if (stat.isSymbolicLink()) {
+          continue;
+        }
+        if (stat.isDirectory()) {
+          stack.push(fullPath);
+        } else if (stat.isFile()) {
+          total += stat.size;
+        }
+      } catch {
+        // File may have been deleted concurrently
+      }
+    }
+  }
+  return total;
+}
+
+function bytesToMb(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 100) / 100;
 }
 
 export function sanitizeSandboxUserId(userId: string): string {
@@ -94,7 +143,12 @@ export function buildDockerRunArgs(options: {
   memory: string;
   cpus: string;
   pidsLimit: number;
+  diskLimitMb?: number;
 }): string[] {
+  const diskLimitBytes = Math.max(
+    1,
+    Math.round((options.diskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB) * 1024 * 1024),
+  );
   return [
     "run",
     "-d",
@@ -104,6 +158,7 @@ export function buildDockerRunArgs(options: {
     "sandbox",
     "--user",
     "1000:1000",
+    "--read-only",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges:true",
     "--network",
@@ -116,8 +171,12 @@ export function buildDockerRunArgs(options: {
     options.cpus,
     "--pids-limit",
     String(options.pidsLimit),
+    "--ulimit",
+    `fsize=${diskLimitBytes}:${diskLimitBytes}`,
     "--tmpfs",
-    "/tmp:rw,nosuid,nodev,size=512m",
+    `/tmp:rw,nosuid,nodev,size=${DEFAULT_SANDBOX_TMP_SIZE}`,
+    "--tmpfs",
+    `/home/sandbox:rw,nosuid,nodev,uid=1000,gid=1000,size=${DEFAULT_SANDBOX_HOME_SIZE}`,
     "-v",
     `${options.workspaceDir}:/workspace:rw`,
     "-w",
@@ -134,7 +193,7 @@ export function buildDockerRunArgs(options: {
 
 export function spawnDockerCommand(
   args: string[],
-  options: { input?: string; timeoutMs?: number } = {},
+  options: { input?: string; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<DockerRunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn("docker", args, {
@@ -153,25 +212,42 @@ export function spawnDockerCommand(
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const killChild = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore
+      }
+      if (killTimer === null) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+        }, 2_000);
+      }
+    };
+
     const timeoutMs = options.timeoutMs ?? DEFAULT_SANDBOX_EXEC_TIMEOUT_MS;
     const timeoutTimer =
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill("SIGTERM");
-            } catch {
-              // Ignore
-            }
-            killTimer = setTimeout(() => {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // Ignore
-              }
-            }, 2_000);
+            killChild();
           }, timeoutMs)
         : null;
+
+    const onAbort = () => {
+      killChild();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
 
     const cleanup = () => {
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
@@ -179,6 +255,7 @@ export function spawnDockerCommand(
         clearTimeout(killTimer);
         killTimer = null;
       }
+      options.signal?.removeEventListener("abort", onAbort);
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -288,6 +365,8 @@ export class DockerSandbox {
   readonly memory: string;
   readonly cpus: string;
   readonly pidsLimit: number;
+  readonly diskLimitMb: number;
+  readonly diskLimitBytes: number;
   private readonly dockerRunner: DockerCommandRunner;
 
   constructor(options: DockerSandboxOptions) {
@@ -299,26 +378,38 @@ export class DockerSandbox {
     this.memory = options.memory ?? DEFAULT_SANDBOX_MEMORY;
     this.cpus = options.cpus ?? DEFAULT_SANDBOX_CPUS;
     this.pidsLimit = options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
+    this.diskLimitMb = options.diskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB;
+    this.diskLimitBytes = Math.max(1, Math.round(this.diskLimitMb * 1024 * 1024));
     this.dockerRunner = options.dockerRunner ?? spawnDockerCommand;
+  }
+
+  getWorkspaceUsageBytes(): number {
+    return measureDirectoryBytes(this.workspaceDir);
   }
 
   async ensureRunning(): Promise<void> {
     mkdirSync(this.workspaceDir, { recursive: true });
 
     const inspect = await this.dockerRunner(
-      ["inspect", "--format", "{{.State.Running}}", this.containerName],
+      ["inspect", "--format", "{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}", this.containerName],
       { timeoutMs: 10_000 },
     );
 
     if (inspect.exitCode === 0) {
-      if (inspect.stdout.trim().toLowerCase() === "true") {
-        return;
+      const parts = inspect.stdout.trim().toLowerCase().split(/\s+/);
+      const isRunning = parts[0] === "true";
+      const isReadOnly = parts.length < 2 || parts[1] === "true";
+
+      if (isReadOnly) {
+        if (isRunning) {
+          return;
+        }
+        const started = await this.dockerRunner(["start", this.containerName], { timeoutMs: 15_000 });
+        if (started.exitCode === 0) {
+          return;
+        }
       }
-      const started = await this.dockerRunner(["start", this.containerName], { timeoutMs: 15_000 });
-      if (started.exitCode === 0) {
-        return;
-      }
-      // Broken stopped container — remove and recreate cleanly
+      // Outdated non-read-only container or broken stopped container — recreate cleanly (preserves /workspace)
       await this.dockerRunner(["rm", "-f", this.containerName], { timeoutMs: 10_000 });
     }
 
@@ -331,6 +422,7 @@ export class DockerSandbox {
       memory: this.memory,
       cpus: this.cpus,
       pidsLimit: this.pidsLimit,
+      diskLimitMb: this.diskLimitMb,
     });
 
     const created = await this.dockerRunner(runArgs, { timeoutMs: 30_000 });
@@ -349,18 +441,24 @@ export class DockerSandbox {
 
   async getInfo(): Promise<SandboxInfo> {
     const inspect = await this.dockerRunner(
-      ["inspect", "--format", "{{.State.Running}}", this.containerName],
+      ["inspect", "--format", "{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}", this.containerName],
       { timeoutMs: 10_000 },
     );
-    const running = inspect.exitCode === 0 && inspect.stdout.trim().toLowerCase() === "true";
+    const parts = inspect.stdout.trim().toLowerCase().split(/\s+/);
+    const running = inspect.exitCode === 0 && parts[0] === "true";
+    const readOnlyRootfs = inspect.exitCode === 0 && (parts.length < 2 || parts[1] === "true");
+    const usedBytes = this.getWorkspaceUsageBytes();
     return {
       container_name: this.containerName,
       running,
+      read_only_rootfs: readOnlyRootfs,
       image: this.image,
       network: this.network,
       memory: this.memory,
       cpus: this.cpus,
       pids_limit: this.pidsLimit,
+      disk_used_mb: bytesToMb(usedBytes),
+      disk_limit_mb: this.diskLimitMb,
       workspace: "/workspace",
     };
   }
@@ -377,27 +475,64 @@ export class DockerSandbox {
         : DEFAULT_SANDBOX_EXEC_TIMEOUT_MS;
     const timeoutMs = Math.max(1_000, Math.min(MAX_SANDBOX_EXEC_TIMEOUT_MS, rawTimeoutMs));
 
-    const res = await this.dockerRunner(
-      [
-        "exec",
-        "-u",
-        "1000:1000",
-        "-w",
-        workdir,
-        this.containerName,
-        "bash",
-        "-lc",
-        command,
-      ],
-      { timeoutMs },
-    );
+    const beforeBytes = this.getWorkspaceUsageBytes();
+    const abortController = new AbortController();
+    let quotaExceeded = false;
+
+    const watcher = setInterval(() => {
+      const currentBytes = this.getWorkspaceUsageBytes();
+      if (currentBytes > this.diskLimitBytes && currentBytes > beforeBytes) {
+        quotaExceeded = true;
+        abortController.abort();
+      }
+    }, QUOTA_POLL_INTERVAL_MS);
+
+    let res: DockerRunResult;
+    try {
+      res = await this.dockerRunner(
+        [
+          "exec",
+          "-u",
+          "1000:1000",
+          "-w",
+          workdir,
+          this.containerName,
+          "bash",
+          "-lc",
+          command,
+        ],
+        { timeoutMs, signal: abortController.signal },
+      );
+    } finally {
+      clearInterval(watcher);
+    }
+
+    const afterBytes = this.getWorkspaceUsageBytes();
+    if (!quotaExceeded && afterBytes > this.diskLimitBytes && afterBytes > beforeBytes) {
+      quotaExceeded = true;
+    }
+
+    if (quotaExceeded) {
+      // Recycle container to ensure no backgrounded writer keeps filling /workspace
+      await this.resetContainer().catch(() => {});
+    }
+
+    const usedMb = bytesToMb(afterBytes);
+    let stderr = res.stderr;
+    if (quotaExceeded) {
+      const notice = `Workspace disk quota exceeded (${usedMb} MB / ${this.diskLimitMb} MB). Delete files in /workspace to free space.`;
+      stderr = stderr ? `${stderr.trimEnd()}\n${notice}` : notice;
+    }
 
     return {
-      exit_code: res.exitCode,
+      exit_code: quotaExceeded ? 1 : res.exitCode,
       timed_out: res.timedOut,
+      quota_exceeded: quotaExceeded,
       workdir,
       stdout: res.stdout,
-      stderr: res.stderr,
+      stderr,
+      disk_used_mb: usedMb,
+      disk_limit_mb: this.diskLimitMb,
     };
   }
 
@@ -431,11 +566,33 @@ export class DockerSandbox {
   }
 
   async writeFile(filePath: string, content: string): Promise<{ path: string; bytes: number }> {
-    if (Buffer.byteLength(content, "utf8") > MAX_SANDBOX_WRITE_BYTES) {
+    const newBytes = Buffer.byteLength(content, "utf8");
+    if (newBytes > MAX_SANDBOX_WRITE_BYTES) {
       throw new Error(`File content exceeds ${MAX_SANDBOX_WRITE_BYTES} byte limit.`);
     }
     await this.ensureRunning();
     const target = assertInsideWorkspace(normalizeSandboxPath(filePath, "/workspace"));
+
+    const relFromWorkspace = path.posix.relative("/workspace", target);
+    const hostTarget = path.join(this.workspaceDir, ...relFromWorkspace.split("/"));
+    let existingBytes = 0;
+    try {
+      const st = lstatSync(hostTarget);
+      if (st.isFile()) {
+        existingBytes = st.size;
+      }
+    } catch {
+      // File doesn't exist yet
+    }
+
+    const currentBytes = this.getWorkspaceUsageBytes();
+    const projectedBytes = Math.max(0, currentBytes - existingBytes) + newBytes;
+    if (projectedBytes > this.diskLimitBytes) {
+      throw new Error(
+        `Workspace disk quota exceeded (${bytesToMb(projectedBytes)} MB / ${this.diskLimitMb} MB). Delete files in /workspace to free space.`,
+      );
+    }
+
     const res = await this.dockerRunner(
       [
         "exec",
@@ -456,7 +613,7 @@ export class DockerSandbox {
       throw new Error((res.stderr || res.stdout || `Failed to write ${target}`).trim());
     }
     const bytes = Number.parseInt(res.stdout.trim(), 10);
-    return { path: target, bytes: Number.isFinite(bytes) ? bytes : Buffer.byteLength(content, "utf8") };
+    return { path: target, bytes: Number.isFinite(bytes) ? bytes : newBytes };
   }
 
   async listFiles(

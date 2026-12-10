@@ -7,6 +7,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   DEFAULT_SANDBOX_CPUS,
+  DEFAULT_SANDBOX_DISK_LIMIT_MB,
   DEFAULT_SANDBOX_IMAGE,
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
@@ -146,6 +147,7 @@ async function main(): Promise<void> {
   }
 
   const parsedPids = Number.parseInt(process.env.SANDBOX_PIDS_LIMIT ?? "", 10);
+  const parsedDiskMb = Number.parseInt(process.env.SANDBOX_DISK_LIMIT_MB ?? "", 10);
   const sandbox = new DockerSandbox({
     userId,
     workspaceDir,
@@ -154,6 +156,10 @@ async function main(): Promise<void> {
     memory: process.env.SANDBOX_MEMORY?.trim() || DEFAULT_SANDBOX_MEMORY,
     cpus: process.env.SANDBOX_CPUS?.trim() || DEFAULT_SANDBOX_CPUS,
     pidsLimit: Number.isFinite(parsedPids) && parsedPids > 0 ? parsedPids : DEFAULT_SANDBOX_PIDS_LIMIT,
+    diskLimitMb:
+      Number.isFinite(parsedDiskMb) && parsedDiskMb > 0
+        ? parsedDiskMb
+        : DEFAULT_SANDBOX_DISK_LIMIT_MB,
   });
 
   const server = createSandboxMcpServer(sandbox);

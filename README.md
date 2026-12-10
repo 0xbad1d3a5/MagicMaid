@@ -241,6 +241,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT` | No | `256` | Max process count inside each user sandbox container. |
+| `COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB` | No | `1024` | Persistent `/workspace` disk quota in MB (default 1 GB), paired with `--read-only` rootfs, bounded tmpfs (`/tmp` 256 MB, `/home/sandbox` 128 MB), and `--ulimit fsize`. |
 | `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
 | `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for `admin` Copilot CLI runs. |

@@ -84,6 +84,7 @@ export interface CopilotBridgeConfig {
   sandboxMemory?: string;
   sandboxCpus?: string;
   sandboxPidsLimit?: number;
+  sandboxDiskLimitMb?: number;
   settingsFilePath: string;
   cliPath?: string;
   cwd: string;
@@ -507,6 +508,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sandboxMemory: readSetting("COPILOT_BRIDGE_SANDBOX_MEMORY")?.trim() || "2g",
     sandboxCpus: readSetting("COPILOT_BRIDGE_SANDBOX_CPUS")?.trim() || "2",
     sandboxPidsLimit: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT"), 256),
+    sandboxDiskLimitMb: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB"), 1024),
     settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
     cwd: bridgeCwd,

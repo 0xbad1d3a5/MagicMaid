@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -8,6 +8,7 @@ import {
   buildDockerRunArgs,
   DockerSandbox,
   getSandboxContainerName,
+  measureDirectoryBytes,
   normalizeSandboxPath,
   type DockerCommandRunner,
 } from "../dist/docker-sandbox.js";
@@ -39,12 +40,16 @@ describe("DockerSandbox helpers & container hardening", () => {
     assert.equal(args[0], "run");
     assert.ok(args.includes("--user"));
     assert.equal(args[args.indexOf("--user") + 1], "1000:1000");
+    assert.ok(args.includes("--read-only"));
     assert.ok(args.includes("--cap-drop=ALL"));
     assert.ok(args.includes("--security-opt=no-new-privileges:true"));
     assert.equal(args[args.indexOf("--network") + 1], "none");
     assert.equal(args[args.indexOf("--memory") + 1], "2g");
     assert.equal(args[args.indexOf("--cpus") + 1], "2");
     assert.equal(args[args.indexOf("--pids-limit") + 1], "256");
+    assert.equal(args[args.indexOf("--ulimit") + 1], "fsize=1073741824:1073741824");
+    assert.ok(args.includes("/tmp:rw,nosuid,nodev,size=256m"));
+    assert.ok(args.includes("/home/sandbox:rw,nosuid,nodev,uid=1000,gid=1000,size=128m"));
     assert.ok(
       args.includes(
         "C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace:/workspace:rw",
@@ -117,11 +122,71 @@ describe("DockerSandbox helpers & container hardening", () => {
 
       const info = await sandbox.getInfo();
       assert.equal(info.running, true);
+      assert.equal(info.read_only_rootfs, true);
       assert.equal(info.container_name, "discord-mcp-sandbox-200000000000000002");
       assert.equal(info.network, "none");
+      assert.equal(info.disk_limit_mb, 1024);
 
       await sandbox.resetContainer();
       assert.equal(calls.some((c) => c.args[0] === "rm" && c.args.includes("-f")), true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces workspace disk quota on writeFile and exec, and upgrades legacy non-readonly containers", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-docker-quota-"));
+    try {
+      const workspaceDir = path.join(tmpDir, "workspace");
+      let readOnly = false;
+      let removed = 0;
+
+      const fakeRunner: DockerCommandRunner = async (args) => {
+        if (args[0] === "inspect") {
+          return { stdout: `true ${readOnly}\n`, stderr: "", exitCode: 0, timedOut: false };
+        }
+        if (args[0] === "rm") {
+          removed += 1;
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        }
+        if (args[0] === "run") {
+          readOnly = args.includes("--read-only");
+          return { stdout: "new-cid\n", stderr: "", exitCode: 0, timedOut: false };
+        }
+        if (args[0] === "exec") {
+          // Simulate command writing a 2 MB file that blows past the 1 MB test quota
+          writeFileSync(path.join(workspaceDir, "bloated.bin"), Buffer.alloc(2 * 1024 * 1024));
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+      };
+
+      const sandbox = new DockerSandbox({
+        userId: "200000000000000002",
+        workspaceDir,
+        diskLimitMb: 1,
+        dockerRunner: fakeRunner,
+      });
+
+      // Legacy non-readonly container is automatically recreated with --read-only
+      await sandbox.ensureRunning();
+      assert.equal(readOnly, true);
+      assert.equal(removed, 1);
+
+      // Fill workspace just under 1 MB -> writeFile that would cross 1 MB must reject
+      writeFileSync(path.join(workspaceDir, "existing.bin"), Buffer.alloc(1024 * 1024 - 10));
+      assert.equal(measureDirectoryBytes(workspaceDir), 1024 * 1024 - 10);
+      await assert.rejects(
+        () => sandbox.writeFile("extra.txt", "this exceeds 10 bytes"),
+        /Workspace disk quota exceeded/i,
+      );
+
+      // exec that grows workspace past 1 MB flags quota_exceeded and recycles container
+      const execRes = await sandbox.exec("dd if=/dev/zero of=bloated.bin bs=1M count=2");
+      assert.equal(execRes.quota_exceeded, true);
+      assert.equal(execRes.exit_code, 1);
+      assert.match(execRes.stderr, /Workspace disk quota exceeded/i);
+      assert.ok(removed >= 2);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
