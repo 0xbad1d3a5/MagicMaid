@@ -137,7 +137,7 @@ The shared HTTP/Gateway server (`dist/http.js`) includes an optional **single-se
 - **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if `COPILOT_BRIDGE_ALLOWED_USER_IDS` is empty, all incoming messages are ignored so unauthorized server members can never trigger your local Copilot CLI.
 - **Strict serial FIFO queue:** Only one Copilot turn runs at a time (bounded queue of 20), preventing session lock races.
 - **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN`.
-- **Discord feedback & chunking:** Keeps Discord's typing indicator active, immediately replies with `⏳ Working…` and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` (default 5s) with a concise 1–2 sentence status summary (replacing it with the final answer when done), splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
+- **Discord feedback & chunking:** Keeps Discord's typing indicator active, immediately sends a silent `⏳ Working…` reply (`replied_user: false`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` with a concise 1–2 sentence status summary, then deletes it and posts a fresh reply with the final answer so Discord fires a notification when done, splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
 
 ### Enable in `.env`
 

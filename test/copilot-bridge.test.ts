@@ -28,8 +28,15 @@ const OTHER_CHANNEL = "444444444444444445";
 const SECRET_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.BRIDGE.SECRETTOKEN99999";
 
 interface RecordedDiscordCalls {
-  sent: Array<{ id: string; channelId: string; content: string; replyToMessageId?: string }>;
+  sent: Array<{
+    id: string;
+    channelId: string;
+    content: string;
+    replyToMessageId?: string;
+    repliedUser?: boolean;
+  }>;
   edited: Array<{ channelId: string; messageId: string; content: string }>;
+  deleted: Array<{ channelId: string; messageId: string }>;
   reactions: Array<{ channelId: string; messageId: string; emoji: string }>;
   typings: string[];
 }
@@ -41,6 +48,7 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
   const calls: RecordedDiscordCalls = {
     sent: [],
     edited: [],
+    deleted: [],
     reactions: [],
     typings: [],
   };
@@ -53,6 +61,7 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         channelId,
         content,
         replyToMessageId: sendOptions?.replyToMessageId,
+        repliedUser: sendOptions?.repliedUser,
       });
       return {
         id,
@@ -84,6 +93,10 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         embed_count: 0,
         reactions: [],
       };
+    },
+    async deleteMessage(channelId, messageId) {
+      calls.deleted.push({ channelId, messageId });
+      return { deleted: true, channel_id: channelId, message_id: messageId };
     },
     async addReaction(channelId, messageId, emoji) {
       calls.reactions.push({ channelId, messageId, emoji });
@@ -703,10 +716,10 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("sends an immediate Working reply and replaces it in place even on fast turns, and skips when interval is 0", async () => {
+  it("sends a silent Working reply, deletes it on completion, and sends a fresh final reply so Discord pings", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-fast-"));
     try {
-      // With progressIntervalMs > 0, sends "⏳ Working…" immediately and edits it with final answer
+      // With progressIntervalMs > 0, sends silent "⏳ Working…", deletes it, and sends a fresh final reply
       const { client, calls } = createFakeDiscordClient();
       const bridge = new CopilotBridge({
         config: makeConfig(tmpDir, { progressIntervalMs: 10_000 }),
@@ -717,12 +730,16 @@ describe("CopilotBridge behavior", () => {
       bridge.handleEvent(makeEvent({ id: "600000000000000060" }), BOT_ID);
       await bridge.waitForIdle();
 
-      assert.equal(calls.sent.length, 1);
+      assert.equal(calls.sent.length, 2);
       assert.equal(calls.sent[0].content, "⏳ Working…");
       assert.equal(calls.sent[0].replyToMessageId, "600000000000000060");
-      assert.equal(calls.edited.length, 1);
-      assert.equal(calls.edited[0].messageId, calls.sent[0].id);
-      assert.equal(calls.edited[0].content, "Instant answer");
+      assert.equal(calls.sent[0].repliedUser, false);
+      assert.equal(calls.deleted.length, 1);
+      assert.equal(calls.deleted[0].messageId, calls.sent[0].id);
+      assert.equal(calls.sent[1].content, "Instant answer");
+      assert.equal(calls.sent[1].replyToMessageId, "600000000000000060");
+      assert.equal(calls.sent[1].repliedUser, undefined);
+      assert.equal(calls.edited.length, 0);
       bridge.stop();
 
       // With progressIntervalMs === 0, sends only the final answer directly
@@ -739,13 +756,14 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls2.sent.length, 1);
       assert.equal(calls2.sent[0].content, "Direct answer");
       assert.equal(calls2.edited.length, 0);
+      assert.equal(calls2.deleted.length, 0);
       bridgeDisabled.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("sends one progress reply, edits it with live ACP updates, and replaces it cleanly on finalize", async () => {
+  it("sends one silent progress reply, edits it with live ACP updates, then deletes it and sends a fresh final reply", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-progress-acp-"));
     try {
       const { client, calls } = createFakeDiscordClient({ editDelayMs: 15 });
@@ -789,21 +807,25 @@ describe("CopilotBridge behavior", () => {
       bridge.handleEvent(makeEvent({ id: "600000000000000061" }), BOT_ID);
       await bridge.waitForIdle();
 
-      // Exactly ONE message sent (the initial progress reply)
-      assert.equal(calls.sent.length, 1);
+      // First message was the silent progress reply; second is the fresh final reply that pings
+      assert.equal(calls.sent.length, 2);
       assert.equal(calls.sent[0].replyToMessageId, "600000000000000061");
+      assert.equal(calls.sent[0].repliedUser, false);
       assert.match(calls.sent[0].content, /^⏳ /);
       const progressMsgId = calls.sent[0].id;
 
-      // Subsequent ticks edited that SAME progress message, and final edit replaced it with final answer
-      assert.ok(calls.edited.length >= 2);
+      // Intermediate ticks edited that progress message
+      assert.ok(calls.edited.length >= 1);
       assert.ok(calls.edited.every((e) => e.messageId === progressMsgId));
-      const allProgressTexts = [calls.sent[0].content, ...calls.edited.slice(0, -1).map((e) => e.content)].join("\n");
+      const allProgressTexts = [calls.sent[0].content, ...calls.edited.map((e) => e.content)].join("\n");
       assert.match(allProgressTexts, /Thinking|discord-get_messages|Checking recent channel logs/);
 
-      // Last edit MUST be the final answer (no late progress edit overwrote it)
-      const finalEdit = calls.edited[calls.edited.length - 1];
-      assert.equal(finalEdit.content, "Final verified answer from ACP.");
+      // Progress message was deleted and final answer was posted as a fresh reply
+      assert.equal(calls.deleted.length, 1);
+      assert.equal(calls.deleted[0].messageId, progressMsgId);
+      assert.equal(calls.sent[1].content, "Final verified answer from ACP.");
+      assert.equal(calls.sent[1].replyToMessageId, "600000000000000061");
+      assert.equal(calls.sent[1].repliedUser, undefined);
 
       // Verify progress formatter never dumps >2 sentences and redacts tokens
       const formatted = formatProgressMessage(
@@ -826,7 +848,7 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("edits progress message with chunk 1 and sends chunk 2+ for multi-chunk final replies", async () => {
+  it("deletes progress message and sends chunk 1 as a fresh reply plus chunk 2+ follow-ups", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-progress-chunks-"));
     try {
       const { client, calls } = createFakeDiscordClient();
@@ -847,21 +869,25 @@ describe("CopilotBridge behavior", () => {
       bridge.handleEvent(makeEvent({ id: "600000000000000062" }), BOT_ID);
       await bridge.waitForIdle();
 
-      // First send was the progress message replying to trigger; remaining sends are chunk 2+
-      assert.ok(calls.sent.length >= 2);
+      // First send was the silent progress message; deleted on finish; chunk 1 replies fresh; chunk 2+ follow up
+      assert.ok(calls.sent.length >= 3);
       assert.match(calls.sent[0].content, /^⏳ Working…/);
       assert.equal(calls.sent[0].replyToMessageId, "600000000000000062");
+      assert.equal(calls.sent[0].repliedUser, false);
       const progressMsgId = calls.sent[0].id;
 
-      // Chunk 1 replaced the progress message via editMessage
-      const lastEdit = calls.edited[calls.edited.length - 1];
-      assert.equal(lastEdit.messageId, progressMsgId);
-      assert.ok(lastEdit.content.startsWith("Section 0:"));
-      assert.ok(lastEdit.content.length <= 2000);
+      assert.equal(calls.deleted.length, 1);
+      assert.equal(calls.deleted[0].messageId, progressMsgId);
+
+      // Chunk 1 sent as a fresh reply that pings the user
+      assert.equal(calls.sent[1].replyToMessageId, "600000000000000062");
+      assert.equal(calls.sent[1].repliedUser, undefined);
+      assert.ok(calls.sent[1].content.startsWith("Section 0:"));
+      assert.ok(calls.sent[1].content.length <= 2000);
 
       // Chunk 2+ sent as follow-up messages (no replyToMessageId)
-      assert.equal(calls.sent[1].replyToMessageId, undefined);
-      assert.ok(calls.sent[1].content.length <= 2000);
+      assert.equal(calls.sent[2].replyToMessageId, undefined);
+      assert.ok(calls.sent[2].content.length <= 2000);
 
       bridge.stop();
     } finally {
