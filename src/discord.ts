@@ -668,7 +668,7 @@ export class DiscordClient {
   async sendMessage(
     channelId: string,
     content: string,
-    options: { replyToMessageId?: string } = {},
+    options: { replyToMessageId?: string; repliedUser?: boolean } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
     if (!content || content.trim().length === 0) {
@@ -686,6 +686,16 @@ export class DiscordClient {
       payload.message_reference = {
         message_id: safeReplyId,
         fail_if_not_exists: false,
+      };
+    }
+    if (options.repliedUser === false) {
+      payload.allowed_mentions = {
+        parse: [],
+        replied_user: false,
+      };
+    } else if (options.repliedUser === true) {
+      payload.allowed_mentions = {
+        replied_user: true,
       };
     }
 

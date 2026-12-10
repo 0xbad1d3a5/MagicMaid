@@ -84,6 +84,30 @@ if ($procs.Count -gt 0) {
     Start-Sleep -Seconds 2
 }
 
+$supervisor = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'DiscordMCP[\\/]scripts[\\/]run-service\.ps1' })
+
+if ($supervisor.Count -gt 0) {
+    $supPids = ($supervisor | ForEach-Object { $_.ProcessId }) -join ", "
+    Write-RestartLog "Detected run-service.ps1 supervisor (PID: $supPids); waiting for automatic supervised restart..."
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $health = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
+            Write-RestartLog "HEALTH: $($health | ConvertTo-Json -Depth 5 -Compress)"
+            $ready = $true
+            break
+        } catch {
+            # Supervisor sleeps ~5s before relaunching
+        }
+    }
+    if (-not $ready) {
+        Write-RestartLog "HEALTH_ERR: Supervised server did not come back within 15s."
+    }
+    exit 0
+}
+
 # Reload latest Windows User environment variables (COPILOT_BRIDGE_* / DISCORD_*)
 foreach ($entry in [Environment]::GetEnvironmentVariables("User").GetEnumerator()) {
     if ($entry.Key -match '^(COPILOT_BRIDGE_|DISCORD_)') {

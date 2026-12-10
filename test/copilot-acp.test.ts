@@ -995,9 +995,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await bridge.waitForIdle();
 
         assert.equal(deleted.includes(firstProgressId), true);
-        const finalEdit = edited[edited.length - 1];
-        assert.ok(finalEdit?.content.includes(`PID=${pidBefore}`));
-        assert.ok(finalEdit?.content.includes(`SID=${sidBefore}`));
+        const finalReply = sent.find(
+          (m) => m.replyTo === "600000000000000102" && !m.content.startsWith("⏳"),
+        );
+        assert.ok(finalReply?.content.includes(`PID=${pidBefore}`));
+        assert.ok(finalReply?.content.includes(`SID=${sidBefore}`));
         assert.equal(bridge.getStatus().acp_pid, pidBefore);
 
         const st = JSON.parse(readFileSync(statePath, "utf8"));
