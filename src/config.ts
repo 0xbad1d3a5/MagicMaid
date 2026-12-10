@@ -110,6 +110,7 @@ export interface CopilotBridgeConfig {
   maxQueueSize: number;
   interruptOnNewMessage?: boolean;
   nukeBannerFilePath?: string;
+  nukeBannerTextFilePath?: string;
 }
 
 export interface DiscordMcpConfig {
@@ -571,6 +572,11 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     ),
     nukeBannerFilePath: (() => {
       const raw = readSetting("COPILOT_BRIDGE_NUKE_BANNER_FILE")?.trim();
+      if (!raw) return undefined;
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
+    nukeBannerTextFilePath: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_NUKE_BANNER_TEXT_FILE")?.trim();
       if (!raw) return undefined;
       return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
     })(),

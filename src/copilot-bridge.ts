@@ -1376,38 +1376,57 @@ export class CopilotBridge {
       );
 
       const bannerFilePath = this.config.nukeBannerFilePath;
-      if (bannerFilePath) {
+      const bannerTextFilePath = this.config.nukeBannerTextFilePath;
+      if (bannerFilePath || bannerTextFilePath) {
         try {
-          if (existsSync(bannerFilePath)) {
-            const data = readFileSync(bannerFilePath);
-            const filename = path.basename(bannerFilePath);
-            const ext = path.extname(filename).toLowerCase();
-            const contentType =
-              ext === ".mp4"
-                ? "video/mp4"
-                : ext === ".webm"
-                  ? "video/webm"
-                  : ext === ".mov"
-                    ? "video/quicktime"
-                    : ext === ".gif"
-                      ? "image/gif"
-                      : ext === ".png"
-                        ? "image/png"
-                        : ext === ".jpg" || ext === ".jpeg"
-                          ? "image/jpeg"
-                          : ext === ".webp"
-                            ? "image/webp"
-                            : "application/octet-stream";
-            await this.client.sendMessage(result.new_channel_id, "", {
+          let bannerText = "";
+          if (bannerTextFilePath) {
+            if (existsSync(bannerTextFilePath)) {
+              bannerText = readFileSync(bannerTextFilePath, "utf8").trimEnd();
+            } else {
+              this.log(`!nuke banner text file not found: ${bannerTextFilePath}`);
+            }
+          }
+
+          let files:
+            | Array<{ filename: string; data: Uint8Array; contentType?: string }>
+            | undefined;
+          if (bannerFilePath) {
+            if (existsSync(bannerFilePath)) {
+              const data = readFileSync(bannerFilePath);
+              const filename = path.basename(bannerFilePath);
+              const ext = path.extname(filename).toLowerCase();
+              const contentType =
+                ext === ".mp4"
+                  ? "video/mp4"
+                  : ext === ".webm"
+                    ? "video/webm"
+                    : ext === ".mov"
+                      ? "video/quicktime"
+                      : ext === ".gif"
+                        ? "image/gif"
+                        : ext === ".png"
+                          ? "image/png"
+                          : ext === ".jpg" || ext === ".jpeg"
+                            ? "image/jpeg"
+                            : ext === ".webp"
+                              ? "image/webp"
+                              : "application/octet-stream";
+              files = [{ filename, data, contentType }];
+            } else {
+              this.log(`!nuke banner file not found: ${bannerFilePath}`);
+            }
+          }
+
+          if (bannerText.length > 0 || (files && files.length > 0)) {
+            await this.client.sendMessage(result.new_channel_id, bannerText, {
               silent: true,
-              files: [{ filename, data, contentType }],
+              files,
             });
-          } else {
-            this.log(`!nuke banner file not found: ${bannerFilePath}`);
           }
         } catch (err) {
           this.log(
-            `Failed to post !nuke banner file: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to post !nuke banner: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
