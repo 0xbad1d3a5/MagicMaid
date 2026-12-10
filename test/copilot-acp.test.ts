@@ -1028,7 +1028,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         assert.equal(deleted.includes(firstProgressId), true);
         const finalReply = sent.find(
-          (m) => m.replyTo === "600000000000000102" && !m.content.startsWith("⏳"),
+          (m) => m.replyTo === undefined && !m.content.startsWith("⏳") && m.content.includes(`PID=${pidBefore}`),
         );
         assert.ok(finalReply?.content.includes(`PID=${pidBefore}`));
         assert.ok(finalReply?.content.includes(`SID=${sidBefore}`));
@@ -1122,9 +1122,9 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         assert.deepEqual(fetchedUrls, ["https://cdn.discordapp.com/attachments/1/2/teto.png"]);
         const expectedB64Len = fakePng.toString("base64").length;
-        const reply = sent.find((m) => m.replyToMessageId === "600000000000000150");
+        const reply = sent.find((m) => m.content.includes(`IMAGES=image/png:${expectedB64Len}`));
         assert.ok(reply);
-        assert.ok(reply.content.includes(`IMAGES=image/png:${expectedB64Len}`));
+        assert.equal(reply.replyToMessageId, undefined);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
@@ -1273,10 +1273,12 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(statusDuringOutage.users[0].model_outage?.diagnostic_model, "gpt-5.3-codex");
 
         // Understandable initial error message posted BEFORE diagnostic
-        const replies601 = sent.filter((m) => m.replyToMessageId === "600000000000000601");
-        assert.ok(replies601.length >= 2);
-        assert.match(replies601[0].content, /Favored model `gemini-4-neon` stopped responding/i);
-        assert.match(replies601[1].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
+        const initialOutageMsg = sent.find((m) => /Favored model `gemini-4-neon` stopped responding/i.test(m.content));
+        const diagOutageMsg = sent.find((m) => /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i.test(m.content));
+        assert.ok(initialOutageMsg);
+        assert.equal(initialOutageMsg.replyToMessageId, undefined);
+        assert.ok(diagOutageMsg);
+        assert.equal(diagOutageMsg.replyToMessageId, "600000000000000601");
 
         // Diagnostic CLI ran ONLY on best available model (gpt-5.3-codex) with zero tools and recent log excerpt
         assert.equal(diagnosticCalls.length, 1);
@@ -1304,8 +1306,9 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         );
         await new Promise((r) => setTimeout(r, 180));
         assert.equal(nukeCalls, 0);
-        const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000602");
-        assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
+        const nukeReply = sent.find((m) => /`!nuke` was \*\*not\*\* run/i.test(m.content));
+        assert.ok(nukeReply);
+        assert.equal(nukeReply.replyToMessageId, undefined);
 
         // 3. While still in outage, normal chat MUST NOT execute on ACP or fallback model
         const turnsBefore = JSON.parse(readFileSync(statePath, "utf8")).sessions[
@@ -1356,8 +1359,9 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await bridge.waitForIdle();
 
         assert.equal(bridge.getStatus().users[0].model_outage, null);
-        const recoveredReply = sent.find((m) => m.replyToMessageId === "600000000000000604");
+        const recoveredReply = sent.find((m) => m.content.includes("PID="));
         assert.ok(recoveredReply?.content.includes("PID="));
+        assert.equal(recoveredReply?.replyToMessageId, undefined);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));

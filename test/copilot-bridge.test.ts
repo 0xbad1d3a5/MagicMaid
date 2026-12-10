@@ -663,11 +663,11 @@ describe("CopilotBridge behavior", () => {
         },
       });
 
-      // 1. Long response -> multiple chunks, first chunk replies to trigger message
+      // 1. Long response -> multiple chunks; omits quote when trigger message is directly above
       bridge.handleEvent(makeEvent({ id: "600000000000000030" }), BOT_ID);
       await bridge.waitForIdle();
       assert.ok(calls.sent.length >= 2);
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000030");
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
       assert.equal(calls.sent[1].replyToMessageId, undefined);
       for (const msg of calls.sent) {
         assert.ok(msg.content.length <= 2000);
@@ -750,12 +750,12 @@ describe("CopilotBridge behavior", () => {
 
       assert.equal(calls.sent.length, 2);
       assert.equal(calls.sent[0].content, "⏳ Working…");
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000060");
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
       assert.equal(calls.sent[0].repliedUser, false);
       assert.equal(calls.deleted.length, 1);
       assert.equal(calls.deleted[0].messageId, calls.sent[0].id);
       assert.equal(calls.sent[1].content, "Instant answer");
-      assert.equal(calls.sent[1].replyToMessageId, "600000000000000060");
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
       assert.equal(calls.sent[1].repliedUser, undefined);
       assert.equal(calls.edited.length, 0);
       bridge.stop();
@@ -865,9 +865,9 @@ describe("CopilotBridge behavior", () => {
       bridge.handleEvent(makeEvent({ id: "600000000000000061" }), BOT_ID);
       await bridge.waitForIdle();
 
-      // First message was silent progress; second is the fresh final reply that notifies
+      // First message was silent progress; second is the fresh final reply (no redundant quote when directly below)
       assert.equal(calls.sent.length, 2);
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000061");
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
       assert.equal(calls.sent[0].repliedUser, false);
       assert.equal(calls.sent[0].silent, true);
       assert.match(calls.sent[0].content, /^⏳ /);
@@ -879,11 +879,11 @@ describe("CopilotBridge behavior", () => {
       const allProgressTexts = [calls.sent[0].content, ...calls.edited.map((e) => e.content)].join("\n");
       assert.match(allProgressTexts, /Thinking|discord-get_messages|Checking recent channel logs/);
 
-      // Progress message was deleted and final answer was posted as a fresh reply
+      // Progress message was deleted and final answer was posted cleanly directly below
       assert.equal(calls.deleted.length, 1);
       assert.equal(calls.deleted[0].messageId, progressMsgId);
       assert.equal(calls.sent[1].content, "Final verified answer from ACP.");
-      assert.equal(calls.sent[1].replyToMessageId, "600000000000000061");
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
       assert.equal(calls.sent[1].repliedUser, undefined);
 
       // Verify progress formatter never dumps >2 sentences and redacts tokens
@@ -928,18 +928,18 @@ describe("CopilotBridge behavior", () => {
       bridge.handleEvent(makeEvent({ id: "600000000000000062" }), BOT_ID);
       await bridge.waitForIdle();
 
-      // First send was silent progress; deleted on finish; chunk 1 replies fresh; chunk 2+ follow up
+      // First send was silent progress; deleted on finish; chunk 1 replies directly below; chunk 2+ follow up
       assert.ok(calls.sent.length >= 3);
       assert.match(calls.sent[0].content, /^⏳ Working…/);
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000062");
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
       assert.equal(calls.sent[0].repliedUser, false);
       const progressMsgId = calls.sent[0].id;
 
       assert.equal(calls.deleted.length, 1);
       assert.equal(calls.deleted[0].messageId, progressMsgId);
 
-      // Chunk 1 sent as a fresh reply that pings the user
-      assert.equal(calls.sent[1].replyToMessageId, "600000000000000062");
+      // Chunk 1 sent directly below trigger message (no redundant quote)
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
       assert.equal(calls.sent[1].repliedUser, undefined);
       assert.ok(calls.sent[1].content.startsWith("Section 0:"));
       assert.ok(calls.sent[1].content.length <= 2000);
@@ -1055,10 +1055,12 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 30));
-      const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
+      const modelUpdatedMsg = calls.sent.find((m) => /Updated your Copilot model settings/i.test(m.content));
       assert.match(modelUpdatedMsg?.content ?? "", /Updated your Copilot model settings/i);
       assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
-      const userStatusMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
+      const userStatusMsg = [...calls.sent]
+        .reverse()
+        .find((m) => m.content.includes(userStatus.session_id!));
       assert.ok(userStatusMsg?.content.includes(userStatus.session_id!));
       assert.ok(userStatusMsg?.content.includes("gpt-5"));
       assert.equal(userStatusMsg?.content.includes(legacySessionId), false);
@@ -1396,11 +1398,12 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 20));
-      const replies302 = calls.sent.filter((m) => m.replyToMessageId === "600000000000000302");
-      assert.equal(replies302.length, 2);
-      assert.match(replies302[0].content, /Goshujin-sama/i);
-      assert.equal(calls.deleted.some((d) => d.messageId === replies302[0].id), true);
-      const errMsg = replies302[1];
+      assert.equal(calls.sent.length, 2);
+      assert.match(calls.sent[0].content, /Goshujin-sama/i);
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
+      assert.equal(calls.deleted.some((d) => d.messageId === calls.sent[0].id), true);
+      const errMsg = calls.sent[1];
+      assert.equal(errMsg.replyToMessageId, undefined);
       assert.match(errMsg.content, /Manage Channels/i);
       assert.match(errMsg.content, /Manage Roles/i);
 
@@ -1482,8 +1485,9 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(nukeCount, prevNukeCount);
-      const blockedNotice = calls.sent.find((m) => m.replyToMessageId === "600000000000000306");
+      const blockedNotice = calls.sent.find((m) => /Another user's turn is currently running/i.test(m.content));
       assert.match(blockedNotice?.content ?? "", /Another user's turn is currently running/i);
+      assert.equal(blockedNotice?.replyToMessageId, undefined);
       releaseAdminTurn();
       await blockingBridge.waitForIdle();
       blockingBridge.stop();
@@ -2075,7 +2079,7 @@ describe("CopilotBridge behavior", () => {
       assert.doesNotMatch(prompts[0], /\[Replying to message/);
       assert.ok(
         calls.sent.some(
-          (m) => m.replyToMessageId === "600000000000000810" && m.content === "answered quoted",
+          (m) => m.replyToMessageId === undefined && m.content === "answered quoted",
         ),
       );
 
@@ -2135,10 +2139,86 @@ describe("CopilotBridge behavior", () => {
       assert.ok(
         calls.sent.some(
           (m) =>
-            m.replyToMessageId === "600000000000000813" &&
+            m.replyToMessageId === undefined &&
             m.content.includes("Copilot Bridge Status"),
         ),
       );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips Discord reply quoting when responding directly below a message, but quotes when another message arrives in between", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-smart-quote-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      let releaseTurn!: () => void;
+      let turnIndex = 0;
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          progressIntervalMs: 10_000,
+          interruptOnNewMessage: false,
+        }),
+        client,
+        cliRunner: async () => {
+          turnIndex += 1;
+          if (turnIndex === 1) {
+            return { stdout: "Direct reply without quote", stderr: "", exitCode: 0, timedOut: false };
+          }
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+          return { stdout: "Quoted reply after chatter", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // Case 1: Nothing arrives between user message and response (even if Gateway echoes the temporary progress msg)
+      bridge.handleEvent(makeEvent({ id: "600000000000000901", content: `<@${BOT_ID}> hi` }), BOT_ID);
+      await bridge.waitForIdle();
+
+      assert.equal(calls.sent.length, 2);
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
+      assert.equal(calls.sent[1].content, "Direct reply without quote");
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
+
+      // Case 2: Another non-mention message arrives in the same channel while turn 2 is running -> MUST quote turn 2's trigger!
+      calls.sent.length = 0;
+      bridge.handleEvent(makeEvent({ id: "600000000000000902", content: `<@${BOT_ID}> slow task` }), BOT_ID);
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Progress message was sent directly below 902 (no quote), and Gateway echo of progress doesn't count as intervening
+      assert.equal(calls.sent.length, 1);
+      assert.equal(calls.sent[0].replyToMessageId, undefined);
+      bridge.handleEvent(
+        makeEvent({
+          id: calls.sent[0].id,
+          author: { id: BOT_ID, username: "teto", global_name: "Teto", bot: true },
+          content: calls.sent[0].content,
+          mentions_bot: false,
+        }),
+        BOT_ID,
+      );
+
+      // Intervening normal chat message from another user (no @bot mention)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000903",
+          author: { id: OTHER_USER, username: "friend", global_name: "Friend", bot: false },
+          content: "unrelated side chatter",
+          mentions_bot: false,
+        }),
+        BOT_ID,
+      );
+
+      releaseTurn();
+      await bridge.waitForIdle();
+
+      assert.equal(calls.sent.length, 2);
+      assert.equal(calls.sent[1].content, "Quoted reply after chatter");
+      assert.equal(calls.sent[1].replyToMessageId, "600000000000000902");
 
       bridge.stop();
     } finally {

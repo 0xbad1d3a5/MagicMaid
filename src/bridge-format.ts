@@ -254,6 +254,7 @@ export class TurnProgressTracker {
   private readonly introEmoji?: string;
   private readonly introDurationMs: number;
   private readonly idleText?: string;
+  private readonly resolveReplyToMessageId?: () => string | undefined;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
@@ -283,6 +284,7 @@ export class TurnProgressTracker {
     introEmoji?: string;
     introDurationMs?: number;
     introTexts?: readonly string[];
+    resolveReplyToMessageId?: () => string | undefined;
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
@@ -302,6 +304,7 @@ export class TurnProgressTracker {
         ? cleanedIntroTexts[Math.floor(Math.random() * cleanedIntroTexts.length)]
         : undefined;
     this.inIntro = Boolean(this.introEmoji && this.introDurationMs > 0);
+    this.resolveReplyToMessageId = options.resolveReplyToMessageId;
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
     this.onLog = options.onLog;
@@ -421,8 +424,11 @@ export class TurnProgressTracker {
     const op = (async () => {
       try {
         if (!this.progressMessageId) {
+          const replyToMessageId = this.resolveReplyToMessageId
+            ? this.resolveReplyToMessageId()
+            : this.triggerMessageId;
           const sent = await this.client.sendMessage(this.channelId, text, {
-            replyToMessageId: this.triggerMessageId,
+            replyToMessageId,
             repliedUser: false,
             silent: true,
           });

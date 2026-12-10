@@ -444,6 +444,8 @@ export class CopilotBridge {
   private readonly channelIds: Set<string>;
   private readonly store: BridgeStore;
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
+  private readonly channelMessageTail = new Map<string, string[]>();
+  private readonly suppressedProgressIds = new Set<string>();
   private readonly pendingNukes = new Map<string, PersistedPendingNuke>();
   private readonly nukingChannels = new Set<string>();
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -965,6 +967,12 @@ export class CopilotBridge {
   ): void {
     if (!this.config.enabled || this.disposed || !this.acceptingNewEvents) {
       return;
+    }
+
+    // Track latest visible message in bridged channels (including non-mentions and other users)
+    // so replies skip redundant Discord quoting when the target message is already right above.
+    if (this.channelIds.size === 0 || this.channelIds.has(event.channel_id)) {
+      this.recordChannelMessage(event.channel_id, event.id);
     }
 
     // Fail closed if no allowlisted users are configured
@@ -1689,11 +1697,12 @@ export class CopilotBridge {
           : (NUKE_ACK_LINES[Math.floor(Math.random() * NUKE_ACK_LINES.length)] ??
               NUKE_ACK_LINES[0]);
         const ack = await this.client.sendMessage(event.channel_id, ackLine, {
-          replyToMessageId: event.id,
+          replyToMessageId: this.resolveReplyToMessageId(event.channel_id, event.id),
           repliedUser: false,
           silent: true,
         });
         ackMessageId = ack.id;
+        this.markSuppressedProgressMessage(event.channel_id, ack.id);
       } catch (err) {
         this.log(
           `Failed to post !nuke ack message: ${err instanceof Error ? err.message : String(err)}`,
@@ -1937,6 +1946,7 @@ export class CopilotBridge {
         this.channelIds.delete(result.old_channel_id);
         this.channelIds.add(result.new_channel_id);
       }
+      this.channelMessageTail.delete(result.old_channel_id);
 
       // Remove any tracked progress entries from the deleted channel
       let removedAny = false;
@@ -3112,9 +3122,12 @@ export class CopilotBridge {
       introEmoji: this.config.progressIntroEmoji,
       introDurationMs: this.config.progressIntroDurationMs,
       introTexts: this.config.progressIntroTexts,
+      resolveReplyToMessageId: () => this.resolveReplyToMessageId(event.channel_id, event.id),
       tokenProvider: this.tokenProvider,
-      onMessageCreated: (msgId) =>
-        this.registerActiveProgress(event.channel_id, msgId, runtime.userId),
+      onMessageCreated: (msgId) => {
+        this.markSuppressedProgressMessage(event.channel_id, msgId);
+        this.registerActiveProgress(event.channel_id, msgId, runtime.userId);
+      },
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
     const activeTurn: ActivePromptTurn = {
@@ -3378,15 +3391,75 @@ export class CopilotBridge {
     }
   }
 
+  private recordChannelMessage(channelId: string, messageId: string): void {
+    if (!messageId || this.suppressedProgressIds.has(messageId)) {
+      return;
+    }
+    let tail = this.channelMessageTail.get(channelId);
+    if (!tail) {
+      tail = [];
+      this.channelMessageTail.set(channelId, tail);
+    }
+    const existingIdx = tail.indexOf(messageId);
+    if (existingIdx !== -1) {
+      if (existingIdx === tail.length - 1) {
+        return;
+      }
+      tail.splice(existingIdx, 1);
+    }
+    tail.push(messageId);
+    if (tail.length > 20) {
+      tail.splice(0, tail.length - 20);
+    }
+  }
+
+  private markSuppressedProgressMessage(channelId: string, messageId: string): void {
+    if (!messageId) {
+      return;
+    }
+    this.suppressedProgressIds.add(messageId);
+    if (this.suppressedProgressIds.size > 200) {
+      const oldest = this.suppressedProgressIds.values().next().value;
+      if (oldest !== undefined) {
+        this.suppressedProgressIds.delete(oldest);
+      }
+    }
+    const tail = this.channelMessageTail.get(channelId);
+    if (tail) {
+      const idx = tail.indexOf(messageId);
+      if (idx !== -1) {
+        tail.splice(idx, 1);
+      }
+    }
+  }
+
+  private resolveReplyToMessageId(
+    channelId: string,
+    replyToMessageId?: string,
+  ): string | undefined {
+    if (!replyToMessageId) {
+      return undefined;
+    }
+    const tail = this.channelMessageTail.get(channelId);
+    if (tail && tail.length > 0 && tail[tail.length - 1] === replyToMessageId) {
+      return undefined;
+    }
+    return replyToMessageId;
+  }
+
   private async safeSendReply(
     channelId: string,
     content: string,
     replyToMessageId?: string,
   ): Promise<void> {
     try {
-      await this.client.sendMessage(channelId, content, {
-        replyToMessageId,
+      const effectiveReplyTo = this.resolveReplyToMessageId(channelId, replyToMessageId);
+      const sent = await this.client.sendMessage(channelId, content, {
+        replyToMessageId: effectiveReplyTo,
       });
+      if (sent?.id) {
+        this.recordChannelMessage(channelId, sent.id);
+      }
     } catch (err) {
       this.log(
         `Failed to post Discord reply: ${err instanceof Error ? err.message : String(err)}`,
