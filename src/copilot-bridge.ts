@@ -1405,13 +1405,9 @@ export class CopilotBridge {
         }
       }
 
-      const populateNewChannel = async (newChannelId: string): Promise<void> => {
-        // Generate Teto's maid report IN PARALLEL while banner PNG + video upload so total staging stays fast
-        const summaryPromise =
-          this.config.nukeSummaryEnabled && summaryTranscript !== null
-            ? this.buildNukeSummaryMessage(summaryTranscript)
-            : null;
+      let summaryPlaceholderId: string | undefined;
 
+      const stageHeaderInNewChannel = async (newChannelId: string): Promise<void> => {
         if (bannerFilePaths.length > 0 || bannerText.length > 0) {
           try {
             const resolvedFiles: Array<{ filename: string; data: Uint8Array; contentType: string }> =
@@ -1465,15 +1461,27 @@ export class CopilotBridge {
           }
         }
 
-        if (summaryPromise) {
+        // Reserve Teto's Maid's Report slot right under the lyrics before cutting over so
+        // nobody can type above it while she finishes writing her report live.
+        if (this.config.nukeSummaryEnabled && summaryTranscript !== null) {
           try {
-            const summaryMessage = await summaryPromise;
-            if (summaryMessage) {
-              await this.client.sendMessage(newChannelId, summaryMessage, { silent: true });
+            if (!summaryTranscript.trim()) {
+              await this.client.sendMessage(
+                newChannelId,
+                await this.buildNukeSummaryMessage(""),
+                { silent: true },
+              );
+            } else {
+              const placeholder = await this.client.sendMessage(
+                newChannelId,
+                `${NUKE_SUMMARY_HEADER}\n*Preparing my report for Goshujin-sama…* 🪶`,
+                { silent: true },
+              );
+              summaryPlaceholderId = placeholder.id;
             }
           } catch (err) {
             this.log(
-              `Failed to post !nuke summary report: ${err instanceof Error ? err.message : String(err)}`,
+              `Failed to post !nuke summary placeholder: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         }
@@ -1484,13 +1492,13 @@ export class CopilotBridge {
         stageHiddenForBotId: botUserId || undefined,
         beforeDelete: async (created) => {
           stagedPopulated = true;
-          await populateNewChannel(created.new_channel_id);
+          await stageHeaderInNewChannel(created.new_channel_id);
         },
       });
 
       // Fallback for custom/mock Discord clients that ignore beforeDelete
       if (!stagedPopulated) {
-        await populateNewChannel(result.new_channel_id);
+        await stageHeaderInNewChannel(result.new_channel_id);
       }
 
       // Update in-memory channel allowlist if the old channel ID was explicitly listed
@@ -1526,6 +1534,22 @@ export class CopilotBridge {
         this.log(
           `Failed to post !nuke completion notice: ${err instanceof Error ? err.message : String(err)}`,
         );
+      }
+
+      // Fill in Teto's Maid's Report live after cutover
+      if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
+        try {
+          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
+          await this.client.editMessage(
+            result.new_channel_id,
+            summaryPlaceholderId,
+            summaryMessage,
+          );
+        } catch (err) {
+          this.log(
+            `Failed to fill !nuke summary report: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     } catch (err) {
       const isForbidden =

@@ -1718,11 +1718,14 @@ describe("CopilotBridge behavior", () => {
       assert.doesNotMatch(promptArg, /!nuke/);
 
       const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      // Order: [0] video, [1] lyrics, [2] complete maid report (all posted BEFORE old channel deleted), [3] auto-deleting notice
+      // Order: [0] video, [1] lyrics, [2] maid report placeholder (staged before cutover, edited live after), [3] auto-deleting notice
       assert.equal(newMsgs.length, 4);
       assert.equal(newMsgs[1].content, "今日は魔法にかかったメイド");
-      assert.match(newMsgs[2].content, /-# ✦ Maid's Report/);
-      assert.match(newMsgs[2].content, /Goshujin-sama/);
+      assert.match(newMsgs[2].content, /Preparing my report/);
+      const editedReport = calls.edited.find((e) => e.messageId === newMsgs[2].id);
+      assert.ok(editedReport);
+      assert.match(editedReport.content, /-# ✦ Maid's Report/);
+      assert.match(editedReport.content, /Goshujin-sama/);
       assert.equal(timeline[0], `create:${NEW_CHANNEL}:hidden=${BOT_ID}`);
       assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
 
