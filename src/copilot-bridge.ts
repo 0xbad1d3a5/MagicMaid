@@ -1375,9 +1375,14 @@ export class CopilotBridge {
         `[user:${runtime.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied})`,
       );
 
-      const bannerFilePath = this.config.nukeBannerFilePath;
+      const bannerFilePaths =
+        this.config.nukeBannerFilePaths && this.config.nukeBannerFilePaths.length > 0
+          ? this.config.nukeBannerFilePaths
+          : this.config.nukeBannerFilePath
+            ? [this.config.nukeBannerFilePath]
+            : [];
       const bannerTextFilePath = this.config.nukeBannerTextFilePath;
-      if (bannerFilePath || bannerTextFilePath) {
+      if (bannerFilePaths.length > 0 || bannerTextFilePath) {
         try {
           let bannerText = "";
           if (bannerTextFilePath) {
@@ -1388,10 +1393,9 @@ export class CopilotBridge {
             }
           }
 
-          let files:
-            | Array<{ filename: string; data: Uint8Array; contentType?: string }>
-            | undefined;
-          if (bannerFilePath) {
+          const resolvedFiles: Array<{ filename: string; data: Uint8Array; contentType: string }> =
+            [];
+          for (const bannerFilePath of bannerFilePaths) {
             if (existsSync(bannerFilePath)) {
               const data = readFileSync(bannerFilePath);
               const filename = path.basename(bannerFilePath);
@@ -1412,16 +1416,28 @@ export class CopilotBridge {
                             : ext === ".webp"
                               ? "image/webp"
                               : "application/octet-stream";
-              files = [{ filename, data, contentType }];
+              resolvedFiles.push({ filename, data, contentType });
             } else {
               this.log(`!nuke banner file not found: ${bannerFilePath}`);
             }
           }
 
-          if (bannerText.length > 0 || (files && files.length > 0)) {
+          if (resolvedFiles.length > 0) {
+            // Post each banner file as its own consecutive silent message so images and videos
+            // stack cleanly full-width instead of Discord collapsing multiple attachments side-by-side.
+            for (let i = 0; i < resolvedFiles.length; i++) {
+              await this.client.sendMessage(
+                result.new_channel_id,
+                i === 0 ? bannerText : "",
+                {
+                  silent: true,
+                  files: [resolvedFiles[i]],
+                },
+              );
+            }
+          } else if (bannerText.length > 0) {
             await this.client.sendMessage(result.new_channel_id, bannerText, {
               silent: true,
-              files,
             });
           }
         } catch (err) {

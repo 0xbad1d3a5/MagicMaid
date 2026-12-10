@@ -1403,18 +1403,17 @@ describe("CopilotBridge behavior", () => {
         };
       };
 
-      const bannerPath = path.join(tmpDir, "magic-maid.mp4");
-      const bannerTextPath = path.join(tmpDir, "banner.txt");
-      writeFileSync(bannerPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
-      writeFileSync(bannerTextPath, "```ansi\n\u001b[1;31mMAGIC MAID\u001b[0m\n```\n", "utf8");
+      const bannerImgPath = path.join(tmpDir, "magic-maid-banner.png");
+      const bannerVideoPath = path.join(tmpDir, "magic-maid.mp4");
+      writeFileSync(bannerImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      writeFileSync(bannerVideoPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
 
       const bridge = new CopilotBridge({
         config: makeConfig(tmpDir, {
           allowedUserIds: [ALLOWED_USER, OTHER_USER],
           userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
           channelIds: [CHANNEL_ID],
-          nukeBannerFilePath: bannerPath,
-          nukeBannerTextFilePath: bannerTextPath,
+          nukeBannerFilePaths: [bannerImgPath, bannerVideoPath],
         }),
         client,
         clearNoticeAutoDeleteMs: 30,
@@ -1447,16 +1446,22 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 60));
       const newChanMessages = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      assert.equal(newChanMessages.length, 2);
-      // First message is the permanent silent banner text + video attachment
-      assert.equal(newChanMessages[0].content, "```ansi\n\u001b[1;31mMAGIC MAID\u001b[0m\n```");
+      assert.equal(newChanMessages.length, 3);
+      // First two messages are sequential permanent silent banner PNG + video
+      assert.equal(newChanMessages[0].content, "");
       assert.equal(newChanMessages[0].silent, true);
       assert.deepEqual(newChanMessages[0].files, [
+        { filename: "magic-maid-banner.png", size: 4, contentType: "image/png" },
+      ]);
+      assert.equal(newChanMessages[1].content, "");
+      assert.equal(newChanMessages[1].silent, true);
+      assert.deepEqual(newChanMessages[1].files, [
         { filename: "magic-maid.mp4", size: 4, contentType: "video/mp4" },
       ]);
       assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[0].id), false);
-      // Second message is the auto-deleting nuke notice
-      const nukeNotice = newChanMessages[1];
+      assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[1].id), false);
+      // Third message is the auto-deleting nuke notice
+      const nukeNotice = newChanMessages[2];
       assert.match(nukeNotice.content, /Channel nuked/);
       assert.equal(nukeNotice.silent, true);
       assert.equal(calls.deleted.some((d) => d.messageId === nukeNotice.id), true);
