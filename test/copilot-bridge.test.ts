@@ -1426,16 +1426,20 @@ describe("CopilotBridge behavior", () => {
         },
       });
 
-      // 1. 403 surfaces Manage Channels + Manage Roles instructions without deleting anything
+      // 1. 403 surfaces Manage Channels + Manage Roles instructions without deleting anything (and cleans up the instant ack)
       failForbidden = true;
       bridge.handleEvent(
         makeEvent({ id: "600000000000000302", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 20));
-      const errMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000302");
-      assert.match(errMsg?.content ?? "", /Manage Channels/i);
-      assert.match(errMsg?.content ?? "", /Manage Roles/i);
+      const replies302 = calls.sent.filter((m) => m.replyToMessageId === "600000000000000302");
+      assert.equal(replies302.length, 2);
+      assert.match(replies302[0].content, /Goshujin-sama/i);
+      assert.equal(calls.deleted.some((d) => d.messageId === replies302[0].id), true);
+      const errMsg = replies302[1];
+      assert.match(errMsg.content, /Manage Channels/i);
+      assert.match(errMsg.content, /Manage Roles/i);
 
       // 2. Non-admin allowlisted user can !nuke, posts silent auto-deleting notice in NEW_CHANNEL, and updates channelIds allowlist
       failForbidden = false;

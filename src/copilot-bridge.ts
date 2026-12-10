@@ -63,6 +63,13 @@ const DEFAULT_TYPING_INTERVAL_MS = 8_000;
 const NUKE_SUMMARY_HEADER = "-# ✦ Maid's Report";
 const NUKE_SUMMARY_MAX_TRANSCRIPT_CHARS = 18_000;
 const NUKE_SUMMARY_TIMEOUT_MS = 45_000;
+const NUKE_ACK_LINES: readonly string[] = [
+  "🧹 *Right away, Goshujin-sama!* Sweeping up the parlor and setting fresh tea in the new room—give me just a moment! ✨",
+  "🫖 *On it, Goshujin-sama!* Fluffing the cushions, straightening my drills, and preparing a spotless new parlor… ✨",
+  "✨ *Understood, Goshujin-sama!* Casting a little maid magic to refresh the room—watch your step while I clear the table! 🧹",
+  "🎀 *Yes, Goshujin-sama!* Tidying everything up and laying out fresh sweets for tea in the next room—just a second! 🫖",
+  "🥖 *Leave it to Teto, Goshujin-sama!* Polishing the parlor until it sparkles—hang tight while I open the fresh room! ✨",
+];
 const DEFAULT_NUKE_SUMMARY_SYSTEM_PROMPT = [
   "You are Kasane Teto, a lively, devoted, slightly playful maid reporting to her Goshujin-sama right after tidying up the Discord channel.",
   "Write a concise, accurate summary of everything that happened in the channel transcript below since the last clean-up.",
@@ -1365,7 +1372,23 @@ export class CopilotBridge {
     }
 
     this.clearingChannels.add(event.channel_id);
+    let ackMessageId: string | undefined;
     try {
+      try {
+        const ackLine =
+          NUKE_ACK_LINES[Math.floor(Math.random() * NUKE_ACK_LINES.length)] ?? NUKE_ACK_LINES[0];
+        const ack = await this.client.sendMessage(event.channel_id, ackLine, {
+          replyToMessageId: event.id,
+          repliedUser: false,
+          silent: true,
+        });
+        ackMessageId = ack.id;
+      } catch (err) {
+        this.log(
+          `Failed to post !nuke ack message: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
       const bannerFilePaths =
         this.config.nukeBannerFilePaths && this.config.nukeBannerFilePaths.length > 0
           ? this.config.nukeBannerFilePaths
@@ -1392,8 +1415,12 @@ export class CopilotBridge {
       let summaryTranscript: string | null = null;
       if (this.config.nukeSummaryEnabled && this.client.getMessages) {
         try {
+          const excludedIds = new Set<string>([event.id]);
+          if (ackMessageId) {
+            excludedIds.add(ackMessageId);
+          }
           summaryTranscript = await this.collectChannelTranscriptForNuke(event.channel_id, {
-            excludeMessageId: event.id,
+            excludeMessageIds: excludedIds,
             bannerFilenames: bannerFilePaths.map((p) => path.basename(p).toLowerCase()),
             bannerText,
             maxMessages: this.config.nukeSummaryMaxMessages ?? 150,
@@ -1552,6 +1579,9 @@ export class CopilotBridge {
         }
       }
     } catch (err) {
+      if (ackMessageId && this.client.deleteMessage) {
+        await this.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
+      }
       const isForbidden =
         (err instanceof DiscordApiError && err.status === 403) ||
         (typeof (err as { status?: unknown })?.status === "number" &&
@@ -1583,7 +1613,7 @@ export class CopilotBridge {
   private async collectChannelTranscriptForNuke(
     channelId: string,
     options: {
-      excludeMessageId: string;
+      excludeMessageIds: Set<string>;
       bannerFilenames: string[];
       bannerText: string;
       maxMessages: number;
@@ -1626,13 +1656,13 @@ export class CopilotBridge {
     const formattedLines: string[] = [];
 
     for (const msg of collected) {
-      if (msg.id === options.excludeMessageId) {
+      if (options.excludeMessageIds.has(msg.id)) {
         continue;
       }
       const trimmed = (msg.content ?? "").trim();
       const attachments = msg.attachments ?? [];
 
-      // Skip previous banner attachments, lyrics, notices, progress placeholders, and prior maid reports
+      // Skip previous banner attachments, lyrics, notices, progress placeholders, acks, and prior maid reports
       if (
         trimmed.length === 0 &&
         attachments.length > 0 &&
@@ -1646,7 +1676,8 @@ export class CopilotBridge {
       if (
         trimmed.startsWith(NUKE_SUMMARY_HEADER) ||
         trimmed.startsWith("💥 Channel nuked") ||
-        trimmed.startsWith("⏳")
+        trimmed.startsWith("⏳") ||
+        NUKE_ACK_LINES.includes(trimmed)
       ) {
         continue;
       }
