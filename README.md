@@ -244,7 +244,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) for `admin` users. |
 | `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` for `admin` users when `COPILOT_BRIDGE_ALLOW_ALL` is `false`. |
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
-| `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Interval in ms for sending/editing a live 1–2 sentence progress reply on long turns (`0` disables). |
+| `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Sends an immediate `⏳ Working…` reply and edits it every N ms with a 1–2 sentence progress update (`0` disables). |
 
 ---
 

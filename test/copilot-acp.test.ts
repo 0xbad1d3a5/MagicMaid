@@ -538,7 +538,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         allowAll: true,
         allowAllTools: true,
         timeoutMs: 10_000,
-        progressIntervalMs: 5_000,
+        progressIntervalMs: 0,
         maxQueueSize: 20,
       };
 

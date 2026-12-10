@@ -124,7 +124,7 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
     allowAll: false,
     allowAllTools: true,
     timeoutMs: 30_000,
-    progressIntervalMs: 5_000,
+    progressIntervalMs: 0,
     maxQueueSize: 20,
     ...overrides,
   };
@@ -703,12 +703,13 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("does not send progress messages for fast turns (< progressIntervalMs)", async () => {
+  it("sends an immediate Working reply and replaces it in place even on fast turns, and skips when interval is 0", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-fast-"));
     try {
+      // With progressIntervalMs > 0, sends "⏳ Working…" immediately and edits it with final answer
       const { client, calls } = createFakeDiscordClient();
       const bridge = new CopilotBridge({
-        config: makeConfig(tmpDir, { progressIntervalMs: 5_000 }),
+        config: makeConfig(tmpDir, { progressIntervalMs: 10_000 }),
         client,
         cliRunner: async () => ({ stdout: "Instant answer", stderr: "", exitCode: 0, timedOut: false }),
       });
@@ -717,10 +718,28 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
 
       assert.equal(calls.sent.length, 1);
-      assert.equal(calls.sent[0].content, "Instant answer");
+      assert.equal(calls.sent[0].content, "⏳ Working…");
       assert.equal(calls.sent[0].replyToMessageId, "600000000000000060");
-      assert.equal(calls.edited.length, 0);
+      assert.equal(calls.edited.length, 1);
+      assert.equal(calls.edited[0].messageId, calls.sent[0].id);
+      assert.equal(calls.edited[0].content, "Instant answer");
       bridge.stop();
+
+      // With progressIntervalMs === 0, sends only the final answer directly
+      const { client: client2, calls: calls2 } = createFakeDiscordClient();
+      const bridgeDisabled = new CopilotBridge({
+        config: makeConfig(tmpDir, { progressIntervalMs: 0 }),
+        client: client2,
+        cliRunner: async () => ({ stdout: "Direct answer", stderr: "", exitCode: 0, timedOut: false }),
+      });
+
+      bridgeDisabled.handleEvent(makeEvent({ id: "600000000000000069" }), BOT_ID);
+      await bridgeDisabled.waitForIdle();
+
+      assert.equal(calls2.sent.length, 1);
+      assert.equal(calls2.sent[0].content, "Direct answer");
+      assert.equal(calls2.edited.length, 0);
+      bridgeDisabled.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

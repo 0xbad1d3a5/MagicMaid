@@ -465,7 +465,6 @@ export function formatProgressMessage(
   elapsedSeconds: number,
   token?: string,
 ): string {
-  const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
   const msgSummary = extractConciseSentences(state.latestMessageText, 190);
   const toolLabel = state.activeTool ? redactToken(state.activeTool, token).slice(0, 80) : null;
   const completedLabel = state.lastCompletedTool
@@ -489,6 +488,10 @@ export function formatProgressMessage(
 
   const sanitized = redactToken(body, token);
   const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
+  if (elapsedSeconds <= 0) {
+    return `⏳ ${clamped}`;
+  }
+  const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
   return `⏳ ${clamped} (${safeElapsed}s)`;
 }
 
@@ -533,8 +536,10 @@ class TurnProgressTracker {
     if (this.intervalMs <= 0 || this.stopped) {
       return;
     }
+    // Immediately send the initial "Working…" reply so the user gets instant feedback
+    void this.tick(true);
     this.timer = setInterval(() => {
-      void this.tick();
+      void this.tick(false);
     }, this.intervalMs);
   }
 
@@ -581,12 +586,14 @@ class TurnProgressTracker {
     return this.progressMessageId;
   }
 
-  private async tick(): Promise<void> {
+  private async tick(immediate = false): Promise<void> {
     if (this.stopped || this.inFlight !== null) {
       return;
     }
 
-    const elapsedSeconds = Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
+    const elapsedSeconds = immediate
+      ? 0
+      : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
     const text = formatProgressMessage(this.state, elapsedSeconds, this.tokenProvider?.());
 
     const op = (async () => {
