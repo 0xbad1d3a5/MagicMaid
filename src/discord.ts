@@ -52,6 +52,19 @@ export interface DiscordChannel {
   nsfw?: boolean;
   parent_id?: string | null;
   rate_limit_per_user?: number;
+  recipients?: DiscordUser[];
+  last_message_id?: string | null;
+}
+
+export interface DmChannelSummary {
+  channel_id: string;
+  type: number;
+  type_name: string;
+  recipient: {
+    id: string;
+    username: string;
+    global_name: string | null;
+  } | null;
 }
 
 export interface DiscordAttachment {
@@ -143,6 +156,8 @@ export interface GetMessagesResult {
 export interface DiscordClientOptions {
   botToken?: string;
   tokenProvider?: () => string | undefined;
+  defaultDmUserId?: string;
+  defaultDmUserIdProvider?: () => string | undefined;
   apiBaseUrl?: string;
   requestTimeoutMs?: number;
   userAgent?: string;
@@ -283,6 +298,8 @@ function summarizeMessage(msg: DiscordMessage): MessageSummary {
 export class DiscordClient {
   private readonly botToken?: string;
   private readonly tokenProvider?: () => string | undefined;
+  private readonly defaultDmUserId?: string;
+  private readonly defaultDmUserIdProvider?: () => string | undefined;
   private readonly apiBaseUrl: string;
   private readonly requestTimeoutMs: number;
   private readonly userAgent: string;
@@ -295,6 +312,8 @@ export class DiscordClient {
   constructor(options: DiscordClientOptions = {}) {
     this.botToken = options.botToken;
     this.tokenProvider = options.tokenProvider;
+    this.defaultDmUserId = options.defaultDmUserId;
+    this.defaultDmUserIdProvider = options.defaultDmUserIdProvider;
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_DISCORD_API_BASE_URL).replace(/\/+$/, "");
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
@@ -476,6 +495,9 @@ export class DiscordClient {
       if (errInfo.code === 50005 || context === "edit_message") {
         hint =
           "Discord bots can only edit their own messages. Verify the message was authored by this bot and the bot still has access to the channel.";
+      } else if (errInfo.code === 50007) {
+        hint =
+          "Cannot send Direct Messages to this user. Ensure the user shares a mutual server with the bot and allows Direct Messages from server members.";
       } else if (errInfo.code === 50001) {
         hint =
           "Missing Access: ensure the bot is a member of this server and has View Channel permission on the target channel (including private channel overrides).";
@@ -735,6 +757,42 @@ export class DiscordClient {
       deleted: true,
       channel_id: safeChannelId,
       message_id: safeMessageId,
+    };
+  }
+
+  async openDm(userId?: string): Promise<DmChannelSummary> {
+    const rawUserId =
+      userId?.trim() ||
+      (this.defaultDmUserIdProvider
+        ? this.defaultDmUserIdProvider()
+        : this.defaultDmUserId)?.trim();
+
+    if (!rawUserId) {
+      throw new Error(
+        "No user_id provided and DISCORD_DEFAULT_DM_USER_ID is not configured. " +
+          "Pass a Discord user snowflake as 'user_id', or set DISCORD_DEFAULT_DM_USER_ID in your environment or .env file.",
+      );
+    }
+
+    const safeUserId = assertSnowflake(rawUserId, "user_id");
+    const channel = await this.request<DiscordChannel>("POST", "/users/@me/channels", {
+      body: { recipient_id: safeUserId },
+    });
+
+    const recipient =
+      channel.recipients?.find((u) => u.id === safeUserId) ?? channel.recipients?.[0];
+
+    return {
+      channel_id: channel.id,
+      type: channel.type,
+      type_name: getChannelTypeName(channel.type),
+      recipient: recipient
+        ? {
+            id: recipient.id,
+            username: recipient.username,
+            global_name: recipient.global_name ?? null,
+          }
+        : null,
     };
   }
 

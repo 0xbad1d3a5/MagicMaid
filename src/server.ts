@@ -147,6 +147,29 @@ export function createDiscordMcpServer(client: DiscordClient): McpServer {
   );
 
   server.registerTool(
+    "open_dm",
+    {
+      title: "Open Direct Message Channel",
+      description:
+        "Open or retrieve a Direct Message (DM) channel with a Discord user. Returns channel_id, type, and recipient summary so channel_id can be passed directly to get_messages, send_message, edit_message, delete_message, or add_reaction. Omit user_id to use DISCORD_DEFAULT_DM_USER_ID if configured.",
+      inputSchema: {
+        user_id: snowflakeSchema
+          .optional()
+          .describe(
+            "Discord user ID (17-22 digit snowflake) to open a DM channel with. Optional when DISCORD_DEFAULT_DM_USER_ID is configured.",
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ user_id }) => runTool(() => client.openDm(user_id)),
+  );
+
+  server.registerTool(
     "get_messages",
     {
       title: "Get Channel Messages",

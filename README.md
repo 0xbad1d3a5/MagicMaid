@@ -15,6 +15,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 | `get_bot_info` | Verify bot authentication and return the bot's user ID and username. |
 | `list_guilds` | List Discord servers (guilds) the bot belongs to (supports `limit`, `before`, `after`). |
 | `list_channels` | List channels in a guild with readable channel types, parent category names, and optional `type` filter. |
+| `open_dm` | Open or retrieve a Direct Message (DM) channel with a user (`user_id` or `DISCORD_DEFAULT_DM_USER_ID`), returning `channel_id` and recipient info. |
 | `get_messages` | Read recent messages from a channel (`limit` 1–100, `before`/`after`/`around` pagination). Warns if Message Content Intent appears disabled. |
 | `send_message` | Send a message (up to 2000 characters) to a channel, with optional `reply_to_message_id`. |
 | `edit_message` | Edit one of the bot's own messages (up to 2000 characters). |
@@ -119,6 +120,15 @@ In any Copilot Project or chat, ask Copilot to:
 3. Run `list_channels` with that `guild_id` — lists channel IDs and categories.
 4. Run `get_messages` with a `channel_id` — reads recent channel messages.
 
+### Direct Messages (DMs)
+
+To read or reply to DMs with your bot:
+1. Find your Discord User ID (enable **User Settings → Advanced → Developer Mode**, right-click your profile, and choose **Copy User ID**).
+2. Call `open_dm` with `user_id` (or set `DISCORD_DEFAULT_DM_USER_ID` in `.env` / environment variables so `open_dm` works without passing `user_id`).
+3. Pass the returned `channel_id` directly to `get_messages`, `send_message`, `edit_message`, `delete_message`, or `add_reaction`.
+
+> **Note:** Discord requires that the user and the bot share at least one mutual server and that the user allows Direct Messages from server members.
+
 ---
 
 ## Environment Variables
@@ -126,6 +136,7 @@ In any Copilot Project or chat, ask Copilot to:
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DISCORD_BOT_TOKEN` | Yes | *(none)* | Official Discord Bot token (env var or `.env`). |
+| `DISCORD_DEFAULT_DM_USER_ID` | No | *(none)* | Optional default Discord user snowflake for `open_dm` when `user_id` is omitted. |
 | `DISCORD_API_BASE_URL` | No | `https://discord.com/api/v10` | Override REST API base URL (useful for local testing). |
 | `DISCORD_REQUEST_TIMEOUT_MS` | No | `15000` | Per-request HTTP timeout in milliseconds. |
 

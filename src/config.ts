@@ -19,6 +19,7 @@ export interface DiscordMcpConfig {
   apiBaseUrl: string;
   requestTimeoutMs: number;
   envFilePath: string;
+  defaultDmUserId?: string;
 }
 
 export interface LoadConfigOptions {
@@ -151,6 +152,9 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     env.DISCORD_REQUEST_TIMEOUT_MS ?? dotenvValues.DISCORD_REQUEST_TIMEOUT_MS,
     DEFAULT_REQUEST_TIMEOUT_MS,
   );
+  const rawDefaultDmUserId =
+    (env.DISCORD_DEFAULT_DM_USER_ID ?? dotenvValues.DISCORD_DEFAULT_DM_USER_ID)?.trim();
+  const defaultDmUserId = rawDefaultDmUserId || undefined;
 
   return {
     botToken,
@@ -158,6 +162,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     apiBaseUrl,
     requestTimeoutMs,
     envFilePath,
+    defaultDmUserId,
   };
 }
 
