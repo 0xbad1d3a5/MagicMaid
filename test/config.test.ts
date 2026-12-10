@@ -5,6 +5,9 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_DISCORD_API_BASE_URL,
+  DEFAULT_EVENT_BUFFER_SIZE,
+  DEFAULT_HTTP_HOST,
+  DEFAULT_HTTP_PORT,
   DEFAULT_REQUEST_TIMEOUT_MS,
   loadConfig,
   parseEnvFile,
@@ -73,9 +76,36 @@ describe("loadConfig", () => {
       const validCfg = loadConfig({ env: {}, envFilePath: envFile });
       assert.equal(validCfg.botToken, "real-secret-token-value");
       assert.equal(validCfg.tokenSource, "dotenv");
+      assert.equal(validCfg.httpHost, DEFAULT_HTTP_HOST);
+      assert.equal(validCfg.httpPort, DEFAULT_HTTP_PORT);
+      assert.equal(validCfg.gatewayEnabled, true);
+      assert.equal(validCfg.eventBufferSize, DEFAULT_EVENT_BUFFER_SIZE);
+      assert.ok(validCfg.eventStorePath?.endsWith(path.join(".data", "events.json")));
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("parses HTTP server and Gateway configuration overrides", () => {
+    const cfg = loadConfig({
+      env: {
+        DISCORD_BOT_TOKEN: "test-token-123456",
+        DISCORD_MCP_HOST: "127.0.0.1",
+        DISCORD_MCP_PORT: "4123",
+        DISCORD_GATEWAY_ENABLED: "false",
+        DISCORD_GATEWAY_URL: "ws://127.0.0.1:9999/gw",
+        DISCORD_EVENT_BUFFER_SIZE: "250",
+        DISCORD_EVENT_STORE_PATH: "none",
+        DISCORD_ENV_FILE: "",
+      },
+    });
+
+    assert.equal(cfg.httpHost, "127.0.0.1");
+    assert.equal(cfg.httpPort, 4123);
+    assert.equal(cfg.gatewayEnabled, false);
+    assert.equal(cfg.gatewayUrl, "ws://127.0.0.1:9999/gw");
+    assert.equal(cfg.eventBufferSize, 250);
+    assert.equal(cfg.eventStorePath, null);
   });
 });
 

@@ -3,9 +3,18 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { redactToken } from "./config.js";
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "./discord.js";
+import type { EventRingBuffer } from "./events.js";
+import type { GatewayStatus } from "./gateway.js";
 
 export const SERVER_NAME = "discord-mcp";
 export const SERVER_VERSION = "1.0.0";
+
+export interface DiscordMcpServerOptions {
+  eventStore?: EventRingBuffer;
+  gateway?: {
+    getStatus(): GatewayStatus;
+  };
+}
 
 const snowflakeSchema = z
   .string()
@@ -45,7 +54,10 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   }
 }
 
-export function createDiscordMcpServer(client: DiscordClient): McpServer {
+export function createDiscordMcpServer(
+  client: DiscordClient,
+  options: DiscordMcpServerOptions = {},
+): McpServer {
   const server = new McpServer({
     name: SERVER_NAME,
     version: SERVER_VERSION,
@@ -286,6 +298,85 @@ export function createDiscordMcpServer(client: DiscordClient): McpServer {
     async ({ channel_id, message_id, emoji }) =>
       runTool(() => client.addReaction(channel_id, message_id, emoji)),
   );
+
+  if (options.eventStore) {
+    const eventStore = options.eventStore;
+    server.registerTool(
+      "get_recent_events",
+      {
+        title: "Get Recent Gateway Events",
+        description:
+          "Read buffered real-time guild MESSAGE_CREATE events captured by the shared Discord Gateway v10 listener (newest first). Server channels only.",
+        inputSchema: {
+          mentions_only: z
+            .boolean()
+            .optional()
+            .describe("Only return messages that mention the bot (default false)."),
+          channel_id: snowflakeSchema
+            .optional()
+            .describe("Filter events to a specific Discord channel ID."),
+          guild_id: snowflakeSchema
+            .optional()
+            .describe("Filter events to a specific Discord server (guild) ID."),
+          after_message_id: snowflakeSchema
+            .optional()
+            .describe("Only return events with a message ID newer than this snowflake ID."),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(100)
+            .optional()
+            .describe("Maximum number of events to return (1-100, default 25)."),
+          include_bot: z
+            .boolean()
+            .optional()
+            .describe("Include messages authored by bots (default false)."),
+        },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async ({ mentions_only, channel_id, guild_id, after_message_id, limit, include_bot }) =>
+        runTool(async () => {
+          const events = eventStore.query({
+            mentions_only: mentions_only ?? false,
+            channel_id,
+            guild_id,
+            after_message_id,
+            limit: limit ?? 25,
+            include_bot: include_bot ?? false,
+          });
+          return {
+            count: events.length,
+            buffered_total: eventStore.size,
+            events,
+          };
+        }),
+    );
+  }
+
+  if (options.gateway) {
+    const gateway = options.gateway;
+    server.registerTool(
+      "get_gateway_status",
+      {
+        title: "Get Discord Gateway Status",
+        description:
+          "Return the live connection state, bot identity, uptime, buffered event counts, and reconnect stats for the shared Discord Gateway v10 listener.",
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async () => runTool(async () => gateway.getStatus()),
+    );
+  }
 
   return server;
 }

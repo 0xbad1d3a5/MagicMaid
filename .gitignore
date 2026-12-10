@@ -4,6 +4,9 @@ node_modules/
 # Build output
 dist/
 
+# Local runtime state & persisted event buffer
+.data/
+
 # Local secrets & environment files (never commit tokens)
 .env
 .env.*

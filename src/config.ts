@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_DISCORD_API_BASE_URL = "https://discord.com/api/v10";
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_HTTP_HOST = "127.0.0.1";
+export const DEFAULT_HTTP_PORT = 3847;
+export const DEFAULT_EVENT_BUFFER_SIZE = 500;
 
 const PLACEHOLDER_TOKENS = new Set([
   "your_discord_bot_token_here",
@@ -19,6 +22,12 @@ export interface DiscordMcpConfig {
   apiBaseUrl: string;
   requestTimeoutMs: number;
   envFilePath: string;
+  httpHost: string;
+  httpPort: number;
+  gatewayEnabled: boolean;
+  gatewayUrl?: string;
+  eventBufferSize: number;
+  eventStorePath: string | null;
 }
 
 export interface LoadConfigOptions {
@@ -101,6 +110,42 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return parsed;
 }
 
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (["false", "0", "no", "off"].includes(normalized)) {
+    return false;
+  }
+  if (["true", "1", "yes", "on"].includes(normalized)) {
+    return true;
+  }
+  return fallback;
+}
+
+function resolveEventStorePath(raw: string | undefined): string | null {
+  if (raw === undefined) {
+    return path.join(getProjectRoot(), ".data", "events.json");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || ["none", "false", "off", "null"].includes(trimmed.toLowerCase())) {
+    return null;
+  }
+  return path.isAbsolute(trimmed) ? trimmed : path.resolve(getProjectRoot(), trimmed);
+}
+
 function normalizeBaseUrl(raw: string | undefined): string {
   const candidate = raw?.trim();
   if (!candidate) {
@@ -151,6 +196,27 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     env.DISCORD_REQUEST_TIMEOUT_MS ?? dotenvValues.DISCORD_REQUEST_TIMEOUT_MS,
     DEFAULT_REQUEST_TIMEOUT_MS,
   );
+  const httpHost =
+    (env.DISCORD_MCP_HOST ?? dotenvValues.DISCORD_MCP_HOST)?.trim() || DEFAULT_HTTP_HOST;
+  const httpPort = parsePort(
+    env.DISCORD_MCP_PORT ?? dotenvValues.DISCORD_MCP_PORT,
+    DEFAULT_HTTP_PORT,
+  );
+  const gatewayEnabled = parseBoolean(
+    env.DISCORD_GATEWAY_ENABLED ?? dotenvValues.DISCORD_GATEWAY_ENABLED,
+    true,
+  );
+  const rawGatewayUrl = (env.DISCORD_GATEWAY_URL ?? dotenvValues.DISCORD_GATEWAY_URL)?.trim();
+  const gatewayUrl = rawGatewayUrl || undefined;
+  const eventBufferSize = parsePositiveInt(
+    env.DISCORD_EVENT_BUFFER_SIZE ?? dotenvValues.DISCORD_EVENT_BUFFER_SIZE,
+    DEFAULT_EVENT_BUFFER_SIZE,
+  );
+  const eventStorePath = resolveEventStorePath(
+    env.DISCORD_EVENT_STORE_PATH !== undefined
+      ? env.DISCORD_EVENT_STORE_PATH
+      : dotenvValues.DISCORD_EVENT_STORE_PATH,
+  );
 
   return {
     botToken,
@@ -158,6 +224,12 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     apiBaseUrl,
     requestTimeoutMs,
     envFilePath,
+    httpHost,
+    httpPort,
+    gatewayEnabled,
+    gatewayUrl,
+    eventBufferSize,
+    eventStorePath,
   };
 }
 

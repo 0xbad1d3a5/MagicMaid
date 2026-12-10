@@ -1,0 +1,635 @@
+import { redactToken } from "./config.js";
+import type { DiscordAttachment, DiscordClient, DiscordUser } from "./discord.js";
+import type { DiscordEventRecord, EventRingBuffer } from "./events.js";
+
+// Server-channel intents only (no DIRECT_MESSAGES intent)
+export const GATEWAY_INTENT_GUILDS = 1 << 0; // 1
+export const GATEWAY_INTENT_GUILD_MESSAGES = 1 << 9; // 512
+export const GATEWAY_INTENT_MESSAGE_CONTENT = 1 << 15; // 32768
+export const DEFAULT_GATEWAY_INTENTS =
+  GATEWAY_INTENT_GUILDS |
+  GATEWAY_INTENT_GUILD_MESSAGES |
+  GATEWAY_INTENT_MESSAGE_CONTENT;
+
+export const GATEWAY_OP = {
+  DISPATCH: 0,
+  HEARTBEAT: 1,
+  IDENTIFY: 2,
+  RESUME: 6,
+  RECONNECT: 7,
+  INVALID_SESSION: 9,
+  HELLO: 10,
+  HEARTBEAT_ACK: 11,
+} as const;
+
+const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
+const NON_RESUMABLE_CLOSE_CODES = new Set([4007, 4009]);
+
+export type GatewayConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "stopped"
+  | "disabled"
+  | "error";
+
+export interface GatewayBotUser {
+  id: string;
+  username: string;
+  global_name: string | null;
+}
+
+export interface GatewayStatus {
+  state: GatewayConnectionState;
+  connected: boolean;
+  bot_user: GatewayBotUser | null;
+  uptime_seconds: number;
+  buffered_events: number;
+  buffered_mentions: number;
+  last_event_at: string | null;
+  reconnect_count: number;
+  last_error: string | null;
+}
+
+export interface GatewayWebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "open", listener: () => void): void;
+  addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+  addEventListener(
+    type: "close",
+    listener: (event: { code: number; reason?: string }) => void,
+  ): void;
+  addEventListener(type: "error", listener: (event: unknown) => void): void;
+}
+
+export type WebSocketFactory = (url: string) => GatewayWebSocketLike;
+
+export interface DiscordGatewayOptions {
+  client: Pick<DiscordClient, "getGatewayBot">;
+  eventStore: EventRingBuffer;
+  tokenProvider: () => string | undefined;
+  enabled?: boolean;
+  gatewayUrl?: string;
+  intents?: number;
+  webSocketFactory?: WebSocketFactory;
+  jitterFn?: () => number;
+  initialReconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  invalidSessionDelayMs?: number;
+  onLog?: (message: string) => void;
+}
+
+interface GatewayPayload {
+  op: number;
+  d: unknown;
+  s?: number | null;
+  t?: string | null;
+}
+
+interface RawMessageCreate {
+  id: string;
+  guild_id?: string;
+  channel_id: string;
+  author: DiscordUser;
+  content?: string;
+  timestamp: string;
+  mentions?: Array<{ id: string }>;
+  attachments?: DiscordAttachment[];
+  embeds?: unknown[];
+  message_reference?: {
+    message_id?: string;
+  };
+}
+
+export function normalizeGatewayUrl(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  if (!url.searchParams.has("v")) {
+    url.searchParams.set("v", "10");
+  }
+  if (!url.searchParams.has("encoding")) {
+    url.searchParams.set("encoding", "json");
+  }
+  return url.toString();
+}
+
+function defaultWebSocketFactory(url: string): GatewayWebSocketLike {
+  if (typeof globalThis.WebSocket !== "function") {
+    throw new Error("Global WebSocket is unavailable in this Node.js runtime.");
+  }
+  return new globalThis.WebSocket(url) as unknown as GatewayWebSocketLike;
+}
+
+function describeFatalCloseCode(code: number, reason?: string): string {
+  const reasonSuffix = reason ? ` (${reason})` : "";
+  if (code === 4004) {
+    return `Discord Gateway authentication failed (close ${code}${reasonSuffix}). Verify DISCORD_BOT_TOKEN is a valid Bot token.`;
+  }
+  if (code === 4014) {
+    return `Discord Gateway disallowed intents (close ${code}${reasonSuffix}). Enable 'Message Content Intent' in the Discord Developer Portal (Application -> Bot -> Privileged Gateway Intents).`;
+  }
+  return `Discord Gateway closed with fatal code ${code}${reasonSuffix}.`;
+}
+
+export class DiscordGateway {
+  private readonly client: Pick<DiscordClient, "getGatewayBot">;
+  private readonly eventStore: EventRingBuffer;
+  private readonly tokenProvider: () => string | undefined;
+  private readonly enabled: boolean;
+  private readonly gatewayUrlOverride?: string;
+  private readonly intents: number;
+  private readonly webSocketFactory: WebSocketFactory;
+  private readonly jitterFn: () => number;
+  private readonly initialReconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
+  private readonly invalidSessionDelayMs: number;
+  private readonly onLog?: (message: string) => void;
+
+  private ws: GatewayWebSocketLike | null = null;
+  private state: GatewayConnectionState = "idle";
+  private botUser: GatewayBotUser | null = null;
+  private sessionId: string | null = null;
+  private resumeGatewayUrl: string | null = null;
+  private lastSequence: number | null = null;
+  private lastError: string | null = null;
+  private reconnectCount = 0;
+  private reconnectAttempt = 0;
+  private connectedAtMs: number | null = null;
+  private stopped = false;
+
+  private heartbeatInitialTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private awaitingHeartbeatAck = false;
+
+  constructor(options: DiscordGatewayOptions) {
+    this.client = options.client;
+    this.eventStore = options.eventStore;
+    this.tokenProvider = options.tokenProvider;
+    this.enabled = options.enabled ?? true;
+    this.gatewayUrlOverride = options.gatewayUrl;
+    this.intents = options.intents ?? DEFAULT_GATEWAY_INTENTS;
+    this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+    this.jitterFn = options.jitterFn ?? Math.random;
+    this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1_000;
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
+    this.invalidSessionDelayMs = options.invalidSessionDelayMs ?? 1_500;
+    this.onLog = options.onLog;
+
+    if (!this.enabled) {
+      this.state = "disabled";
+    }
+  }
+
+  getStatus(): GatewayStatus {
+    const uptimeSeconds =
+      this.state === "connected" && this.connectedAtMs !== null
+        ? Math.max(0, Math.floor((Date.now() - this.connectedAtMs) / 1000))
+        : 0;
+
+    return {
+      state: this.state,
+      connected: this.state === "connected",
+      bot_user: this.botUser,
+      uptime_seconds: uptimeSeconds,
+      buffered_events: this.eventStore.size,
+      buffered_mentions: this.eventStore.mentionCount,
+      last_event_at: this.eventStore.lastEventAt,
+      reconnect_count: this.reconnectCount,
+      last_error: this.lastError,
+    };
+  }
+
+  async start(): Promise<void> {
+    if (!this.enabled) {
+      this.state = "disabled";
+      return;
+    }
+    this.stopped = false;
+    await this.connect(false);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTimers();
+    const socket = this.ws;
+    this.ws = null;
+    if (socket) {
+      try {
+        socket.close(1000, "Server shutting down");
+      } catch {
+        // Ignore close errors during shutdown
+      }
+    }
+    if (this.enabled) {
+      this.state = "stopped";
+    }
+    this.connectedAtMs = null;
+    this.eventStore.flush();
+  }
+
+  private clearHeartbeatTimers(): void {
+    if (this.heartbeatInitialTimer !== null) {
+      clearTimeout(this.heartbeatInitialTimer);
+      this.heartbeatInitialTimer = null;
+    }
+    if (this.heartbeatIntervalTimer !== null) {
+      clearInterval(this.heartbeatIntervalTimer);
+      this.heartbeatIntervalTimer = null;
+    }
+    this.awaitingHeartbeatAck = false;
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeatTimers();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private log(message: string): void {
+    this.onLog?.(redactToken(message, this.tokenProvider()));
+  }
+
+  private async resolveConnectUrl(shouldResume: boolean): Promise<string> {
+    if (shouldResume && this.resumeGatewayUrl) {
+      return normalizeGatewayUrl(this.resumeGatewayUrl);
+    }
+    if (this.gatewayUrlOverride) {
+      return normalizeGatewayUrl(this.gatewayUrlOverride);
+    }
+    const info = await this.client.getGatewayBot();
+    if (!info?.url) {
+      throw new Error("Discord /gateway/bot response did not include a WebSocket URL.");
+    }
+    return normalizeGatewayUrl(info.url);
+  }
+
+  private async connect(isReconnect: boolean): Promise<void> {
+    if (this.stopped || !this.enabled) {
+      return;
+    }
+
+    const token = this.tokenProvider()?.trim();
+    if (!token) {
+      this.state = "stopped";
+      this.lastError =
+        "DISCORD_BOT_TOKEN is not configured; Gateway listener is not connected.";
+      this.log(this.lastError);
+      return;
+    }
+
+    const shouldResume = Boolean(
+      isReconnect && this.sessionId && this.resumeGatewayUrl && this.lastSequence !== null,
+    );
+
+    this.state = isReconnect ? "reconnecting" : "connecting";
+
+    let wsUrl: string;
+    try {
+      wsUrl = await this.resolveConnectUrl(shouldResume);
+    } catch (err) {
+      const safeErr = redactToken(err instanceof Error ? err.message : String(err), token);
+      this.lastError = `Failed to resolve Discord Gateway URL: ${safeErr}`;
+      this.log(this.lastError);
+      this.scheduleReconnect();
+      return;
+    }
+
+    if (this.stopped) {
+      return;
+    }
+
+    let socket: GatewayWebSocketLike;
+    try {
+      socket = this.webSocketFactory(wsUrl);
+    } catch (err) {
+      const safeErr = redactToken(err instanceof Error ? err.message : String(err), token);
+      this.lastError = `Failed to create Gateway WebSocket: ${safeErr}`;
+      this.log(this.lastError);
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.ws = socket;
+
+    socket.addEventListener("open", () => {
+      if (this.ws !== socket) return;
+      this.log(`Gateway WebSocket opened (${shouldResume ? "resume" : "identify"})`);
+    });
+
+    socket.addEventListener("message", (event) => {
+      if (this.ws !== socket) return;
+      this.handleRawMessage(socket, event.data);
+    });
+
+    socket.addEventListener("error", (event) => {
+      if (this.ws !== socket) return;
+      const errDetail =
+        event instanceof Error
+          ? event.message
+          : typeof event === "object" && event !== null && "message" in event
+            ? String((event as { message: unknown }).message)
+            : "WebSocket transport error";
+      this.lastError = redactToken(errDetail, token);
+      this.log(`Gateway WebSocket error: ${this.lastError}`);
+    });
+
+    socket.addEventListener("close", (event) => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      this.clearHeartbeatTimers();
+      this.connectedAtMs = null;
+
+      if (this.stopped) {
+        this.state = "stopped";
+        return;
+      }
+
+      if (FATAL_CLOSE_CODES.has(event.code)) {
+        this.state = "error";
+        this.lastError = describeFatalCloseCode(event.code, event.reason);
+        this.log(this.lastError);
+        return;
+      }
+
+      if (NON_RESUMABLE_CLOSE_CODES.has(event.code)) {
+        this.clearSession();
+      }
+
+      this.log(
+        `Gateway WebSocket closed (code ${event.code}${event.reason ? `: ${event.reason}` : ""}); scheduling reconnect`,
+      );
+      this.scheduleReconnect();
+    });
+  }
+
+  private clearSession(): void {
+    this.sessionId = null;
+    this.resumeGatewayUrl = null;
+    this.lastSequence = null;
+  }
+
+  private sendPayload(socket: GatewayWebSocketLike, payload: { op: number; d: unknown }): void {
+    if (this.ws !== socket || socket.readyState !== 1) {
+      return;
+    }
+    socket.send(JSON.stringify(payload));
+  }
+
+  private handleRawMessage(socket: GatewayWebSocketLike, data: unknown): void {
+    let text: string;
+    if (typeof data === "string") {
+      text = data;
+    } else if (data instanceof ArrayBuffer) {
+      text = new TextDecoder().decode(data);
+    } else if (Buffer.isBuffer(data)) {
+      text = data.toString("utf8");
+    } else {
+      return;
+    }
+
+    let payload: GatewayPayload;
+    try {
+      payload = JSON.parse(text) as GatewayPayload;
+    } catch {
+      return;
+    }
+
+    if (typeof payload.s === "number") {
+      this.lastSequence = payload.s;
+    }
+
+    switch (payload.op) {
+      case GATEWAY_OP.HELLO: {
+        const hello = payload.d as { heartbeat_interval?: number } | null;
+        const intervalMs = hello?.heartbeat_interval ?? 41_250;
+        this.startHeartbeat(socket, intervalMs);
+        this.sendIdentifyOrResume(socket);
+        break;
+      }
+
+      case GATEWAY_OP.HEARTBEAT: {
+        this.sendPayload(socket, { op: GATEWAY_OP.HEARTBEAT, d: this.lastSequence });
+        break;
+      }
+
+      case GATEWAY_OP.HEARTBEAT_ACK: {
+        this.awaitingHeartbeatAck = false;
+        break;
+      }
+
+      case GATEWAY_OP.RECONNECT: {
+        this.log("Gateway requested RECONNECT (op 7); reconnecting to resume session");
+        try {
+          socket.close(4000, "Reconnect requested");
+        } catch {
+          // Close handler triggers reconnect
+        }
+        break;
+      }
+
+      case GATEWAY_OP.INVALID_SESSION: {
+        const resumable = payload.d === true;
+        this.log(`Gateway sent INVALID_SESSION (op 9, resumable=${resumable})`);
+        if (!resumable) {
+          this.clearSession();
+        }
+        this.clearHeartbeatTimers();
+        if (this.ws === socket) {
+          this.ws = null;
+        }
+        try {
+          socket.close(4000, "Invalid session");
+        } catch {
+          // Ignore close error
+        }
+        this.scheduleReconnect(this.invalidSessionDelayMs);
+        break;
+      }
+
+      case GATEWAY_OP.DISPATCH: {
+        this.handleDispatch(payload.t ?? "", payload.d);
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private startHeartbeat(socket: GatewayWebSocketLike, intervalMs: number): void {
+    this.clearHeartbeatTimers();
+    const safeInterval = Math.max(20, intervalMs);
+    const jitter = Math.min(1, Math.max(0, this.jitterFn()));
+    const firstDelay = Math.max(10, Math.floor(safeInterval * jitter));
+
+    const sendHeartbeat = () => {
+      if (this.ws !== socket || this.stopped) {
+        this.clearHeartbeatTimers();
+        return;
+      }
+      if (this.awaitingHeartbeatAck) {
+        this.lastError = "Discord Gateway heartbeat ACK timeout; reconnecting.";
+        this.log(this.lastError);
+        this.clearHeartbeatTimers();
+        try {
+          socket.close(4000, "Heartbeat ACK timeout");
+        } catch {
+          // Ignore close error
+        }
+        return;
+      }
+      this.awaitingHeartbeatAck = true;
+      this.sendPayload(socket, { op: GATEWAY_OP.HEARTBEAT, d: this.lastSequence });
+    };
+
+    this.heartbeatInitialTimer = setTimeout(() => {
+      this.heartbeatInitialTimer = null;
+      sendHeartbeat();
+      if (this.ws === socket && !this.stopped) {
+        this.heartbeatIntervalTimer = setInterval(sendHeartbeat, safeInterval);
+      }
+    }, firstDelay);
+  }
+
+  private sendIdentifyOrResume(socket: GatewayWebSocketLike): void {
+    const token = this.tokenProvider()?.trim();
+    if (!token) {
+      return;
+    }
+
+    if (this.sessionId && this.lastSequence !== null) {
+      this.sendPayload(socket, {
+        op: GATEWAY_OP.RESUME,
+        d: {
+          token,
+          session_id: this.sessionId,
+          seq: this.lastSequence,
+        },
+      });
+      return;
+    }
+
+    this.sendPayload(socket, {
+      op: GATEWAY_OP.IDENTIFY,
+      d: {
+        token,
+        intents: this.intents,
+        properties: {
+          os: process.platform,
+          browser: "discord-mcp",
+          device: "discord-mcp",
+        },
+      },
+    });
+  }
+
+  private handleDispatch(eventType: string, data: unknown): void {
+    if (eventType === "READY") {
+      const ready = data as {
+        session_id?: string;
+        resume_gateway_url?: string;
+        user?: DiscordUser;
+      } | null;
+      if (ready?.session_id) {
+        this.sessionId = ready.session_id;
+      }
+      if (ready?.resume_gateway_url) {
+        this.resumeGatewayUrl = ready.resume_gateway_url;
+      }
+      if (ready?.user) {
+        this.botUser = {
+          id: ready.user.id,
+          username: ready.user.username,
+          global_name: ready.user.global_name ?? null,
+        };
+      }
+      this.state = "connected";
+      this.lastError = null;
+      this.reconnectAttempt = 0;
+      this.connectedAtMs = Date.now();
+      this.log(`Gateway READY as ${this.botUser?.username ?? "bot"}`);
+      return;
+    }
+
+    if (eventType === "RESUMED") {
+      this.state = "connected";
+      this.lastError = null;
+      this.reconnectAttempt = 0;
+      this.connectedAtMs = Date.now();
+      this.log("Gateway session RESUMED");
+      return;
+    }
+
+    if (eventType === "MESSAGE_CREATE") {
+      this.handleMessageCreate(data as RawMessageCreate | null);
+    }
+  }
+
+  private handleMessageCreate(raw: RawMessageCreate | null): void {
+    // Strictly ignore non-guild / DM messages (server channels only)
+    if (!raw || !raw.guild_id || !raw.id || !raw.channel_id || !raw.author) {
+      return;
+    }
+
+    const content = typeof raw.content === "string" ? raw.content : "";
+    const botId = this.botUser?.id;
+    const mentionsBot = Boolean(
+      botId &&
+        ((Array.isArray(raw.mentions) && raw.mentions.some((m) => m.id === botId)) ||
+          content.includes(`<@${botId}>`) ||
+          content.includes(`<@!${botId}>`)),
+    );
+
+    const record: DiscordEventRecord = {
+      id: raw.id,
+      guild_id: raw.guild_id,
+      channel_id: raw.channel_id,
+      author: {
+        id: raw.author.id,
+        username: raw.author.username,
+        global_name: raw.author.global_name ?? null,
+        bot: Boolean(raw.author.bot),
+      },
+      content,
+      timestamp: raw.timestamp,
+      reply_to_message_id: raw.message_reference?.message_id ?? null,
+      mentions_bot: mentionsBot,
+      attachments: (raw.attachments ?? []).map((att) => ({
+        id: att.id,
+        filename: att.filename,
+        url: att.url,
+        content_type: att.content_type ?? null,
+        size: att.size,
+      })),
+      embed_count: raw.embeds?.length ?? 0,
+    };
+
+    this.eventStore.push(record);
+  }
+
+  private scheduleReconnect(explicitDelayMs?: number): void {
+    if (this.stopped || !this.enabled || this.reconnectTimer !== null) {
+      return;
+    }
+
+    const delayMs =
+      explicitDelayMs ??
+      Math.min(
+        this.maxReconnectDelayMs,
+        this.initialReconnectDelayMs * Math.pow(2, this.reconnectAttempt),
+      );
+    this.reconnectAttempt += 1;
+    this.reconnectCount += 1;
+    this.state = "reconnecting";
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect(true);
+    }, delayMs);
+  }
+}

@@ -522,6 +522,13 @@ export class DiscordClient {
     };
   }
 
+  async getGatewayBot(): Promise<{
+    url: string;
+    shards?: number;
+  }> {
+    return this.request<{ url: string; shards?: number }>("GET", "/gateway/bot");
+  }
+
   async listGuilds(
     options: { limit?: number; before?: string; after?: string } = {},
   ): Promise<
