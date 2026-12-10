@@ -1,3 +1,5 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -6,6 +8,27 @@ import type { CopilotBridgeStatus } from "./copilot-bridge.js";
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "./discord.js";
 import type { EventRingBuffer } from "./events.js";
 import type { GatewayStatus } from "./gateway.js";
+
+const MAX_MCP_UPLOAD_FILES = 10;
+const MAX_MCP_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB
+
+function guessUploadContentType(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".mp4") return "video/mp4";
+  if (ext === ".webm") return "video/webm";
+  if (ext === ".mov") return "video/quicktime";
+  if (ext === ".mp3") return "audio/mpeg";
+  if (ext === ".ogg" || ext === ".opus") return "audio/ogg";
+  if (ext === ".wav") return "audio/wav";
+  if (ext === ".pdf") return "application/pdf";
+  if (ext === ".txt" || ext === ".md" || ext === ".log") return "text/plain; charset=utf-8";
+  if (ext === ".json") return "application/json; charset=utf-8";
+  return "application/octet-stream";
+}
 
 export const SERVER_NAME = "discord-mcp";
 export const SERVER_VERSION = "1.0.0";
@@ -203,17 +226,26 @@ export function createDiscordMcpServer(
     {
       title: "Send Message",
       description:
-        "Send a message (up to 2000 characters) to a Discord channel, optionally replying to an existing message.",
+        "Send a message (up to 2000 characters) and/or local file attachments to a Discord channel over UTF-8 JSON-RPC, optionally replying to an existing message or sending silently.",
       inputSchema: {
         channel_id: snowflakeSchema.describe("Discord channel ID."),
         content: z
           .string()
-          .min(1, "Message content must not be empty.")
           .max(MAX_MESSAGE_LENGTH, `Message content cannot exceed ${MAX_MESSAGE_LENGTH} characters.`)
-          .describe("Message text to send (1-2000 characters)."),
+          .optional()
+          .describe("Message text to send (up to 2000 characters; optional if file_paths is provided)."),
         reply_to_message_id: snowflakeSchema
           .optional()
           .describe("Optional message ID in the same channel to reply to."),
+        silent: z
+          .boolean()
+          .optional()
+          .describe("Optional: suppress Discord push notifications (@silent flag)."),
+        file_paths: z
+          .array(z.string().min(1))
+          .max(MAX_MCP_UPLOAD_FILES)
+          .optional()
+          .describe("Optional list of local absolute file paths to attach (images, videos, documents)."),
       },
       annotations: {
         readOnlyHint: false,
@@ -222,12 +254,35 @@ export function createDiscordMcpServer(
         openWorldHint: true,
       },
     },
-    async ({ channel_id, content, reply_to_message_id }) =>
-      runTool(() =>
-        client.sendMessage(channel_id, content, {
+    async ({ channel_id, content, reply_to_message_id, silent, file_paths }) =>
+      runTool(() => {
+        const files = (file_paths ?? []).map((filePath) => {
+          if (!existsSync(filePath)) {
+            throw new Error(`Attachment file not found: ${filePath}`);
+          }
+          const st = statSync(filePath);
+          if (!st.isFile()) {
+            throw new Error(`Attachment path is not a regular file: ${filePath}`);
+          }
+          if (st.size > MAX_MCP_UPLOAD_FILE_BYTES) {
+            throw new Error(
+              `Attachment file exceeds ${Math.round(MAX_MCP_UPLOAD_FILE_BYTES / (1024 * 1024))} MiB limit: ${filePath}`,
+            );
+          }
+          const filename = path.basename(filePath);
+          const data = new Uint8Array(readFileSync(filePath));
+          return {
+            filename,
+            data,
+            contentType: guessUploadContentType(filename),
+          };
+        });
+        return client.sendMessage(channel_id, content ?? "", {
           replyToMessageId: reply_to_message_id,
-        }),
-      ),
+          silent,
+          files: files.length > 0 ? files : undefined,
+        });
+      }),
   );
 
   server.registerTool(

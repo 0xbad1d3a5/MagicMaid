@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -41,7 +42,9 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       req.on("data", (chunk) => chunks.push(chunk));
       req.on("end", () => {
         const bodyText = Buffer.concat(chunks).toString("utf8");
-        const parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : undefined;
+        const isMultipart = String(req.headers["content-type"] ?? "").includes("multipart/form-data");
+        const parsedBody =
+          bodyText && !isMultipart ? (JSON.parse(bodyText) as Record<string, unknown>) : undefined;
 
         const sendJson = (status: number, payload: unknown) => {
           res.writeHead(status, { "content-type": "application/json" });
@@ -101,6 +104,21 @@ describe("Discord MCP server end-to-end (stdio)", () => {
         }
 
         if (method === "POST" && url === `/api/v10/channels/${CHANNEL_ID}/messages`) {
+          if (isMultipart) {
+            const payloadMatch = bodyText.match(/name="payload_json"\r\n\r\n([^\r\n]+)/);
+            const payload = payloadMatch ? (JSON.parse(payloadMatch[1]) as Record<string, unknown>) : {};
+            const fileMatch = bodyText.match(/filename="([^"]+)"/);
+            return sendJson(200, {
+              id: "333333333333333335",
+              channel_id: CHANNEL_ID,
+              author: { id: "999999999999999999", username: "TestDiscordBot", discriminator: "0", bot: true },
+              content: String(payload.content ?? ""),
+              timestamp: "2026-01-01T12:01:30.000Z",
+              attachments: fileMatch
+                ? [{ id: "1", filename: fileMatch[1], url: `https://cdn.discordapp.test/${fileMatch[1]}`, size: 4 }]
+                : [],
+            });
+          }
           return sendJson(200, {
             id: "333333333333333334",
             channel_id: CHANNEL_ID,
@@ -228,6 +246,28 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       const sendJson = JSON.parse(extractText(sendRes as never));
       assert.equal(sendJson.id, "333333333333333334");
       assert.equal(sendJson.reply_to_message_id, MESSAGE_ID);
+
+      // Verify UTF-8 emojis + local file_paths upload directly through MCP send_message
+      const tmpUploadDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-upload-"));
+      try {
+        const samplePng = path.join(tmpUploadDir, "teto.png");
+        writeFileSync(samplePng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        const fileSendRes = await client.callTool({
+          name: "send_message",
+          arguments: {
+            channel_id: CHANNEL_ID,
+            content: "-# 📌 Carried Over — ✦ ✨",
+            silent: true,
+            file_paths: [samplePng],
+          },
+        });
+        const fileSendJson = JSON.parse(extractText(fileSendRes as never));
+        assert.equal(fileSendJson.id, "333333333333333335");
+        assert.equal(fileSendJson.content, "-# 📌 Carried Over — ✦ ✨");
+        assert.equal(fileSendJson.attachments?.[0]?.filename, "teto.png");
+      } finally {
+        rmSync(tmpUploadDir, { recursive: true, force: true });
+      }
 
       const editRes = await client.callTool({
         name: "edit_message",

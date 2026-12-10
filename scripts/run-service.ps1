@@ -14,6 +14,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Continue"
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+[Environment]::SetEnvironmentVariable("PYTHONUTF8", "1", "Process")
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $entrypoint = Join-Path $projectRoot "dist\http.js"
