@@ -387,9 +387,12 @@ const PY_READ_FILE = [
 const PY_WRITE_FILE = [
   "import sys, os",
   "p = sys.argv[1]",
-  "real = os.path.realpath(os.path.dirname(p))",
   "ws = os.path.realpath('/workspace')",
-  "if real != ws and not real.startswith(ws + '/'): sys.stderr.write('Path escapes /workspace\\n'); sys.exit(4)",
+  "if os.path.islink(p): sys.stderr.write('Refusing to write through symlink\\n'); sys.exit(4)",
+  "real_parent = os.path.realpath(os.path.dirname(p))",
+  "if real_parent != ws and not real_parent.startswith(ws + '/'): sys.stderr.write('Path escapes /workspace\\n'); sys.exit(4)",
+  "real_target = os.path.realpath(p)",
+  "if real_target == ws or not real_target.startswith(ws + '/'): sys.stderr.write('Path escapes /workspace\\n'); sys.exit(4)",
   "os.makedirs(os.path.dirname(p), exist_ok=True)",
   "data = sys.stdin.buffer.read()",
   "with open(p, 'wb') as f: f.write(data)",
@@ -655,6 +658,9 @@ export class DockerSandbox {
     }
     await this.ensureRunning();
     const target = assertInsideWorkspace(normalizeSandboxPath(filePath, "/workspace"));
+    if (target === "/workspace") {
+      throw new Error("Write path must be a file inside /workspace, not /workspace itself.");
+    }
 
     const relFromWorkspace = path.posix.relative("/workspace", target);
     const hostTarget = path.join(this.workspaceDir, ...relFromWorkspace.split("/"));

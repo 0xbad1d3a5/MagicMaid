@@ -1,0 +1,283 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { PersistedProgressEntry } from "./bridge-format.js";
+import {
+  parseContextTier,
+  parseReasoningEffort,
+  type ContextTier,
+  type ReasoningEffort,
+} from "./config.js";
+
+export interface PersistedUserModelSettings {
+  model?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  context_tier?: ContextTier | null;
+}
+
+interface PersistedBridgeSettings extends PersistedUserModelSettings {
+  users?: Record<string, PersistedUserModelSettings>;
+}
+
+/**
+ * Writes UTF-8 text atomically via a temp sibling file + rename, falling back cleanly
+ * on Windows transient locks and removing any leftover temp file.
+ */
+export function atomicWriteFileSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.tmp`;
+  writeFileSync(tmpPath, content, "utf8");
+  try {
+    renameSync(tmpPath, targetPath);
+  } catch {
+    writeFileSync(targetPath, content, "utf8");
+    try {
+      if (existsSync(tmpPath)) {
+        unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore temp cleanup errors
+    }
+  }
+}
+
+export class BridgeStore {
+  private readonly legacySessionIdFilePath: string;
+  private readonly explicitLegacySessionId?: string;
+  private readonly sessionsFilePath: string;
+  private readonly settingsFilePath: string;
+  private readonly activeProgressFilePath: string;
+  private readonly onLog: (message: string) => void;
+
+  constructor(options: {
+    legacySessionIdFilePath: string;
+    explicitLegacySessionId?: string;
+    sessionsFilePath: string;
+    settingsFilePath: string;
+    activeProgressFilePath: string;
+    onLog: (message: string) => void;
+  }) {
+    this.legacySessionIdFilePath = options.legacySessionIdFilePath;
+    this.explicitLegacySessionId = options.explicitLegacySessionId;
+    this.sessionsFilePath = options.sessionsFilePath;
+    this.settingsFilePath = options.settingsFilePath;
+    this.activeProgressFilePath = options.activeProgressFilePath;
+    this.onLog = options.onLog;
+  }
+
+  loadLegacySessionId(): string | null {
+    if (this.explicitLegacySessionId) {
+      return this.explicitLegacySessionId;
+    }
+    try {
+      if (existsSync(this.legacySessionIdFilePath)) {
+        const existing = readFileSync(this.legacySessionIdFilePath, "utf8").trim();
+        if (existing) {
+          return existing;
+        }
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to read session ID file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return null;
+  }
+
+  loadSessionsMap(): Record<string, string> {
+    const map: Record<string, string> = {};
+    try {
+      if (!existsSync(this.sessionsFilePath)) {
+        return map;
+      }
+      const raw = readFileSync(this.sessionsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return map;
+      }
+      for (const [userId, sid] of Object.entries(parsed)) {
+        if (typeof sid === "string" && sid.trim()) {
+          map[userId] = sid.trim();
+        }
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to read sessions map file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return map;
+  }
+
+  persistSessions(sessionsByUser: Record<string, string>, primarySessionId: string | null): void {
+    try {
+      atomicWriteFileSync(this.sessionsFilePath, `${JSON.stringify(sessionsByUser, null, 2)}\n`);
+    } catch (err) {
+      this.onLog(
+        `Failed to persist sessions map: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (primarySessionId) {
+      try {
+        atomicWriteFileSync(this.legacySessionIdFilePath, `${primarySessionId}\n`);
+      } catch (err) {
+        this.onLog(
+          `Failed to persist legacy session ID: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  loadSettingsMap(): {
+    users: Record<string, PersistedUserModelSettings>;
+    legacy?: PersistedUserModelSettings;
+  } {
+    const result: {
+      users: Record<string, PersistedUserModelSettings>;
+      legacy?: PersistedUserModelSettings;
+    } = { users: {} };
+
+    try {
+      if (!existsSync(this.settingsFilePath)) {
+        return result;
+      }
+      const raw = readFileSync(this.settingsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as PersistedBridgeSettings | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return result;
+      }
+      if (parsed.users && typeof parsed.users === "object" && !Array.isArray(parsed.users)) {
+        for (const [uid, val] of Object.entries(parsed.users)) {
+          const parsedUser = this.parseUserModelSettings(val);
+          if (parsedUser) {
+            result.users[uid] = parsedUser;
+          }
+        }
+      }
+      const legacy = this.parseUserModelSettings(parsed);
+      if (legacy) {
+        result.legacy = legacy;
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to load persisted bridge settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return result;
+  }
+
+  persistSettings(usersPayload: Record<string, PersistedUserModelSettings>): void {
+    if (Object.keys(usersPayload).length === 0) {
+      this.removeFileIfExists(this.settingsFilePath, "persisted bridge settings");
+      return;
+    }
+    try {
+      const payload: PersistedBridgeSettings = { users: usersPayload };
+      atomicWriteFileSync(this.settingsFilePath, `${JSON.stringify(payload, null, 2)}\n`);
+    } catch (err) {
+      this.onLog(
+        `Failed to persist bridge settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  readActiveProgress(): PersistedProgressEntry[] {
+    try {
+      if (!existsSync(this.activeProgressFilePath)) {
+        return [];
+      }
+      const raw = readFileSync(this.activeProgressFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { entries?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.entries)) {
+        return [];
+      }
+      const out: PersistedProgressEntry[] = [];
+      for (const item of parsed.entries) {
+        if (
+          item &&
+          typeof item === "object" &&
+          typeof (item as PersistedProgressEntry).channel_id === "string" &&
+          typeof (item as PersistedProgressEntry).message_id === "string"
+        ) {
+          const entry = item as PersistedProgressEntry;
+          out.push({
+            channel_id: entry.channel_id,
+            message_id: entry.message_id,
+            user_id: typeof entry.user_id === "string" ? entry.user_id : "",
+            started_at: typeof entry.started_at === "string" ? entry.started_at : "",
+          });
+        }
+      }
+      return out;
+    } catch (err) {
+      this.onLog(
+        `Failed to read active progress file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  persistActiveProgress(entries: PersistedProgressEntry[]): void {
+    if (entries.length === 0) {
+      this.removeFileIfExists(this.activeProgressFilePath, "active progress file");
+      return;
+    }
+    try {
+      atomicWriteFileSync(
+        this.activeProgressFilePath,
+        `${JSON.stringify({ entries }, null, 2)}\n`,
+      );
+    } catch (err) {
+      this.onLog(
+        `Failed to persist active progress file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private removeFileIfExists(filePath: string, label: string): void {
+    try {
+      if (existsSync(filePath)) {
+        unlinkSync(filePath);
+      }
+    } catch (err) {
+      this.onLog(`Failed to remove ${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private parseUserModelSettings(raw: unknown): PersistedUserModelSettings | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return undefined;
+    }
+    const obj = raw as Record<string, unknown>;
+    const out: PersistedUserModelSettings = {};
+    let hasAny = false;
+    if (typeof obj.model === "string" && obj.model.trim()) {
+      out.model = obj.model.trim();
+      hasAny = true;
+    } else if (obj.model === null) {
+      out.model = null;
+      hasAny = true;
+    }
+    if (typeof obj.reasoning_effort === "string") {
+      const valid = parseReasoningEffort(obj.reasoning_effort);
+      if (valid) {
+        out.reasoning_effort = valid;
+        hasAny = true;
+      }
+    } else if (obj.reasoning_effort === null) {
+      out.reasoning_effort = null;
+      hasAny = true;
+    }
+    if (typeof obj.context_tier === "string") {
+      const valid = parseContextTier(obj.context_tier);
+      if (valid) {
+        out.context_tier = valid;
+        hasAny = true;
+      }
+    } else if (obj.context_tier === null) {
+      out.context_tier = null;
+      hasAny = true;
+    }
+    return hasAny ? out : undefined;
+  }
+}

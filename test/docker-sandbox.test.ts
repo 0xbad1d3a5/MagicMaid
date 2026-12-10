@@ -117,6 +117,10 @@ describe("DockerSandbox helpers & container hardening", () => {
         () => sandbox.writeFile("../escape.txt", "nope"),
         /inside \/workspace/i,
       );
+      await assert.rejects(
+        () => sandbox.writeFile("/workspace", "nope"),
+        /not \/workspace itself/i,
+      );
 
       const readRes = await sandbox.readFile("notes/test.txt");
       assert.equal(readRes.path, "/workspace/notes/test.txt");

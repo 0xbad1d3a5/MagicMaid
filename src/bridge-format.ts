@@ -1,0 +1,371 @@
+import { redactToken, type SandboxMode, type UserRole } from "./config.js";
+import type { AcpProgressUpdate } from "./copilot-acp.js";
+import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
+import type { DiscordEventRecord } from "./events.js";
+
+export interface ProgressState {
+  latestMessageText: string;
+  activeTool: string | null;
+  lastCompletedTool: string | null;
+  sawThought: boolean;
+}
+
+export interface PersistedProgressEntry {
+  channel_id: string;
+  message_id: string;
+  user_id: string;
+  started_at: string;
+}
+
+export interface ProgressDiscordClient {
+  sendMessage: DiscordClient["sendMessage"];
+  editMessage: DiscordClient["editMessage"];
+}
+
+export function stripBotMention(
+  content: string,
+  botUserId?: string | null,
+  botRoleIds?: readonly string[],
+): string {
+  let result = content;
+
+  if (botUserId) {
+    const escaped = botUserId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mentionRe = new RegExp(`<@!?${escaped}>`, "g");
+    result = result.replace(mentionRe, "");
+  }
+
+  if (botRoleIds && botRoleIds.length > 0) {
+    for (const roleId of botRoleIds) {
+      if (!roleId) continue;
+      const escaped = roleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const roleMentionRe = new RegExp(`<@&${escaped}>`, "g");
+      result = result.replace(roleMentionRe, "");
+    }
+  }
+
+  return result.replace(/[ \t]{2,}/g, " ").trim();
+}
+
+export function formatBridgePrompt(
+  event: DiscordEventRecord,
+  cleanedText: string,
+  role?: UserRole,
+  sandboxMode?: SandboxMode,
+): string {
+  const authorLabel = event.author.global_name
+    ? `${event.author.global_name} (@${event.author.username})`
+    : `@${event.author.username}`;
+
+  const roleTag = role ? `, role=${role}` : "";
+  const lines = [
+    `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}${roleTag}), message_id=${event.id}]`,
+  ];
+
+  if (cleanedText) {
+    lines.push(cleanedText);
+  }
+
+  if (event.attachments.length > 0) {
+    const attSummary = event.attachments
+      .map((a) => `- ${a.filename} (${a.url})`)
+      .join("\n");
+    lines.push(`Attachments:\n${attSummary}`);
+  }
+
+  if (role === "user" && sandboxMode === "docker") {
+    lines.push(
+      "",
+      "(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC.)",
+    );
+  }
+
+  lines.push(
+    "",
+    "(Note: Your final text output will automatically be posted back as a Discord reply to this message; do not duplicate the same reply using send_message.)",
+  );
+
+  return lines.join("\n");
+}
+
+function findOpenCodeFence(text: string): string | null {
+  let openLang: string | null = null;
+  const lines = text.split("\n");
+  for (const line of lines) {
+    const match = /^```([A-Za-z0-9_+-]*)/.exec(line.trim());
+    if (match) {
+      if (openLang === null) {
+        openLang = match[1] ?? "";
+      } else {
+        openLang = null;
+      }
+    }
+  }
+  return openLang;
+}
+
+export function splitDiscordMessage(
+  text: string,
+  maxLength: number = MAX_MESSAGE_LENGTH,
+): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return [];
+  }
+  if (trimmed.length <= maxLength) {
+    return [trimmed];
+  }
+
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  const fenceCloseSuffix = "\n```";
+
+  while (remaining.length > 0) {
+    if (remaining.length <= maxLength) {
+      chunks.push(remaining);
+      break;
+    }
+
+    const searchLimit = Math.max(1, maxLength - fenceCloseSuffix.length);
+    const slice = remaining.slice(0, searchLimit);
+
+    let splitAt = slice.lastIndexOf("\n\n");
+    if (splitAt < Math.floor(searchLimit * 0.35)) {
+      splitAt = slice.lastIndexOf("\n");
+    }
+    if (splitAt < Math.floor(searchLimit * 0.35)) {
+      splitAt = slice.lastIndexOf(" ");
+    }
+    if (splitAt <= 0) {
+      splitAt = searchLimit;
+    }
+
+    let chunk = remaining.slice(0, splitAt).trimEnd();
+    if (!chunk) {
+      chunk = remaining.slice(0, searchLimit);
+      splitAt = searchLimit;
+    }
+
+    let rest = remaining.slice(splitAt).trimStart();
+    const openFenceLang = findOpenCodeFence(chunk);
+    if (openFenceLang !== null && rest.length > 0) {
+      chunk = `${chunk}${fenceCloseSuffix}`;
+      rest = `\`\`\`${openFenceLang}\n${rest}`;
+    }
+
+    chunks.push(chunk);
+    remaining = rest;
+  }
+
+  return chunks;
+}
+
+export function extractConciseSentences(rawText: string, maxChars = 220): string {
+  const withoutCodeBlocks = rawText.replace(/```[\s\S]*?```/g, " ");
+  const cleaned = withoutCodeBlocks
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/[*_~#>]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) {
+    return "";
+  }
+
+  const sentenceMatch = cleaned.match(/^[^.!?]+[.!?](?:\s+[^.!?]+[.!?])?/);
+  const candidate = sentenceMatch ? sentenceMatch[0].trim() : cleaned;
+
+  if (candidate.length <= maxChars) {
+    return candidate;
+  }
+  const truncated = candidate.slice(0, maxChars - 1);
+  const lastSpace = truncated.lastIndexOf(" ");
+  const cut = lastSpace > Math.floor(maxChars * 0.5) ? truncated.slice(0, lastSpace) : truncated;
+  return `${cut.trimEnd()}…`;
+}
+
+export function formatProgressMessage(
+  state: ProgressState,
+  elapsedSeconds: number,
+  token?: string,
+): string {
+  const msgSummary = extractConciseSentences(state.latestMessageText, 190);
+  const toolLabel = state.activeTool ? redactToken(state.activeTool, token).slice(0, 80) : null;
+  const completedLabel = state.lastCompletedTool
+    ? redactToken(state.lastCompletedTool, token).slice(0, 80)
+    : null;
+
+  let body: string;
+  if (msgSummary && toolLabel) {
+    body = `${msgSummary} — Running ${toolLabel}`;
+  } else if (msgSummary) {
+    body = msgSummary;
+  } else if (toolLabel) {
+    body = `Running ${toolLabel}…`;
+  } else if (completedLabel) {
+    body = `Finished ${completedLabel}; working…`;
+  } else if (state.sawThought) {
+    body = "Thinking…";
+  } else {
+    body = "Working…";
+  }
+
+  const sanitized = redactToken(body, token);
+  const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
+  if (elapsedSeconds <= 0) {
+    return `⏳ ${clamped}`;
+  }
+  const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
+  return `⏳ ${clamped} (${safeElapsed}s)`;
+}
+
+export class TurnProgressTracker {
+  private readonly client: ProgressDiscordClient;
+  private readonly channelId: string;
+  private readonly triggerMessageId: string;
+  private readonly intervalMs: number;
+  private readonly tokenProvider?: () => string | undefined;
+  private readonly onMessageCreated?: (messageId: string) => void;
+  private readonly onLog: (message: string) => void;
+
+  private readonly startedAtMs = Date.now();
+  private readonly state: ProgressState = {
+    latestMessageText: "",
+    activeTool: null,
+    lastCompletedTool: null,
+    sawThought: false,
+  };
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private progressMessageId: string | null = null;
+  private inFlight: Promise<void> | null = null;
+  private stopped = false;
+  private dismissed = false;
+
+  constructor(options: {
+    client: ProgressDiscordClient;
+    channelId: string;
+    triggerMessageId: string;
+    intervalMs: number;
+    tokenProvider?: () => string | undefined;
+    onMessageCreated?: (messageId: string) => void;
+    onLog: (message: string) => void;
+  }) {
+    this.client = options.client;
+    this.channelId = options.channelId;
+    this.triggerMessageId = options.triggerMessageId;
+    this.intervalMs = options.intervalMs;
+    this.tokenProvider = options.tokenProvider;
+    this.onMessageCreated = options.onMessageCreated;
+    this.onLog = options.onLog;
+  }
+
+  start(): void {
+    if (this.intervalMs <= 0 || this.stopped) {
+      return;
+    }
+    void this.tick(true);
+    this.timer = setInterval(() => {
+      void this.tick(false);
+    }, this.intervalMs);
+  }
+
+  record(update: AcpProgressUpdate): void {
+    if (this.stopped) {
+      return;
+    }
+    if (update.kind === "message" && update.text) {
+      this.state.latestMessageText = update.text;
+      return;
+    }
+    if (update.kind === "tool") {
+      const done =
+        update.toolStatus === "completed" ||
+        update.toolStatus === "failed" ||
+        update.toolStatus === "cancelled" ||
+        update.toolStatus === "done";
+      if (done) {
+        if (update.toolName) {
+          this.state.lastCompletedTool = update.toolName;
+        } else if (this.state.activeTool) {
+          this.state.lastCompletedTool = this.state.activeTool;
+        }
+        this.state.activeTool = null;
+      } else if (update.toolName) {
+        this.state.activeTool = update.toolName;
+      }
+      return;
+    }
+    if (update.kind === "thought") {
+      this.state.sawThought = true;
+    }
+  }
+
+  stopTimer(): void {
+    this.stopped = true;
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async finish(): Promise<string | null> {
+    this.stopTimer();
+    if (this.inFlight) {
+      await this.inFlight;
+    }
+    return this.progressMessageId;
+  }
+
+  async dismiss(): Promise<string | null> {
+    const msgId = await this.finish();
+    if (this.dismissed) {
+      return null;
+    }
+    this.dismissed = true;
+    this.progressMessageId = null;
+    return msgId;
+  }
+
+  private async tick(immediate = false): Promise<void> {
+    if (this.stopped || this.inFlight !== null) {
+      return;
+    }
+
+    const elapsedSeconds = immediate
+      ? 0
+      : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
+    const text = formatProgressMessage(this.state, elapsedSeconds, this.tokenProvider?.());
+
+    const op = (async () => {
+      try {
+        if (!this.progressMessageId) {
+          const sent = await this.client.sendMessage(this.channelId, text, {
+            replyToMessageId: this.triggerMessageId,
+            repliedUser: false,
+            silent: true,
+          });
+          this.progressMessageId = sent.id;
+          this.onMessageCreated?.(sent.id);
+        } else {
+          await this.client.editMessage(this.channelId, this.progressMessageId, text, {
+            repliedUser: false,
+          });
+        }
+      } catch (err) {
+        this.onLog(
+          `Progress update failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
+
+    this.inFlight = op;
+    try {
+      await op;
+    } finally {
+      if (this.inFlight === op) {
+        this.inFlight = null;
+      }
+    }
+  }
+}

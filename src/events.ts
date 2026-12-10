@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import path from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { atomicWriteFileSync } from "./bridge-store.js";
 import { assertSnowflake } from "./discord.js";
 
 export interface DiscordEventRecord {
@@ -220,17 +220,8 @@ export class EventRingBuffer {
       return;
     }
     try {
-      const dir = path.dirname(this.storePath);
-      mkdirSync(dir, { recursive: true });
       const payload = JSON.stringify(this.events, null, 2);
-      const tmpPath = `${this.storePath}.tmp`;
-      writeFileSync(tmpPath, payload, "utf8");
-      try {
-        renameSync(tmpPath, this.storePath);
-      } catch {
-        // Fallback for Windows transient file-lock during atomic rename
-        writeFileSync(this.storePath, payload, "utf8");
-      }
+      atomicWriteFileSync(this.storePath, payload);
     } catch (err) {
       this.onError?.(err);
     }

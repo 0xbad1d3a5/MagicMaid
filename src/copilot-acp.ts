@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+import { appendCopilotPolicyAndModelArgs } from "./bridge-roles.js";
 import { redactToken, type ContextTier, type ReasoningEffort } from "./config.js";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -128,63 +130,7 @@ export function buildCopilotAcpArgs(
     "--autopilot",
     "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
   ];
-
-  if (options.restricted) {
-    // Restricted roles never receive --allow-all, --allow-all-tools, or --allow-tool discord.
-  } else if (options.allowAll) {
-    args.push("--allow-all");
-  } else if (options.allowAllTools) {
-    args.push("--allow-all-tools");
-  } else {
-    args.push("--allow-tool", "discord");
-  }
-
-  if (options.disallowTempDir) {
-    args.push("--disallow-temp-dir");
-  }
-  if (options.noCustomInstructions) {
-    args.push("--no-custom-instructions");
-  }
-  if (options.disableBuiltinMcps) {
-    args.push("--disable-builtin-mcps");
-  }
-  if (options.disableMcpServers && options.disableMcpServers.length > 0) {
-    for (const serverName of options.disableMcpServers) {
-      if (serverName.trim()) {
-        args.push("--disable-mcp-server", serverName.trim());
-      }
-    }
-  }
-  if (options.availableTools && options.availableTools.length > 0) {
-    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
-    if (tools.length > 0) {
-      args.push("--available-tools", ...tools);
-    }
-  }
-  if (options.allowTools && options.allowTools.length > 0) {
-    const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);
-    if (allowed.length > 0) {
-      args.push("--allow-tool", ...allowed);
-    }
-  }
-  if (options.denyTools && options.denyTools.length > 0) {
-    const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
-    if (denied.length > 0) {
-      args.push("--deny-tool", ...denied);
-    }
-  }
-
-  if (options.model) {
-    args.push("--model", options.model);
-  }
-  if (options.reasoningEffort) {
-    args.push("--reasoning-effort", options.reasoningEffort);
-  }
-  if (options.contextTier) {
-    args.push("--context", options.contextTier);
-  }
-
-  return args;
+  return appendCopilotPolicyAndModelArgs(args, options);
 }
 
 function isSessionNotFoundError(err: unknown): boolean {
@@ -224,6 +170,7 @@ export class CopilotAcpClient {
   private readonly onLog?: (message: string) => void;
 
   private child: ChildProcess | null = null;
+  private stdoutDecoder = new StringDecoder("utf8");
   private stdoutBuffer = "";
   private nextRpcId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -632,6 +579,7 @@ export class CopilotAcpClient {
     });
 
     this.child = child;
+    this.stdoutDecoder = new StringDecoder("utf8");
     this.stdoutBuffer = "";
     this.initialized = false;
     this.configOptions = [];
@@ -730,7 +678,7 @@ export class CopilotAcpClient {
   }
 
   private handleStdoutChunk(chunk: Buffer): void {
-    this.stdoutBuffer += chunk.toString("utf8");
+    this.stdoutBuffer += this.stdoutDecoder.write(chunk);
     if (this.stdoutBuffer.length > MAX_LINE_BUFFER_BYTES) {
       this.stdoutBuffer = this.stdoutBuffer.slice(-MAX_LINE_BUFFER_BYTES);
     }

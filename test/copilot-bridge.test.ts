@@ -1452,6 +1452,42 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
       assert.equal(cliRuns, 1);
 
+      // 4. !nuke refuses while another user has an active turn in that same channel
+      let releaseAdminTurn!: () => void;
+      const blockingBridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          allowedUserIds: [ALLOWED_USER, OTHER_USER],
+          userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
+        }),
+        client,
+        cliRunner: () =>
+          new Promise<CopilotCliRunResult>((resolve) => {
+            releaseAdminTurn = () =>
+              resolve({ stdout: "admin done", stderr: "", exitCode: 0, timedOut: false });
+          }),
+      });
+      const prevNukeCount = nukeCount;
+      blockingBridge.handleEvent(
+        makeEvent({ id: "600000000000000305", content: `<@${BOT_ID}> long admin work` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      blockingBridge.handleEvent(
+        makeEvent({
+          id: "600000000000000306",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !nuke`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(nukeCount, prevNukeCount);
+      const blockedNotice = calls.sent.find((m) => m.replyToMessageId === "600000000000000306");
+      assert.match(blockedNotice?.content ?? "", /Another user's turn is currently running/i);
+      releaseAdminTurn();
+      await blockingBridge.waitForIdle();
+      blockingBridge.stop();
+
       bridge.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });

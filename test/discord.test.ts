@@ -301,7 +301,7 @@ describe("DiscordClient", () => {
     const client403 = new DiscordClient({
       botToken: TEST_TOKEN,
       apiBaseUrl: "https://mock.discord.test/api/v10",
-      fetchFn: async (input, init) => {
+      fetchFn: async (_input, init) => {
         const method = init?.method ?? "GET";
         if (method === "GET") {
           return jsonResponse([

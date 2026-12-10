@@ -129,38 +129,45 @@ No secrets are stored in Task Scheduler arguments — the task runs `node.exe C:
 
 ---
 
-## 3b. Optional: Single-Session Discord → GitHub Copilot CLI Bridge
+## 3b. Optional: Multi-User Discord → GitHub Copilot Bridge
 
-The shared HTTP/Gateway server (`dist/http.js`) includes an optional **single-session Copilot CLI bridge** that lets allowlisted users message the bot in server channels and receive replies from **one persistent GitHub Copilot session**.
+The shared HTTP/Gateway server (`dist/http.js`) includes an optional **multi-user Copilot bridge** that lets allowlisted users message the bot in server channels and receive replies from **their own persistent GitHub Copilot session** with role-based permissions.
 
-- **Warm persistent ACP mode (default, `COPILOT_BRIDGE_MODE=acp`):** Keeps **one warm `copilot --acp` (Agent Client Protocol) stdio JSON-RPC process** alive (pre-warmed right after the HTTP server begins listening on `127.0.0.1:3847/mcp`), reusing a single session via `session/load` / `session/new` so messages avoid per-turn cold boot and MCP respawn overhead. Live `!model` updates use `session/set_config_option` and `!reset` rotates via `session/new` on the same warm process; unexpected exits automatically respawn and `session/load` on the next turn. Set `COPILOT_BRIDGE_MODE=cli` to fall back to one-shot `copilot -p` spawns.
-- **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if `COPILOT_BRIDGE_ALLOWED_USER_IDS` is empty, all incoming messages are ignored so unauthorized server members can never trigger your local Copilot CLI.
-- **Strict serial FIFO queue:** Only one Copilot turn runs at a time (bounded queue of 20), preventing session lock races.
+- **Warm persistent ACP mode (default, `COPILOT_BRIDGE_MODE=acp`):** Runs a dedicated warm `copilot --acp` (Agent Client Protocol) stdio JSON-RPC process per user (admins pre-warm at startup; non-admin users lazily warm on first message), avoiding per-turn cold boot and MCP respawn overhead. Set `COPILOT_BRIDGE_MODE=cli` to fall back to one-shot `copilot -p` spawns.
+- **Role-based permissions & Docker/WSL2 sandboxes (`COPILOT_BRIDGE_USER_ROLES`):**
+  - `admin`: full host access (`--allow-all` or `--allow-all-tools`) in `COPILOT_BRIDGE_CWD`.
+  - `user`: zero host shell/file/MCP tools; connects only to a dedicated `sandbox` MCP server backed by a hardened per-user Linux Docker container (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, `--network=none`, UID 1000, 2 CPU / 2 GB RAM / 256 PIDs, 1 GB `/workspace` quota, bounded tmpfs). Supports both Docker Desktop (`desktop`) and headless WSL2 `discord-sandbox-dockerd.service` (`wsl`, works before Windows logon).
+- **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if no allowlisted users/roles are configured, all incoming messages are ignored.
+- **Per-user parallel queues & interrupt-by-default:** Users run concurrently without blocking each other. By default (`COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE=true`), sending a new message while your own turn is running cancels the in-flight turn via ACP `session/cancel`, deletes its temporary `⏳` progress message, and starts the new instruction immediately.
 - **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN`.
-- **Discord feedback & chunking:** Keeps Discord's typing indicator active, immediately sends a silent `⏳ Working…` reply (`replied_user: false`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` with a concise 1–2 sentence status summary, then deletes it and posts a fresh reply with the final answer so Discord fires a notification when done, splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
+- **Discord feedback, crash recovery & chunking:** Keeps Discord's typing indicator active, sends a silent uncolored `⏳ Working…` reply (`replied_user: false`, `flags: 4096`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, then deletes it and posts a fresh reply with the final answer so Discord notifies on completion. Active `⏳` message IDs are persisted atomically to `.data/active-progress.json` so any message stranded by a crash/reboot is automatically cleaned up on startup.
 
-### Enable in `.env`
+### Enable in `.env` (or Windows User Env Vars)
 
 ```dotenv
 COPILOT_BRIDGE_ENABLED=true
-COPILOT_BRIDGE_ALLOWED_USER_IDS=123456789012345678
+COPILOT_BRIDGE_USER_ROLES=123456789012345678:admin,987654321098765432:user
+COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl
 # Optional: restrict to specific server channel IDs (comma-separated)
 # COPILOT_BRIDGE_CHANNEL_IDS=222222222222222222
 # Optional: working directory & model override
-# COPILOT_BRIDGE_CWD=C:\YourRepo
+# COPILOT_BRIDGE_CWD=C:\Projects
 # COPILOT_BRIDGE_MODEL=
 ```
 
-The persistent session UUID is stored in gitignored `.data/copilot-session-id` (or overridden via `COPILOT_BRIDGE_SESSION_ID`).
+Per-user persistent session UUIDs are stored atomically in gitignored `.data/copilot-sessions.json` (auto-migrating legacy `.data/copilot-session-id` for the primary admin).
 
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
-- `@Bot !status` — Replies immediately with the current `session_id`, `model`, `reasoning_effort`, `context_tier`, `allow_all`, busy state, queue length, and processed turn count (no CLI turn).
-- `@Bot !model` — Shows the active `model`, `reasoning_effort`, and `context_tier`.
-- `@Bot !model <model> [reasoning_effort] [context_tier]` — Updates and persists active settings to gitignored `.data/copilot-bridge-settings.json` (survives restarts; validates `reasoning_effort` and `context_tier`).
-- `@Bot !model reset` — Clears the persisted override and restores environment defaults.
-- `@Bot !reset` — Rotates and persists a fresh `session_id` UUID (queued safely behind any active turn) so you can start a clean Copilot session on demand.
+- `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
+- `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
+- `@Bot !stop` (or `!cancel`) — Immediately cancels your in-flight turn and deletes its `⏳` progress message.
+- `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
+- `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.
+- `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
+- `@Bot !clear [count]` *(admin only)* — Deletes all (or the last `N`) messages in the channel using bulk-delete (<14d) + single-delete fallback (requires `Manage Messages`).
+- `@Bot !nuke` — Instantly clears the channel by cloning it with all permission overwrites preserved and deleting the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
 
