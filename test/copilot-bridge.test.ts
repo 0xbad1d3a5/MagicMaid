@@ -777,16 +777,18 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls2.deleted.length, 0);
       bridgeDisabled.stop();
 
-      // With custom animated progressIntroEmoji -> progressEmoji handoff, starts with intro emoji then swaps cleanly
+      // With custom animated progressIntroEmoji -> progressEmoji handoff + custom intro text, starts with intro line then swaps emoji cleanly
       const { client: client3, calls: calls3 } = createFakeDiscordClient();
       const introEmoji = "<a:tea_pour:1580664000000000082>";
       const customEmoji = "<a:hourglass:1580672000000000044>";
+      const introLine = "*Right away, Goshujin-sama!* Steeping a fresh cup…";
       const bridgeCustomEmoji = new CopilotBridge({
         config: makeConfig(tmpDir, {
           progressIntervalMs: 10_000,
           progressEmoji: customEmoji,
           progressIntroEmoji: introEmoji,
           progressIntroDurationMs: 40,
+          progressIntroTexts: [introLine],
         }),
         client: client3,
         cliRunner: async () => {
@@ -798,11 +800,21 @@ describe("CopilotBridge behavior", () => {
       bridgeCustomEmoji.handleEvent(makeEvent({ id: "600000000000000070" }), BOT_ID);
       await bridgeCustomEmoji.waitForIdle();
 
-      assert.equal(calls3.sent[0].content, `${introEmoji} Working…`);
+      assert.equal(calls3.sent[0].content, `${introEmoji} ${introLine}`);
       assert.equal(calls3.edited.length, 1);
-      assert.equal(calls3.edited[0].content, `${customEmoji} Working…`);
+      assert.equal(calls3.edited[0].content, `${customEmoji} ${introLine}`);
       assert.equal(calls3.edited[0].repliedUser, false);
       assert.equal(calls3.sent[1].content, "Custom emoji answer");
+      assert.equal(
+        formatProgressMessage(
+          { latestMessageText: "Checking logs.", activeTool: null, lastCompletedTool: null, sawThought: true },
+          5,
+          undefined,
+          customEmoji,
+          introLine,
+        ),
+        `${customEmoji} Checking logs. (5s)`,
+      );
       bridgeCustomEmoji.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });

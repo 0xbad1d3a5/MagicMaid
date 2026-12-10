@@ -209,12 +209,14 @@ export function formatProgressMessage(
   elapsedSeconds: number,
   token?: string,
   emoji?: string,
+  idleText?: string,
 ): string {
   const msgSummary = extractConciseSentences(state.latestMessageText, 190);
   const toolLabel = state.activeTool ? redactToken(state.activeTool, token).slice(0, 80) : null;
   const completedLabel = state.lastCompletedTool
     ? redactToken(state.lastCompletedTool, token).slice(0, 80)
     : null;
+  const customIdle = idleText?.trim() || undefined;
 
   let body: string;
   if (msgSummary && toolLabel) {
@@ -225,6 +227,8 @@ export function formatProgressMessage(
     body = `Running ${toolLabel}…`;
   } else if (completedLabel) {
     body = `Finished ${completedLabel}; working…`;
+  } else if (customIdle) {
+    body = customIdle;
   } else if (state.sawThought) {
     body = "Thinking…";
   } else {
@@ -249,6 +253,7 @@ export class TurnProgressTracker {
   private readonly emoji?: string;
   private readonly introEmoji?: string;
   private readonly introDurationMs: number;
+  private readonly idleText?: string;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
@@ -277,6 +282,7 @@ export class TurnProgressTracker {
     emoji?: string;
     introEmoji?: string;
     introDurationMs?: number;
+    introTexts?: readonly string[];
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
@@ -288,6 +294,13 @@ export class TurnProgressTracker {
     this.emoji = options.emoji;
     this.introEmoji = options.introEmoji?.trim() || undefined;
     this.introDurationMs = Math.max(0, options.introDurationMs ?? 1_800);
+    const cleanedIntroTexts = (options.introTexts ?? [])
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    this.idleText =
+      cleanedIntroTexts.length > 0
+        ? cleanedIntroTexts[Math.floor(Math.random() * cleanedIntroTexts.length)]
+        : undefined;
     this.inIntro = Boolean(this.introEmoji && this.introDurationMs > 0);
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
@@ -402,6 +415,7 @@ export class TurnProgressTracker {
       elapsedSeconds,
       this.tokenProvider?.(),
       activeEmoji,
+      this.idleText,
     );
 
     const op = (async () => {

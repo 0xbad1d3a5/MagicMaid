@@ -3111,6 +3111,7 @@ export class CopilotBridge {
       emoji: this.config.progressEmoji,
       introEmoji: this.config.progressIntroEmoji,
       introDurationMs: this.config.progressIntroDurationMs,
+      introTexts: this.config.progressIntroTexts,
       tokenProvider: this.tokenProvider,
       onMessageCreated: (msgId) =>
         this.registerActiveProgress(event.channel_id, msgId, runtime.userId),
