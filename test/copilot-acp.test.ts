@@ -7,6 +7,7 @@ import type { CopilotBridgeConfig } from "../dist/config.js";
 import {
   buildCopilotAcpArgs,
   CopilotAcpClient,
+  type AcpProgressUpdate,
 } from "../dist/copilot-acp.js";
 import {
   buildSanitizedChildEnv,
@@ -201,6 +202,144 @@ function handle(msg) {
         pendingPromptId = null;
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       }, 10_000);
+      return;
+    }
+
+    if (text.includes("MULTI_STEP_NULL_IDS")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Downloading the attached image to inspect it." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", title: "download_image", status: "running" },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Checking live bridge status in ACP mode." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call_update", title: "get_health", status: "completed" },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Nice upgrade — " },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "everything is healthy!" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("MULTI_STEP_DISTINCT_IDS")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg-pre-1",
+            content: { type: "text", text: "Step one narration." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", title: "inspect_repo", status: "running" },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg-final-2",
+            content: { type: "text", text: "Final answer part 1. " },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg-final-2",
+            content: { type: "text", text: "Final answer part 2." },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("ENDS_ON_TOOL_CALL")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Completed update before final tool call." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", title: "cleanup_tool", status: "completed" },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
     }
 
@@ -533,6 +672,59 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         const st = JSON.parse(readFileSync(statePath, "utf8"));
         assert.equal(st.cancels, 1);
+      } finally {
+        acp.stop();
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("segments pre-tool narration from final answer (with null or distinct messageIds) and falls back if turn ends on tool_call", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-segments-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const acp = new CopilotAcpClient({
+        command: process.execPath,
+        prefixArgs: [fakeAcpScript],
+        cwd: tmpDir,
+        env: buildSanitizedChildEnv(process.env),
+        allowAll: true,
+        allowAllTools: true,
+      });
+
+      try {
+        await acp.ensureReady(null);
+
+        // 1. Multi-step turn with messageId: null -> progress sees intermediate narration, final text has ONLY post-tool answer
+        const nullIdProgress: AcpProgressUpdate[] = [];
+        const nullIdRes = await acp.prompt("MULTI_STEP_NULL_IDS", {
+          timeoutMs: 5_000,
+          onProgress: (u) => nullIdProgress.push(u),
+        });
+        assert.equal(nullIdRes.timedOut, false);
+        assert.equal(nullIdRes.text, "Nice upgrade — everything is healthy!");
+        assert.equal(nullIdRes.text.includes("Downloading the attached image"), false);
+        assert.equal(nullIdRes.text.includes("Checking live bridge status"), false);
+        const progressMessages = nullIdProgress
+          .filter((u) => u.kind === "message")
+          .map((u) => u.text);
+        assert.deepEqual(progressMessages, [
+          "Downloading the attached image to inspect it.",
+          "Checking live bridge status in ACP mode.",
+          "Nice upgrade — ",
+          "Nice upgrade — everything is healthy!",
+        ]);
+
+        // 2. Multi-step turn with distinct messageIds -> returns only final concatenated deltas
+        const distinctRes = await acp.prompt("MULTI_STEP_DISTINCT_IDS", { timeoutMs: 5_000 });
+        assert.equal(distinctRes.text, "Final answer part 1. Final answer part 2.");
+        assert.equal(distinctRes.text.includes("Step one narration"), false);
+
+        // 3. Turn ending right on a tool_call with no trailing text -> falls back to last non-empty segment
+        const endsOnToolRes = await acp.prompt("ENDS_ON_TOOL_CALL", { timeoutMs: 5_000 });
+        assert.equal(endsOnToolRes.text, "Completed update before final tool call.");
       } finally {
         acp.stop();
         await new Promise((r) => setTimeout(r, 100));

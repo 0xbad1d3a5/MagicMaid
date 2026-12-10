@@ -75,9 +75,15 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+interface PromptSegment {
+  messageId: string | null;
+  text: string;
+}
+
 interface PromptAccumulator {
   sessionId: string;
-  parts: Array<{ messageId: string | null; text: string }>;
+  segments: PromptSegment[];
+  pendingSegmentBreak: boolean;
   onProgress?: (update: AcpProgressUpdate) => void;
 }
 
@@ -232,7 +238,8 @@ export class CopilotAcpClient {
 
     const accumulator: PromptAccumulator = {
       sessionId: sid,
-      parts: [],
+      segments: [],
+      pendingSegmentBreak: false,
       onProgress: options.onProgress,
     };
     this.activeAccumulator = accumulator;
@@ -713,11 +720,28 @@ export class CopilotAcpClient {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
         const messageId = typeof update.messageId === "string" ? update.messageId : null;
-        this.activeAccumulator.parts.push({ messageId, text: content.text });
+        const current = this.activeAccumulator.segments[this.activeAccumulator.segments.length - 1];
+        const shouldStartNewSegment =
+          !current ||
+          this.activeAccumulator.pendingSegmentBreak ||
+          (messageId !== null && current.messageId !== null && messageId !== current.messageId);
+
+        if (shouldStartNewSegment) {
+          this.activeAccumulator.segments.push({ messageId, text: content.text });
+          this.activeAccumulator.pendingSegmentBreak = false;
+        } else {
+          current.text += content.text;
+          if (current.messageId === null && messageId !== null) {
+            current.messageId = messageId;
+          }
+        }
+
         if (this.activeAccumulator.onProgress) {
+          const latest =
+            this.activeAccumulator.segments[this.activeAccumulator.segments.length - 1];
           this.activeAccumulator.onProgress({
             kind: "message",
-            text: this.getLatestSegmentText(this.activeAccumulator),
+            text: latest.text,
           });
         }
       }
@@ -725,6 +749,11 @@ export class CopilotAcpClient {
     }
 
     if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+      const current = this.activeAccumulator.segments[this.activeAccumulator.segments.length - 1];
+      if (current && current.text.length > 0) {
+        this.activeAccumulator.pendingSegmentBreak = true;
+      }
+
       if (this.activeAccumulator.onProgress) {
         const rawToolName =
           (typeof update.title === "string" && update.title.trim()) ||
@@ -751,54 +780,14 @@ export class CopilotAcpClient {
     }
   }
 
-  private getLatestSegmentText(accumulator: PromptAccumulator): string {
-    if (accumulator.parts.length === 0) {
-      return "";
-    }
-    const lastMessageId = accumulator.parts[accumulator.parts.length - 1].messageId;
-    let combined = "";
-    for (let i = accumulator.parts.length - 1; i >= 0; i--) {
-      if (lastMessageId !== null && accumulator.parts[i].messageId !== lastMessageId) {
-        break;
-      }
-      combined = accumulator.parts[i].text + combined;
-    }
-    return combined;
-  }
-
   private assemblePromptText(accumulator: PromptAccumulator): string {
-    if (accumulator.parts.length === 0) {
-      return "";
-    }
-
-    const segments: string[] = [];
-    let currentMessageId: string | null = accumulator.parts[0].messageId;
-    let currentSegment = "";
-
-    for (const part of accumulator.parts) {
-      if (
-        part.messageId !== null &&
-        currentMessageId !== null &&
-        part.messageId !== currentMessageId
-      ) {
-        if (currentSegment.trim()) {
-          segments.push(currentSegment.trim());
-        }
-        currentSegment = part.text;
-        currentMessageId = part.messageId;
-      } else {
-        currentSegment += part.text;
-        if (currentMessageId === null && part.messageId !== null) {
-          currentMessageId = part.messageId;
-        }
+    for (let i = accumulator.segments.length - 1; i >= 0; i--) {
+      const trimmed = accumulator.segments[i].text.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
       }
     }
-
-    if (currentSegment.trim()) {
-      segments.push(currentSegment.trim());
-    }
-
-    return segments.join("\n\n");
+    return "";
   }
 
   private sendRequest<T = unknown>(
