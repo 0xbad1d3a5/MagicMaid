@@ -13,6 +13,14 @@ import {
   type ProgressState,
 } from "./bridge-format.js";
 import {
+  buildModelDiagnosticPrompt,
+  collectRecentCopilotLogDiagnostics,
+  isModelUnavailableError,
+  isModelUnavailableReplyText,
+  pickBestAvailableModel,
+  type ModelOutageState,
+} from "./bridge-model-health.js";
+import {
   appendCopilotPolicyAndModelArgs,
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
@@ -44,15 +52,21 @@ import { DockerSandbox } from "./docker-sandbox.js";
 import type { DiscordEventRecord } from "./events.js";
 
 export {
+  buildModelDiagnosticPrompt,
   buildSanitizedChildEnv,
+  collectRecentCopilotLogDiagnostics,
   extractConciseSentences,
   formatBridgePrompt,
   formatProgressMessage,
+  isModelUnavailableError,
+  isModelUnavailableReplyText,
+  pickBestAvailableModel,
   resolveCopilotCliInvocation,
   resolveRolePermissions,
   resolveSandboxMcpScriptPath,
   splitDiscordMessage,
   stripBotMention,
+  type ModelOutageState,
   type PersistedProgressEntry,
   type ProgressState,
   type RolePermissionProfile,
@@ -77,6 +91,19 @@ const NUKE_SUMMARY_MAX_TRANSCRIPT_CHARS = 18_000;
 const NUKE_SUMMARY_TIMEOUT_MS = 45_000;
 const MAX_NUKE_CARRY_OVER_FILES = 8;
 const MAX_NUKE_CARRY_OVER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB per attachment
+const DEFAULT_MODEL_REFRESH_COOLDOWN_MS = 30_000;
+const DEFAULT_MODEL_RESTART_ATTEMPTS = 2;
+const DEFAULT_MODEL_RESTART_DELAY_MS = 2_000;
+const MODEL_DIAGNOSTIC_TIMEOUT_MS = 30_000;
+
+class ModelUnavailableError extends Error {
+  readonly modelName: string;
+  constructor(modelName: string, message: string) {
+    super(message);
+    this.name = "ModelUnavailableError";
+    this.modelName = modelName;
+  }
+}
 const NUKE_ACK_LINES: readonly string[] = [
   "🧹 *Right away, Goshujin-sama!* Sweeping up the parlor and setting fresh tea in the new room—give me just a moment! ✨",
   "🫖 *On it, Goshujin-sama!* Fluffing the cushions, straightening my drills, and preparing a spotless new parlor… ✨",
@@ -121,6 +148,12 @@ export interface CopilotBridgeUserStatus {
   processed_count: number;
   last_run_at: string | null;
   last_error: string | null;
+  model_outage: {
+    favored_model: string;
+    reason: string;
+    available_models: string[];
+    diagnostic_model: string | null;
+  } | null;
 }
 
 export interface CopilotBridgeStatus {
@@ -180,6 +213,10 @@ export interface CopilotBridgeOptions {
   acpClientFactory?: (userId: string, permissions: RolePermissionProfile) => CopilotAcpClient;
   typingIntervalMs?: number;
   clearNoticeAutoDeleteMs?: number;
+  modelRefreshCooldownMs?: number;
+  modelRestartAttempts?: number;
+  modelRestartDelayMs?: number;
+  copilotLogsDir?: string;
   baseEnv?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
@@ -375,6 +412,7 @@ interface UserRuntime {
   lastRunAt: string | null;
   lastError: string | null;
   activeTurn: ActivePromptTurn | null;
+  modelOutage: ModelOutageState | null;
 }
 
 export class CopilotBridge {
@@ -389,6 +427,10 @@ export class CopilotBridge {
   ) => CopilotAcpClient;
   private readonly typingIntervalMs: number;
   private readonly clearNoticeAutoDeleteMs: number;
+  private readonly modelRefreshCooldownMs: number;
+  private readonly modelRestartAttempts: number;
+  private readonly modelRestartDelayMs: number;
+  private readonly copilotLogsDir?: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly fetchFn: typeof fetch;
   private readonly onLog?: (message: string) => void;
@@ -415,6 +457,17 @@ export class CopilotBridge {
     this.acpClientFactory = options.acpClientFactory;
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
     this.clearNoticeAutoDeleteMs = options.clearNoticeAutoDeleteMs ?? 5_000;
+    this.modelRefreshCooldownMs =
+      options.modelRefreshCooldownMs ?? DEFAULT_MODEL_REFRESH_COOLDOWN_MS;
+    this.modelRestartAttempts = Math.max(
+      1,
+      options.modelRestartAttempts ?? DEFAULT_MODEL_RESTART_ATTEMPTS,
+    );
+    this.modelRestartDelayMs = Math.max(
+      0,
+      options.modelRestartDelayMs ?? DEFAULT_MODEL_RESTART_DELAY_MS,
+    );
+    this.copilotLogsDir = options.copilotLogsDir;
     this.baseEnv = options.baseEnv ?? process.env;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onLog = options.onLog;
@@ -496,6 +549,7 @@ export class CopilotBridge {
           lastRunAt: null,
           lastError: null,
           activeTurn: null,
+          modelOutage: null,
         };
 
         if (this.config.mode === "acp") {
@@ -539,6 +593,14 @@ export class CopilotBridge {
       processed_count: u.processedCount,
       last_run_at: u.lastRunAt,
       last_error: u.lastError,
+      model_outage: u.modelOutage
+        ? {
+            favored_model: u.modelOutage.favoredModel,
+            reason: u.modelOutage.reason,
+            available_models: [...u.modelOutage.availableModels],
+            diagnostic_model: u.modelOutage.diagnosticModel,
+          }
+        : null,
     }));
 
     const primary = this.primaryUserId ? this.userRuntimes.get(this.primaryUserId) ?? null : null;
@@ -1102,6 +1164,7 @@ export class CopilotBridge {
       runtime.activeReasoningEffort = this.config.reasoningEffort ?? null;
       runtime.activeContextTier = this.config.contextTier ?? null;
       runtime.hasCustomSettings = false;
+      runtime.modelOutage = null;
       this.persistAllSettings();
       if (runtime.acpClient) {
         this.enqueue(runtime, { kind: "apply_settings" });
@@ -1172,6 +1235,7 @@ export class CopilotBridge {
     runtime.activeReasoningEffort = nextEffort;
     runtime.activeContextTier = nextContext;
     runtime.hasCustomSettings = true;
+    runtime.modelOutage = null;
     this.persistAllSettings();
     if (runtime.acpClient) {
       this.enqueue(runtime, { kind: "apply_settings" });
@@ -1291,6 +1355,18 @@ export class CopilotBridge {
       this.interruptActiveTurn(runtime);
     }
 
+    // Never run !nuke if our favored model (or summary model) is currently down/missing
+    const nukeGate = await this.guardModelHealthBeforeAction(
+      runtime,
+      event.channel_id,
+      event.id,
+      "nuke",
+      null,
+    );
+    if (!nukeGate.ok) {
+      return;
+    }
+
     this.nukingChannels.add(event.channel_id);
     let ackMessageId: string | undefined;
     try {
@@ -1368,6 +1444,23 @@ export class CopilotBridge {
             event.reply_to_message_id,
           );
         } catch (err) {
+          if (err instanceof ModelUnavailableError) {
+            // Abort !nuke BEFORE touching the channel and run recovery + model diagnostics
+            if (ackMessageId && this.client.deleteMessage) {
+              await this.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
+              ackMessageId = undefined;
+            }
+            await this.handleModelOutage(
+              runtime,
+              event.channel_id,
+              event.id,
+              runtime.activeModel ?? err.modelName,
+              err.message,
+              null,
+              "nuke",
+            );
+            return;
+          }
           this.log(
             `Failed to prepare !nuke carry-over items: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -1527,7 +1620,7 @@ export class CopilotBridge {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
+          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript, runtime);
           await this.client.editMessage(
             result.new_channel_id,
             summaryPlaceholderId,
@@ -1841,6 +1934,18 @@ export class CopilotBridge {
     });
 
     const rawOut = res.stdout.trim();
+    const rawErrCombined = `${res.stderr ?? ""}\n${rawOut}`.trim();
+    if (
+      (!res.timedOut && res.exitCode !== 0 && isModelUnavailableError(rawErrCombined)) ||
+      isModelUnavailableReplyText(rawOut)
+    ) {
+      const cleanReason = redactToken(
+        rawErrCombined.split(/\r?\n/)[0] || rawOut,
+        this.tokenProvider?.(),
+      ).slice(0, 260);
+      throw new ModelUnavailableError(model, cleanReason);
+    }
+
     if (!res.timedOut && res.exitCode === 0 && rawOut.length > 0) {
       const stripped = rawOut
         .replace(/^```(?:json)?\s*/i, "")
@@ -1948,7 +2053,10 @@ export class CopilotBridge {
     return posts;
   }
 
-  private async buildNukeSummaryMessage(transcript: string): Promise<string> {
+  private async buildNukeSummaryMessage(
+    transcript: string,
+    runtime?: UserRuntime,
+  ): Promise<string> {
     if (!transcript.trim()) {
       return `${NUKE_SUMMARY_HEADER}\nWelcome back, Goshujin-sama! All clean and fresh—nothing much happened since the last tidy-up, so I just kept the parlor spotless and the tea warm for you. 🫖✨`;
     }
@@ -2014,6 +2122,30 @@ export class CopilotBridge {
       });
 
       const rawSummary = redactToken(res.stdout.trim(), this.tokenProvider?.());
+      const combinedErr = redactToken(
+        `${res.stderr ?? ""}\n${res.stdout ?? ""}`.trim(),
+        this.tokenProvider?.(),
+      );
+      if (
+        (!res.timedOut && res.exitCode !== 0 && isModelUnavailableError(combinedErr)) ||
+        isModelUnavailableReplyText(rawSummary)
+      ) {
+        const cleanReason = combinedErr.split(/\r?\n/)[0]?.slice(0, 220) || rawSummary;
+        if (runtime) {
+          runtime.modelOutage = {
+            favoredModel: runtime.activeModel ?? model,
+            reason: cleanReason,
+            detectedAt: new Date().toISOString(),
+            lastRefreshAttemptAt: 0,
+            restartAttempts: 0,
+            availableModels: runtime.acpClient?.getAvailableModels?.() ?? [],
+            diagnosticModel: null,
+            diagnosticSummary: null,
+          };
+        }
+        return `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${cleanReason}\`). Normal chats & \`!nuke\` are paused until model availability recovers.`;
+      }
+
       if (!res.timedOut && res.exitCode === 0 && rawSummary.length > 0) {
         const prefix = `${NUKE_SUMMARY_HEADER}\n`;
         const maxBody = MAX_MESSAGE_LENGTH - prefix.length;
@@ -2060,6 +2192,11 @@ export class CopilotBridge {
       `- Queue length: \`${runtime.queue.length}\``,
       `- Processed turns: \`${runtime.processedCount}\``,
     ];
+    if (runtime.modelOutage) {
+      lines.push(
+        `- ⚠️ Model outage (paused): \`${runtime.modelOutage.favoredModel}\` unavailable — ${runtime.modelOutage.reason.slice(0, 140)}`,
+      );
+    }
     if (runtime.lastError) {
       lines.push(`- Last error: ${runtime.lastError.slice(0, 200)}`);
     }
@@ -2239,11 +2376,362 @@ export class CopilotBridge {
     return images;
   }
 
+  private async attemptAcpPolicyRefresh(
+    runtime: UserRuntime,
+    favoredModel: string,
+    maxAttempts: number,
+  ): Promise<{
+    recovered: boolean;
+    availableModels: string[];
+    attemptsMade: number;
+    lastError: string | null;
+  }> {
+    const acp = runtime.acpClient;
+    if (!acp || this.config.mode !== "acp" || typeof acp.restart !== "function") {
+      return {
+        recovered: false,
+        availableModels: [],
+        attemptsMade: 0,
+        lastError: "ACP mode is not active; cannot restart ACP process.",
+      };
+    }
+
+    let attemptsMade = 0;
+    let availableModels: string[] = [];
+    let lastError: string | null = null;
+    const targetLower = favoredModel.trim().toLowerCase();
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.disposed) {
+        break;
+      }
+      attemptsMade = attempt;
+      try {
+        const res = await acp.restart(runtime.sessionId);
+        if (res.sessionId && res.sessionId !== runtime.sessionId) {
+          runtime.sessionId = res.sessionId;
+          this.persistAllSessions();
+        }
+        availableModels = res.availableModels;
+        lastError = null;
+        const found = availableModels.some((m) => m.trim().toLowerCase() === targetLower);
+        this.log(
+          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts}: ${availableModels.length} model(s) visible, favored=${favoredModel} (${found ? "AVAILABLE" : "MISSING"})`,
+        );
+        if (found) {
+          return { recovered: true, availableModels, attemptsMade, lastError: null };
+        }
+      } catch (err) {
+        lastError = redactToken(
+          err instanceof Error ? err.message : String(err),
+          this.tokenProvider?.(),
+        ).slice(0, 260);
+        this.log(
+          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts} failed: ${lastError}`,
+        );
+      }
+
+      if (attempt < maxAttempts && this.modelRestartDelayMs > 0 && !this.disposed) {
+        await new Promise((r) => setTimeout(r, this.modelRestartDelayMs));
+      }
+    }
+
+    return { recovered: false, availableModels, attemptsMade, lastError };
+  }
+
+  private async runModelDiagnosticOnly(options: {
+    favoredModel: string;
+    errorReason: string;
+    restartAttempts: number;
+    availableModels: readonly string[];
+  }): Promise<{ diagnosticModel: string | null; diagnosticSummary: string | null }> {
+    const diagModel = pickBestAvailableModel(options.availableModels, [options.favoredModel]);
+    if (!diagModel) {
+      return { diagnosticModel: null, diagnosticSummary: null };
+    }
+
+    const logExcerpt = collectRecentCopilotLogDiagnostics(
+      this.copilotLogsDir,
+      this.tokenProvider?.(),
+    );
+    const prompt = buildModelDiagnosticPrompt({
+      favoredModel: options.favoredModel,
+      errorReason: options.errorReason,
+      restartAttempts: options.restartAttempts,
+      availableModels: options.availableModels,
+      logExcerpt,
+    });
+
+    try {
+      const invocation = resolveCopilotCliInvocation(
+        this.config.cliPath,
+        process.platform,
+        this.baseEnv,
+      );
+      const cliArgs = [
+        ...invocation.prefixArgs,
+        "-p",
+        prompt,
+        "--silent",
+        "--no-custom-instructions",
+        "--disable-builtin-mcps",
+        "--deny-tool",
+        "shell",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "read",
+        "--deny-tool",
+        "url",
+        "--deny-tool",
+        "memory",
+        "--model",
+        diagModel,
+      ];
+      const childEnv = buildSanitizedChildEnv(this.baseEnv, {
+        copilotGithubToken: this.config.copilotGithubToken,
+      });
+
+      const res = await this.cliRunner({
+        command: invocation.command,
+        args: cliArgs,
+        cwd: this.config.cwd,
+        env: childEnv,
+        timeoutMs: MODEL_DIAGNOSTIC_TIMEOUT_MS,
+      });
+
+      const out = redactToken(res.stdout.trim(), this.tokenProvider?.());
+      if (
+        !res.timedOut &&
+        res.exitCode === 0 &&
+        out.length > 0 &&
+        !isModelUnavailableReplyText(out)
+      ) {
+        return {
+          diagnosticModel: diagModel,
+          diagnosticSummary: out.slice(0, 1_100),
+        };
+      }
+      this.log(
+        `Model diagnostic via ${diagModel} did not succeed (timedOut=${res.timedOut}, exitCode=${res.exitCode ?? "null"})`,
+      );
+    } catch (err) {
+      this.log(
+        `Model diagnostic via ${diagModel} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    return { diagnosticModel: diagModel, diagnosticSummary: null };
+  }
+
+  private formatPausedOutageReply(
+    outage: ModelOutageState,
+    actionKind: "chat" | "nuke",
+    refreshedNow: boolean,
+  ): string {
+    const actionLabel =
+      actionKind === "nuke"
+        ? "`!nuke` was **not** run (channel untouched)"
+        : "Normal chats & `!nuke` are **paused**";
+    const availPreview =
+      outage.availableModels.length > 0
+        ? outage.availableModels.slice(0, 10).map((m) => `\`${m}\``).join(", ") +
+          (outage.availableModels.length > 10
+            ? ` (+${outage.availableModels.length - 10} more)`
+            : "")
+        : "_none reported_";
+
+    const lines = [
+      `⚠️ **Favored model \`${outage.favoredModel}\` is still unavailable** — ${actionLabel}.`,
+      refreshedNow
+        ? `- Restarted Copilot ACP to refresh the model policy list, and \`${outage.favoredModel}\` is still missing.`
+        : `- Last error: \`${outage.reason.slice(0, 180)}\``,
+      `- Models currently in catalog (${outage.availableModels.length}): ${availPreview}`,
+    ];
+    if (outage.diagnosticSummary) {
+      lines.push(
+        "",
+        `**Diagnostic (via \`${outage.diagnosticModel}\`, read-only):**`,
+        outage.diagnosticSummary,
+      );
+    }
+    lines.push(
+      "",
+      `I'll re-check automatically on your next message, or switch models explicitly with \`!model <name>\`.`,
+    );
+    return lines.join("\n").slice(0, MAX_MESSAGE_LENGTH);
+  }
+
+  private async handleModelOutage(
+    runtime: UserRuntime,
+    channelId: string,
+    triggerMessageId: string,
+    favoredModel: string,
+    reason: string,
+    progressMessageId: string | null,
+    actionKind: "chat" | "nuke",
+  ): Promise<"recovered" | "outage"> {
+    const cleanReason = redactToken(reason, this.tokenProvider?.()).slice(0, 220);
+    runtime.lastError = `Model outage (${favoredModel}): ${cleanReason}`;
+    this.log(`[user:${runtime.userId}] Detected favored model outage for ${favoredModel}: ${cleanReason}`);
+
+    // 1. Give a clear, understandable error message FIRST before attempting restarts/diagnostics
+    const initialMsg =
+      `⚠️ **Favored model \`${favoredModel}\` stopped responding** (\`${cleanReason}\`).\n` +
+      `Pausing normal chats and \`!nuke\` (nothing was executed) while I restart Copilot ACP to refresh the model policy list…`;
+    await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [initialMsg]);
+
+    // 2. Attempt ACP process restart(s) to get a fresh server model policy list
+    const refresh = await this.attemptAcpPolicyRefresh(
+      runtime,
+      favoredModel,
+      this.modelRestartAttempts,
+    );
+
+    if (refresh.recovered) {
+      runtime.modelOutage = null;
+      runtime.lastError = null;
+      const retryHint = actionKind === "nuke" ? "re-run `!nuke`" : "resend your message";
+      await this.safeSendReply(
+        channelId,
+        `✅ Restarted Copilot ACP (${refresh.attemptsMade} attempt${refresh.attemptsMade === 1 ? "" : "s"}) and refreshed the model policy list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is back online!** Please ${retryHint}.`,
+        triggerMessageId,
+      );
+      return "recovered";
+    }
+
+    // 3. Still unavailable: use the best available model ONLY to debug the model issue (never user chats/commands)
+    const diag = await this.runModelDiagnosticOnly({
+      favoredModel,
+      errorReason: refresh.lastError ? `${cleanReason}; restart error: ${refresh.lastError}` : cleanReason,
+      restartAttempts: refresh.attemptsMade,
+      availableModels: refresh.availableModels,
+    });
+
+    const outageState: ModelOutageState = {
+      favoredModel,
+      reason: cleanReason,
+      detectedAt: new Date().toISOString(),
+      lastRefreshAttemptAt: Date.now(),
+      restartAttempts: refresh.attemptsMade,
+      availableModels: refresh.availableModels,
+      diagnosticModel: diag.diagnosticModel,
+      diagnosticSummary: diag.diagnosticSummary,
+    };
+    runtime.modelOutage = outageState;
+
+    const report = this.formatPausedOutageReply(outageState, actionKind, true);
+    const chunks = splitDiscordMessage(report, MAX_MESSAGE_LENGTH);
+    for (let i = 0; i < chunks.length; i++) {
+      await this.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
+    }
+    return "outage";
+  }
+
+  private async guardModelHealthBeforeAction(
+    runtime: UserRuntime,
+    channelId: string,
+    triggerMessageId: string,
+    actionKind: "chat" | "nuke",
+    progressMessageId: string | null,
+  ): Promise<{ ok: boolean }> {
+    // 1. Already in model-outage mode: never execute chats or !nuke until favored model recovers
+    if (runtime.modelOutage) {
+      const outage = runtime.modelOutage;
+      const elapsed = Date.now() - outage.lastRefreshAttemptAt;
+      if (elapsed >= this.modelRefreshCooldownMs && runtime.acpClient && this.config.mode === "acp") {
+        const refresh = await this.attemptAcpPolicyRefresh(runtime, outage.favoredModel, 1);
+        outage.lastRefreshAttemptAt = Date.now();
+        outage.restartAttempts += refresh.attemptsMade;
+        if (refresh.availableModels.length > 0 || !refresh.lastError) {
+          outage.availableModels = refresh.availableModels;
+        }
+        if (refresh.recovered) {
+          runtime.modelOutage = null;
+          runtime.lastError = null;
+          if (actionKind === "nuke") {
+            await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
+              `✅ Refreshed Copilot ACP model policy list — **\`${outage.favoredModel}\` is back online!** Re-run \`!nuke\` to proceed.`,
+            ]);
+            return { ok: false };
+          }
+          return { ok: true };
+        }
+        const reply = this.formatPausedOutageReply(outage, actionKind, true);
+        await this.postFinalChunks(
+          channelId,
+          triggerMessageId,
+          progressMessageId,
+          splitDiscordMessage(reply, MAX_MESSAGE_LENGTH),
+        );
+        return { ok: false };
+      }
+
+      const reply = this.formatPausedOutageReply(outage, actionKind, false);
+      await this.postFinalChunks(
+        channelId,
+        triggerMessageId,
+        progressMessageId,
+        splitDiscordMessage(reply, MAX_MESSAGE_LENGTH),
+      );
+      return { ok: false };
+    }
+
+    // 2. Preflight catalog check if ACP is already connected and advertises a non-empty model catalog
+    if (this.config.mode === "acp" && runtime.acpClient?.connected) {
+      const available = runtime.acpClient.getAvailableModels?.() ?? [];
+      if (available.length > 0) {
+        const availLower = new Set(available.map((m) => m.toLowerCase()));
+        if (runtime.activeModel && !availLower.has(runtime.activeModel.toLowerCase())) {
+          await this.handleModelOutage(
+            runtime,
+            channelId,
+            triggerMessageId,
+            runtime.activeModel,
+            `Model \`${runtime.activeModel}\` is missing from the Copilot model catalog (${available.length} visible).`,
+            progressMessageId,
+            actionKind,
+          );
+          return { ok: false };
+        }
+        if (actionKind === "nuke" && this.config.nukeSummaryEnabled) {
+          const summaryModel = this.config.nukeSummaryModel || "claude-haiku-4.5";
+          if (!availLower.has(summaryModel.toLowerCase())) {
+            await this.handleModelOutage(
+              runtime,
+              channelId,
+              triggerMessageId,
+              summaryModel,
+              `Summary model \`${summaryModel}\` is missing from the Copilot model catalog (${available.length} visible).`,
+              progressMessageId,
+              "nuke",
+            );
+            return { ok: false };
+          }
+        }
+      }
+    }
+
+    return { ok: true };
+  }
+
   private async executePrompt(
     runtime: UserRuntime,
     event: DiscordEventRecord,
     cleanedText: string,
   ): Promise<void> {
+    // Check model health BEFORE showing progress or sending any user chat to a broken model
+    const gate = await this.guardModelHealthBeforeAction(
+      runtime,
+      event.channel_id,
+      event.id,
+      "chat",
+      null,
+    );
+    if (!gate.ok) {
+      return;
+    }
+
     const useAcp = this.config.mode === "acp" && Boolean(runtime.acpClient);
     const backendLabel = useAcp ? "Copilot ACP" : "Copilot CLI";
 
@@ -2385,6 +2873,18 @@ export class CopilotBridge {
       }
 
       if (errorMessage) {
+        if (isModelUnavailableError(errorMessage)) {
+          await this.handleModelOutage(
+            runtime,
+            event.channel_id,
+            event.id,
+            runtime.activeModel ?? "configured default",
+            errorMessage,
+            progressMessageId,
+            "chat",
+          );
+          return;
+        }
         runtime.lastError = errorMessage;
         this.log(`[user:${runtime.userId}] ${errorMessage}`);
         void this.client.addReaction(event.channel_id, event.id, "❌").catch(() => {});
@@ -2394,8 +2894,21 @@ export class CopilotBridge {
         return;
       }
 
-      runtime.lastError = null;
       const sanitizedOut = redactToken(rawOutput.trim(), this.tokenProvider?.());
+      if (isModelUnavailableReplyText(sanitizedOut)) {
+        await this.handleModelOutage(
+          runtime,
+          event.channel_id,
+          event.id,
+          runtime.activeModel ?? "configured default",
+          sanitizedOut,
+          progressMessageId,
+          "chat",
+        );
+        return;
+      }
+
+      runtime.lastError = null;
       if (!sanitizedOut) {
         await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
           "(Copilot completed with no text output.)",
@@ -2420,6 +2933,18 @@ export class CopilotBridge {
         err instanceof Error ? err.message : String(err),
         this.tokenProvider?.(),
       ).slice(0, 300);
+      if (isModelUnavailableError(safeErr)) {
+        await this.handleModelOutage(
+          runtime,
+          event.channel_id,
+          event.id,
+          runtime.activeModel ?? "configured default",
+          safeErr,
+          progressMessageId,
+          "chat",
+        );
+        return;
+      }
       const msg = `Failed to run ${backendLabel}: ${safeErr}`;
       runtime.lastError = msg;
       this.log(`[user:${runtime.userId}] ${msg}`);

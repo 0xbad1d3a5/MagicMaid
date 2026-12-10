@@ -249,6 +249,47 @@ export class CopilotAcpClient {
     return this.configOptions;
   }
 
+  getAvailableModels(): string[] {
+    const modelOpt = this.configOptions.find(
+      (opt) => opt.id === "model" || opt.category === "model",
+    );
+    if (!modelOpt) {
+      return [];
+    }
+    const seen = new Set<string>();
+    const models: string[] = [];
+    for (const val of getOptionValues(modelOpt)) {
+      const trimmed = val.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      models.push(trimmed);
+    }
+    return models;
+  }
+
+  /**
+   * Restarts the underlying Copilot ACP process to force a fresh server policy and model
+   * catalog fetch from GitHub, keeping the same session ID when possible.
+   */
+  async restart(
+    preferredSessionId?: string | null,
+  ): Promise<{ sessionId: string; availableModels: string[] }> {
+    if (this.disposed) {
+      throw new Error("Copilot ACP client has been stopped.");
+    }
+    const targetSessionId = preferredSessionId ?? this.sessionId;
+    this.log("Restarting Copilot ACP process to refresh model policy list...");
+    this.terminateProcess();
+    this.initialized = false;
+    this.configOptions = [];
+    this.ensurePromise = null;
+    const sid = await this.ensureReady(targetSessionId);
+    return {
+      sessionId: sid,
+      availableModels: this.getAvailableModels(),
+    };
+  }
+
   async ensureReady(preferredSessionId?: string | null): Promise<string> {
     if (this.disposed) {
       throw new Error("Copilot ACP client has been stopped.");

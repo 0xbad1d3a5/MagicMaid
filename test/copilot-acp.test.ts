@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -12,6 +12,9 @@ import {
 import {
   buildSanitizedChildEnv,
   CopilotBridge,
+  isModelUnavailableError,
+  isModelUnavailableReplyText,
+  pickBestAvailableModel,
   type CopilotBridgeDiscordClient,
 } from "../dist/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/events.js";
@@ -60,12 +63,14 @@ function send(obj) {
 }
 
 function getConfigOptions() {
+  const st = loadState();
+  const modelList = Array.isArray(st.availableModels)
+    ? st.availableModels
+    : ["claude-sonnet-5.5", "claude-opus-5.5", "gpt-5"];
   return [
-    { id: "model", category: "model", name: "Model", currentValue: currentModel, options: [
-      { value: "claude-sonnet-5.5" },
-      { value: "claude-opus-5.5" },
-      { value: "gpt-5" },
-    ]},
+    { id: "model", category: "model", name: "Model", currentValue: currentModel, options:
+      modelList.map((v) => ({ value: v })),
+    },
     { id: "reasoning_effort", category: "thought_level", name: "Reasoning Effort", currentValue: currentEffort, options: [
       { value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" },
     ]},
@@ -312,6 +317,29 @@ function handle(msg) {
             sessionUpdate: "agent_message_chunk",
             messageId: "msg-final-2",
             content: { type: "text", text: "Final answer part 2." },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("SIMULATE_MODEL_400")) {
+      const st = loadState();
+      st.availableModels = ["auto", "gpt-5.3-codex"];
+      saveState(st);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "err-400",
+            content: {
+              type: "text",
+              text: "Error: Execution failed: 400 The requested model is not supported. (Request ID: TEST-400)",
+            },
           },
         },
       });
@@ -1097,6 +1125,239 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         const reply = sent.find((m) => m.replyToMessageId === "600000000000000150");
         assert.ok(reply);
         assert.ok(reply.content.includes(`IMAGES=image/png:${expectedB64Len}`));
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("pauses chats and !nuke on favored model outage, restarts ACP to refresh policy list, runs diagnostic-only on best available model, and auto-recovers", async () => {
+    // Helper unit assertions
+    assert.equal(
+      isModelUnavailableError("400 The requested model is not supported."),
+      true,
+    );
+    assert.equal(
+      isModelUnavailableReplyText(
+        "Error: Execution failed: 400 The requested model is not supported. (Request ID: ABC)",
+      ),
+      true,
+    );
+    // Normal chat text mentioning the phrase must NOT trigger outage mode
+    assert.equal(
+      isModelUnavailableReplyText(
+        "Earlier today GitHub returned 400 The requested model is not supported during the outage.",
+      ),
+      false,
+    );
+    assert.equal(
+      pickBestAvailableModel(["auto", "gpt-5.3-codex", "gemini-4-neon"], ["gemini-4-neon"]),
+      "gpt-5.3-codex",
+    );
+    assert.equal(pickBestAvailableModel(["auto"], ["gemini-4-neon"]), "auto");
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-outage-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const fakeLogsDir = path.join(tmpDir, "copilot-logs");
+      mkdirSync(fakeLogsDir, { recursive: true });
+      writeFileSync(
+        path.join(fakeLogsDir, "process-test.log"),
+        "2026-12-10T17:03:31Z [WARNING] server policy fetch failed (Server returned 503)\n" +
+          "2026-12-10T17:26:35Z [WARNING] picker_models: 2\n",
+        "utf8",
+      );
+
+      // Start with favored model gemini-4-neon present in catalog
+      writeFileSync(
+        statePath,
+        JSON.stringify({
+          sessions: {},
+          configCalls: [],
+          cancels: 0,
+          permissionOutcomes: [],
+          availableModels: ["gemini-4-neon", "claude-haiku-4.5", "gpt-5.3-codex", "auto"],
+        }),
+        "utf8",
+      );
+
+      const { client, sent } = createFakeDiscordClient();
+      let nukeCalls = 0;
+      client.nukeChannel = async (channelId) => {
+        nukeCalls += 1;
+        return {
+          old_channel_id: channelId,
+          new_channel_id: "444444444444444999",
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 1,
+        };
+      };
+
+      const diagnosticCalls: Array<{ model: string; prompt: string; args: string[] }> = [];
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        model: "gemini-4-neon",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+
+      const logs: string[] = [];
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        copilotLogsDir: fakeLogsDir,
+        modelRestartAttempts: 2,
+        modelRestartDelayMs: 10,
+        modelRefreshCooldownMs: 0,
+        onLog: (m) => logs.push(m),
+        cliRunner: async (req) => {
+          const model = req.args[req.args.indexOf("--model") + 1] ?? "";
+          const prompt = req.args[req.args.indexOf("-p") + 1] ?? "";
+          diagnosticCalls.push({ model, prompt, args: req.args });
+          return {
+            stdout: "- GitHub returned 503 during policy refresh, shrinking picker_models to 2.\n- gemini-4-neon is temporarily missing; wait for recovery.",
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      });
+
+      try {
+        await bridge.warmUp();
+        const pidBeforeOutage = bridge.getStatus().acp_pid!;
+
+        // 1. Trigger a 400 model-not-supported error on favored model (also shrinks fake catalog to ["auto", "gpt-5.3-codex"])
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000601",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> SIMULATE_MODEL_400`,
+            timestamp: "2026-12-10T17:27:40.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        // ACP restarted (new PID!) to refresh policy list
+        const statusDuringOutage = bridge.getStatus();
+        assert.ok(
+          statusDuringOutage.acp_pid && statusDuringOutage.acp_pid !== pidBeforeOutage,
+          `pidBefore=${pidBeforeOutage}, status=${JSON.stringify(statusDuringOutage)}, logs=${logs.join(" | ")}`,
+        );
+        assert.ok(statusDuringOutage.users[0].model_outage);
+        assert.equal(statusDuringOutage.users[0].model_outage?.favored_model, "gemini-4-neon");
+        assert.equal(statusDuringOutage.users[0].model_outage?.diagnostic_model, "gpt-5.3-codex");
+
+        // Understandable initial error message posted BEFORE diagnostic
+        const replies601 = sent.filter((m) => m.replyToMessageId === "600000000000000601");
+        assert.ok(replies601.length >= 2);
+        assert.match(replies601[0].content, /Favored model `gemini-4-neon` stopped responding/i);
+        assert.match(replies601[1].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
+
+        // Diagnostic CLI ran ONLY on best available model (gpt-5.3-codex) with zero tools and recent log excerpt
+        assert.equal(diagnosticCalls.length, 1);
+        assert.equal(diagnosticCalls[0].model, "gpt-5.3-codex");
+        assert.equal(diagnosticCalls[0].args.includes("--disable-builtin-mcps"), true);
+        assert.equal(diagnosticCalls[0].args.includes("--deny-tool"), true);
+        assert.match(diagnosticCalls[0].prompt, /Server returned 503/);
+        assert.doesNotMatch(diagnosticCalls[0].prompt, /SIMULATE_MODEL_400/);
+
+        // 2. While in outage, !nuke MUST NOT run (channel untouched!)
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000602",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> !nuke`,
+            timestamp: "2026-12-10T17:28:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await new Promise((r) => setTimeout(r, 180));
+        assert.equal(nukeCalls, 0);
+        const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000602");
+        assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
+
+        // 3. While still in outage, normal chat MUST NOT execute on ACP or fallback model
+        const turnsBefore = JSON.parse(readFileSync(statePath, "utf8")).sessions[
+          statusDuringOutage.session_id!
+        ].turns;
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000603",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> do something risky`,
+            timestamp: "2026-12-10T17:28:10.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+        const turnsAfterBlocked = JSON.parse(readFileSync(statePath, "utf8")).sessions[
+          bridge.getStatus().session_id!
+        ].turns;
+        assert.equal(turnsAfterBlocked, turnsBefore);
+        assert.equal(diagnosticCalls.length, 1);
+
+        // 4. Simulate GitHub recovering (gemini-4-neon returns to catalog): next message refreshes ACP, clears outage, and runs!
+        const recoveredState = JSON.parse(readFileSync(statePath, "utf8"));
+        recoveredState.availableModels = ["gemini-4-neon", "claude-haiku-4.5", "gpt-5.3-codex", "auto"];
+        writeFileSync(statePath, JSON.stringify(recoveredState), "utf8");
+
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000604",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> back online?`,
+            timestamp: "2026-12-10T17:38:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        assert.equal(bridge.getStatus().users[0].model_outage, null);
+        const recoveredReply = sent.find((m) => m.replyToMessageId === "600000000000000604");
+        assert.ok(recoveredReply?.content.includes("PID="));
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
