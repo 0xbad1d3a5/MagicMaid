@@ -234,6 +234,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
 | `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
 | `COPILOT_BRIDGE_SESSIONS_FILE` | No | `.data/copilot-sessions.json` | Persistent per-user session ID map (auto-migrates legacy `.data/copilot-session-id` for the primary admin). |
+| `COPILOT_BRIDGE_ACTIVE_PROGRESS_FILE` | No | `.data/active-progress.json` | Persists in-flight `⏳` progress message IDs so any message stranded by a crash/reboot is automatically deleted or marked interrupted on startup. |
 | `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for per-user sandbox workspaces (`user` role). |
 | `COPILOT_BRIDGE_SANDBOX_MODE` | No | `docker` | Sandbox runtime for `user` role: `docker` (hardened Linux container via sandbox MCP, zero host tools/tokens) or `none` (chat-only). |
 | `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `discord-mcp-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t discord-mcp-sandbox:latest -f docker/sandbox.Dockerfile .`). |

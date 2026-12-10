@@ -77,6 +77,7 @@ export interface CopilotBridgeConfig {
   sessionId?: string;
   sessionIdFilePath: string;
   sessionsFilePath?: string;
+  activeProgressFilePath?: string;
   sandboxRootDir?: string;
   sandboxMode?: SandboxMode;
   sandboxImage?: string;
@@ -429,6 +430,13 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawSessionsFile)
     : path.join(getProjectRoot(), ".data", "copilot-sessions.json");
 
+  const rawActiveProgressFile = readSetting("COPILOT_BRIDGE_ACTIVE_PROGRESS_FILE")?.trim();
+  const activeProgressFilePath = rawActiveProgressFile
+    ? path.isAbsolute(rawActiveProgressFile)
+      ? rawActiveProgressFile
+      : path.resolve(getProjectRoot(), rawActiveProgressFile)
+    : path.join(getProjectRoot(), ".data", "active-progress.json");
+
   const rawSandboxDir = readSetting("COPILOT_BRIDGE_SANDBOX_DIR")?.trim();
   const sandboxRootDir = rawSandboxDir
     ? path.isAbsolute(rawSandboxDir)
@@ -502,6 +510,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sessionId: readSetting("COPILOT_BRIDGE_SESSION_ID")?.trim() || undefined,
     sessionIdFilePath,
     sessionsFilePath,
+    activeProgressFilePath,
     sandboxRootDir,
     sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),
     sandboxImage: readSetting("COPILOT_BRIDGE_SANDBOX_IMAGE")?.trim() || "discord-mcp-sandbox:latest",

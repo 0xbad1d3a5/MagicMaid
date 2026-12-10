@@ -624,12 +624,20 @@ export function formatProgressMessage(
   return `⏳ ${clamped} (${safeElapsed}s)`;
 }
 
+export interface PersistedProgressEntry {
+  channel_id: string;
+  message_id: string;
+  user_id: string;
+  started_at: string;
+}
+
 class TurnProgressTracker {
   private readonly client: CopilotBridgeDiscordClient;
   private readonly channelId: string;
   private readonly triggerMessageId: string;
   private readonly intervalMs: number;
   private readonly tokenProvider?: () => string | undefined;
+  private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
 
   private readonly startedAtMs = Date.now();
@@ -652,6 +660,7 @@ class TurnProgressTracker {
     triggerMessageId: string;
     intervalMs: number;
     tokenProvider?: () => string | undefined;
+    onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
   }) {
     this.client = options.client;
@@ -659,6 +668,7 @@ class TurnProgressTracker {
     this.triggerMessageId = options.triggerMessageId;
     this.intervalMs = options.intervalMs;
     this.tokenProvider = options.tokenProvider;
+    this.onMessageCreated = options.onMessageCreated;
     this.onLog = options.onLog;
   }
 
@@ -743,6 +753,7 @@ class TurnProgressTracker {
             replyToMessageId: this.triggerMessageId,
           });
           this.progressMessageId = sent.id;
+          this.onMessageCreated?.(sent.id);
         } else {
           await this.client.editMessage(this.channelId, this.progressMessageId, text);
         }
@@ -911,9 +922,12 @@ export class CopilotBridge {
 
   private readonly channelIds: Set<string>;
   private readonly sessionsFilePath: string;
+  private readonly activeProgressFilePath: string;
+  private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
   private readonly userRuntimes = new Map<string, UserRuntime>();
   private readonly primaryUserId: string | null;
 
+  private acceptingNewEvents = true;
   private disposed = false;
   private bridgeError: string | null = null;
   private idleResolvers: Array<() => void> = [];
@@ -933,6 +947,9 @@ export class CopilotBridge {
     this.sessionsFilePath =
       options.config.sessionsFilePath ??
       path.join(path.dirname(options.config.sessionIdFilePath), "copilot-sessions.json");
+    this.activeProgressFilePath =
+      options.config.activeProgressFilePath ??
+      path.join(path.dirname(options.config.sessionIdFilePath), "active-progress.json");
 
     const resolvedRoles = this.resolveConfiguredUserRoles();
     const userEntries = Object.entries(resolvedRoles);
@@ -1081,8 +1098,73 @@ export class CopilotBridge {
     };
   }
 
+  async cleanupStrandedProgressMessages(): Promise<number> {
+    if (!this.config.enabled || this.disposed) {
+      return 0;
+    }
+
+    const persisted = this.readPersistedProgressEntries();
+    if (persisted.length === 0) {
+      return 0;
+    }
+
+    const stranded = persisted.filter((entry) => !this.activeProgressEntries.has(entry.message_id));
+    if (stranded.length === 0) {
+      return 0;
+    }
+
+    let cleaned = 0;
+    for (const entry of stranded) {
+      let resolved = false;
+      if (this.client.deleteMessage) {
+        try {
+          await this.client.deleteMessage(entry.channel_id, entry.message_id);
+          resolved = true;
+        } catch (err) {
+          this.log(
+            `Failed to delete stranded progress message ${entry.message_id}; trying edit fallback: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      if (!resolved) {
+        try {
+          await this.client.editMessage(
+            entry.channel_id,
+            entry.message_id,
+            "⚠️ Interrupted by server restart.",
+          );
+          resolved = true;
+        } catch (err) {
+          this.log(
+            `Failed to edit stranded progress message ${entry.message_id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      if (resolved) {
+        cleaned += 1;
+      }
+    }
+
+    // Rewrite file keeping only currently active entries from this process
+    this.persistActiveProgressEntries();
+    if (cleaned > 0) {
+      this.log(`Cleaned up ${cleaned} stranded progress message(s) from previous run`);
+    }
+    return cleaned;
+  }
+
   async warmUp(): Promise<void> {
-    if (!this.config.enabled || this.disposed || this.userRuntimes.size === 0 || this.config.mode !== "acp") {
+    if (!this.config.enabled || this.disposed) {
+      return;
+    }
+
+    await this.cleanupStrandedProgressMessages().catch((err) => {
+      this.log(
+        `Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+
+    if (this.userRuntimes.size === 0 || this.config.mode !== "acp") {
       return;
     }
 
@@ -1128,7 +1210,7 @@ export class CopilotBridge {
     botUserId?: string | null,
     botRoleIds?: readonly string[],
   ): void {
-    if (!this.config.enabled || this.disposed) {
+    if (!this.config.enabled || this.disposed || !this.acceptingNewEvents) {
       return;
     }
 
@@ -1236,7 +1318,50 @@ export class CopilotBridge {
     this.enqueue(runtime, { kind: "prompt", event, cleanedText: promptText });
   }
 
+  async gracefulStop(options: { drainTimeoutMs?: number } = {}): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    this.acceptingNewEvents = false;
+    const drainTimeoutMs = Math.max(0, options.drainTimeoutMs ?? 0);
+
+    if (drainTimeoutMs > 0 && !this.isAllIdle()) {
+      this.log(`Draining active Copilot bridge turns (up to ${Math.round(drainTimeoutMs / 1000)}s)...`);
+      await Promise.race([
+        this.waitForIdle(),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, drainTimeoutMs);
+          t.unref();
+        }),
+      ]);
+    }
+
+    const cleanups: Promise<void>[] = [];
+    for (const runtime of this.userRuntimes.values()) {
+      runtime.queue.length = 0;
+      if (runtime.activeTurn) {
+        this.interruptActiveTurn(runtime);
+        if (runtime.activeTurn.cleanupPromise) {
+          cleanups.push(runtime.activeTurn.cleanupPromise);
+        }
+      }
+    }
+
+    if (cleanups.length > 0) {
+      await Promise.race([
+        Promise.allSettled(cleanups),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 5_000);
+          t.unref();
+        }),
+      ]);
+    }
+
+    this.stop();
+  }
+
   stop(): void {
+    this.acceptingNewEvents = false;
     this.disposed = true;
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
@@ -1276,14 +1401,111 @@ export class CopilotBridge {
 
   private async deleteInterruptedProgress(turn: ActivePromptTurn): Promise<void> {
     const progressMessageId = await turn.progress.dismiss();
-    if (!progressMessageId || !this.client.deleteMessage) {
+    if (!progressMessageId) {
+      return;
+    }
+    let cleaned = false;
+    if (this.client.deleteMessage) {
+      try {
+        await this.client.deleteMessage(turn.channelId, progressMessageId);
+        cleaned = true;
+      } catch (err) {
+        this.log(
+          `Failed to delete interrupted progress message ${progressMessageId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (!cleaned) {
+      try {
+        await this.client.editMessage(
+          turn.channelId,
+          progressMessageId,
+          "⚠️ Interrupted.",
+        );
+      } catch {
+        // Ignore edit fallback errors
+      }
+    }
+    this.unregisterActiveProgress(progressMessageId);
+  }
+
+  private registerActiveProgress(channelId: string, messageId: string, userId: string): void {
+    this.activeProgressEntries.set(messageId, {
+      channel_id: channelId,
+      message_id: messageId,
+      user_id: userId,
+      started_at: new Date().toISOString(),
+    });
+    this.persistActiveProgressEntries();
+  }
+
+  private unregisterActiveProgress(messageId: string): void {
+    if (this.activeProgressEntries.delete(messageId)) {
+      this.persistActiveProgressEntries();
+    }
+  }
+
+  private readPersistedProgressEntries(): PersistedProgressEntry[] {
+    try {
+      if (!existsSync(this.activeProgressFilePath)) {
+        return [];
+      }
+      const raw = readFileSync(this.activeProgressFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { entries?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.entries)) {
+        return [];
+      }
+      const out: PersistedProgressEntry[] = [];
+      for (const item of parsed.entries) {
+        if (
+          item &&
+          typeof item === "object" &&
+          typeof (item as PersistedProgressEntry).channel_id === "string" &&
+          typeof (item as PersistedProgressEntry).message_id === "string"
+        ) {
+          const entry = item as PersistedProgressEntry;
+          out.push({
+            channel_id: entry.channel_id,
+            message_id: entry.message_id,
+            user_id: typeof entry.user_id === "string" ? entry.user_id : "",
+            started_at: typeof entry.started_at === "string" ? entry.started_at : "",
+          });
+        }
+      }
+      return out;
+    } catch (err) {
+      this.log(
+        `Failed to read active progress file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  private persistActiveProgressEntries(): void {
+    const entries = Array.from(this.activeProgressEntries.values());
+    if (entries.length === 0) {
+      try {
+        if (existsSync(this.activeProgressFilePath)) {
+          unlinkSync(this.activeProgressFilePath);
+        }
+      } catch (err) {
+        this.log(
+          `Failed to remove active progress file: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       return;
     }
     try {
-      await this.client.deleteMessage(turn.channelId, progressMessageId);
+      const dir = path.dirname(this.activeProgressFilePath);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        this.activeProgressFilePath,
+        `${JSON.stringify({ entries }, null, 2)}\n`,
+        "utf8",
+      );
     } catch (err) {
       this.log(
-        `Failed to delete interrupted progress message ${progressMessageId}: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to persist active progress file: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -1881,6 +2103,8 @@ export class CopilotBridge {
       triggerMessageId: event.id,
       intervalMs: this.config.progressIntervalMs,
       tokenProvider: this.tokenProvider,
+      onMessageCreated: (msgId) =>
+        this.registerActiveProgress(event.channel_id, msgId, runtime.userId),
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
     const activeTurn: ActivePromptTurn = {
@@ -2037,6 +2261,8 @@ export class CopilotBridge {
       triggerMessageId: event.id,
       intervalMs: this.config.progressIntervalMs,
       tokenProvider: this.tokenProvider,
+      onMessageCreated: (msgId) =>
+        this.registerActiveProgress(event.channel_id, msgId, runtime.userId),
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
     });
     const activeTurn: ActivePromptTurn = {
@@ -2155,6 +2381,8 @@ export class CopilotBridge {
         this.log(
           `Failed to edit progress message with final reply; falling back to new reply: ${err instanceof Error ? err.message : String(err)}`,
         );
+      } finally {
+        this.unregisterActiveProgress(progressMessageId);
       }
       if (!edited) {
         await this.safeSendReply(channelId, chunks[0], triggerMessageId);

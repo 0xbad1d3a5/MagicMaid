@@ -38,7 +38,7 @@ export interface RunningDiscordHttpServer {
   eventStore: EventRingBuffer;
   copilotBridge: CopilotBridge;
   getActiveSessionCount: () => number;
-  close: () => Promise<void>;
+  close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
 }
 
 interface SessionEntry {
@@ -305,14 +305,15 @@ export async function startDiscordHttpServer(
   });
 
   let closed = false;
-  const close = async (): Promise<void> => {
+  const close = async (closeOptions: { drainTimeoutMs?: number } = {}): Promise<void> => {
     if (closed) {
       return;
     }
     closed = true;
 
-    copilotBridge.stop();
+    // Stop Gateway first so no new Discord messages start turns while draining
     gateway.stop();
+    await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });
     eventStore.dispose();
 
     const activeEntries = Array.from(sessions.values());
@@ -370,8 +371,8 @@ if (isExecutedDirectly()) {
   startDiscordHttpServer()
     .then((running) => {
       const shutdown = (signal: string) => {
-        defaultLog(`Received ${signal}; shutting down cleanly...`);
-        void running.close().finally(() => process.exit(0));
+        defaultLog(`Received ${signal}; draining active turns and shutting down cleanly...`);
+        void running.close({ drainTimeoutMs: 30_000 }).finally(() => process.exit(0));
       };
       process.once("SIGINT", () => shutdown("SIGINT"));
       process.once("SIGTERM", () => shutdown("SIGTERM"));

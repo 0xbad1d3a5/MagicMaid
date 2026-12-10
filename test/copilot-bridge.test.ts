@@ -1125,4 +1125,141 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("persists active progress messages, unregisters on completion, and cleans up stranded progress messages on startup", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-stranded-"));
+    try {
+      const activeProgressFile = path.join(tmpDir, "active-progress.json");
+      const { client, calls } = createFakeDiscordClient();
+
+      // Simulate two stranded progress messages left behind by an abrupt crash/reboot
+      writeFileSync(
+        activeProgressFile,
+        JSON.stringify({
+          entries: [
+            {
+              channel_id: CHANNEL_ID,
+              message_id: "599999999999999901",
+              user_id: ALLOWED_USER,
+              started_at: "2026-01-01T00:00:00.000Z",
+            },
+            {
+              channel_id: CHANNEL_ID,
+              message_id: "599999999999999902",
+              user_id: ALLOWED_USER,
+              started_at: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Fail delete on the second message to verify edit fallback
+      const origDelete = client.deleteMessage!;
+      client.deleteMessage = async (ch, mid) => {
+        if (mid === "599999999999999902") {
+          throw new Error("Discord 50013 missing delete perm");
+        }
+        return origDelete(ch, mid);
+      };
+
+      let sawProgressOnDiskDuringTurn = false;
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          mode: "cli",
+          progressIntervalMs: 5_000,
+          activeProgressFilePath: activeProgressFile,
+        }),
+        client,
+        cliRunner: async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          sawProgressOnDiskDuringTurn = existsSync(activeProgressFile);
+          return { stdout: "Fresh reply", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // warmUp() cleans stranded progress messages even in CLI mode
+      await bridge.warmUp();
+      assert.equal(calls.deleted.some((d) => d.messageId === "599999999999999901"), true);
+      assert.equal(
+        calls.edited.some(
+          (e) =>
+            e.messageId === "599999999999999902" && /Interrupted by server restart/i.test(e.content),
+        ),
+        true,
+      );
+      assert.equal(existsSync(activeProgressFile), false);
+
+      // Normal turn writes active-progress.json while running and removes it once finalized
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000090", content: `<@${BOT_ID}> hello` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      assert.equal(sawProgressOnDiskDuringTurn, true);
+      assert.equal(existsSync(activeProgressFile), false);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("gracefulStop drains finishing turns within budget and cleans up active progress if budget expires", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-graceful-"));
+    try {
+      // 1. Turn completes within drainTimeoutMs -> final answer delivered cleanly, no deletion
+      const { client: client1, calls: calls1 } = createFakeDiscordClient();
+      const bridge1 = new CopilotBridge({
+        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 5_000 }),
+        client: client1,
+        cliRunner: async () => {
+          await new Promise((r) => setTimeout(r, 50));
+          return { stdout: "Finished before shutdown", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000095", content: `<@${BOT_ID}> quick work` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      await bridge1.gracefulStop({ drainTimeoutMs: 2_000 });
+      assert.equal(calls1.edited.some((e) => e.content === "Finished before shutdown"), true);
+      assert.equal(calls1.deleted.length, 0);
+
+      // 2. Turn does NOT finish within drainTimeoutMs -> interrupted and progress message deleted
+      const { client: client2, calls: calls2 } = createFakeDiscordClient();
+      const bridge2 = new CopilotBridge({
+        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 5_000 }),
+        client: client2,
+        cliRunner: async (req) =>
+          new Promise<CopilotCliRunResult>((resolve) => {
+            const timer = setTimeout(
+              () => resolve({ stdout: "too late", stderr: "", exitCode: 0, timedOut: false }),
+              5_000,
+            );
+            req.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve({ stdout: "", stderr: "aborted", exitCode: 1, timedOut: false });
+              },
+              { once: true },
+            );
+          }),
+      });
+
+      bridge2.handleEvent(
+        makeEvent({ id: "600000000000000096", content: `<@${BOT_ID}> slow work` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const inFlightProgressId = calls2.sent[0].id;
+      await bridge2.gracefulStop({ drainTimeoutMs: 40 });
+      assert.equal(calls2.deleted.some((d) => d.messageId === inFlightProgressId), true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
