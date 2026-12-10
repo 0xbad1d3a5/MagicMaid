@@ -34,6 +34,11 @@ export interface AcpPromptResult {
   cancelled?: boolean;
 }
 
+export interface AcpImageAttachment {
+  data: string;
+  mimeType: string;
+}
+
 export interface AcpProgressUpdate {
   kind: "message" | "tool" | "thought";
   text?: string;
@@ -269,6 +274,7 @@ export class CopilotAcpClient {
       preferredSessionId?: string | null;
       timeoutMs: number;
       signal?: AbortSignal;
+      images?: AcpImageAttachment[];
       onProgress?: (update: AcpProgressUpdate) => void;
     },
   ): Promise<AcpPromptResult> {
@@ -295,11 +301,24 @@ export class CopilotAcpClient {
     let cancelKillTimer: ReturnType<typeof setTimeout> | null = null;
     let onAbort: (() => void) | null = null;
 
+    const promptBlocks: Array<
+      { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+    > = [{ type: "text", text: promptText }];
+    if (options.images && options.images.length > 0) {
+      for (const img of options.images) {
+        promptBlocks.push({
+          type: "image",
+          data: img.data,
+          mimeType: img.mimeType,
+        });
+      }
+    }
+
     const rpcPromise = this.sendRequest<{ stopReason?: string }>(
       "session/prompt",
       {
         sessionId: sid,
-        prompt: [{ type: "text", text: promptText }],
+        prompt: promptBlocks,
       },
       null, // Timeout and abort handled explicitly below so we can send session/cancel first
     );

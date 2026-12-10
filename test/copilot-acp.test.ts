@@ -371,6 +371,10 @@ function handle(msg) {
       });
 
       // Emit real streamed agent_message_chunk pieces
+      const imageBlocks = (msg.params?.prompt || []).filter((p) => p && p.type === "image");
+      const imageInfo = imageBlocks.length > 0
+        ? " IMAGES=" + imageBlocks.map((b) => b.mimeType + ":" + b.data.length).join(",")
+        : "";
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -381,7 +385,7 @@ function handle(msg) {
             messageId: "m1",
             content: {
               type: "text",
-              text: "PID=" + process.pid + " SID=" + sid + " MODEL=" + currentModel + "/" + currentEffort + "/" + currentContext,
+              text: "PID=" + process.pid + " SID=" + sid + " MODEL=" + currentModel + "/" + currentEffort + "/" + currentContext + imageInfo,
             },
           },
         },
@@ -1004,6 +1008,95 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         const st = JSON.parse(readFileSync(statePath, "utf8"));
         assert.equal(st.cancels, 1);
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("downloads Discord CDN image attachments and sends them as native ACP image blocks while ignoring non-CDN/non-image URLs", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-images-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const { client, sent } = createFakeDiscordClient();
+      const fetchedUrls: string[] = [];
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+      const fakeFetch: typeof fetch = async (input) => {
+        fetchedUrls.push(String(input));
+        return new Response(fakePng, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      };
+
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+
+      const bridge = new CopilotBridge({ config, client, fetchFn: fakeFetch });
+      try {
+        bridge.handleEvent(
+          {
+            guild_id: GUILD_ID,
+            channel_id: CHANNEL_ID,
+            id: "600000000000000150",
+            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
+            content: `<@${BOT_ID}> inspect this image`,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            reply_to_message_id: null,
+            mentions_bot: true,
+            attachments: [
+              {
+                id: "1",
+                filename: "teto.png",
+                url: "https://cdn.discordapp.com/attachments/1/2/teto.png",
+                content_type: "image/png",
+                size: fakePng.byteLength,
+              },
+              {
+                id: "2",
+                filename: "notes.txt",
+                url: "https://cdn.discordapp.com/attachments/1/2/notes.txt",
+                content_type: "text/plain",
+                size: 12,
+              },
+              {
+                id: "3",
+                filename: "evil.png",
+                url: "http://127.0.0.1:3847/health",
+                content_type: "image/png",
+                size: 12,
+              },
+            ],
+            embed_count: 0,
+          },
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        assert.deepEqual(fetchedUrls, ["https://cdn.discordapp.com/attachments/1/2/teto.png"]);
+        const expectedB64Len = fakePng.toString("base64").length;
+        const reply = sent.find((m) => m.replyToMessageId === "600000000000000150");
+        assert.ok(reply);
+        assert.ok(reply.content.includes(`IMAGES=image/png:${expectedB64Len}`));
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));

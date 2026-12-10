@@ -36,6 +36,7 @@ import {
 } from "./config.js";
 import {
   CopilotAcpClient,
+  type AcpImageAttachment,
   type CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
 import { DiscordApiError, MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
@@ -60,6 +61,16 @@ export {
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const DEFAULT_TYPING_INTERVAL_MS = 8_000;
+const MAX_ACP_IMAGES_PER_PROMPT = 4;
+const MAX_ACP_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB per Discord image attachment
+const ACP_IMAGE_FETCH_TIMEOUT_MS = 15_000;
+const ALLOWED_DISCORD_IMAGE_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const SUPPORTED_ACP_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
 const NUKE_SUMMARY_HEADER = "-# ✦ Maid's Report";
 const NUKE_SUMMARY_MAX_TRANSCRIPT_CHARS = 18_000;
 const NUKE_SUMMARY_TIMEOUT_MS = 45_000;
@@ -155,6 +166,7 @@ export interface CopilotBridgeOptions {
   typingIntervalMs?: number;
   clearNoticeAutoDeleteMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
 }
 
@@ -345,6 +357,7 @@ export class CopilotBridge {
   private readonly typingIntervalMs: number;
   private readonly clearNoticeAutoDeleteMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly fetchFn: typeof fetch;
   private readonly onLog?: (message: string) => void;
 
   private readonly channelIds: Set<string>;
@@ -370,6 +383,7 @@ export class CopilotBridge {
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
     this.clearNoticeAutoDeleteMs = options.clearNoticeAutoDeleteMs ?? 5_000;
     this.baseEnv = options.baseEnv ?? process.env;
+    this.fetchFn = options.fetchFn ?? fetch;
     this.onLog = options.onLog;
 
     this.channelIds = new Set(options.config.channelIds);
@@ -1788,6 +1802,97 @@ export class CopilotBridge {
     this.noticeTimers.add(timer);
   }
 
+  private async downloadDiscordImagesForAcp(
+    event: DiscordEventRecord,
+    signal?: AbortSignal,
+  ): Promise<AcpImageAttachment[]> {
+    if (!event.attachments || event.attachments.length === 0) {
+      return [];
+    }
+
+    const resolveImageMime = (
+      contentType: string | null | undefined,
+      filename: string,
+    ): string | null => {
+      const normalized = (contentType ?? "").split(";")[0].trim().toLowerCase();
+      if (normalized === "image/jpg") return "image/jpeg";
+      if (SUPPORTED_ACP_IMAGE_MIMES.has(normalized)) return normalized;
+      const ext = path.extname(filename).toLowerCase();
+      if (ext === ".png") return "image/png";
+      if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+      if (ext === ".webp") return "image/webp";
+      if (ext === ".gif") return "image/gif";
+      return null;
+    };
+
+    const images: AcpImageAttachment[] = [];
+    for (const att of event.attachments) {
+      if (images.length >= MAX_ACP_IMAGES_PER_PROMPT) {
+        break;
+      }
+      if (signal?.aborted) {
+        break;
+      }
+      const mimeType = resolveImageMime(att.content_type, att.filename);
+      if (!mimeType) {
+        continue;
+      }
+      if (typeof att.size === "number" && att.size > MAX_ACP_IMAGE_BYTES) {
+        this.log(
+          `Skipping oversized Discord image attachment ${att.filename} (${att.size} bytes > ${MAX_ACP_IMAGE_BYTES})`,
+        );
+        continue;
+      }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(att.url);
+      } catch {
+        continue;
+      }
+      if (
+        parsedUrl.protocol !== "https:" ||
+        !ALLOWED_DISCORD_IMAGE_HOSTS.has(parsedUrl.hostname.toLowerCase())
+      ) {
+        continue;
+      }
+
+      const fetchController = new AbortController();
+      const timeout = setTimeout(() => fetchController.abort(), ACP_IMAGE_FETCH_TIMEOUT_MS);
+      const forwardAbort = () => fetchController.abort();
+      signal?.addEventListener("abort", forwardAbort, { once: true });
+
+      try {
+        const res = await this.fetchFn(parsedUrl.toString(), {
+          signal: fetchController.signal,
+        });
+        if (!res.ok) {
+          this.log(`Failed to fetch Discord image ${att.filename}: HTTP ${res.status}`);
+          continue;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.byteLength === 0 || buf.byteLength > MAX_ACP_IMAGE_BYTES) {
+          continue;
+        }
+        const responseMime = resolveImageMime(res.headers.get("content-type"), att.filename);
+        images.push({
+          data: buf.toString("base64"),
+          mimeType: responseMime ?? mimeType,
+        });
+      } catch (err) {
+        if (!signal?.aborted) {
+          this.log(
+            `Failed to fetch Discord image ${att.filename}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } finally {
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", forwardAbort);
+      }
+    }
+
+    return images;
+  }
+
   private async executePrompt(
     runtime: UserRuntime,
     event: DiscordEventRecord,
@@ -1842,10 +1947,12 @@ export class CopilotBridge {
       let rawOutput = "";
 
       if (useAcp && runtime.acpClient) {
+        const acpImages = await this.downloadDiscordImagesForAcp(event, abortController.signal);
         const result = await runtime.acpClient.prompt(prompt, {
           preferredSessionId: runtime.sessionId,
           timeoutMs: this.config.timeoutMs,
           signal: abortController.signal,
+          images: acpImages.length > 0 ? acpImages : undefined,
           onProgress: (update) => progress.record(update),
         });
         if (
