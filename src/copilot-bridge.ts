@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_USER_AVAILABLE_TOOLS,
   DEFAULT_USER_DENY_TOOLS,
@@ -15,21 +16,47 @@ import {
   type CopilotBridgeConfig,
   type CopilotBridgeMode,
   type ReasoningEffort,
+  type SandboxMode,
   type UserRole,
 } from "./config.js";
 import {
   CopilotAcpClient,
+  type AcpMcpServerSpec,
   type AcpProgressUpdate,
   type CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
 import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
+import {
+  DEFAULT_SANDBOX_CPUS,
+  DEFAULT_SANDBOX_IMAGE,
+  DEFAULT_SANDBOX_MEMORY,
+  DEFAULT_SANDBOX_NETWORK,
+  DEFAULT_SANDBOX_PIDS_LIMIT,
+  DockerSandbox,
+  getSandboxContainerName,
+  sanitizeSandboxUserId,
+} from "./docker-sandbox.js";
 import type { DiscordEventRecord } from "./events.js";
+import { SANDBOX_MCP_SERVER_NAME, SANDBOX_MCP_TOOL_NAMES } from "./sandbox-mcp.js";
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const DEFAULT_TYPING_INTERVAL_MS = 8_000;
 
+export interface RoleSandboxConfig {
+  containerName: string;
+  workspaceDir: string;
+  image: string;
+  network: string;
+  memory: string;
+  cpus: string;
+  pidsLimit: number;
+}
+
 export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   role: UserRole;
+  sandboxMode: SandboxMode;
+  sandbox?: RoleSandboxConfig;
+  mcpServers: AcpMcpServerSpec[];
   allowAll: boolean;
   allowAllTools: boolean;
   autoApprovePermissions: boolean;
@@ -125,8 +152,17 @@ type QueueItem =
       event: DiscordEventRecord;
     }
   | {
+      kind: "reset_sandbox";
+      event: DiscordEventRecord;
+    }
+  | {
       kind: "apply_settings";
     };
+
+export function resolveSandboxMcpScriptPath(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(currentDir, "sandbox-mcp.js");
+}
 
 export function resolveRolePermissions(
   role: UserRole,
@@ -136,6 +172,8 @@ export function resolveRolePermissions(
   if (role === "admin") {
     return {
       role: "admin",
+      sandboxMode: "none",
+      mcpServers: [],
       allowAll: config.allowAll,
       allowAllTools: config.allowAllTools,
       autoApprovePermissions: config.allowAll || config.allowAllTools,
@@ -147,17 +185,80 @@ export function resolveRolePermissions(
       disableBuiltinMcps: false,
       disableMcpServers: [],
       availableTools: [],
+      allowTools: [],
       denyTools: [],
       cwd: config.cwd,
     };
   }
 
-  const safeUserDir = userId.replace(/[^A-Za-z0-9_-]/g, "_") || "user";
+  const safeUserDir = sanitizeSandboxUserId(userId);
   const sandboxRoot =
     config.sandboxRootDir ?? path.join(path.dirname(config.sessionIdFilePath), "sandboxes");
+  const sandboxMode: SandboxMode = config.sandboxMode ?? "docker";
+  const baseTools = [...(config.userAvailableTools ?? DEFAULT_USER_AVAILABLE_TOOLS)];
+
+  if (sandboxMode === "docker") {
+    const workspaceDir = path.join(sandboxRoot, safeUserDir, "workspace");
+    const hostCwd = path.join(sandboxRoot, safeUserDir, "host-cwd");
+    const image = config.sandboxImage ?? DEFAULT_SANDBOX_IMAGE;
+    const network = config.sandboxNetwork ?? DEFAULT_SANDBOX_NETWORK;
+    const memory = config.sandboxMemory ?? DEFAULT_SANDBOX_MEMORY;
+    const cpus = config.sandboxCpus ?? DEFAULT_SANDBOX_CPUS;
+    const pidsLimit = config.sandboxPidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
+    const containerName = getSandboxContainerName(userId);
+
+    const availableTools = Array.from(new Set([...baseTools, ...SANDBOX_MCP_TOOL_NAMES]));
+    const mcpServers: AcpMcpServerSpec[] = [
+      {
+        name: SANDBOX_MCP_SERVER_NAME,
+        command: process.execPath,
+        args: [resolveSandboxMcpScriptPath()],
+        env: [
+          { name: "SANDBOX_USER_ID", value: userId },
+          { name: "SANDBOX_WORKSPACE_DIR", value: workspaceDir },
+          { name: "SANDBOX_IMAGE", value: image },
+          { name: "SANDBOX_NETWORK", value: network },
+          { name: "SANDBOX_MEMORY", value: memory },
+          { name: "SANDBOX_CPUS", value: cpus },
+          { name: "SANDBOX_PIDS_LIMIT", value: String(pidsLimit) },
+        ],
+      },
+    ];
+
+    return {
+      role: "user",
+      sandboxMode: "docker",
+      sandbox: {
+        containerName,
+        workspaceDir,
+        image,
+        network,
+        memory,
+        cpus,
+        pidsLimit,
+      },
+      mcpServers,
+      allowAll: false,
+      allowAllTools: false,
+      autoApprovePermissions: false,
+      canManageModel: false,
+      canViewAllUsers: false,
+      restricted: true,
+      disallowTempDir: true,
+      noCustomInstructions: true,
+      disableBuiltinMcps: true,
+      disableMcpServers: [...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)],
+      availableTools,
+      allowTools: [SANDBOX_MCP_SERVER_NAME],
+      denyTools: [...(config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)],
+      cwd: hostCwd,
+    };
+  }
 
   return {
     role: "user",
+    sandboxMode: "none",
+    mcpServers: [],
     allowAll: false,
     allowAllTools: false,
     autoApprovePermissions: false,
@@ -168,7 +269,8 @@ export function resolveRolePermissions(
     noCustomInstructions: true,
     disableBuiltinMcps: true,
     disableMcpServers: [...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)],
-    availableTools: [...(config.userAvailableTools ?? DEFAULT_USER_AVAILABLE_TOOLS)],
+    availableTools: baseTools,
+    allowTools: [],
     denyTools: [...(config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)],
     cwd: path.join(sandboxRoot, safeUserDir),
   };
@@ -257,6 +359,12 @@ export function buildCopilotCliArgs(
       args.push("--available-tools", ...tools);
     }
   }
+  if (options.allowTools && options.allowTools.length > 0) {
+    const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);
+    if (allowed.length > 0) {
+      args.push("--allow-tool", ...allowed);
+    }
+  }
   if (options.denyTools && options.denyTools.length > 0) {
     const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
     if (denied.length > 0) {
@@ -325,6 +433,7 @@ export function formatBridgePrompt(
   event: DiscordEventRecord,
   cleanedText: string,
   role?: UserRole,
+  sandboxMode?: SandboxMode,
 ): string {
   const authorLabel = event.author.global_name
     ? `${event.author.global_name} (@${event.author.username})`
@@ -344,6 +453,13 @@ export function formatBridgePrompt(
       .map((a) => `- ${a.filename} (${a.url})`)
       .join("\n");
     lines.push(`Attachments:\n${attSummary}`);
+  }
+
+  if (role === "user" && sandboxMode === "docker") {
+    lines.push(
+      "",
+      "(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC.)",
+    );
   }
 
   lines.push(
@@ -1002,6 +1118,11 @@ export class CopilotBridge {
       return;
     }
 
+    if (lowerCmd === "!sandbox reset" || lowerCmd === "!reset sandbox") {
+      this.enqueue(runtime, { kind: "reset_sandbox", event });
+      return;
+    }
+
     if (!cleanedText && event.attachments.length === 0) {
       void this.safeSendReply(
         event.channel_id,
@@ -1058,6 +1179,9 @@ export class CopilotBridge {
     if (permissions.restricted) {
       try {
         mkdirSync(permissions.cwd, { recursive: true });
+        if (permissions.sandbox?.workspaceDir) {
+          mkdirSync(permissions.sandbox.workspaceDir, { recursive: true });
+        }
       } catch (err) {
         this.log(
           `Failed to create sandbox directory ${permissions.cwd}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1090,12 +1214,14 @@ export class CopilotBridge {
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
       autoApprovePermissions: runtime.permissions.autoApprovePermissions,
+      mcpServers: runtime.permissions.mcpServers,
       restricted: runtime.permissions.restricted,
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
       disableMcpServers: runtime.permissions.disableMcpServers,
       availableTools: runtime.permissions.availableTools,
+      allowTools: runtime.permissions.allowTools,
       denyTools: runtime.permissions.denyTools,
       initialModel: this.activeModel,
       initialReasoningEffort: this.activeReasoningEffort,
@@ -1412,6 +1538,8 @@ export class CopilotBridge {
         try {
           if (item.kind === "reset") {
             await this.executeReset(runtime, item.event);
+          } else if (item.kind === "reset_sandbox") {
+            await this.executeResetSandbox(runtime, item.event);
           } else if (item.kind === "apply_settings") {
             await this.executeApplySettings(runtime);
           } else {
@@ -1450,11 +1578,13 @@ export class CopilotBridge {
     const accessSummary =
       runtime.role === "admin"
         ? runtime.permissions.allowAll
-          ? "full (`--allow-all`)"
+          ? "full PC access (`--allow-all`)"
           : runtime.permissions.allowAllTools
             ? "admin (`--allow-all-tools`)"
             : "admin"
-        : "restricted (no local shell/files/host MCP)";
+        : runtime.permissions.sandboxMode === "docker" && runtime.permissions.sandbox
+          ? `docker sandbox (\`${runtime.permissions.sandbox.containerName}\`, network: \`${runtime.permissions.sandbox.network}\`, ${runtime.permissions.sandbox.cpus} CPU / ${runtime.permissions.sandbox.memory} RAM)`
+          : "restricted (no local shell/files/host MCP)";
 
     const lines = [
       `**Copilot Bridge Status**`,
@@ -1512,6 +1642,34 @@ export class CopilotBridge {
     );
   }
 
+  private async executeResetSandbox(runtime: UserRuntime, event: DiscordEventRecord): Promise<void> {
+    if (runtime.permissions.sandboxMode !== "docker" || !runtime.permissions.sandbox) {
+      await this.safeSendReply(
+        event.channel_id,
+        "Your role does not use a Docker sandbox container.",
+        event.id,
+      );
+      return;
+    }
+
+    const sb = new DockerSandbox({
+      userId: runtime.userId,
+      workspaceDir: runtime.permissions.sandbox.workspaceDir,
+      image: runtime.permissions.sandbox.image,
+      network: runtime.permissions.sandbox.network,
+      memory: runtime.permissions.sandbox.memory,
+      cpus: runtime.permissions.sandbox.cpus,
+      pidsLimit: runtime.permissions.sandbox.pidsLimit,
+    });
+    await sb.resetContainer();
+    this.log(`[user:${runtime.userId}] Recreated Docker sandbox container ${sb.containerName}`);
+    await this.safeSendReply(
+      event.channel_id,
+      `Recreated a fresh Docker sandbox container \`${sb.containerName}\` (\`/workspace\` files preserved).`,
+      event.id,
+    );
+  }
+
   private async executePrompt(
     runtime: UserRuntime,
     event: DiscordEventRecord,
@@ -1556,7 +1714,12 @@ export class CopilotBridge {
       this.baseEnv,
     );
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
-    const prompt = formatBridgePrompt(event, cleanedText, runtime.role);
+    const prompt = formatBridgePrompt(
+      event,
+      cleanedText,
+      runtime.role,
+      runtime.permissions.sandboxMode,
+    );
     const cliArgs = [
       ...invocation.prefixArgs,
       ...buildCopilotCliArgs({
@@ -1573,6 +1736,7 @@ export class CopilotBridge {
         disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
         disableMcpServers: runtime.permissions.disableMcpServers,
         availableTools: runtime.permissions.availableTools,
+        allowTools: runtime.permissions.allowTools,
         denyTools: runtime.permissions.denyTools,
       }),
     ];
@@ -1684,7 +1848,12 @@ export class CopilotBridge {
     });
     progress.start();
 
-    const prompt = formatBridgePrompt(event, cleanedText, runtime.role);
+    const prompt = formatBridgePrompt(
+      event,
+      cleanedText,
+      runtime.role,
+      runtime.permissions.sandboxMode,
+    );
 
     try {
       const result = await runtime.acpClient.prompt(prompt, {

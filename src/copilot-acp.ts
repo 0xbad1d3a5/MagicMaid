@@ -38,6 +38,18 @@ export interface AcpProgressUpdate {
   toolStatus?: string;
 }
 
+export interface AcpMcpServerEnvVar {
+  name: string;
+  value: string;
+}
+
+export interface AcpMcpServerSpec {
+  name: string;
+  command: string;
+  args: string[];
+  env: AcpMcpServerEnvVar[];
+}
+
 export interface CopilotAcpRestrictionOptions {
   restricted?: boolean;
   disallowTempDir?: boolean;
@@ -45,6 +57,7 @@ export interface CopilotAcpRestrictionOptions {
   disableBuiltinMcps?: boolean;
   disableMcpServers?: readonly string[];
   availableTools?: readonly string[];
+  allowTools?: readonly string[];
   denyTools?: readonly string[];
 }
 
@@ -56,6 +69,7 @@ export interface CopilotAcpClientOptions extends CopilotAcpRestrictionOptions {
   allowAll: boolean;
   allowAllTools: boolean;
   autoApprovePermissions?: boolean;
+  mcpServers?: readonly AcpMcpServerSpec[];
   initialModel?: string | null;
   initialReasoningEffort?: ReasoningEffort | null;
   initialContextTier?: ContextTier | null;
@@ -146,6 +160,12 @@ export function buildCopilotAcpArgs(
       args.push("--available-tools", ...tools);
     }
   }
+  if (options.allowTools && options.allowTools.length > 0) {
+    const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);
+    if (allowed.length > 0) {
+      args.push("--allow-tool", ...allowed);
+    }
+  }
   if (options.denyTools && options.denyTools.length > 0) {
     const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
     if (denied.length > 0) {
@@ -195,6 +215,7 @@ export class CopilotAcpClient {
   private readonly allowAllTools: boolean;
   private readonly autoApprovePermissions: boolean;
   private readonly restrictions: CopilotAcpRestrictionOptions;
+  private readonly mcpServers: AcpMcpServerSpec[];
   private readonly rpcTimeoutMs: number;
   private readonly cancelGraceMs: number;
   private readonly tokenProvider?: () => string | undefined;
@@ -232,8 +253,17 @@ export class CopilotAcpClient {
       disableBuiltinMcps: options.disableBuiltinMcps,
       disableMcpServers: options.disableMcpServers ? [...options.disableMcpServers] : undefined,
       availableTools: options.availableTools ? [...options.availableTools] : undefined,
+      allowTools: options.allowTools ? [...options.allowTools] : undefined,
       denyTools: options.denyTools ? [...options.denyTools] : undefined,
     };
+    this.mcpServers = options.mcpServers
+      ? options.mcpServers.map((s) => ({
+          name: s.name,
+          command: s.command,
+          args: [...s.args],
+          env: s.env.map((e) => ({ name: e.name, value: e.value })),
+        }))
+      : [];
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.cancelGraceMs = options.cancelGraceMs ?? CANCEL_GRACE_MS;
     this.tokenProvider = options.tokenProvider;
@@ -435,7 +465,7 @@ export class CopilotAcpClient {
           {
             sessionId: preferredSessionId,
             cwd: this.cwd,
-            mcpServers: [],
+            mcpServers: this.mcpServers,
           },
           this.rpcTimeoutMs,
         );
@@ -468,7 +498,7 @@ export class CopilotAcpClient {
       "session/new",
       {
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.mcpServers,
       },
       this.rpcTimeoutMs,
     );

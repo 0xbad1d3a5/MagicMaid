@@ -930,13 +930,13 @@ describe("CopilotBridge behavior", () => {
       assert.ok(adminRun.args.includes("--allow-all"));
       assert.equal(adminRun.args.includes("--deny-tool"), false);
 
-      // Restricted user gets isolated sandbox cwd, lockdown flags, and NO allow-all / allow-all-tools / allow-tool
+      // Restricted user gets isolated sandbox cwd, Docker sandbox MCP allowlist, lockdown flags, and NO allow-all / allow-all-tools / discord allow
       assert.notEqual(userRun.cwd, tmpDir);
       assert.ok(userRun.cwd.includes(OTHER_USER));
       assert.ok(existsSync(userRun.cwd));
       assert.equal(userRun.args.includes("--allow-all"), false);
       assert.equal(userRun.args.includes("--allow-all-tools"), false);
-      assert.equal(userRun.args.includes("--allow-tool"), false);
+      assert.equal(userRun.args[userRun.args.indexOf("--allow-tool") + 1], "sandbox");
       assert.ok(userRun.args.includes("--disallow-temp-dir"));
       assert.ok(userRun.args.includes("--no-custom-instructions"));
       assert.ok(userRun.args.includes("--disable-builtin-mcps"));
@@ -946,6 +946,7 @@ describe("CopilotBridge behavior", () => {
       assert.ok(userRun.args.includes("discord"));
       assert.ok(userRun.args.includes("--available-tools"));
       assert.ok(userRun.args.includes("sql"));
+      assert.ok(userRun.args.includes("sandbox-run_command"));
       assert.ok(userRun.args.includes("--deny-tool"));
       assert.ok(userRun.args.includes("shell"));
       assert.ok(userRun.args.includes("write"));

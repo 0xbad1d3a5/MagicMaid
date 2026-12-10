@@ -41,6 +41,10 @@ export const VALID_USER_ROLES = ["admin", "user"] as const;
 
 export type UserRole = (typeof VALID_USER_ROLES)[number];
 
+export const VALID_SANDBOX_MODES = ["docker", "none"] as const;
+
+export type SandboxMode = (typeof VALID_SANDBOX_MODES)[number];
+
 export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = ["sql"];
 
 export const DEFAULT_USER_DENY_TOOLS: readonly string[] = [
@@ -74,6 +78,12 @@ export interface CopilotBridgeConfig {
   sessionIdFilePath: string;
   sessionsFilePath?: string;
   sandboxRootDir?: string;
+  sandboxMode?: SandboxMode;
+  sandboxImage?: string;
+  sandboxNetwork?: string;
+  sandboxMemory?: string;
+  sandboxCpus?: string;
+  sandboxPidsLimit?: number;
   settingsFilePath: string;
   cliPath?: string;
   cwd: string;
@@ -257,6 +267,14 @@ export function parseUserRole(raw: string | undefined): UserRole | undefined {
   return (VALID_USER_ROLES as readonly string[]).includes(normalized)
     ? (normalized as UserRole)
     : undefined;
+}
+
+export function parseSandboxMode(raw: string | undefined): SandboxMode {
+  if (!raw) {
+    return "docker";
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "none" ? "none" : "docker";
 }
 
 export function parseUserRoles(raw: string | undefined): Record<string, UserRole> {
@@ -483,6 +501,12 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sessionIdFilePath,
     sessionsFilePath,
     sandboxRootDir,
+    sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),
+    sandboxImage: readSetting("COPILOT_BRIDGE_SANDBOX_IMAGE")?.trim() || "discord-mcp-sandbox:latest",
+    sandboxNetwork: readSetting("COPILOT_BRIDGE_SANDBOX_NETWORK")?.trim() || "none",
+    sandboxMemory: readSetting("COPILOT_BRIDGE_SANDBOX_MEMORY")?.trim() || "2g",
+    sandboxCpus: readSetting("COPILOT_BRIDGE_SANDBOX_CPUS")?.trim() || "2",
+    sandboxPidsLimit: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT"), 256),
     settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
     cwd: bridgeCwd,

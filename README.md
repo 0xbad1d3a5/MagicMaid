@@ -234,7 +234,13 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
 | `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
 | `COPILOT_BRIDGE_SESSIONS_FILE` | No | `.data/copilot-sessions.json` | Persistent per-user session ID map (auto-migrates legacy `.data/copilot-session-id` for the primary admin). |
-| `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for isolated per-user sandbox working directories (`user` role). |
+| `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for per-user sandbox workspaces (`user` role). |
+| `COPILOT_BRIDGE_SANDBOX_MODE` | No | `docker` | Sandbox runtime for `user` role: `docker` (hardened Linux container via sandbox MCP, zero host tools/tokens) or `none` (chat-only). |
+| `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `discord-mcp-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t discord-mcp-sandbox:latest -f docker/sandbox.Dockerfile .`). |
+| `COPILOT_BRIDGE_SANDBOX_NETWORK` | No | `none` | Docker network mode for user sandboxes (`none` = air-gapped from host, LAN, VPN, and internet). |
+| `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
+| `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
+| `COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT` | No | `256` | Max process count inside each user sandbox container. |
 | `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
 | `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for `admin` Copilot CLI runs. |
