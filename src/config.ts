@@ -587,12 +587,25 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       1_800,
     ),
     progressIntroTexts: (() => {
-      const raw = readSetting("COPILOT_BRIDGE_PROGRESS_INTRO_TEXT");
+      const filePathRaw = readSetting("COPILOT_BRIDGE_PROGRESS_INTRO_TEXT_FILE")?.trim();
+      let raw = readSetting("COPILOT_BRIDGE_PROGRESS_INTRO_TEXT");
+      if (filePathRaw) {
+        const resolved = path.isAbsolute(filePathRaw)
+          ? filePathRaw
+          : path.resolve(getProjectRoot(), filePathRaw);
+        try {
+          if (existsSync(resolved)) {
+            raw = readFileSync(resolved, "utf8");
+          }
+        } catch {
+          // Fall back to inline COPILOT_BRIDGE_PROGRESS_INTRO_TEXT if file cannot be read
+        }
+      }
       if (!raw) return undefined;
       const lines = raw
         .split(/\||\r?\n/)
         .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0);
+        .filter((entry) => entry.length > 0 && !entry.startsWith("#"));
       return lines.length > 0 ? lines : undefined;
     })(),
     maxQueueSize: parsePositiveInt(

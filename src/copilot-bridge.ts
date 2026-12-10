@@ -446,6 +446,8 @@ export class CopilotBridge {
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
   private readonly channelMessageTail = new Map<string, string[]>();
   private readonly suppressedProgressIds = new Set<string>();
+  private progressIntroBag: string[] = [];
+  private lastProgressIntroText: string | null = null;
   private readonly pendingNukes = new Map<string, PersistedPendingNuke>();
   private readonly nukingChannels = new Set<string>();
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -3121,7 +3123,10 @@ export class CopilotBridge {
       emoji: this.config.progressEmoji,
       introEmoji: this.config.progressIntroEmoji,
       introDurationMs: this.config.progressIntroDurationMs,
-      introTexts: this.config.progressIntroTexts,
+      introTexts: (() => {
+        const picked = this.nextProgressIntroText();
+        return picked ? [picked] : undefined;
+      })(),
       resolveReplyToMessageId: () => this.resolveReplyToMessageId(event.channel_id, event.id),
       tokenProvider: this.tokenProvider,
       onMessageCreated: (msgId) => {
@@ -3389,6 +3394,31 @@ export class CopilotBridge {
     for (let i = 0; i < chunks.length; i++) {
       await this.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
     }
+  }
+
+  private nextProgressIntroText(): string | undefined {
+    const pool = this.config.progressIntroTexts;
+    if (!pool || pool.length === 0) {
+      return undefined;
+    }
+    if (pool.length === 1) {
+      return pool[0];
+    }
+    if (this.progressIntroBag.length === 0) {
+      const shuffled = [...pool];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      // Avoid immediate back-to-back repeat across reshuffle boundary
+      if (this.lastProgressIntroText && shuffled[shuffled.length - 1] === this.lastProgressIntroText) {
+        [shuffled[0], shuffled[shuffled.length - 1]] = [shuffled[shuffled.length - 1], shuffled[0]];
+      }
+      this.progressIntroBag = shuffled;
+    }
+    const picked = this.progressIntroBag.pop()!;
+    this.lastProgressIntroText = picked;
+    return picked;
   }
 
   private recordChannelMessage(channelId: string, messageId: string): void {

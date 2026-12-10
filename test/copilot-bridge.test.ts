@@ -816,6 +816,30 @@ describe("CopilotBridge behavior", () => {
         `${customEmoji} Checking logs. (5s)`,
       );
       bridgeCustomEmoji.stop();
+
+      // Shuffle-bag cycles through every intro line before repeating, and never repeats back-to-back
+      const { client: client4, calls: calls4 } = createFakeDiscordClient();
+      const pool = ["Line A", "Line B", "Line C"];
+      const bridgeBag = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          progressIntervalMs: 10_000,
+          progressEmoji: customEmoji,
+          progressIntroTexts: pool,
+        }),
+        client: client4,
+        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      });
+      for (let i = 0; i < 4; i++) {
+        bridgeBag.handleEvent(makeEvent({ id: `60000000000000008${i}` }), BOT_ID);
+        await bridgeBag.waitForIdle();
+      }
+      const pickedProgressLines = calls4.sent
+        .filter((m) => m.content.startsWith(customEmoji))
+        .map((m) => m.content);
+      assert.equal(pickedProgressLines.length, 4);
+      assert.equal(new Set(pickedProgressLines.slice(0, 3)).size, 3);
+      assert.notEqual(pickedProgressLines[2], pickedProgressLines[3]);
+      bridgeBag.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
