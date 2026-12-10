@@ -28,6 +28,7 @@ export interface CopilotBridgeConfig {
   cliPath?: string;
   cwd: string;
   model?: string;
+  allowAll: boolean;
   allowAllTools: boolean;
   timeoutMs: number;
   maxQueueSize: number;
@@ -273,6 +274,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
     cwd: bridgeCwd,
     model: readSetting("COPILOT_BRIDGE_MODEL")?.trim() || undefined,
+    allowAll: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL"), false),
     allowAllTools: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL_TOOLS"), true),
     timeoutMs: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_TIMEOUT_MS"),

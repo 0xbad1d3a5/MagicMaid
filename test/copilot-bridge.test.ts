@@ -95,6 +95,7 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
     mentionsOnly: true,
     sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
     cwd: tmpDir,
+    allowAll: false,
     allowAllTools: true,
     timeoutMs: 30_000,
     maxQueueSize: 20,
@@ -141,11 +142,23 @@ describe("CopilotBridge helpers", () => {
     const argsDiscordOnly = buildCopilotCliArgs({
       sessionId: "sess-1",
       prompt: "hello",
+      allowAll: false,
       allowAllTools: false,
     });
     assert.ok(argsDiscordOnly.includes("--allow-tool"));
     assert.ok(argsDiscordOnly.includes("discord"));
     assert.equal(argsDiscordOnly.includes("--allow-all-tools"), false);
+    assert.equal(argsDiscordOnly.includes("--allow-all"), false);
+
+    const argsAllowAll = buildCopilotCliArgs({
+      sessionId: "sess-1",
+      prompt: "hello",
+      allowAll: true,
+      allowAllTools: true,
+    });
+    assert.ok(argsAllowAll.includes("--allow-all"));
+    assert.equal(argsAllowAll.includes("--allow-all-tools"), false);
+    assert.equal(argsAllowAll.includes("--allow-tool"), false);
   });
 
   it("strips DISCORD_BOT_TOKEN from child environment case-insensitively", () => {

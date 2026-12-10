@@ -100,6 +100,7 @@ export function buildCopilotCliArgs(options: {
   sessionId: string;
   prompt: string;
   model?: string;
+  allowAll?: boolean;
   allowAllTools: boolean;
 }): string[] {
   const args = [
@@ -112,7 +113,9 @@ export function buildCopilotCliArgs(options: {
     "--secret-env-vars=DISCORD_BOT_TOKEN",
   ];
 
-  if (options.allowAllTools) {
+  if (options.allowAll) {
+    args.push("--allow-all");
+  } else if (options.allowAllTools) {
     args.push("--allow-all-tools");
   } else {
     args.push("--allow-tool", "discord");
@@ -661,6 +664,7 @@ export class CopilotBridge {
         sessionId: this.sessionId,
         prompt,
         model: this.config.model,
+        allowAll: this.config.allowAll,
         allowAllTools: this.config.allowAllTools,
       }),
     ];

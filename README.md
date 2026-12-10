@@ -230,7 +230,8 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
 | `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for spawned Copilot CLI runs. |
 | `COPILOT_BRIDGE_MODEL` | No | *(CLI default)* | Optional Copilot CLI `--model` override. |
-| `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` (`false` restricts to `--allow-tool discord`). |
+| `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) instead of `--allow-all-tools`. |
+| `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` when `COPILOT_BRIDGE_ALLOW_ALL` is `false` (`false` restricts to `--allow-tool discord`). |
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `300000` | Timeout per Copilot CLI turn in milliseconds (default 5 minutes). |
 
 ---

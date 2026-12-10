@@ -271,6 +271,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         mentionsOnly: true,
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
         cwd: tmpDir,
+        allowAll: false,
         allowAllTools: true,
         timeoutMs: 30_000,
         maxQueueSize: 20,

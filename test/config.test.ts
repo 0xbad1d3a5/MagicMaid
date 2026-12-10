@@ -109,6 +109,7 @@ describe("loadConfig", () => {
     assert.equal(cfg.copilotBridge.enabled, false);
     assert.deepEqual(cfg.copilotBridge.allowedUserIds, []);
     assert.equal(cfg.copilotBridge.mentionsOnly, true);
+    assert.equal(cfg.copilotBridge.allowAll, false);
     assert.equal(cfg.copilotBridge.allowAllTools, true);
     assert.equal(cfg.copilotBridge.timeoutMs, 300_000);
   });
@@ -123,6 +124,7 @@ describe("loadConfig", () => {
         COPILOT_BRIDGE_MENTIONS_ONLY: "false",
         COPILOT_BRIDGE_SESSION_ID: "custom-session-uuid",
         COPILOT_BRIDGE_MODEL: "gpt-5",
+        COPILOT_BRIDGE_ALLOW_ALL: "true",
         COPILOT_BRIDGE_ALLOW_ALL_TOOLS: "false",
         COPILOT_BRIDGE_TIMEOUT_MS: "60000",
       },
@@ -137,6 +139,7 @@ describe("loadConfig", () => {
     assert.equal(cfg.copilotBridge.mentionsOnly, false);
     assert.equal(cfg.copilotBridge.sessionId, "custom-session-uuid");
     assert.equal(cfg.copilotBridge.model, "gpt-5");
+    assert.equal(cfg.copilotBridge.allowAll, true);
     assert.equal(cfg.copilotBridge.allowAllTools, false);
     assert.equal(cfg.copilotBridge.timeoutMs, 60_000);
   });
