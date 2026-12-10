@@ -95,6 +95,7 @@ export interface CopilotBridgeConfig {
   sandboxDiskLimitMb?: number;
   settingsFilePath: string;
   cliPath?: string;
+  copilotGithubToken?: string;
   cwd: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -541,6 +542,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sandboxDiskLimitMb: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB"), 1024),
     settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
+    copilotGithubToken: normalizeToken(readSetting("COPILOT_GITHUB_TOKEN")),
     cwd: bridgeCwd,
     model: readSetting("COPILOT_BRIDGE_MODEL")?.trim() || undefined,
     reasoningEffort: parseReasoningEffort(readSetting("COPILOT_BRIDGE_REASONING_EFFORT")),
@@ -590,5 +592,6 @@ export function redactToken(text: string, token?: string): string {
     sanitized = sanitized.split(token).join("[REDACTED]");
   }
   sanitized = sanitized.replace(/Bot\s+[A-Za-z0-9._-]{20,}/g, "Bot [REDACTED]");
+  sanitized = sanitized.replace(/github_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED_GITHUB_PAT]");
   return sanitized;
 }

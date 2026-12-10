@@ -505,7 +505,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     assert.ok(args.includes("--acp"));
     assert.ok(args.includes("--no-auto-update"));
     assert.ok(args.includes("--autopilot"));
-    assert.ok(args.includes("--secret-env-vars=DISCORD_BOT_TOKEN"));
+    assert.ok(args.includes("--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN"));
     assert.ok(args.includes("--allow-all"));
     assert.equal(args.includes("--allow-all-tools"), false);
     assert.equal(args[args.indexOf("--model") + 1], "claude-opus-5.5");

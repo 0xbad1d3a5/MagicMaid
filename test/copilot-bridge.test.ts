@@ -164,7 +164,7 @@ describe("CopilotBridge helpers", () => {
       "--no-color",
       "--no-ask-user",
       "--autopilot",
-      "--secret-env-vars=DISCORD_BOT_TOKEN",
+      "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
       "--allow-all-tools",
       "--model",
       "gpt-5",

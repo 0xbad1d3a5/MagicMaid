@@ -126,7 +126,7 @@ export function buildCopilotAcpArgs(
     "--acp",
     "--no-auto-update",
     "--autopilot",
-    "--secret-env-vars=DISCORD_BOT_TOKEN",
+    "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
   ];
 
   if (options.restricted) {

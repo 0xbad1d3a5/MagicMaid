@@ -207,11 +207,14 @@ describe("loadConfig", () => {
 });
 
 describe("redactToken", () => {
-  it("redacts explicit token values and Bot header tokens", () => {
+  it("redacts explicit token values, Bot header tokens, and GitHub fine-grained PATs", () => {
     const secret = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789";
-    const msg = `Failed request with Authorization: Bot ${secret} and raw ${secret}`;
+    const fakePat = "github_pat_11ABCDEFG0123456789_xyz9876543210abcdef";
+    const msg = `Failed request with Authorization: Bot ${secret} and raw ${secret} and ${fakePat}`;
     const sanitized = redactToken(msg, secret);
     assert.equal(sanitized.includes(secret), false);
+    assert.equal(sanitized.includes(fakePat), false);
     assert.match(sanitized, /\[REDACTED\]/);
+    assert.match(sanitized, /\[REDACTED_GITHUB_PAT\]/);
   });
 });

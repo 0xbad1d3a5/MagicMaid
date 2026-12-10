@@ -359,7 +359,7 @@ export function buildCopilotCliArgs(
     "--no-color",
     "--no-ask-user",
     "--autopilot",
-    "--secret-env-vars=DISCORD_BOT_TOKEN",
+    "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
   ];
 
   if (options.restricted) {
@@ -425,6 +425,7 @@ export function buildCopilotCliArgs(
 
 export function buildSanitizedChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
+  options: { copilotGithubToken?: string } = {},
 ): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -435,6 +436,9 @@ export function buildSanitizedChildEnv(
       continue;
     }
     sanitized[key] = value;
+  }
+  if (options.copilotGithubToken) {
+    sanitized.COPILOT_GITHUB_TOKEN = options.copilotGithubToken;
   }
   return sanitized;
 }
@@ -1585,7 +1589,9 @@ export class CopilotBridge {
       command: invocation.command,
       prefixArgs: invocation.prefixArgs,
       cwd,
-      env: buildSanitizedChildEnv(this.baseEnv),
+      env: buildSanitizedChildEnv(this.baseEnv, {
+        copilotGithubToken: this.config.copilotGithubToken,
+      }),
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
       autoApprovePermissions: runtime.permissions.autoApprovePermissions,
@@ -2174,7 +2180,9 @@ export class CopilotBridge {
         denyTools: runtime.permissions.denyTools,
       }),
     ];
-    const childEnv = buildSanitizedChildEnv(this.baseEnv);
+    const childEnv = buildSanitizedChildEnv(this.baseEnv, {
+      copilotGithubToken: this.config.copilotGithubToken,
+    });
 
     try {
       const result = await this.cliRunner({
