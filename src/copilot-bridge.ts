@@ -778,11 +778,14 @@ class TurnProgressTracker {
           const sent = await this.client.sendMessage(this.channelId, text, {
             replyToMessageId: this.triggerMessageId,
             repliedUser: false,
+            silent: true,
           });
           this.progressMessageId = sent.id;
           this.onMessageCreated?.(sent.id);
         } else {
-          await this.client.editMessage(this.channelId, this.progressMessageId, text);
+          await this.client.editMessage(this.channelId, this.progressMessageId, text, {
+            repliedUser: false,
+          });
         }
       } catch (err) {
         this.onLog(

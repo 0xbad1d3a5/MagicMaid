@@ -34,8 +34,14 @@ interface RecordedDiscordCalls {
     content: string;
     replyToMessageId?: string;
     repliedUser?: boolean;
+    silent?: boolean;
   }>;
-  edited: Array<{ channelId: string; messageId: string; content: string }>;
+  edited: Array<{
+    channelId: string;
+    messageId: string;
+    content: string;
+    repliedUser?: boolean;
+  }>;
   deleted: Array<{ channelId: string; messageId: string }>;
   reactions: Array<{ channelId: string; messageId: string; emoji: string }>;
   typings: string[];
@@ -62,6 +68,7 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         content,
         replyToMessageId: sendOptions?.replyToMessageId,
         repliedUser: sendOptions?.repliedUser,
+        silent: sendOptions?.silent,
       });
       return {
         id,
@@ -76,11 +83,16 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         reactions: [],
       };
     },
-    async editMessage(channelId, messageId, content) {
+    async editMessage(channelId, messageId, content, editOptions) {
       if (options.editDelayMs) {
         await new Promise((r) => setTimeout(r, options.editDelayMs));
       }
-      calls.edited.push({ channelId, messageId, content });
+      calls.edited.push({
+        channelId,
+        messageId,
+        content,
+        repliedUser: editOptions?.repliedUser,
+      });
       return {
         id: messageId,
         channel_id: channelId,
@@ -811,12 +823,13 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls.sent.length, 2);
       assert.equal(calls.sent[0].replyToMessageId, "600000000000000061");
       assert.equal(calls.sent[0].repliedUser, false);
+      assert.equal(calls.sent[0].silent, true);
       assert.match(calls.sent[0].content, /^⏳ /);
       const progressMsgId = calls.sent[0].id;
 
-      // Intermediate ticks edited that progress message
+      // Intermediate ticks edited that progress message while keeping repliedUser: false (uncolored)
       assert.ok(calls.edited.length >= 1);
-      assert.ok(calls.edited.every((e) => e.messageId === progressMsgId));
+      assert.ok(calls.edited.every((e) => e.messageId === progressMsgId && e.repliedUser === false));
       const allProgressTexts = [calls.sent[0].content, ...calls.edited.map((e) => e.content)].join("\n");
       assert.match(allProgressTexts, /Thinking|discord-get_messages|Checking recent channel logs/);
 

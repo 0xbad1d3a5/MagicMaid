@@ -177,6 +177,7 @@ describe("DiscordClient", () => {
     await client.sendMessage(CHANNEL_ID, "Silent working", {
       replyToMessageId: REPLY_ID,
       repliedUser: false,
+      silent: true,
     });
     assert.deepEqual(capturedBody, {
       content: "Silent working",
@@ -184,6 +185,18 @@ describe("DiscordClient", () => {
         message_id: REPLY_ID,
         fail_if_not_exists: false,
       },
+      allowed_mentions: {
+        parse: [],
+        replied_user: false,
+      },
+      flags: 4096,
+    });
+
+    await client.editMessage(CHANNEL_ID, MESSAGE_ID, "Silent working (10s)", {
+      repliedUser: false,
+    });
+    assert.deepEqual(capturedBody, {
+      content: "Silent working (10s)",
       allowed_mentions: {
         parse: [],
         replied_user: false,

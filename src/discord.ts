@@ -665,10 +665,12 @@ export class DiscordClient {
     return result;
   }
 
+  private static readonly SUPPRESS_NOTIFICATIONS_FLAG = 1 << 12; // Discord @silent flag (4096)
+
   async sendMessage(
     channelId: string,
     content: string,
-    options: { replyToMessageId?: string; repliedUser?: boolean } = {},
+    options: { replyToMessageId?: string; repliedUser?: boolean; silent?: boolean } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
     if (!content || content.trim().length === 0) {
@@ -698,6 +700,9 @@ export class DiscordClient {
         replied_user: true,
       };
     }
+    if (options.silent) {
+      payload.flags = DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG;
+    }
 
     const created = await this.request<DiscordMessage>(
       "POST",
@@ -712,6 +717,7 @@ export class DiscordClient {
     channelId: string,
     messageId: string,
     content: string,
+    options: { repliedUser?: boolean } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
     const safeMessageId = assertSnowflake(messageId, "message_id");
@@ -724,11 +730,23 @@ export class DiscordClient {
       );
     }
 
+    const body: Record<string, unknown> = { content };
+    if (options.repliedUser === false) {
+      body.allowed_mentions = {
+        parse: [],
+        replied_user: false,
+      };
+    } else if (options.repliedUser === true) {
+      body.allowed_mentions = {
+        replied_user: true,
+      };
+    }
+
     const updated = await this.request<DiscordMessage>(
       "PATCH",
       `/channels/${safeChannelId}/messages/${safeMessageId}`,
       {
-        body: { content },
+        body,
         context: "edit_message",
       },
     );
