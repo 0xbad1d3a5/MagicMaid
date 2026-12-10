@@ -7,6 +7,8 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 3847;
 export const DEFAULT_EVENT_BUFFER_SIZE = 500;
+export const DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS = 300_000;
+export const DEFAULT_COPILOT_BRIDGE_MAX_QUEUE = 20;
 
 const PLACEHOLDER_TOKENS = new Set([
   "your_discord_bot_token_here",
@@ -15,6 +17,21 @@ const PLACEHOLDER_TOKENS = new Set([
 ]);
 
 export type TokenSource = "env" | "dotenv" | "missing";
+
+export interface CopilotBridgeConfig {
+  enabled: boolean;
+  allowedUserIds: string[];
+  channelIds: string[];
+  mentionsOnly: boolean;
+  sessionId?: string;
+  sessionIdFilePath: string;
+  cliPath?: string;
+  cwd: string;
+  model?: string;
+  allowAllTools: boolean;
+  timeoutMs: number;
+  maxQueueSize: number;
+}
 
 export interface DiscordMcpConfig {
   botToken?: string;
@@ -28,6 +45,7 @@ export interface DiscordMcpConfig {
   gatewayUrl?: string;
   eventBufferSize: number;
   eventStorePath: string | null;
+  copilotBridge: CopilotBridgeConfig;
 }
 
 export interface LoadConfigOptions {
@@ -135,6 +153,16 @@ function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 function resolveEventStorePath(raw: string | undefined): string | null {
   if (raw === undefined) {
     return path.join(getProjectRoot(), ".data", "events.json");
@@ -218,6 +246,44 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : dotenvValues.DISCORD_EVENT_STORE_PATH,
   );
 
+  const readSetting = (key: string): string | undefined =>
+    env[key] !== undefined ? env[key] : dotenvValues[key];
+
+  const rawSessionFile = readSetting("COPILOT_BRIDGE_SESSION_FILE")?.trim();
+  const sessionIdFilePath = rawSessionFile
+    ? path.isAbsolute(rawSessionFile)
+      ? rawSessionFile
+      : path.resolve(getProjectRoot(), rawSessionFile)
+    : path.join(getProjectRoot(), ".data", "copilot-session-id");
+
+  const rawBridgeCwd = readSetting("COPILOT_BRIDGE_CWD")?.trim();
+  const bridgeCwd = rawBridgeCwd
+    ? path.isAbsolute(rawBridgeCwd)
+      ? rawBridgeCwd
+      : path.resolve(getProjectRoot(), rawBridgeCwd)
+    : getProjectRoot();
+
+  const copilotBridge: CopilotBridgeConfig = {
+    enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
+    allowedUserIds: parseCsvList(readSetting("COPILOT_BRIDGE_ALLOWED_USER_IDS")),
+    channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),
+    mentionsOnly: parseBoolean(readSetting("COPILOT_BRIDGE_MENTIONS_ONLY"), true),
+    sessionId: readSetting("COPILOT_BRIDGE_SESSION_ID")?.trim() || undefined,
+    sessionIdFilePath,
+    cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
+    cwd: bridgeCwd,
+    model: readSetting("COPILOT_BRIDGE_MODEL")?.trim() || undefined,
+    allowAllTools: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL_TOOLS"), true),
+    timeoutMs: parsePositiveInt(
+      readSetting("COPILOT_BRIDGE_TIMEOUT_MS"),
+      DEFAULT_COPILOT_BRIDGE_TIMEOUT_MS,
+    ),
+    maxQueueSize: parsePositiveInt(
+      readSetting("COPILOT_BRIDGE_MAX_QUEUE"),
+      DEFAULT_COPILOT_BRIDGE_MAX_QUEUE,
+    ),
+  };
+
   return {
     botToken,
     tokenSource,
@@ -230,6 +296,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     gatewayUrl,
     eventBufferSize,
     eventStorePath,
+    copilotBridge,
   };
 }
 

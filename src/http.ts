@@ -7,6 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
+import { CopilotBridge, type CopilotCliRunner } from "./copilot-bridge.js";
 import { DiscordClient } from "./discord.js";
 import { EventRingBuffer } from "./events.js";
 import { DiscordGateway, type WebSocketFactory } from "./gateway.js";
@@ -20,6 +21,8 @@ export interface StartHttpServerOptions {
   client?: DiscordClient;
   eventStore?: EventRingBuffer;
   gateway?: DiscordGateway;
+  copilotBridge?: CopilotBridge;
+  cliRunner?: CopilotCliRunner;
   webSocketFactory?: WebSocketFactory;
   onLog?: (message: string) => void;
 }
@@ -33,6 +36,7 @@ export interface RunningDiscordHttpServer {
   httpServer: Server;
   gateway: DiscordGateway;
   eventStore: EventRingBuffer;
+  copilotBridge: CopilotBridge;
   getActiveSessionCount: () => number;
   close: () => Promise<void>;
 }
@@ -125,6 +129,16 @@ export async function startDiscordHttpServer(
       onError: (err) => log(`Event store error: ${err instanceof Error ? err.message : String(err)}`),
     });
 
+  const copilotBridge =
+    options.copilotBridge ??
+    new CopilotBridge({
+      config: config.copilotBridge,
+      client,
+      tokenProvider,
+      cliRunner: options.cliRunner,
+      onLog: log,
+    });
+
   const gateway =
     options.gateway ??
     new DiscordGateway({
@@ -134,6 +148,9 @@ export async function startDiscordHttpServer(
       enabled: config.gatewayEnabled,
       gatewayUrl: config.gatewayUrl,
       webSocketFactory: options.webSocketFactory,
+      onMessageCreate: (event) => {
+        copilotBridge.handleEvent(event, gateway.getStatus().bot_user?.id);
+      },
       onLog: log,
     });
 
@@ -192,7 +209,7 @@ export async function startDiscordHttpServer(
     }
 
     if (method === "POST" && isInitializeRequest(parsedBody)) {
-      const server = createDiscordMcpServer(client, { eventStore, gateway });
+      const server = createDiscordMcpServer(client, { eventStore, gateway, copilotBridge });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
@@ -237,6 +254,7 @@ export async function startDiscordHttpServer(
         uptime_seconds: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
         active_sessions: sessions.size,
         gateway: gateway.getStatus(),
+        copilot_bridge: copilotBridge.getStatus(),
       });
       return;
     }
@@ -284,6 +302,7 @@ export async function startDiscordHttpServer(
     }
     closed = true;
 
+    copilotBridge.stop();
     gateway.stop();
     eventStore.dispose();
 
@@ -321,6 +340,7 @@ export async function startDiscordHttpServer(
     httpServer,
     gateway,
     eventStore,
+    copilotBridge,
     getActiveSessionCount: () => sessions.size,
     close,
   };

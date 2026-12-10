@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { redactToken } from "./config.js";
+import type { CopilotBridgeStatus } from "./copilot-bridge.js";
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "./discord.js";
 import type { EventRingBuffer } from "./events.js";
 import type { GatewayStatus } from "./gateway.js";
@@ -13,6 +14,9 @@ export interface DiscordMcpServerOptions {
   eventStore?: EventRingBuffer;
   gateway?: {
     getStatus(): GatewayStatus;
+  };
+  copilotBridge?: {
+    getStatus(): CopilotBridgeStatus;
   };
 }
 
@@ -361,12 +365,13 @@ export function createDiscordMcpServer(
 
   if (options.gateway) {
     const gateway = options.gateway;
+    const copilotBridge = options.copilotBridge;
     server.registerTool(
       "get_gateway_status",
       {
         title: "Get Discord Gateway Status",
         description:
-          "Return the live connection state, bot identity, uptime, buffered event counts, and reconnect stats for the shared Discord Gateway v10 listener.",
+          "Return the live connection state, bot identity, uptime, buffered event counts, reconnect stats, and Copilot CLI bridge status for the shared Discord Gateway v10 listener.",
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -374,7 +379,11 @@ export function createDiscordMcpServer(
           openWorldHint: false,
         },
       },
-      async () => runTool(async () => gateway.getStatus()),
+      async () =>
+        runTool(async () => ({
+          ...gateway.getStatus(),
+          ...(copilotBridge ? { copilot_bridge: copilotBridge.getStatus() } : {}),
+        })),
     );
   }
 

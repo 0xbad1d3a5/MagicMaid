@@ -1,0 +1,473 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { CopilotBridgeConfig } from "../dist/config.js";
+import {
+  buildCopilotCliArgs,
+  buildSanitizedChildEnv,
+  CopilotBridge,
+  spawnCopilotCli,
+  splitDiscordMessage,
+  stripBotMention,
+  type CopilotBridgeDiscordClient,
+  type CopilotCliRunRequest,
+  type CopilotCliRunResult,
+} from "../dist/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/events.js";
+
+const BOT_ID = "999999999999999999";
+const ALLOWED_USER = "111111111111111111";
+const OTHER_USER = "222222222222222222";
+const GUILD_ID = "333333333333333333";
+const CHANNEL_ID = "444444444444444444";
+const OTHER_CHANNEL = "444444444444444445";
+const SECRET_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.BRIDGE.SECRETTOKEN99999";
+
+interface RecordedDiscordCalls {
+  sent: Array<{ channelId: string; content: string; replyToMessageId?: string }>;
+  reactions: Array<{ channelId: string; messageId: string; emoji: string }>;
+  typings: string[];
+}
+
+function createFakeDiscordClient(): {
+  client: CopilotBridgeDiscordClient;
+  calls: RecordedDiscordCalls;
+} {
+  const calls: RecordedDiscordCalls = {
+    sent: [],
+    reactions: [],
+    typings: [],
+  };
+  let seq = 1;
+  const client: CopilotBridgeDiscordClient = {
+    async sendMessage(channelId, content, options) {
+      calls.sent.push({
+        channelId,
+        content,
+        replyToMessageId: options?.replyToMessageId,
+      });
+      return {
+        id: `50000000000000000${seq++}`,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+        content,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        edited_timestamp: null,
+        reply_to_message_id: options?.replyToMessageId ?? null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      };
+    },
+    async addReaction(channelId, messageId, emoji) {
+      calls.reactions.push({ channelId, messageId, emoji });
+      return { added: true, channel_id: channelId, message_id: messageId, emoji };
+    },
+    async triggerTyping(channelId) {
+      calls.typings.push(channelId);
+    },
+  };
+  return { client, calls };
+}
+
+function makeEvent(overrides: Partial<DiscordEventRecord> & { id: string }): DiscordEventRecord {
+  return {
+    guild_id: GUILD_ID,
+    channel_id: CHANNEL_ID,
+    author: { id: ALLOWED_USER, username: "owner", global_name: "Owner", bot: false },
+    content: `<@${BOT_ID}> hello copilot`,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    reply_to_message_id: null,
+    mentions_bot: true,
+    attachments: [],
+    embed_count: 0,
+    ...overrides,
+  };
+}
+
+function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}): CopilotBridgeConfig {
+  return {
+    enabled: true,
+    allowedUserIds: [ALLOWED_USER],
+    channelIds: [],
+    mentionsOnly: true,
+    sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+    cwd: tmpDir,
+    allowAllTools: true,
+    timeoutMs: 30_000,
+    maxQueueSize: 20,
+    ...overrides,
+  };
+}
+
+describe("CopilotBridge helpers", () => {
+  it("strips bot mentions cleanly and builds safe CLI args", () => {
+    assert.equal(stripBotMention(`<@${BOT_ID}>   !status`, BOT_ID), "!status");
+    assert.equal(stripBotMention(`Hey <@!${BOT_ID}> run tests`, BOT_ID), "Hey run tests");
+
+    const argsAll = buildCopilotCliArgs({
+      sessionId: "sess-1",
+      prompt: "hello",
+      allowAllTools: true,
+      model: "gpt-5",
+    });
+    assert.deepEqual(argsAll, [
+      "--session-id",
+      "sess-1",
+      "-s",
+      "--no-color",
+      "--no-ask-user",
+      "--autopilot",
+      "--secret-env-vars=DISCORD_BOT_TOKEN",
+      "--allow-all-tools",
+      "--model",
+      "gpt-5",
+      "-p",
+      "hello",
+    ]);
+
+    const argsDiscordOnly = buildCopilotCliArgs({
+      sessionId: "sess-1",
+      prompt: "hello",
+      allowAllTools: false,
+    });
+    assert.ok(argsDiscordOnly.includes("--allow-tool"));
+    assert.ok(argsDiscordOnly.includes("discord"));
+    assert.equal(argsDiscordOnly.includes("--allow-all-tools"), false);
+  });
+
+  it("strips DISCORD_BOT_TOKEN from child environment case-insensitively", () => {
+    const env = buildSanitizedChildEnv({
+      PATH: "/usr/bin",
+      DISCORD_BOT_TOKEN: SECRET_TOKEN,
+      discord_bot_token: SECRET_TOKEN,
+      OTHER_VAR: "keep",
+    });
+    assert.equal(env.DISCORD_BOT_TOKEN, undefined);
+    assert.equal(env.discord_bot_token, undefined);
+    assert.equal(env.OTHER_VAR, "keep");
+  });
+
+  it("splits long replies into <=2000-character chunks while preserving code fences", () => {
+    const body = "```ts\n" + Array.from({ length: 120 }, (_, i) => `const line${i} = "value_${i}_abcdef";`).join("\n") + "\n```";
+    assert.ok(body.length > 2500);
+    const chunks = splitDiscordMessage(body, 2000);
+    assert.ok(chunks.length >= 2);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 2000, `Chunk length ${chunk.length} exceeded 2000`);
+      const fenceCount = (chunk.match(/```/g) ?? []).length;
+      assert.equal(fenceCount % 2, 0, "Each chunk should have balanced code fences");
+    }
+    assert.ok(chunks[1].startsWith("```ts\n"));
+  });
+});
+
+describe("CopilotBridge behavior", () => {
+  it("fails closed when enabled with an empty allowedUserIds list", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-failclosed-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      let cliCalled = false;
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, { allowedUserIds: [] }),
+        client,
+        cliRunner: async () => {
+          cliCalled = true;
+          return { stdout: "nope", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      const status = bridge.getStatus();
+      assert.equal(status.enabled, true);
+      assert.equal(status.allowed_user_count, 0);
+      assert.match(status.last_error ?? "", /fail closed/i);
+
+      bridge.handleEvent(makeEvent({ id: "600000000000000001" }), BOT_ID);
+      await bridge.waitForIdle();
+
+      assert.equal(cliCalled, false);
+      assert.equal(calls.sent.length, 0);
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-allowlisted users, bot authors, wrong channels, and non-mentions", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-filter-"));
+    try {
+      const { client } = createFakeDiscordClient();
+      let cliRuns = 0;
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, { channelIds: [CHANNEL_ID], mentionsOnly: true }),
+        client,
+        cliRunner: async () => {
+          cliRuns += 1;
+          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // Non-allowlisted user
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000001",
+          author: { id: OTHER_USER, username: "stranger", global_name: null, bot: false },
+        }),
+        BOT_ID,
+      );
+      // Bot message (even if author ID somehow matched allowlist)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000002",
+          author: { id: ALLOWED_USER, username: "bot", global_name: null, bot: true },
+        }),
+        BOT_ID,
+      );
+      // Non-allowlisted channel
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000003", channel_id: OTHER_CHANNEL }),
+        BOT_ID,
+      );
+      // Non-mention when mentionsOnly=true
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000004",
+          content: "no mention here",
+          mentions_bot: false,
+        }),
+        BOT_ID,
+      );
+
+      await bridge.waitForIdle();
+      assert.equal(cliRuns, 0);
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses one persisted session_id across turns and restarts, and serializes concurrent turns", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-serial-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const observedSessionIds: string[] = [];
+      let activeRuns = 0;
+      let maxConcurrentRuns = 0;
+      const runOrder: string[] = [];
+
+      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+        activeRuns += 1;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        const sessionIdx = req.args.indexOf("--session-id");
+        observedSessionIds.push(req.args[sessionIdx + 1]);
+        assert.equal(req.env.DISCORD_BOT_TOKEN, undefined);
+
+        const prompt = req.args[req.args.indexOf("-p") + 1];
+        const tag = prompt.includes("first") ? "first" : "second";
+        runOrder.push(`start:${tag}`);
+        await new Promise((r) => setTimeout(r, 35));
+        runOrder.push(`end:${tag}`);
+        activeRuns -= 1;
+
+        return { stdout: `Reply for ${tag}`, stderr: "", exitCode: 0, timedOut: false };
+      };
+
+      const config = makeConfig(tmpDir);
+      const bridge1 = new CopilotBridge({
+        config,
+        client,
+        cliRunner: runner,
+        baseEnv: { ...process.env, DISCORD_BOT_TOKEN: SECRET_TOKEN },
+        typingIntervalMs: 1000,
+      });
+
+      const initialSessionId = bridge1.getStatus().session_id;
+      assert.ok(initialSessionId);
+      assert.equal(readFileSync(config.sessionIdFilePath, "utf8").trim(), initialSessionId);
+
+      // Enqueue two concurrent mentions
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000010", content: `<@${BOT_ID}> first task` }),
+        BOT_ID,
+      );
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000011", content: `<@${BOT_ID}> second task` }),
+        BOT_ID,
+      );
+
+      await bridge1.waitForIdle();
+
+      assert.equal(maxConcurrentRuns, 1);
+      assert.deepEqual(runOrder, ["start:first", "end:first", "start:second", "end:second"]);
+      assert.deepEqual(observedSessionIds, [initialSessionId, initialSessionId]);
+      assert.equal(calls.reactions.filter((r) => r.emoji === "👀").length, 2);
+      assert.ok(calls.typings.length >= 2);
+      assert.equal(calls.sent.length, 2);
+      assert.equal(calls.sent[0].content, "Reply for first");
+      assert.equal(calls.sent[0].replyToMessageId, "600000000000000010");
+      assert.equal(calls.sent[1].content, "Reply for second");
+      assert.equal(calls.sent[1].replyToMessageId, "600000000000000011");
+
+      bridge1.stop();
+
+      // Re-instantiate bridge -> must reload the exact same persisted session_id
+      const bridge2 = new CopilotBridge({
+        config,
+        client,
+        cliRunner: runner,
+      });
+      assert.equal(bridge2.getStatus().session_id, initialSessionId);
+      bridge2.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports !status and !reset control commands and persists rotated session_id", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-cmds-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      let cliRuns = 0;
+      const config = makeConfig(tmpDir);
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async () => {
+          cliRuns += 1;
+          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      const originalId = bridge.getStatus().session_id!;
+
+      // !status replies immediately without running CLI
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000020", content: `<@${BOT_ID}> !status` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(cliRuns, 0);
+      assert.equal(calls.sent.length, 1);
+      assert.ok(calls.sent[0].content.includes(originalId));
+
+      // !reset rotates and persists a fresh UUID
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000021", content: `<@${BOT_ID}> !reset` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      const rotatedId = bridge.getStatus().session_id!;
+      assert.notEqual(rotatedId, originalId);
+      assert.equal(readFileSync(config.sessionIdFilePath, "utf8").trim(), rotatedId);
+      assert.equal(calls.sent.length, 2);
+      assert.ok(calls.sent[1].content.includes(rotatedId));
+      assert.equal(cliRuns, 0);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("chunks >2000-character responses (replying on first chunk only) and handles errors/timeouts cleanly", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-chunk-err-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const longReply = Array.from({ length: 220 }, (_, i) => `Paragraph ${i}: lorem ipsum dolor sit amet.`).join("\n");
+      assert.ok(longReply.length > 2500);
+
+      let mode: "long" | "error" | "timeout" = "long";
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        tokenProvider: () => SECRET_TOKEN,
+        cliRunner: async () => {
+          if (mode === "long") {
+            return { stdout: longReply, stderr: "", exitCode: 0, timedOut: false };
+          }
+          if (mode === "error") {
+            return {
+              stdout: "",
+              stderr: `Boom with secret ${SECRET_TOKEN}\nstack trace line 2`,
+              exitCode: 1,
+              timedOut: false,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: null, timedOut: true };
+        },
+      });
+
+      // 1. Long response -> multiple chunks, first chunk replies to trigger message
+      bridge.handleEvent(makeEvent({ id: "600000000000000030" }), BOT_ID);
+      await bridge.waitForIdle();
+      assert.ok(calls.sent.length >= 2);
+      assert.equal(calls.sent[0].replyToMessageId, "600000000000000030");
+      assert.equal(calls.sent[1].replyToMessageId, undefined);
+      for (const msg of calls.sent) {
+        assert.ok(msg.content.length <= 2000);
+      }
+
+      // 2. Non-zero exit -> ❌ reaction + sanitized reply without leaking token
+      calls.sent.length = 0;
+      calls.reactions.length = 0;
+      mode = "error";
+      bridge.handleEvent(makeEvent({ id: "600000000000000031" }), BOT_ID);
+      await bridge.waitForIdle();
+      assert.ok(calls.reactions.some((r) => r.emoji === "❌"));
+      assert.equal(calls.sent.length, 1);
+      assert.equal(calls.sent[0].content.includes(SECRET_TOKEN), false);
+      assert.match(calls.sent[0].content, /Copilot CLI failed/i);
+
+      // 3. Timeout -> ❌ reaction + timeout reply
+      calls.sent.length = 0;
+      calls.reactions.length = 0;
+      mode = "timeout";
+      bridge.handleEvent(makeEvent({ id: "600000000000000032" }), BOT_ID);
+      await bridge.waitForIdle();
+      assert.ok(calls.reactions.some((r) => r.emoji === "❌"));
+      assert.equal(calls.sent.length, 1);
+      assert.match(calls.sent[0].content, /timed out/i);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns real Node mock CLI with shell: false preserving metacharacters and stripping DISCORD_BOT_TOKEN", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-spawn-"));
+    try {
+      const mockCliPath = path.join(tmpDir, "mock-copilot.mjs");
+      writeFileSync(
+        mockCliPath,
+        [
+          "const idx = process.argv.indexOf('-p');",
+          "const prompt = idx >= 0 ? process.argv[idx + 1] : '';",
+          "const hasToken = Object.keys(process.env).some((k) => k.toUpperCase() === 'DISCORD_BOT_TOKEN');",
+          "process.stdout.write(JSON.stringify({ prompt, hasToken }));",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const trickyPrompt = `Test & | %TEMP% "quotes" 'single'\nLine 2 $HOME`;
+      const result = await spawnCopilotCli({
+        command: process.execPath,
+        args: [mockCliPath, "-p", trickyPrompt],
+        cwd: tmpDir,
+        env: buildSanitizedChildEnv({ ...process.env, DISCORD_BOT_TOKEN: SECRET_TOKEN }),
+        timeoutMs: 10_000,
+      });
+
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.timedOut, false);
+      const parsed = JSON.parse(result.stdout) as { prompt: string; hasToken: boolean };
+      assert.equal(parsed.prompt, trickyPrompt);
+      assert.equal(parsed.hasToken, false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

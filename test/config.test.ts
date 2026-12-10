@@ -106,6 +106,39 @@ describe("loadConfig", () => {
     assert.equal(cfg.gatewayUrl, "ws://127.0.0.1:9999/gw");
     assert.equal(cfg.eventBufferSize, 250);
     assert.equal(cfg.eventStorePath, null);
+    assert.equal(cfg.copilotBridge.enabled, false);
+    assert.deepEqual(cfg.copilotBridge.allowedUserIds, []);
+    assert.equal(cfg.copilotBridge.mentionsOnly, true);
+    assert.equal(cfg.copilotBridge.allowAllTools, true);
+    assert.equal(cfg.copilotBridge.timeoutMs, 300_000);
+  });
+
+  it("parses COPILOT_BRIDGE_* configuration overrides", () => {
+    const cfg = loadConfig({
+      env: {
+        DISCORD_ENV_FILE: "",
+        COPILOT_BRIDGE_ENABLED: "true",
+        COPILOT_BRIDGE_ALLOWED_USER_IDS: "111111111111111111, 222222222222222222",
+        COPILOT_BRIDGE_CHANNEL_IDS: "333333333333333333",
+        COPILOT_BRIDGE_MENTIONS_ONLY: "false",
+        COPILOT_BRIDGE_SESSION_ID: "custom-session-uuid",
+        COPILOT_BRIDGE_MODEL: "gpt-5",
+        COPILOT_BRIDGE_ALLOW_ALL_TOOLS: "false",
+        COPILOT_BRIDGE_TIMEOUT_MS: "60000",
+      },
+    });
+
+    assert.equal(cfg.copilotBridge.enabled, true);
+    assert.deepEqual(cfg.copilotBridge.allowedUserIds, [
+      "111111111111111111",
+      "222222222222222222",
+    ]);
+    assert.deepEqual(cfg.copilotBridge.channelIds, ["333333333333333333"]);
+    assert.equal(cfg.copilotBridge.mentionsOnly, false);
+    assert.equal(cfg.copilotBridge.sessionId, "custom-session-uuid");
+    assert.equal(cfg.copilotBridge.model, "gpt-5");
+    assert.equal(cfg.copilotBridge.allowAllTools, false);
+    assert.equal(cfg.copilotBridge.timeoutMs, 60_000);
   });
 });
 

@@ -766,4 +766,9 @@ export class DiscordClient {
       emoji: emoji.trim(),
     };
   }
+
+  async triggerTyping(channelId: string): Promise<void> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    await this.request<void>("POST", `/channels/${safeChannelId}/typing`);
+  }
 }

@@ -129,6 +129,39 @@ No secrets are stored in Task Scheduler arguments — the task runs `node.exe C:
 
 ---
 
+## 3b. Optional: Single-Session Discord → GitHub Copilot CLI Bridge
+
+The shared HTTP/Gateway server (`dist/http.js`) includes an optional **single-session Copilot CLI bridge** that lets allowlisted users message the bot in server channels and receive replies from **one persistent GitHub Copilot CLI session** (reused across all Discord turns via `--session-id <uuid>`).
+
+- **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if `COPILOT_BRIDGE_ALLOWED_USER_IDS` is empty, all incoming messages are ignored so unauthorized server members can never trigger your local Copilot CLI.
+- **Strict serial FIFO queue:** Only one Copilot CLI turn runs at a time (bounded queue of 20), preventing session lock races.
+- **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN`.
+- **Discord feedback & chunking:** Reacts with `👀` while running, keeps Discord's typing indicator active, splits replies >2000 characters cleanly (preserving code fences), and reacts with `❌` plus a concise sanitized error on failure/timeout.
+
+### Enable in `.env`
+
+```dotenv
+COPILOT_BRIDGE_ENABLED=true
+COPILOT_BRIDGE_ALLOWED_USER_IDS=123456789012345678
+# Optional: restrict to specific server channel IDs (comma-separated)
+# COPILOT_BRIDGE_CHANNEL_IDS=222222222222222222
+# Optional: working directory & model override
+# COPILOT_BRIDGE_CWD=C:\YourRepo
+# COPILOT_BRIDGE_MODEL=
+```
+
+The persistent session UUID is stored in gitignored `.data/copilot-session-id` (or overridden via `COPILOT_BRIDGE_SESSION_ID`).
+
+### Built-in Discord Control Commands (Allowlisted Users Only)
+
+Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
+- `@Bot !status` — Replies immediately with the current `session_id`, busy state, queue length, and processed turn count (no CLI turn).
+- `@Bot !reset` — Rotates and persists a fresh `session_id` UUID (queued safely behind any active turn) so you can start a clean Copilot session on demand.
+
+Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
+
+---
+
 ## 4. Register Globally in GitHub Copilot
 
 Register the server once globally so every Project and chat in the GitHub Copilot app can use it.
@@ -189,6 +222,16 @@ In any Copilot Project or chat, ask Copilot to:
 | `DISCORD_GATEWAY_URL` | No | *(via `/gateway/bot`)* | Override Discord Gateway WebSocket URL (useful for local testing). |
 | `DISCORD_EVENT_BUFFER_SIZE` | No | `500` | Maximum number of guild messages retained in the ring buffer. |
 | `DISCORD_EVENT_STORE_PATH` | No | `.data/events.json` | Path for debounced event buffer persistence (set `none` or empty to disable). |
+| `COPILOT_BRIDGE_ENABLED` | No | `false` | Enable the integrated single-session Discord → Copilot CLI bridge in HTTP mode. |
+| `COPILOT_BRIDGE_ALLOWED_USER_IDS` | When bridge enabled | *(none)* | Comma-separated Discord user IDs allowed to trigger Copilot CLI (fail-closed if empty). |
+| `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
+| `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
+| `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID in `.data/copilot-session-id`)* | Explicit persistent Copilot CLI session UUID. |
+| `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
+| `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for spawned Copilot CLI runs. |
+| `COPILOT_BRIDGE_MODEL` | No | *(CLI default)* | Optional Copilot CLI `--model` override. |
+| `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` (`false` restricts to `--allow-tool discord`). |
+| `COPILOT_BRIDGE_TIMEOUT_MS` | No | `300000` | Timeout per Copilot CLI turn in milliseconds (default 5 minutes). |
 
 ---
 

@@ -264,6 +264,17 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       gatewayUrl: undefined,
       eventBufferSize: 100,
       eventStorePath,
+      copilotBridge: {
+        enabled: false,
+        allowedUserIds: [],
+        channelIds: [],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        cwd: tmpDir,
+        allowAllTools: true,
+        timeoutMs: 30_000,
+        maxQueueSize: 20,
+      },
     };
 
     runningHttp = await startDiscordHttpServer({
@@ -295,6 +306,8 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     assert.equal(healthJson.status, "ok");
     assert.equal(healthJson.gateway.connected, true);
     assert.equal(healthJson.gateway.bot_user.username, "LiveGatewayBot");
+    assert.equal(healthJson.copilot_bridge.enabled, false);
+    assert.equal(healthJson.copilot_bridge.busy, false);
 
     // 2. Verify non-local Origin is rejected with 403 and unknown session returns 404
     const badOrigin = await fetch(runningHttp.mcpUrl, {
@@ -415,6 +428,8 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       assert.equal(statusJson.connected, true);
       assert.equal(statusJson.buffered_events, 3);
       assert.equal(statusJson.buffered_mentions, 1);
+      assert.equal(statusJson.copilot_bridge.enabled, false);
+      assert.equal(statusJson.copilot_bridge.processed_count, 0);
 
       const mentionsJson = JSON.parse(extractText(mentionsB as never));
       assert.equal(mentionsJson.count, 1);
