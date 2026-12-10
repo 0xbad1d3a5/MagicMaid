@@ -112,6 +112,10 @@ export interface CopilotBridgeConfig {
   nukeBannerFilePath?: string;
   nukeBannerFilePaths?: string[];
   nukeBannerTextFilePath?: string;
+  nukeSummaryEnabled?: boolean;
+  nukeSummaryModel?: string;
+  nukeSummaryPromptFilePath?: string;
+  nukeSummaryMaxMessages?: number;
 }
 
 export interface DiscordMcpConfig {
@@ -589,6 +593,17 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       if (!raw) return undefined;
       return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
     })(),
+    nukeSummaryEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_ENABLED"), false),
+    nukeSummaryModel: readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_MODEL")?.trim() || "claude-haiku-4.5",
+    nukeSummaryPromptFilePath: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_PROMPT_FILE")?.trim();
+      if (!raw) return undefined;
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
+    nukeSummaryMaxMessages: parsePositiveInt(
+      readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_MAX_MESSAGES"),
+      150,
+    ),
   };
 
   return {

@@ -1526,4 +1526,223 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("summarizes channel history since the last !nuke as Kasane Teto after the lyrics and filters out prior banners/reports", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-summary-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const NEW_CHANNEL = "444444444444444511";
+      const NEW_CHANNEL_EMPTY = "444444444444444512";
+      const bannerVideoPath = path.join(tmpDir, "magic-maid.mp4");
+      const bannerTextPath = path.join(tmpDir, "banner-caption.txt");
+      const summaryPromptPath = path.join(tmpDir, "teto-prompt.txt");
+      writeFileSync(bannerVideoPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
+      writeFileSync(bannerTextPath, "今日は魔法にかかったメイド\n", "utf8");
+      writeFileSync(summaryPromptPath, "Roleplay as Kasane Teto maid reporting to Goshujin-sama.", "utf8");
+
+      const capturedCliArgs: string[][] = [];
+      let nukeSeq = 0;
+      let transcriptMode: "populated" | "empty" = "populated";
+
+      client.getMessages = async (channelId) => ({
+        channel_id: channelId,
+        count: transcriptMode === "populated" ? 6 : 2,
+        messages:
+          transcriptMode === "populated"
+            ? [
+                {
+                  id: "600000000000000401",
+                  channel_id: channelId,
+                  author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                  content: `<@${BOT_ID}> !nuke`,
+                  timestamp: "2026-12-10T10:25:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000400",
+                  channel_id: channelId,
+                  author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                  content: "Fixed the starfield alignment!",
+                  timestamp: "2026-12-10T10:20:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000399",
+                  channel_id: channelId,
+                  author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                  content: "Can you fix the starfield alignment?",
+                  timestamp: "2026-12-10T10:19:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000398",
+                  channel_id: channelId,
+                  author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                  content: "-# ✦ Maid's Report\nOld summary from last nuke",
+                  timestamp: "2026-12-10T10:01:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000397",
+                  channel_id: channelId,
+                  author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                  content: "今日は魔法にかかったメイド",
+                  timestamp: "2026-12-10T10:00:30.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000396",
+                  channel_id: channelId,
+                  author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                  content: "",
+                  timestamp: "2026-12-10T10:00:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [
+                    {
+                      id: "1",
+                      filename: "magic-maid.mp4",
+                      url: "https://cdn.discordapp.test/magic-maid.mp4",
+                      size: 4,
+                      content_type: "video/mp4",
+                    },
+                  ],
+                  embed_count: 0,
+                  reactions: [],
+                },
+              ]
+            : [
+                {
+                  id: "600000000000000402",
+                  channel_id: channelId,
+                  author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                  content: `<@${BOT_ID}> !nuke`,
+                  timestamp: "2026-12-10T10:30:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+                {
+                  id: "600000000000000401",
+                  channel_id: channelId,
+                  author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                  content: "今日は魔法にかかったメイド",
+                  timestamp: "2026-12-10T10:26:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+              ],
+      });
+
+      client.nukeChannel = async (channelId) => {
+        nukeSeq += 1;
+        return {
+          old_channel_id: channelId,
+          new_channel_id: nukeSeq === 1 ? NEW_CHANNEL : NEW_CHANNEL_EMPTY,
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 2,
+        };
+      };
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          nukeBannerFilePaths: [bannerVideoPath],
+          nukeBannerTextFilePath: bannerTextPath,
+          nukeSummaryEnabled: true,
+          nukeSummaryModel: "claude-haiku-4.5",
+          nukeSummaryPromptFilePath: summaryPromptPath,
+        }),
+        client,
+        clearNoticeAutoDeleteMs: 25,
+        cliRunner: async (req) => {
+          capturedCliArgs.push(req.args);
+          return {
+            stdout: "Welcome back, Goshujin-sama! We polished the starfield alignment until it sparkled!",
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      });
+
+      // 1. Populated channel: summarizes real conversation, skips old banner/lyrics/report/!nuke
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000401", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(capturedCliArgs.length, 1);
+      const args = capturedCliArgs[0];
+      assert.equal(args.includes("--disable-builtin-mcps"), true);
+      assert.equal(args.includes("--no-custom-instructions"), true);
+      const promptArg = args[args.indexOf("-p") + 1];
+      assert.match(promptArg, /Kasane Teto/);
+      assert.match(promptArg, /Can you fix the starfield alignment\?/);
+      assert.match(promptArg, /Fixed the starfield alignment!/);
+      assert.doesNotMatch(promptArg, /Old summary from last nuke/);
+      assert.doesNotMatch(promptArg, /今日は魔法にかかったメイド/);
+      assert.doesNotMatch(promptArg, /!nuke/);
+
+      const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
+      // Order: [0] video, [1] lyrics, [2] maid report placeholder (edited in place), [3] auto-deleting notice
+      assert.equal(newMsgs.length, 4);
+      assert.equal(newMsgs[1].content, "今日は魔法にかかったメイド");
+      assert.match(newMsgs[2].content, /Preparing my report/);
+      const editedReport = calls.edited.find((e) => e.messageId === newMsgs[2].id);
+      assert.ok(editedReport);
+      assert.match(editedReport.content, /-# ✦ Maid's Report/);
+      assert.match(editedReport.content, /Goshujin-sama/);
+
+      // 2. Empty channel since last nuke: posts quiet in-character report without invoking CLI
+      transcriptMode = "empty";
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000402",
+          channel_id: NEW_CHANNEL,
+          content: `<@${BOT_ID}> !nuke`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 60));
+
+      assert.equal(capturedCliArgs.length, 1);
+      const emptyChannelMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL_EMPTY);
+      assert.ok(
+        emptyChannelMsgs.some(
+          (m) => m.content.includes("Maid's Report") && m.content.includes("Goshujin-sama"),
+        ),
+      );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
