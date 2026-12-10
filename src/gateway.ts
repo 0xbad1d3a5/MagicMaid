@@ -127,6 +127,7 @@ interface RawMessageCreate {
   message_reference?: {
     message_id?: string;
   };
+  referenced_message?: RawMessageCreate | null;
 }
 
 export function normalizeGatewayUrl(rawUrl: string): string {
@@ -718,6 +719,28 @@ export class DiscordGateway {
     );
     const mentionsBot = mentionsBotUser || mentionsBotRole;
 
+    const rawRef = raw.referenced_message;
+    const referencedMessage =
+      rawRef && rawRef.id && rawRef.author
+        ? {
+            id: rawRef.id,
+            author: {
+              id: rawRef.author.id,
+              username: rawRef.author.username,
+              global_name: rawRef.author.global_name ?? null,
+              bot: Boolean(rawRef.author.bot),
+            },
+            content: typeof rawRef.content === "string" ? rawRef.content : "",
+            attachments: (rawRef.attachments ?? []).map((att) => ({
+              id: att.id,
+              filename: att.filename,
+              url: att.url,
+              content_type: att.content_type ?? null,
+              size: att.size,
+            })),
+          }
+        : null;
+
     const record: DiscordEventRecord = {
       id: raw.id,
       guild_id: raw.guild_id,
@@ -730,7 +753,8 @@ export class DiscordGateway {
       },
       content,
       timestamp: raw.timestamp,
-      reply_to_message_id: raw.message_reference?.message_id ?? null,
+      reply_to_message_id: raw.message_reference?.message_id ?? referencedMessage?.id ?? null,
+      ...(referencedMessage ? { referenced_message: referencedMessage } : {}),
       mentions_bot: mentionsBot,
       attachments: (raw.attachments ?? []).map((att) => ({
         id: att.id,

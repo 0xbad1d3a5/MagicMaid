@@ -2,6 +2,26 @@ import { existsSync, readFileSync } from "node:fs";
 import { atomicWriteFileSync } from "./bridge-store.js";
 import { assertSnowflake } from "./discord.js";
 
+export interface DiscordEventAttachment {
+  id: string;
+  filename: string;
+  url: string;
+  content_type: string | null;
+  size: number;
+}
+
+export interface DiscordReferencedMessage {
+  id: string;
+  author: {
+    id: string;
+    username: string;
+    global_name: string | null;
+    bot: boolean;
+  };
+  content: string;
+  attachments: DiscordEventAttachment[];
+}
+
 export interface DiscordEventRecord {
   id: string;
   guild_id: string;
@@ -15,14 +35,9 @@ export interface DiscordEventRecord {
   content: string;
   timestamp: string;
   reply_to_message_id: string | null;
+  referenced_message?: DiscordReferencedMessage | null;
   mentions_bot: boolean;
-  attachments: Array<{
-    id: string;
-    filename: string;
-    url: string;
-    content_type: string | null;
-    size: number;
-  }>;
+  attachments: DiscordEventAttachment[];
   embed_count: number;
 }
 

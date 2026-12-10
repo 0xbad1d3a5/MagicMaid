@@ -1966,4 +1966,143 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("treats bare @bot replies to a quoted message as if the message contained the quoted message, and includes quoted context on replies with extra text", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-quoted-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const prompts: string[] = [];
+
+      client.getMessages = async (channelId, opts) => ({
+        channel_id: channelId,
+        count: 1,
+        messages:
+          opts?.around === "600000000000000802"
+            ? [
+                {
+                  id: "600000000000000802",
+                  channel_id: channelId,
+                  author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                  content: "Fetched fallback quoted question?",
+                  timestamp: "2026-12-10T18:10:00.000Z",
+                  edited_timestamp: null,
+                  reply_to_message_id: null,
+                  attachments: [],
+                  embed_count: 0,
+                  reactions: [],
+                },
+              ]
+            : [],
+      });
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        cliRunner: async (req) => {
+          prompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
+          return { stdout: "answered quoted", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // 1. Bare @Bot reply with Gateway-embedded referenced_message (text + attachment)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000810",
+          content: `<@${BOT_ID}>`,
+          reply_to_message_id: "600000000000000801",
+          referenced_message: {
+            id: "600000000000000801",
+            author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+            content: "Was there a single model we could use?",
+            attachments: [
+              {
+                id: "77",
+                filename: "shot.png",
+                url: "https://cdn.discordapp.com/attachments/1/2/shot.png",
+                content_type: "image/png",
+                size: 123,
+              },
+            ],
+          },
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0], /Was there a single model we could use\?/);
+      assert.match(prompts[0], /shot\.png/);
+      assert.doesNotMatch(prompts[0], /\[Replying to message/);
+      assert.ok(
+        calls.sent.some(
+          (m) => m.replyToMessageId === "600000000000000810" && m.content === "answered quoted",
+        ),
+      );
+
+      // 2. Bare @Bot reply without referenced_message falls back to getMessages({ around })
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000811",
+          content: `<@${BOT_ID}>`,
+          reply_to_message_id: "600000000000000802",
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      await bridge.waitForIdle();
+
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[1], /Fetched fallback quoted question\?/);
+
+      // 3. Reply WITH additional text includes quoted message context AND user text
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000812",
+          content: `<@${BOT_ID}> explain this`,
+          reply_to_message_id: "600000000000000803",
+          referenced_message: {
+            id: "600000000000000803",
+            author: { id: OTHER_USER, username: "friend", global_name: "Friend", bot: false },
+            content: "Error 503 from upstream",
+            attachments: [],
+          },
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.equal(prompts.length, 3);
+      assert.match(prompts[2], /\[Replying to message 600000000000000803 from Friend \(@friend\)\]/);
+      assert.match(prompts[2], /Error 503 from upstream/);
+      assert.match(prompts[2], /explain this/);
+
+      // 4. Bare @Bot reply quoting a control command (!status) executes it directly
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000813",
+          content: `<@${BOT_ID}>`,
+          reply_to_message_id: "600000000000000804",
+          referenced_message: {
+            id: "600000000000000804",
+            author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+            content: "!status",
+            attachments: [],
+          },
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(
+        calls.sent.some(
+          (m) =>
+            m.replyToMessageId === "600000000000000813" &&
+            m.content.includes("Copilot Bridge Status"),
+        ),
+      );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

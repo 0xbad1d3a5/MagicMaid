@@ -990,23 +990,124 @@ export class CopilotBridge {
       return;
     }
 
-    const cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
+    const initialCleanedText = stripBotMention(event.content, botUserId, botRoleIds);
+    const initialLowerCmd = initialCleanedText.toLowerCase();
+    const isExplicitControlCmd =
+      initialLowerCmd === "!status" ||
+      initialLowerCmd === "!model" ||
+      initialLowerCmd.startsWith("!model ") ||
+      initialLowerCmd === "!reset" ||
+      initialLowerCmd === "!stop" ||
+      initialLowerCmd === "!cancel" ||
+      initialLowerCmd === "!nuke" ||
+      initialLowerCmd.startsWith("!nuke ") ||
+      initialLowerCmd === "!sandbox reset" ||
+      initialLowerCmd === "!reset sandbox";
+
+    // If replying to a message and Gateway didn't embed referenced_message, fetch it before dispatching
+    if (
+      event.reply_to_message_id &&
+      !event.referenced_message &&
+      !isExplicitControlCmd &&
+      this.client.getMessages
+    ) {
+      void this.resolveReferencedMessageAndDispatch(event, runtime, botUserId, botRoleIds);
+      return;
+    }
+
+    this.dispatchResolvedEvent(event, runtime, botUserId, botRoleIds);
+  }
+
+  private async resolveReferencedMessageAndDispatch(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    botUserId?: string | null,
+    botRoleIds?: readonly string[],
+  ): Promise<void> {
+    let enrichedEvent = event;
+    const replyId = event.reply_to_message_id;
+    if (replyId && this.client.getMessages) {
+      try {
+        const page = await this.client.getMessages(event.channel_id, {
+          around: replyId,
+          limit: 3,
+        });
+        const match = page.messages.find((m) => m.id === replyId);
+        if (match) {
+          enrichedEvent = {
+            ...event,
+            referenced_message: {
+              id: match.id,
+              author: {
+                id: match.author.id,
+                username: match.author.username,
+                global_name: match.author.global_name ?? null,
+                bot: Boolean(match.author.bot),
+              },
+              content: match.content ?? "",
+              attachments: (match.attachments ?? []).map((att) => ({
+                id: att.id,
+                filename: att.filename,
+                url: att.url,
+                content_type: att.content_type ?? null,
+                size: att.size,
+              })),
+            },
+          };
+        }
+      } catch (err) {
+        this.log(
+          `Failed to fetch referenced message ${replyId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (this.disposed || !this.acceptingNewEvents) {
+      return;
+    }
+    this.dispatchResolvedEvent(enrichedEvent, runtime, botUserId, botRoleIds);
+  }
+
+  private dispatchResolvedEvent(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    botUserId?: string | null,
+    botRoleIds?: readonly string[],
+  ): void {
+    let effectiveEvent = event;
+    let cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
+
+    // A reply with no text/attachments other than mentioning the bot is treated as if the message
+    // directly contained the quoted message's text and attachments.
+    if (!cleanedText && event.attachments.length === 0 && event.referenced_message) {
+      const quoted = event.referenced_message;
+      const quotedText = stripBotMention(quoted.content, botUserId, botRoleIds);
+      if (quotedText || quoted.attachments.length > 0) {
+        cleanedText = quotedText;
+        effectiveEvent = {
+          ...event,
+          content: quoted.content,
+          attachments: quoted.attachments.map((att) => ({ ...att })),
+          referenced_message: null,
+        };
+      }
+    }
+
     const lowerCmd = cleanedText.toLowerCase();
 
     if (lowerCmd === "!status") {
-      void this.replyStatus(event, runtime);
+      void this.replyStatus(effectiveEvent, runtime);
       return;
     }
 
     if (lowerCmd === "!model" || lowerCmd.startsWith("!model ")) {
-      this.handleModelCommand(event, runtime, cleanedText);
+      this.handleModelCommand(effectiveEvent, runtime, cleanedText);
       return;
     }
 
     if (lowerCmd === "!reset") {
       this.interruptActiveTurn(runtime);
       this.dropQueuedPrompts(runtime);
-      this.enqueue(runtime, { kind: "reset", event });
+      this.enqueue(runtime, { kind: "reset", event: effectiveEvent });
       return;
     }
 
@@ -1015,18 +1116,23 @@ export class CopilotBridge {
       const dropped = this.dropQueuedPrompts(runtime);
       const replyText =
         hadActive || dropped > 0 ? "⏹ Stopped." : "Nothing is currently running.";
-      void this.safeSendReply(event.channel_id, replyText, event.id);
+      void this.safeSendReply(effectiveEvent.channel_id, replyText, effectiveEvent.id);
       return;
     }
 
     if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
       const keepInstructions = cleanedText.slice("!nuke".length).trim();
-      void this.handleNukeCommand(event, runtime, botUserId, keepInstructions || undefined);
+      void this.handleNukeCommand(
+        effectiveEvent,
+        runtime,
+        botUserId,
+        keepInstructions || undefined,
+      );
       return;
     }
 
     if (lowerCmd === "!sandbox reset" || lowerCmd === "!reset sandbox") {
-      this.enqueue(runtime, { kind: "reset_sandbox", event });
+      this.enqueue(runtime, { kind: "reset_sandbox", event: effectiveEvent });
       return;
     }
 
@@ -1035,21 +1141,21 @@ export class CopilotBridge {
     if (lowerCmd === "!queue" || lowerCmd.startsWith("!queue ")) {
       forceQueue = true;
       promptText = cleanedText.slice("!queue".length).trim();
-      if (!promptText && event.attachments.length === 0) {
+      if (!promptText && effectiveEvent.attachments.length === 0) {
         void this.safeSendReply(
-          event.channel_id,
+          effectiveEvent.channel_id,
           "Usage: `!queue <message>` to queue a turn behind the current one without interrupting.",
-          event.id,
+          effectiveEvent.id,
         );
         return;
       }
     }
 
-    if (!promptText && event.attachments.length === 0) {
+    if (!promptText && effectiveEvent.attachments.length === 0) {
       void this.safeSendReply(
-        event.channel_id,
+        effectiveEvent.channel_id,
         "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, `!nuke`, or `!reset`.",
-        event.id,
+        effectiveEvent.id,
       );
       return;
     }
@@ -1060,21 +1166,21 @@ export class CopilotBridge {
       const dropped = this.dropQueuedPrompts(runtime);
       if (hadActive || dropped > 0) {
         this.log(
-          `[user:${runtime.userId}] Interrupted in-flight turn (dropped=${dropped}) with new message ${event.id}`,
+          `[user:${runtime.userId}] Interrupted in-flight turn (dropped=${dropped}) with new message ${effectiveEvent.id}`,
         );
       }
     }
 
     if (runtime.queue.length >= this.config.maxQueueSize) {
       void this.safeSendReply(
-        event.channel_id,
+        effectiveEvent.channel_id,
         `Bridge queue is full (${this.config.maxQueueSize} pending). Please wait for current tasks to finish.`,
-        event.id,
+        effectiveEvent.id,
       );
       return;
     }
 
-    this.enqueue(runtime, { kind: "prompt", event, cleanedText: promptText });
+    this.enqueue(runtime, { kind: "prompt", event: effectiveEvent, cleanedText: promptText });
   }
 
   async gracefulStop(options: { drainTimeoutMs?: number } = {}): Promise<void> {
@@ -2533,7 +2639,11 @@ export class CopilotBridge {
     event: DiscordEventRecord,
     signal?: AbortSignal,
   ): Promise<AcpImageAttachment[]> {
-    if (!event.attachments || event.attachments.length === 0) {
+    const allAttachments = [
+      ...(event.attachments ?? []),
+      ...(event.referenced_message?.attachments ?? []),
+    ];
+    if (allAttachments.length === 0) {
       return [];
     }
 
@@ -2553,7 +2663,7 @@ export class CopilotBridge {
     };
 
     const images: AcpImageAttachment[] = [];
-    for (const att of event.attachments) {
+    for (const att of allAttachments) {
       if (images.length >= MAX_ACP_IMAGES_PER_PROMPT) {
         break;
       }

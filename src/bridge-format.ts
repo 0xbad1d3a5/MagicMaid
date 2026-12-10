@@ -62,6 +62,24 @@ export function formatBridgePrompt(
     `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}${roleTag}), message_id=${event.id}]`,
   ];
 
+  if (event.referenced_message) {
+    const ref = event.referenced_message;
+    const refAuthor = ref.author.global_name
+      ? `${ref.author.global_name} (@${ref.author.username})`
+      : `@${ref.author.username}`;
+    lines.push(`[Replying to message ${ref.id} from ${refAuthor}]`);
+    if (ref.content.trim()) {
+      lines.push(ref.content.trim());
+    }
+    if (ref.attachments.length > 0) {
+      const refAttSummary = ref.attachments
+        .map((a) => `- ${a.filename} (${a.url})`)
+        .join("\n");
+      lines.push(`Quoted attachments:\n${refAttSummary}`);
+    }
+    lines.push("[/Replying to]");
+  }
+
   if (cleanedText) {
     lines.push(cleanedText);
   }
