@@ -90,10 +90,11 @@ $settings = New-ScheduledTaskSettingsSet `
 if ($Trigger -eq "Startup") {
     $taskTrigger = New-ScheduledTaskTrigger -AtStartup
     if ($UseS4U) {
+        Write-Warning "Using S4U on an interactive desktop user account can trigger the Windows DPAPI Event 8198 bug (signing apps out after logon). Prefer default LogonType Password or a dedicated service account."
         $principal = New-ScheduledTaskPrincipal `
             -UserId $currentUser `
             -LogonType S4U `
-            -RunLevel Limited
+            -RunLevel Highest
         Register-ScheduledTask `
             -TaskName $TaskName `
             -Action $action `
@@ -104,8 +105,9 @@ if ($Trigger -eq "Startup") {
             -Force | Out-Null
     } else {
         if (-not $Credential) {
-            Write-Host "Enter your Windows password for $currentUser (stored by Windows Task Scheduler so Copilot CLI Credential Manager & WSL2 Docker work before logon):" -ForegroundColor Cyan
-            $Credential = Get-Credential -UserName $currentUser -Message "Windows logon credentials for unattended pre-logon DiscordMCP startup task"
+            Write-Host "Enter your Windows / Microsoft account password for $currentUser (NOT your Windows Hello PIN)." -ForegroundColor Cyan
+            Write-Host "Stored encrypted by Windows Task Scheduler (LSA) so DPAPI, Credential Manager, and WSL2 Docker all work cleanly before logon." -ForegroundColor DarkGray
+            $Credential = Get-Credential -UserName $currentUser -Message "Windows / Microsoft account password for unattended pre-logon DiscordMCP startup task"
         }
         $plainPassword = $Credential.GetNetworkCredential().Password
         Register-ScheduledTask `
@@ -114,6 +116,7 @@ if ($Trigger -eq "Startup") {
             -Trigger $taskTrigger `
             -User $Credential.UserName `
             -Password $plainPassword `
+            -RunLevel Highest `
             -Settings $settings `
             -Description "Shared local DiscordMCP Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
             -Force | Out-Null
