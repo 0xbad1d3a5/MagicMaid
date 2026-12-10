@@ -52,7 +52,6 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   autoApprovePermissions: boolean;
   canManageModel: boolean;
   canViewAllUsers: boolean;
-  canClearChannel: boolean;
   canNukeChannel: boolean;
   cwd: string;
 }
@@ -151,7 +150,6 @@ export function resolveRolePermissions(
       autoApprovePermissions: config.allowAll || config.allowAllTools,
       canManageModel: true,
       canViewAllUsers: true,
-      canClearChannel: true,
       canNukeChannel: true,
       restricted: false,
       disallowTempDir: false,
@@ -235,7 +233,6 @@ export function resolveRolePermissions(
       autoApprovePermissions: false,
       canManageModel: true,
       canViewAllUsers: false,
-      canClearChannel: false,
       canNukeChannel: true,
       restricted: true,
       disallowTempDir: true,
@@ -258,7 +255,6 @@ export function resolveRolePermissions(
     autoApprovePermissions: false,
     canManageModel: true,
     canViewAllUsers: false,
-    canClearChannel: false,
     canNukeChannel: true,
     restricted: true,
     disallowTempDir: true,
