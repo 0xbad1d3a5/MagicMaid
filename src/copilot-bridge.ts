@@ -71,6 +71,7 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   autoApprovePermissions: boolean;
   canManageModel: boolean;
   canViewAllUsers: boolean;
+  canClearChannel: boolean;
   cwd: string;
 }
 
@@ -142,6 +143,7 @@ export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
   editMessage: DiscordClient["editMessage"];
   deleteMessage?: DiscordClient["deleteMessage"];
+  clearChannelMessages?: DiscordClient["clearChannelMessages"];
   addReaction: DiscordClient["addReaction"];
   triggerTyping: DiscordClient["triggerTyping"];
 }
@@ -154,6 +156,7 @@ export interface CopilotBridgeOptions {
   acpClient?: CopilotAcpClient;
   acpClientFactory?: (userId: string, permissions: RolePermissionProfile) => CopilotAcpClient;
   typingIntervalMs?: number;
+  clearNoticeAutoDeleteMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
   onLog?: (message: string) => void;
 }
@@ -196,6 +199,7 @@ export function resolveRolePermissions(
       autoApprovePermissions: config.allowAll || config.allowAllTools,
       canManageModel: true,
       canViewAllUsers: true,
+      canClearChannel: true,
       restricted: false,
       disallowTempDir: false,
       noCustomInstructions: false,
@@ -278,6 +282,7 @@ export function resolveRolePermissions(
       autoApprovePermissions: false,
       canManageModel: true,
       canViewAllUsers: false,
+      canClearChannel: false,
       restricted: true,
       disallowTempDir: true,
       noCustomInstructions: true,
@@ -299,6 +304,7 @@ export function resolveRolePermissions(
     autoApprovePermissions: false,
     canManageModel: true,
     canViewAllUsers: false,
+    canClearChannel: false,
     restricted: true,
     disallowTempDir: true,
     noCustomInstructions: true,
@@ -947,6 +953,7 @@ export class CopilotBridge {
     permissions: RolePermissionProfile,
   ) => CopilotAcpClient;
   private readonly typingIntervalMs: number;
+  private readonly clearNoticeAutoDeleteMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly onLog?: (message: string) => void;
 
@@ -954,6 +961,7 @@ export class CopilotBridge {
   private readonly sessionsFilePath: string;
   private readonly activeProgressFilePath: string;
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
+  private readonly clearingChannels = new Set<string>();
   private readonly userRuntimes = new Map<string, UserRuntime>();
   private readonly primaryUserId: string | null;
 
@@ -970,6 +978,7 @@ export class CopilotBridge {
     this.injectedAcpClient = options.acpClient;
     this.acpClientFactory = options.acpClientFactory;
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+    this.clearNoticeAutoDeleteMs = options.clearNoticeAutoDeleteMs ?? 5_000;
     this.baseEnv = options.baseEnv ?? process.env;
     this.onLog = options.onLog;
 
@@ -1296,6 +1305,11 @@ export class CopilotBridge {
       return;
     }
 
+    if (lowerCmd === "!clear" || lowerCmd.startsWith("!clear ")) {
+      void this.handleClearCommand(event, runtime, cleanedText);
+      return;
+    }
+
     if (lowerCmd === "!sandbox reset" || lowerCmd === "!reset sandbox") {
       this.enqueue(runtime, { kind: "reset_sandbox", event });
       return;
@@ -1319,7 +1333,7 @@ export class CopilotBridge {
     if (!promptText && event.attachments.length === 0) {
       void this.safeSendReply(
         event.channel_id,
-        "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, or `!reset`.",
+        "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, `!clear`, or `!reset`.",
         event.id,
       );
       return;
@@ -2003,6 +2017,135 @@ export class CopilotBridge {
       for (const resolve of resolvers) {
         resolve();
       }
+    }
+  }
+
+  private async handleClearCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    cleanedText: string,
+  ): Promise<void> {
+    if (!runtime.permissions.canClearChannel) {
+      await this.safeSendReply(
+        event.channel_id,
+        "⛔ Only admins can clear channel messages.",
+        event.id,
+      );
+      return;
+    }
+
+    const tokens = cleanedText.trim().split(/\s+/);
+    const args = tokens.slice(1);
+    let requestedCount: number | undefined;
+    if (args.length > 1) {
+      await this.safeSendReply(
+        event.channel_id,
+        "Usage: `!clear` (delete all messages in this channel) or `!clear <count>` (delete the last N messages).",
+        event.id,
+      );
+      return;
+    }
+    if (args.length === 1) {
+      const parsed = Number.parseInt(args[0], 10);
+      if (!/^\d+$/.test(args[0]) || !Number.isFinite(parsed) || parsed <= 0) {
+        await this.safeSendReply(
+          event.channel_id,
+          "Invalid count. Usage: `!clear` (all messages) or `!clear <count>` (positive integer).",
+          event.id,
+        );
+        return;
+      }
+      requestedCount = parsed;
+    }
+
+    if (!this.client.clearChannelMessages) {
+      await this.safeSendReply(
+        event.channel_id,
+        "⚠️ Channel clearing is not supported by this Discord client.",
+        event.id,
+      );
+      return;
+    }
+
+    if (this.clearingChannels.has(event.channel_id)) {
+      await this.safeSendReply(
+        event.channel_id,
+        "A `!clear` is already running in this channel.",
+        event.id,
+      );
+      return;
+    }
+
+    this.clearingChannels.add(event.channel_id);
+    try {
+      // Include the !clear trigger message itself when deleting N previous messages
+      const deleteLimit = requestedCount !== undefined ? requestedCount + 1 : undefined;
+      const result = await this.client.clearChannelMessages(event.channel_id, {
+        limit: deleteLimit,
+      });
+
+      // Clear any persisted progress entries for this channel if we cleared the whole channel
+      if (deleteLimit === undefined) {
+        let removedAny = false;
+        for (const [mid, entry] of this.activeProgressEntries.entries()) {
+          if (entry.channel_id === event.channel_id) {
+            this.activeProgressEntries.delete(mid);
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          this.persistActiveProgressEntries();
+        }
+      }
+
+      this.log(
+        `[user:${runtime.userId}] Cleared ${result.deleted_count} message(s) in channel ${event.channel_id} (missing_manage_messages=${result.missing_manage_messages})`,
+      );
+
+      if (result.missing_manage_messages) {
+        const prefix =
+          result.deleted_count > 0
+            ? `Deleted ${result.deleted_count} message(s), then stopped: `
+            : "";
+        await this.safeSendReply(
+          event.channel_id,
+          `⚠️ ${prefix}missing **Manage Messages** permission on this channel. Grant **Manage Messages** to this bot in **Channel Settings → Permissions** so \`!clear\` can delete everyone's messages.`,
+          event.id,
+        );
+        return;
+      }
+
+      try {
+        const notice = await this.client.sendMessage(
+          event.channel_id,
+          `🧹 Cleared ${result.deleted_count} message(s). *(Your Copilot session history is preserved; use \`!reset\` to start a new session.)*`,
+          { silent: true },
+        );
+        if (this.clearNoticeAutoDeleteMs > 0 && this.client.deleteMessage) {
+          const deleteFn = this.client.deleteMessage.bind(this.client);
+          const timer = setTimeout(() => {
+            void deleteFn(event.channel_id, notice.id).catch(() => {});
+          }, this.clearNoticeAutoDeleteMs);
+          timer.unref();
+        }
+      } catch (err) {
+        this.log(
+          `Failed to post !clear completion notice: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } catch (err) {
+      const safe = redactToken(
+        err instanceof Error ? err.message : String(err),
+        this.tokenProvider?.(),
+      ).slice(0, 300);
+      this.log(`[user:${runtime.userId}] !clear failed: ${safe}`);
+      await this.safeSendReply(
+        event.channel_id,
+        `⚠️ Failed to clear channel messages: ${safe}`,
+        event.id,
+      );
+    } finally {
+      this.clearingChannels.delete(event.channel_id);
     }
   }
 
