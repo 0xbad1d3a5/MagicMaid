@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local secrets & environment files (never commit tokens)
+.env
+.env.*
+!.env.example
+*.secret
+token.txt
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

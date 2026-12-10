@@ -1,0 +1,171 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const DEFAULT_DISCORD_API_BASE_URL = "https://discord.com/api/v10";
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+const PLACEHOLDER_TOKENS = new Set([
+  "your_discord_bot_token_here",
+  "your-bot-token-here",
+  "changeme",
+]);
+
+export type TokenSource = "env" | "dotenv" | "missing";
+
+export interface DiscordMcpConfig {
+  botToken?: string;
+  tokenSource: TokenSource;
+  apiBaseUrl: string;
+  requestTimeoutMs: number;
+  envFilePath: string;
+}
+
+export interface LoadConfigOptions {
+  env?: NodeJS.ProcessEnv;
+  envFilePath?: string;
+}
+
+export function getProjectRoot(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(currentDir, "..");
+}
+
+export function parseEnvFile(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const lines = content.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+
+    const withoutExport = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eqIndex = withoutExport.indexOf("=");
+    if (eqIndex <= 0) {
+      continue;
+    }
+
+    const key = withoutExport.slice(0, eqIndex).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      continue;
+    }
+
+    let value = withoutExport.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      const quote = value[0];
+      value = value.slice(1, -1);
+      if (quote === '"') {
+        value = value
+          .replace(/\\n/g, "\n")
+          .replace(/\\r/g, "\r")
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, "\\");
+      }
+    } else {
+      const commentIndex = value.indexOf(" #");
+      if (commentIndex !== -1) {
+        value = value.slice(0, commentIndex).trim();
+      }
+    }
+
+    result[key] = value;
+  }
+
+  return result;
+}
+
+function normalizeToken(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const cleaned = raw.trim().replace(/^Bot\s+/i, "").trim();
+  if (!cleaned || PLACEHOLDER_TOKENS.has(cleaned.toLowerCase())) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function normalizeBaseUrl(raw: string | undefined): string {
+  const candidate = raw?.trim();
+  if (!candidate) {
+    return DEFAULT_DISCORD_API_BASE_URL;
+  }
+  return candidate.replace(/\/+$/, "");
+}
+
+export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
+  const env = options.env ?? process.env;
+  const envFilePath =
+    options.envFilePath ??
+    (env.DISCORD_ENV_FILE !== undefined
+      ? env.DISCORD_ENV_FILE
+      : path.join(getProjectRoot(), ".env"));
+
+  let dotenvValues: Record<string, string> = {};
+  if (envFilePath && existsSync(envFilePath)) {
+    try {
+      const content = readFileSync(envFilePath, "utf8");
+      dotenvValues = parseEnvFile(content);
+    } catch {
+      // Do not fail server startup if .env cannot be read; missing token error will guide the user.
+      dotenvValues = {};
+    }
+  }
+
+  const envToken = normalizeToken(env.DISCORD_BOT_TOKEN);
+  const dotenvToken = normalizeToken(dotenvValues.DISCORD_BOT_TOKEN);
+
+  let botToken: string | undefined;
+  let tokenSource: TokenSource;
+  if (envToken) {
+    botToken = envToken;
+    tokenSource = "env";
+  } else if (dotenvToken) {
+    botToken = dotenvToken;
+    tokenSource = "dotenv";
+  } else {
+    botToken = undefined;
+    tokenSource = "missing";
+  }
+
+  const apiBaseUrl = normalizeBaseUrl(
+    env.DISCORD_API_BASE_URL ?? dotenvValues.DISCORD_API_BASE_URL,
+  );
+  const requestTimeoutMs = parsePositiveInt(
+    env.DISCORD_REQUEST_TIMEOUT_MS ?? dotenvValues.DISCORD_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+
+  return {
+    botToken,
+    tokenSource,
+    apiBaseUrl,
+    requestTimeoutMs,
+    envFilePath,
+  };
+}
+
+export function redactToken(text: string, token?: string): string {
+  let sanitized = text;
+  if (token && token.length >= 6) {
+    sanitized = sanitized.split(token).join("[REDACTED]");
+  }
+  sanitized = sanitized.replace(/Bot\s+[A-Za-z0-9._-]{20,}/g, "Bot [REDACTED]");
+  return sanitized;
+}
