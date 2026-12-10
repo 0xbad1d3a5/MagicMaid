@@ -952,12 +952,12 @@ describe("CopilotBridge behavior", () => {
       assert.ok(userRun.args.includes("write"));
       assert.ok(userRun.args.includes("read"));
 
-      // Restricted user cannot mutate !model, and !status only shows their own session
+      // Non-admin user can change their OWN !model independently without changing admin's model, and !status only shows their own session
       bridge1.handleEvent(
         makeEvent({
           id: "600000000000000072",
           author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
-          content: `<@${BOT_ID}> !model gpt-5`,
+          content: `<@${BOT_ID}> !model gpt-5 low`,
         }),
         BOT_ID,
       );
@@ -970,11 +970,18 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 30));
-      const deniedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
-      assert.match(deniedMsg?.content ?? "", /Only admins/i);
+      const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
+      assert.match(modelUpdatedMsg?.content ?? "", /Updated your Copilot model settings/i);
+      assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
       const userStatusMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
       assert.ok(userStatusMsg?.content.includes(userStatus.session_id!));
+      assert.ok(userStatusMsg?.content.includes("gpt-5"));
       assert.equal(userStatusMsg?.content.includes(legacySessionId), false);
+      // Admin's model remains unaffected
+      const stAfterUserModel = bridge1.getStatus();
+      assert.equal(stAfterUserModel.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
+      assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.model, "gpt-5");
+      assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.reasoning_effort, "low");
 
       // !reset by restricted user rotates ONLY their session, not admin's
       bridge1.handleEvent(
@@ -992,11 +999,14 @@ describe("CopilotBridge behavior", () => {
       assert.notEqual(rotatedUserSid, userStatus.session_id);
       bridge1.stop();
 
-      // Restart preserves both per-user sessions
+      // Restart preserves both per-user sessions AND per-user model overrides
       const bridge2 = new CopilotBridge({ config, client, cliRunner: runner });
       const st2 = bridge2.getStatus();
       assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.session_id, legacySessionId);
+      assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
       assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.session_id, rotatedUserSid);
+      assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.model, "gpt-5");
+      assert.equal(st2.users.find((u) => u.user_id === OTHER_USER)?.reasoning_effort, "low");
       bridge2.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });

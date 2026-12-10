@@ -69,6 +69,9 @@ export interface CopilotBridgeUserStatus {
   user_id: string;
   role: UserRole;
   session_id: string | null;
+  model: string | null;
+  reasoning_effort: ReasoningEffort | null;
+  context_tier: ContextTier | null;
   acp_connected: boolean;
   acp_pid: number | null;
   busy: boolean;
@@ -98,10 +101,14 @@ export interface CopilotBridgeStatus {
   users: CopilotBridgeUserStatus[];
 }
 
-interface PersistedBridgeSettings {
+interface PersistedUserModelSettings {
   model?: string | null;
   reasoning_effort?: ReasoningEffort | null;
   context_tier?: ContextTier | null;
+}
+
+interface PersistedBridgeSettings extends PersistedUserModelSettings {
+  users?: Record<string, PersistedUserModelSettings>;
 }
 
 export interface CopilotCliRunRequest {
@@ -241,7 +248,7 @@ export function resolveRolePermissions(
       allowAll: false,
       allowAllTools: false,
       autoApprovePermissions: false,
-      canManageModel: false,
+      canManageModel: true,
       canViewAllUsers: false,
       restricted: true,
       disallowTempDir: true,
@@ -262,7 +269,7 @@ export function resolveRolePermissions(
     allowAll: false,
     allowAllTools: false,
     autoApprovePermissions: false,
-    canManageModel: false,
+    canManageModel: true,
     canViewAllUsers: false,
     restricted: true,
     disallowTempDir: true,
@@ -849,6 +856,10 @@ interface UserRuntime {
   role: UserRole;
   permissions: RolePermissionProfile;
   sessionId: string | null;
+  activeModel: string | null;
+  activeReasoningEffort: ReasoningEffort | null;
+  activeContextTier: ContextTier | null;
+  hasCustomSettings: boolean;
   acpClient: CopilotAcpClient | null;
   queue: QueueItem[];
   busy: boolean;
@@ -878,9 +889,6 @@ export class CopilotBridge {
   private readonly userRuntimes = new Map<string, UserRuntime>();
   private readonly primaryUserId: string | null;
 
-  private activeModel: string | null = null;
-  private activeReasoningEffort: ReasoningEffort | null = null;
-  private activeContextTier: ContextTier | null = null;
   private disposed = false;
   private bridgeError: string | null = null;
   private idleResolvers: Array<() => void> = [];
@@ -901,17 +909,13 @@ export class CopilotBridge {
       options.config.sessionsFilePath ??
       path.join(path.dirname(options.config.sessionIdFilePath), "copilot-sessions.json");
 
-    this.activeModel = this.config.model ?? null;
-    this.activeReasoningEffort = this.config.reasoningEffort ?? null;
-    this.activeContextTier = this.config.contextTier ?? null;
-
     const resolvedRoles = this.resolveConfiguredUserRoles();
     const userEntries = Object.entries(resolvedRoles);
     const firstAdmin = userEntries.find(([, role]) => role === "admin")?.[0] ?? null;
     this.primaryUserId = firstAdmin ?? userEntries[0]?.[0] ?? null;
 
     if (this.config.enabled) {
-      this.loadPersistedSettings();
+      const persistedSettings = this.loadPersistedSettingsMap();
       const persistedSessions = this.loadPersistedSessionsMap();
       const legacySessionId = this.loadLegacySessionId();
       let sessionsDirty = false;
@@ -932,11 +936,32 @@ export class CopilotBridge {
           sessionsDirty = true;
         }
 
+        const userOverride =
+          persistedSettings.users[userId] ??
+          (userId === this.primaryUserId ? persistedSettings.legacy : undefined);
+
+        const activeModel =
+          userOverride && userOverride.model !== undefined
+            ? userOverride.model
+            : (this.config.model ?? null);
+        const activeReasoningEffort =
+          userOverride && userOverride.reasoning_effort !== undefined
+            ? userOverride.reasoning_effort
+            : (this.config.reasoningEffort ?? null);
+        const activeContextTier =
+          userOverride && userOverride.context_tier !== undefined
+            ? userOverride.context_tier
+            : (this.config.contextTier ?? null);
+
         const runtime: UserRuntime = {
           userId,
           role,
           permissions,
           sessionId,
+          activeModel,
+          activeReasoningEffort,
+          activeContextTier,
+          hasCustomSettings: Boolean(userOverride),
           acpClient: null,
           queue: [],
           busy: false,
@@ -978,6 +1003,9 @@ export class CopilotBridge {
       user_id: u.userId,
       role: u.role,
       session_id: u.sessionId,
+      model: u.activeModel,
+      reasoning_effort: u.activeReasoningEffort,
+      context_tier: u.activeContextTier,
       acp_connected: u.acpClient ? u.acpClient.connected : false,
       acp_pid: u.acpClient ? u.acpClient.pid : null,
       busy: u.busy,
@@ -1011,9 +1039,11 @@ export class CopilotBridge {
       acp_connected: primary?.acpClient ? primary.acpClient.connected : false,
       acp_pid: primary?.acpClient ? primary.acpClient.pid : null,
       session_id: primary?.sessionId ?? null,
-      model: this.activeModel,
-      reasoning_effort: this.activeReasoningEffort,
-      context_tier: this.activeContextTier,
+      model: primary ? primary.activeModel : (this.config.model ?? null),
+      reasoning_effort: primary
+        ? primary.activeReasoningEffort
+        : (this.config.reasoningEffort ?? null),
+      context_tier: primary ? primary.activeContextTier : (this.config.contextTier ?? null),
       allow_all: this.config.allowAll,
       busy: anyBusy,
       queue_length: totalQueue,
@@ -1223,9 +1253,9 @@ export class CopilotBridge {
       availableTools: runtime.permissions.availableTools,
       allowTools: runtime.permissions.allowTools,
       denyTools: runtime.permissions.denyTools,
-      initialModel: this.activeModel,
-      initialReasoningEffort: this.activeReasoningEffort,
-      initialContextTier: this.activeContextTier,
+      initialModel: runtime.activeModel,
+      initialReasoningEffort: runtime.activeReasoningEffort,
+      initialContextTier: runtime.activeContextTier,
       tokenProvider: this.tokenProvider,
       onSessionIdChanged: (newSessionId) => {
         runtime.sessionId = newSessionId;
@@ -1326,52 +1356,103 @@ export class CopilotBridge {
     }
   }
 
-  private loadPersistedSettings(): void {
+  private parseUserModelSettings(raw: unknown): PersistedUserModelSettings | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return undefined;
+    }
+    const obj = raw as Record<string, unknown>;
+    const out: PersistedUserModelSettings = {};
+    let hasAny = false;
+    if (typeof obj.model === "string" && obj.model.trim()) {
+      out.model = obj.model.trim();
+      hasAny = true;
+    } else if (obj.model === null) {
+      out.model = null;
+      hasAny = true;
+    }
+    if (typeof obj.reasoning_effort === "string") {
+      const valid = parseReasoningEffort(obj.reasoning_effort);
+      if (valid) {
+        out.reasoning_effort = valid;
+        hasAny = true;
+      }
+    } else if (obj.reasoning_effort === null) {
+      out.reasoning_effort = null;
+      hasAny = true;
+    }
+    if (typeof obj.context_tier === "string") {
+      const valid = parseContextTier(obj.context_tier);
+      if (valid) {
+        out.context_tier = valid;
+        hasAny = true;
+      }
+    } else if (obj.context_tier === null) {
+      out.context_tier = null;
+      hasAny = true;
+    }
+    return hasAny ? out : undefined;
+  }
+
+  private loadPersistedSettingsMap(): {
+    users: Record<string, PersistedUserModelSettings>;
+    legacy?: PersistedUserModelSettings;
+  } {
+    const result: {
+      users: Record<string, PersistedUserModelSettings>;
+      legacy?: PersistedUserModelSettings;
+    } = { users: {} };
+
     try {
       if (!existsSync(this.config.settingsFilePath)) {
-        return;
+        return result;
       }
       const raw = readFileSync(this.config.settingsFilePath, "utf8");
       const parsed = JSON.parse(raw) as PersistedBridgeSettings | null;
-      if (!parsed || typeof parsed !== "object") {
-        return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return result;
       }
-      if (typeof parsed.model === "string" && parsed.model.trim()) {
-        this.activeModel = parsed.model.trim();
-      } else if (parsed.model === null) {
-        this.activeModel = null;
-      }
-      if (typeof parsed.reasoning_effort === "string") {
-        const valid = parseReasoningEffort(parsed.reasoning_effort);
-        if (valid) {
-          this.activeReasoningEffort = valid;
+      if (parsed.users && typeof parsed.users === "object" && !Array.isArray(parsed.users)) {
+        for (const [uid, val] of Object.entries(parsed.users)) {
+          const parsedUser = this.parseUserModelSettings(val);
+          if (parsedUser) {
+            result.users[uid] = parsedUser;
+          }
         }
-      } else if (parsed.reasoning_effort === null) {
-        this.activeReasoningEffort = null;
       }
-      if (typeof parsed.context_tier === "string") {
-        const valid = parseContextTier(parsed.context_tier);
-        if (valid) {
-          this.activeContextTier = valid;
-        }
-      } else if (parsed.context_tier === null) {
-        this.activeContextTier = null;
+      const legacy = this.parseUserModelSettings(parsed);
+      if (legacy) {
+        result.legacy = legacy;
       }
     } catch (err) {
       this.log(
         `Failed to load persisted bridge settings: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    return result;
   }
 
-  private persistSettings(): void {
+  private persistAllSettings(): void {
+    const usersPayload: Record<string, PersistedUserModelSettings> = {};
+    for (const [userId, runtime] of this.userRuntimes.entries()) {
+      if (runtime.hasCustomSettings) {
+        usersPayload[userId] = {
+          model: runtime.activeModel,
+          reasoning_effort: runtime.activeReasoningEffort,
+          context_tier: runtime.activeContextTier,
+        };
+      }
+    }
+
+    if (Object.keys(usersPayload).length === 0) {
+      this.clearPersistedSettings();
+      return;
+    }
+
     try {
       const dir = path.dirname(this.config.settingsFilePath);
       mkdirSync(dir, { recursive: true });
       const payload: PersistedBridgeSettings = {
-        model: this.activeModel,
-        reasoning_effort: this.activeReasoningEffort,
-        context_tier: this.activeContextTier,
+        users: usersPayload,
       };
       writeFileSync(this.config.settingsFilePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
     } catch (err) {
@@ -1404,9 +1485,9 @@ export class CopilotBridge {
     if (args.length === 0) {
       const lines = [
         "**Copilot Bridge Model Settings**",
-        `- Model: \`${this.activeModel ?? "CLI default"}\``,
-        `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
-        `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+        `- Model: \`${runtime.activeModel ?? "CLI default"}\``,
+        `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
       ];
       if (runtime.permissions.canManageModel) {
         lines.push(`Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
@@ -1418,24 +1499,27 @@ export class CopilotBridge {
     if (!runtime.permissions.canManageModel) {
       void this.safeSendReply(
         event.channel_id,
-        "⛔ Only admins can change Copilot model settings.",
+        "⛔ Your role does not have permission to change Copilot model settings.",
         event.id,
       );
       return;
     }
 
     if (args.length === 1 && args[0].toLowerCase() === "reset") {
-      this.clearPersistedSettings();
-      this.activeModel = this.config.model ?? null;
-      this.activeReasoningEffort = this.config.reasoningEffort ?? null;
-      this.activeContextTier = this.config.contextTier ?? null;
-      this.enqueueSettingsSyncForAllUsers();
-      this.log("Reset Copilot bridge model settings to environment defaults");
+      runtime.activeModel = this.config.model ?? null;
+      runtime.activeReasoningEffort = this.config.reasoningEffort ?? null;
+      runtime.activeContextTier = this.config.contextTier ?? null;
+      runtime.hasCustomSettings = false;
+      this.persistAllSettings();
+      if (runtime.acpClient) {
+        this.enqueue(runtime, { kind: "apply_settings" });
+      }
+      this.log(`[user:${runtime.userId}] Reset Copilot bridge model settings to environment defaults`);
       const lines = [
-        "Reset Copilot model settings to environment defaults:",
-        `- Model: \`${this.activeModel ?? "CLI default"}\``,
-        `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
-        `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+        "Reset your Copilot model settings to environment defaults:",
+        `- Model: \`${runtime.activeModel ?? "CLI default"}\``,
+        `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
       ];
       void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
       return;
@@ -1451,8 +1535,8 @@ export class CopilotBridge {
     }
 
     const nextModel = args[0].trim();
-    let nextEffort: ReasoningEffort | null = this.activeReasoningEffort;
-    let nextContext: ContextTier | null = this.activeContextTier;
+    let nextEffort: ReasoningEffort | null = runtime.activeReasoningEffort;
+    let nextContext: ContextTier | null = runtime.activeContextTier;
 
     if (args.length === 2) {
       const parsedEffort = parseReasoningEffort(args[1]);
@@ -1492,30 +1576,25 @@ export class CopilotBridge {
       nextContext = parsedContext;
     }
 
-    this.activeModel = nextModel;
-    this.activeReasoningEffort = nextEffort;
-    this.activeContextTier = nextContext;
-    this.persistSettings();
-    this.enqueueSettingsSyncForAllUsers();
+    runtime.activeModel = nextModel;
+    runtime.activeReasoningEffort = nextEffort;
+    runtime.activeContextTier = nextContext;
+    runtime.hasCustomSettings = true;
+    this.persistAllSettings();
+    if (runtime.acpClient) {
+      this.enqueue(runtime, { kind: "apply_settings" });
+    }
     this.log(
-      `Updated Copilot bridge model settings: model=${this.activeModel}, reasoning_effort=${this.activeReasoningEffort ?? "default"}, context_tier=${this.activeContextTier ?? "default"}`,
+      `[user:${runtime.userId}] Updated Copilot bridge model settings: model=${runtime.activeModel}, reasoning_effort=${runtime.activeReasoningEffort ?? "default"}, context_tier=${runtime.activeContextTier ?? "default"}`,
     );
 
     const lines = [
-      "Updated Copilot model settings (persisted):",
-      `- Model: \`${this.activeModel}\``,
-      `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
-      `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+      "Updated your Copilot model settings (persisted):",
+      `- Model: \`${runtime.activeModel}\``,
+      `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+      `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
     ];
     void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
-  }
-
-  private enqueueSettingsSyncForAllUsers(): void {
-    for (const runtime of this.userRuntimes.values()) {
-      if (runtime.acpClient) {
-        this.enqueue(runtime, { kind: "apply_settings" });
-      }
-    }
   }
 
   private enqueue(runtime: UserRuntime, item: QueueItem): void {
@@ -1591,9 +1670,9 @@ export class CopilotBridge {
       `- Role: \`${runtime.role}\` — ${accessSummary}`,
       `- Mode: \`${this.config.mode}\`${this.config.mode === "acp" ? ` (connected: \`${connected}\`, pid: \`${pid ?? "none"}\`)` : ""}`,
       `- Session ID: \`${runtime.sessionId ?? "none"}\``,
-      `- Model: \`${this.activeModel ?? "CLI default"}\``,
-      `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
-      `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+      `- Model: \`${runtime.activeModel ?? "CLI default"}\``,
+      `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+      `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
       `- Allow all: \`${runtime.permissions.allowAll}\``,
       `- Busy: \`${runtime.busy}\``,
       `- Queue length: \`${runtime.queue.length}\``,
@@ -1616,9 +1695,9 @@ export class CopilotBridge {
       return;
     }
     await runtime.acpClient.applyModelSettings({
-      model: this.activeModel,
-      reasoningEffort: this.activeReasoningEffort,
-      contextTier: this.activeContextTier,
+      model: runtime.activeModel,
+      reasoningEffort: runtime.activeReasoningEffort,
+      contextTier: runtime.activeContextTier,
     });
   }
 
@@ -1725,9 +1804,9 @@ export class CopilotBridge {
       ...buildCopilotCliArgs({
         sessionId: runtime.sessionId,
         prompt,
-        model: this.activeModel,
-        reasoningEffort: this.activeReasoningEffort,
-        contextTier: this.activeContextTier,
+        model: runtime.activeModel,
+        reasoningEffort: runtime.activeReasoningEffort,
+        contextTier: runtime.activeContextTier,
         allowAll: runtime.permissions.allowAll,
         allowAllTools: runtime.permissions.allowAllTools,
         restricted: runtime.permissions.restricted,
