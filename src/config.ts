@@ -16,6 +16,22 @@ const PLACEHOLDER_TOKENS = new Set([
   "changeme",
 ]);
 
+export const VALID_REASONING_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+export type ReasoningEffort = (typeof VALID_REASONING_EFFORTS)[number];
+
+export const VALID_CONTEXT_TIERS = ["default", "long_context"] as const;
+
+export type ContextTier = (typeof VALID_CONTEXT_TIERS)[number];
+
 export type TokenSource = "env" | "dotenv" | "missing";
 
 export interface CopilotBridgeConfig {
@@ -25,9 +41,12 @@ export interface CopilotBridgeConfig {
   mentionsOnly: boolean;
   sessionId?: string;
   sessionIdFilePath: string;
+  settingsFilePath: string;
   cliPath?: string;
   cwd: string;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
+  contextTier?: ContextTier;
   allowAll: boolean;
   allowAllTools: boolean;
   timeoutMs: number;
@@ -154,6 +173,26 @@ function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+export function parseReasoningEffort(raw: string | undefined): ReasoningEffort | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return (VALID_REASONING_EFFORTS as readonly string[]).includes(normalized)
+    ? (normalized as ReasoningEffort)
+    : undefined;
+}
+
+export function parseContextTier(raw: string | undefined): ContextTier | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return (VALID_CONTEXT_TIERS as readonly string[]).includes(normalized)
+    ? (normalized as ContextTier)
+    : undefined;
+}
+
 function parseCsvList(raw: string | undefined): string[] {
   if (!raw) {
     return [];
@@ -257,6 +296,13 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawSessionFile)
     : path.join(getProjectRoot(), ".data", "copilot-session-id");
 
+  const rawSettingsFile = readSetting("COPILOT_BRIDGE_SETTINGS_FILE")?.trim();
+  const settingsFilePath = rawSettingsFile
+    ? path.isAbsolute(rawSettingsFile)
+      ? rawSettingsFile
+      : path.resolve(getProjectRoot(), rawSettingsFile)
+    : path.join(getProjectRoot(), ".data", "copilot-bridge-settings.json");
+
   const rawBridgeCwd = readSetting("COPILOT_BRIDGE_CWD")?.trim();
   const bridgeCwd = rawBridgeCwd
     ? path.isAbsolute(rawBridgeCwd)
@@ -271,9 +317,12 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     mentionsOnly: parseBoolean(readSetting("COPILOT_BRIDGE_MENTIONS_ONLY"), true),
     sessionId: readSetting("COPILOT_BRIDGE_SESSION_ID")?.trim() || undefined,
     sessionIdFilePath,
+    settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,
     cwd: bridgeCwd,
     model: readSetting("COPILOT_BRIDGE_MODEL")?.trim() || undefined,
+    reasoningEffort: parseReasoningEffort(readSetting("COPILOT_BRIDGE_REASONING_EFFORT")),
+    contextTier: parseContextTier(readSetting("COPILOT_BRIDGE_CONTEXT_TIER")),
     allowAll: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL"), false),
     allowAllTools: parseBoolean(readSetting("COPILOT_BRIDGE_ALLOW_ALL_TOOLS"), true),
     timeoutMs: parsePositiveInt(

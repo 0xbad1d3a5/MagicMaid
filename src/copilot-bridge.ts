@@ -1,8 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { redactToken, type CopilotBridgeConfig } from "./config.js";
+import {
+  parseContextTier,
+  parseReasoningEffort,
+  redactToken,
+  VALID_CONTEXT_TIERS,
+  VALID_REASONING_EFFORTS,
+  type ContextTier,
+  type CopilotBridgeConfig,
+  type ReasoningEffort,
+} from "./config.js";
 import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
 import type { DiscordEventRecord } from "./events.js";
 
@@ -12,6 +21,10 @@ const DEFAULT_TYPING_INTERVAL_MS = 8_000;
 export interface CopilotBridgeStatus {
   enabled: boolean;
   session_id: string | null;
+  model: string | null;
+  reasoning_effort: ReasoningEffort | null;
+  context_tier: ContextTier | null;
+  allow_all: boolean;
   busy: boolean;
   queue_length: number;
   processed_count: number;
@@ -19,6 +32,12 @@ export interface CopilotBridgeStatus {
   last_error: string | null;
   mentions_only: boolean;
   allowed_user_count: number;
+}
+
+interface PersistedBridgeSettings {
+  model?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  context_tier?: ContextTier | null;
 }
 
 export interface CopilotCliRunRequest {
@@ -99,7 +118,9 @@ export function resolveCopilotCliInvocation(
 export function buildCopilotCliArgs(options: {
   sessionId: string;
   prompt: string;
-  model?: string;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  contextTier?: ContextTier | null;
   allowAll?: boolean;
   allowAllTools: boolean;
 }): string[] {
@@ -123,6 +144,14 @@ export function buildCopilotCliArgs(options: {
 
   if (options.model) {
     args.push("--model", options.model);
+  }
+
+  if (options.reasoningEffort) {
+    args.push("--reasoning-effort", options.reasoningEffort);
+  }
+
+  if (options.contextTier) {
+    args.push("--context", options.contextTier);
   }
 
   args.push("-p", options.prompt);
@@ -384,6 +413,9 @@ export class CopilotBridge {
   private readonly queue: QueueItem[] = [];
 
   private sessionId: string | null = null;
+  private activeModel: string | null = null;
+  private activeReasoningEffort: ReasoningEffort | null = null;
+  private activeContextTier: ContextTier | null = null;
   private busy = false;
   private draining = false;
   private disposed = false;
@@ -405,8 +437,13 @@ export class CopilotBridge {
     this.allowedUserIds = new Set(options.config.allowedUserIds);
     this.channelIds = new Set(options.config.channelIds);
 
+    this.activeModel = this.config.model ?? null;
+    this.activeReasoningEffort = this.config.reasoningEffort ?? null;
+    this.activeContextTier = this.config.contextTier ?? null;
+
     if (this.config.enabled) {
       this.sessionId = this.loadOrCreateSessionId();
+      this.loadPersistedSettings();
       if (this.allowedUserIds.size === 0) {
         this.lastError =
           "COPILOT_BRIDGE_ENABLED=true but COPILOT_BRIDGE_ALLOWED_USER_IDS is empty; ignoring all messages (fail closed).";
@@ -423,6 +460,10 @@ export class CopilotBridge {
     return {
       enabled: this.config.enabled,
       session_id: this.sessionId,
+      model: this.activeModel,
+      reasoning_effort: this.activeReasoningEffort,
+      context_tier: this.activeContextTier,
+      allow_all: this.config.allowAll,
       busy: this.busy,
       queue_length: this.queue.length,
       processed_count: this.processedCount,
@@ -481,6 +522,11 @@ export class CopilotBridge {
       return;
     }
 
+    if (lowerCmd === "!model" || lowerCmd.startsWith("!model ")) {
+      this.handleModelCommand(event, cleanedText);
+      return;
+    }
+
     if (lowerCmd === "!reset") {
       this.enqueue({ kind: "reset", event });
       return;
@@ -489,7 +535,7 @@ export class CopilotBridge {
     if (!cleanedText && event.attachments.length === 0) {
       void this.safeSendReply(
         event.channel_id,
-        "Mention me with a message, or use `!status` / `!reset`.",
+        "Mention me with a message, or use `!status`, `!model`, or `!reset`.",
         event.id,
       );
       return;
@@ -556,6 +602,173 @@ export class CopilotBridge {
     }
   }
 
+  private loadPersistedSettings(): void {
+    try {
+      if (!existsSync(this.config.settingsFilePath)) {
+        return;
+      }
+      const raw = readFileSync(this.config.settingsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as PersistedBridgeSettings | null;
+      if (!parsed || typeof parsed !== "object") {
+        return;
+      }
+      if (typeof parsed.model === "string" && parsed.model.trim()) {
+        this.activeModel = parsed.model.trim();
+      } else if (parsed.model === null) {
+        this.activeModel = null;
+      }
+      if (typeof parsed.reasoning_effort === "string") {
+        const valid = parseReasoningEffort(parsed.reasoning_effort);
+        if (valid) {
+          this.activeReasoningEffort = valid;
+        }
+      } else if (parsed.reasoning_effort === null) {
+        this.activeReasoningEffort = null;
+      }
+      if (typeof parsed.context_tier === "string") {
+        const valid = parseContextTier(parsed.context_tier);
+        if (valid) {
+          this.activeContextTier = valid;
+        }
+      } else if (parsed.context_tier === null) {
+        this.activeContextTier = null;
+      }
+    } catch (err) {
+      this.log(
+        `Failed to load persisted bridge settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private persistSettings(): void {
+    try {
+      const dir = path.dirname(this.config.settingsFilePath);
+      mkdirSync(dir, { recursive: true });
+      const payload: PersistedBridgeSettings = {
+        model: this.activeModel,
+        reasoning_effort: this.activeReasoningEffort,
+        context_tier: this.activeContextTier,
+      };
+      writeFileSync(this.config.settingsFilePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    } catch (err) {
+      this.log(
+        `Failed to persist bridge settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private clearPersistedSettings(): void {
+    try {
+      if (existsSync(this.config.settingsFilePath)) {
+        unlinkSync(this.config.settingsFilePath);
+      }
+    } catch (err) {
+      this.log(
+        `Failed to remove persisted bridge settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private handleModelCommand(event: DiscordEventRecord, cleanedText: string): void {
+    const tokens = cleanedText.trim().split(/\s+/);
+    const args = tokens.slice(1);
+
+    if (args.length === 0) {
+      const lines = [
+        "**Copilot Bridge Model Settings**",
+        `- Model: \`${this.activeModel ?? "CLI default"}\``,
+        `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+        `Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``,
+      ];
+      void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    if (args.length === 1 && args[0].toLowerCase() === "reset") {
+      this.clearPersistedSettings();
+      this.activeModel = this.config.model ?? null;
+      this.activeReasoningEffort = this.config.reasoningEffort ?? null;
+      this.activeContextTier = this.config.contextTier ?? null;
+      this.log("Reset Copilot bridge model settings to environment defaults");
+      const lines = [
+        "Reset Copilot model settings to environment defaults:",
+        `- Model: \`${this.activeModel ?? "CLI default"}\``,
+        `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+      ];
+      void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    if (args.length > 3) {
+      void this.safeSendReply(
+        event.channel_id,
+        `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\`.`,
+        event.id,
+      );
+      return;
+    }
+
+    const nextModel = args[0].trim();
+    let nextEffort: ReasoningEffort | null = this.activeReasoningEffort;
+    let nextContext: ContextTier | null = this.activeContextTier;
+
+    if (args.length === 2) {
+      const parsedEffort = parseReasoningEffort(args[1]);
+      const parsedContext = parseContextTier(args[1]);
+      if (parsedEffort) {
+        nextEffort = parsedEffort;
+      } else if (parsedContext) {
+        nextContext = parsedContext;
+      } else {
+        void this.safeSendReply(
+          event.channel_id,
+          `Invalid option \`${args[1]}\`. Valid \`reasoning_effort\`: ${VALID_REASONING_EFFORTS.join(", ")}. Valid \`context_tier\`: ${VALID_CONTEXT_TIERS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+    } else if (args.length === 3) {
+      const parsedEffort = parseReasoningEffort(args[1]);
+      if (!parsedEffort) {
+        void this.safeSendReply(
+          event.channel_id,
+          `Invalid \`reasoning_effort\` \`${args[1]}\`. Valid values: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+      const parsedContext = parseContextTier(args[2]);
+      if (!parsedContext) {
+        void this.safeSendReply(
+          event.channel_id,
+          `Invalid \`context_tier\` \`${args[2]}\`. Valid values: ${VALID_CONTEXT_TIERS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+      nextEffort = parsedEffort;
+      nextContext = parsedContext;
+    }
+
+    this.activeModel = nextModel;
+    this.activeReasoningEffort = nextEffort;
+    this.activeContextTier = nextContext;
+    this.persistSettings();
+    this.log(
+      `Updated Copilot bridge model settings: model=${this.activeModel}, reasoning_effort=${this.activeReasoningEffort ?? "default"}, context_tier=${this.activeContextTier ?? "default"}`,
+    );
+
+    const lines = [
+      "Updated Copilot model settings (persisted):",
+      `- Model: \`${this.activeModel}\``,
+      `- Reasoning effort: \`${this.activeReasoningEffort ?? "CLI default"}\``,
+      `- Context tier: \`${this.activeContextTier ?? "CLI default"}\``,
+    ];
+    void this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+  }
+
   private enqueue(item: QueueItem): void {
     this.queue.push(item);
     if (!this.draining) {
@@ -611,6 +824,10 @@ export class CopilotBridge {
     const lines = [
       `**Copilot Bridge Status**`,
       `- Session ID: \`${status.session_id ?? "none"}\``,
+      `- Model: \`${status.model ?? "CLI default"}\``,
+      `- Reasoning effort: \`${status.reasoning_effort ?? "CLI default"}\``,
+      `- Context tier: \`${status.context_tier ?? "CLI default"}\``,
+      `- Allow all: \`${status.allow_all}\``,
       `- Busy: \`${status.busy}\``,
       `- Queue length: \`${status.queue_length}\``,
       `- Processed turns: \`${status.processed_count}\``,
@@ -663,7 +880,9 @@ export class CopilotBridge {
       ...buildCopilotCliArgs({
         sessionId: this.sessionId,
         prompt,
-        model: this.config.model,
+        model: this.activeModel,
+        reasoningEffort: this.activeReasoningEffort,
+        contextTier: this.activeContextTier,
         allowAll: this.config.allowAll,
         allowAllTools: this.config.allowAllTools,
       }),

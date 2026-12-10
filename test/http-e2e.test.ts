@@ -270,6 +270,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         channelIds: [],
         mentionsOnly: true,
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
         cwd: tmpDir,
         allowAll: false,
         allowAllTools: true,
@@ -309,6 +310,10 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     assert.equal(healthJson.gateway.bot_user.username, "LiveGatewayBot");
     assert.equal(healthJson.copilot_bridge.enabled, false);
     assert.equal(healthJson.copilot_bridge.busy, false);
+    assert.equal(healthJson.copilot_bridge.allow_all, false);
+    assert.equal(healthJson.copilot_bridge.model, null);
+    assert.equal(healthJson.copilot_bridge.reasoning_effort, null);
+    assert.equal(healthJson.copilot_bridge.context_tier, null);
 
     // 2. Verify non-local Origin is rejected with 403 and unknown session returns 404
     const badOrigin = await fetch(runningHttp.mcpUrl, {

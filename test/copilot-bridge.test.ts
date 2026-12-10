@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -94,6 +94,7 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
     channelIds: [],
     mentionsOnly: true,
     sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+    settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
     cwd: tmpDir,
     allowAll: false,
     allowAllTools: true,
@@ -153,12 +154,17 @@ describe("CopilotBridge helpers", () => {
     const argsAllowAll = buildCopilotCliArgs({
       sessionId: "sess-1",
       prompt: "hello",
+      model: "claude-sonnet-5",
+      reasoningEffort: "xhigh",
+      contextTier: "long_context",
       allowAll: true,
       allowAllTools: true,
     });
     assert.ok(argsAllowAll.includes("--allow-all"));
     assert.equal(argsAllowAll.includes("--allow-all-tools"), false);
     assert.equal(argsAllowAll.includes("--allow-tool"), false);
+    assert.equal(argsAllowAll[argsAllowAll.indexOf("--reasoning-effort") + 1], "xhigh");
+    assert.equal(argsAllowAll[argsAllowAll.indexOf("--context") + 1], "long_context");
   });
 
   it("strips DISCORD_BOT_TOKEN from child environment case-insensitively", () => {
@@ -390,6 +396,118 @@ describe("CopilotBridge behavior", () => {
       assert.equal(cliRuns, 0);
 
       bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports !model inspection, persisted overrides, validation, CLI arg propagation, and !model reset", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-model-cmd-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const observedArgs: string[][] = [];
+      const config = makeConfig(tmpDir, {
+        model: "gpt-5",
+        reasoningEffort: "medium",
+        contextTier: "default",
+        allowAll: true,
+      });
+
+      const bridge1 = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async (req) => {
+          observedArgs.push(req.args);
+          return { stdout: "done", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // Status exposes model, reasoning_effort, context_tier, allow_all
+      assert.equal(bridge1.getStatus().model, "gpt-5");
+      assert.equal(bridge1.getStatus().reasoning_effort, "medium");
+      assert.equal(bridge1.getStatus().context_tier, "default");
+      assert.equal(bridge1.getStatus().allow_all, true);
+
+      // !status reply includes active model/effort/context/allow_all
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000050", content: `<@${BOT_ID}> !status` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(calls.sent[0].content.includes("gpt-5"));
+      assert.ok(calls.sent[0].content.includes("medium"));
+      assert.ok(calls.sent[0].content.includes("Allow all: `true`"));
+
+      // !model (no args) shows current settings
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000051", content: `<@${BOT_ID}> !model` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(calls.sent[1].content.includes("gpt-5"));
+
+      // Invalid reasoning_effort is rejected without modifying settings
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000052",
+          content: `<@${BOT_ID}> !model claude-opus-5.5 invalid_effort long_context`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(calls.sent[2].content, /Invalid `reasoning_effort`/i);
+      assert.equal(bridge1.getStatus().model, "gpt-5");
+
+      // Valid !model <model> <reasoning_effort> <context_tier> updates & persists
+      bridge1.handleEvent(
+        makeEvent({
+          id: "600000000000000053",
+          content: `<@${BOT_ID}> !model claude-opus-5.5 xhigh long_context`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(bridge1.getStatus().model, "claude-opus-5.5");
+      assert.equal(bridge1.getStatus().reasoning_effort, "xhigh");
+      assert.equal(bridge1.getStatus().context_tier, "long_context");
+      assert.equal(existsSync(config.settingsFilePath), true);
+
+      // Subsequent CLI run uses updated flags
+      bridge1.handleEvent(
+        makeEvent({ id: "600000000000000054", content: `<@${BOT_ID}> check flags` }),
+        BOT_ID,
+      );
+      await bridge1.waitForIdle();
+      assert.equal(observedArgs.length, 1);
+      assert.equal(observedArgs[0][observedArgs[0].indexOf("--model") + 1], "claude-opus-5.5");
+      assert.equal(observedArgs[0][observedArgs[0].indexOf("--reasoning-effort") + 1], "xhigh");
+      assert.equal(observedArgs[0][observedArgs[0].indexOf("--context") + 1], "long_context");
+      assert.ok(observedArgs[0].includes("--allow-all"));
+
+      bridge1.stop();
+
+      // Re-instantiating loads persisted override over env defaults
+      const bridge2 = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      });
+      assert.equal(bridge2.getStatus().model, "claude-opus-5.5");
+      assert.equal(bridge2.getStatus().reasoning_effort, "xhigh");
+      assert.equal(bridge2.getStatus().context_tier, "long_context");
+
+      // !model reset clears persisted file and restores env defaults
+      bridge2.handleEvent(
+        makeEvent({ id: "600000000000000055", content: `<@${BOT_ID}> !model reset` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(existsSync(config.settingsFilePath), false);
+      assert.equal(bridge2.getStatus().model, "gpt-5");
+      assert.equal(bridge2.getStatus().reasoning_effort, "medium");
+      assert.equal(bridge2.getStatus().context_tier, "default");
+
+      bridge2.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -155,7 +155,10 @@ The persistent session UUID is stored in gitignored `.data/copilot-session-id` (
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
-- `@Bot !status` — Replies immediately with the current `session_id`, busy state, queue length, and processed turn count (no CLI turn).
+- `@Bot !status` — Replies immediately with the current `session_id`, `model`, `reasoning_effort`, `context_tier`, `allow_all`, busy state, queue length, and processed turn count (no CLI turn).
+- `@Bot !model` — Shows the active `model`, `reasoning_effort`, and `context_tier`.
+- `@Bot !model <model> [reasoning_effort] [context_tier]` — Updates and persists active settings to gitignored `.data/copilot-bridge-settings.json` (survives restarts; validates `reasoning_effort` and `context_tier`).
+- `@Bot !model reset` — Clears the persisted override and restores environment defaults.
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID (queued safely behind any active turn) so you can start a clean Copilot session on demand.
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
@@ -230,6 +233,8 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
 | `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for spawned Copilot CLI runs. |
 | `COPILOT_BRIDGE_MODEL` | No | *(CLI default)* | Optional Copilot CLI `--model` override. |
+| `COPILOT_BRIDGE_REASONING_EFFORT` | No | *(CLI default)* | Optional `--reasoning-effort` override (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `COPILOT_BRIDGE_CONTEXT_TIER` | No | *(CLI default)* | Optional `--context` override (`default`, `long_context`). |
 | `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) instead of `--allow-all-tools`. |
 | `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` when `COPILOT_BRIDGE_ALLOW_ALL` is `false` (`false` restricts to `--allow-tool discord`). |
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `300000` | Timeout per Copilot CLI turn in milliseconds (default 5 minutes). |
