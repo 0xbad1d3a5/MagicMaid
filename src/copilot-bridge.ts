@@ -26,7 +26,7 @@ import {
   type AcpProgressUpdate,
   type CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
-import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
+import { DiscordApiError, MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
 import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_DISK_LIMIT_MB,
@@ -144,6 +144,7 @@ export interface CopilotBridgeDiscordClient {
   editMessage: DiscordClient["editMessage"];
   deleteMessage?: DiscordClient["deleteMessage"];
   clearChannelMessages?: DiscordClient["clearChannelMessages"];
+  nukeChannel?: DiscordClient["nukeChannel"];
   addReaction: DiscordClient["addReaction"];
   triggerTyping: DiscordClient["triggerTyping"];
 }
@@ -1310,6 +1311,11 @@ export class CopilotBridge {
       return;
     }
 
+    if (lowerCmd === "!nuke") {
+      void this.handleNukeCommand(event, runtime);
+      return;
+    }
+
     if (lowerCmd === "!sandbox reset" || lowerCmd === "!reset sandbox") {
       this.enqueue(runtime, { kind: "reset_sandbox", event });
       return;
@@ -1333,7 +1339,7 @@ export class CopilotBridge {
     if (!promptText && event.attachments.length === 0) {
       void this.safeSendReply(
         event.channel_id,
-        "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, `!clear`, or `!reset`.",
+        "Mention me with a message, or use `!status`, `!model`, `!stop`, `!queue <msg>`, `!clear`, `!nuke`, or `!reset`.",
         event.id,
       );
       return;
@@ -2142,6 +2148,110 @@ export class CopilotBridge {
       await this.safeSendReply(
         event.channel_id,
         `⚠️ Failed to clear channel messages: ${safe}`,
+        event.id,
+      );
+    } finally {
+      this.clearingChannels.delete(event.channel_id);
+    }
+  }
+
+  private async handleNukeCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+  ): Promise<void> {
+    if (!runtime.permissions.canClearChannel) {
+      await this.safeSendReply(
+        event.channel_id,
+        "⛔ Only admins can nuke a channel.",
+        event.id,
+      );
+      return;
+    }
+
+    if (!this.client.nukeChannel) {
+      await this.safeSendReply(
+        event.channel_id,
+        "⚠️ Channel nuking is not supported by this Discord client.",
+        event.id,
+      );
+      return;
+    }
+
+    if (this.clearingChannels.has(event.channel_id)) {
+      await this.safeSendReply(
+        event.channel_id,
+        "A channel clear/nuke is already running in this channel.",
+        event.id,
+      );
+      return;
+    }
+
+    this.clearingChannels.add(event.channel_id);
+    try {
+      const result = await this.client.nukeChannel(event.channel_id);
+
+      // Update in-memory channel allowlist if the old channel ID was explicitly listed
+      if (this.channelIds.has(result.old_channel_id)) {
+        this.channelIds.delete(result.old_channel_id);
+        this.channelIds.add(result.new_channel_id);
+      }
+
+      // Remove any tracked progress entries from the deleted channel
+      let removedAny = false;
+      for (const [mid, entry] of this.activeProgressEntries.entries()) {
+        if (entry.channel_id === result.old_channel_id) {
+          this.activeProgressEntries.delete(mid);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        this.persistActiveProgressEntries();
+      }
+
+      this.log(
+        `[user:${runtime.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied})`,
+      );
+
+      try {
+        const notice = await this.client.sendMessage(
+          result.new_channel_id,
+          `💥 Channel nuked — all ${result.overwrites_copied} permission overwrite(s) & Copilot user sessions preserved. *(Use \`!reset\` to reset your Copilot session.)*`,
+          { silent: true },
+        );
+        if (this.clearNoticeAutoDeleteMs > 0 && this.client.deleteMessage) {
+          const deleteFn = this.client.deleteMessage.bind(this.client);
+          const timer = setTimeout(() => {
+            void deleteFn(result.new_channel_id, notice.id).catch(() => {});
+          }, this.clearNoticeAutoDeleteMs);
+          timer.unref();
+        }
+      } catch (err) {
+        this.log(
+          `Failed to post !nuke completion notice: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } catch (err) {
+      const isForbidden =
+        (err instanceof DiscordApiError && err.status === 403) ||
+        (typeof (err as { status?: unknown })?.status === "number" &&
+          (err as { status: number }).status === 403);
+      if (isForbidden) {
+        await this.safeSendReply(
+          event.channel_id,
+          "⚠️ Missing permissions to nuke this channel (nothing was deleted). Grant **Manage Channels** and **Manage Roles** to this bot in **Server Settings → Roles → Teto**, then try `!nuke` again.",
+          event.id,
+        );
+        return;
+      }
+
+      const safe = redactToken(
+        err instanceof Error ? err.message : String(err),
+        this.tokenProvider?.(),
+      ).slice(0, 300);
+      this.log(`[user:${runtime.userId}] !nuke failed: ${safe}`);
+      await this.safeSendReply(
+        event.channel_id,
+        `⚠️ Failed to nuke channel: ${safe}`,
         event.id,
       );
     } finally {

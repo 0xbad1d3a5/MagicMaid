@@ -330,6 +330,97 @@ describe("DiscordClient", () => {
     assert.equal(forbiddenRes.missing_manage_messages, true);
   });
 
+  it("nukes a text channel by cloning with all permission overwrites first, then deleting the old channel", async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const overwrites = [
+      { id: GUILD_ID, type: 0, allow: "0", deny: "1024" },
+      { id: "200000000000000002", type: 1, allow: "1049600", deny: "0" },
+    ];
+    const NEW_CHANNEL_ID = "222222222222222299";
+
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (input, init) => {
+        const method = init?.method ?? "GET";
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, url, body });
+
+        if (method === "GET" && url.endsWith(`/channels/${CHANNEL_ID}`)) {
+          return jsonResponse({
+            id: CHANNEL_ID,
+            guild_id: GUILD_ID,
+            type: 0,
+            name: "magic-maid",
+            topic: "Copilot workspace",
+            nsfw: false,
+            position: 2,
+            parent_id: "333333333333333300",
+            rate_limit_per_user: 0,
+            permission_overwrites: overwrites,
+          });
+        }
+        if (method === "POST" && url.endsWith(`/guilds/${GUILD_ID}/channels`)) {
+          return jsonResponse({
+            id: NEW_CHANNEL_ID,
+            guild_id: GUILD_ID,
+            type: 0,
+            name: "magic-maid",
+          });
+        }
+        if (method === "DELETE" && url.endsWith(`/channels/${CHANNEL_ID}`)) {
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse({ message: "unexpected" }, 500);
+      },
+    });
+
+    const res = await client.nukeChannel(CHANNEL_ID);
+    assert.equal(res.old_channel_id, CHANNEL_ID);
+    assert.equal(res.new_channel_id, NEW_CHANNEL_ID);
+    assert.equal(res.name, "magic-maid");
+    assert.equal(res.overwrites_copied, 2);
+
+    // Order guarantee: GET -> POST clone -> DELETE old
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["GET", "POST", "DELETE"],
+    );
+    assert.deepEqual(calls[1].body?.permission_overwrites, overwrites);
+    assert.equal(calls[1].body?.name, "magic-maid");
+    assert.equal(calls[1].body?.parent_id, "333333333333333300");
+
+    // Safety: if POST clone fails with 403, DELETE is NEVER called on the original channel
+    let deleteCalled = false;
+    const client403 = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (_input, init) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") {
+          return jsonResponse({
+            id: CHANNEL_ID,
+            guild_id: GUILD_ID,
+            type: 0,
+            name: "magic-maid",
+            permission_overwrites: overwrites,
+          });
+        }
+        if (method === "POST") {
+          return jsonResponse({ message: "Missing Permissions", code: 50013 }, 403);
+        }
+        if (method === "DELETE") {
+          deleteCalled = true;
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    await assert.rejects(() => client403.nukeChannel(CHANNEL_ID), /403|Missing Permissions/i);
+    assert.equal(deleteCalled, false);
+  });
+
   it("retries short 429 rate limits and reports long 429 rate limits cleanly", async () => {
     let attempts = 0;
     const sleptMs: number[] = [];

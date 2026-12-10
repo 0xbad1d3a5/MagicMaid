@@ -1372,4 +1372,94 @@ describe("CopilotBridge behavior", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports admin-only !nuke, preserves channel allowlist mapping, blocks non-admins, and reports 403 cleanly", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const NEW_CHANNEL = "444444444444444499";
+      let failForbidden = false;
+      let cliRuns = 0;
+
+      client.nukeChannel = async (channelId) => {
+        if (failForbidden) {
+          throw Object.assign(new Error("Missing Permissions"), { status: 403 });
+        }
+        return {
+          old_channel_id: channelId,
+          new_channel_id: NEW_CHANNEL,
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 3,
+        };
+      };
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          allowedUserIds: [ALLOWED_USER, OTHER_USER],
+          userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
+          channelIds: [CHANNEL_ID],
+        }),
+        client,
+        clearNoticeAutoDeleteMs: 30,
+        cliRunner: async () => {
+          cliRuns += 1;
+          return { stdout: "works in new channel", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // 1. Non-admin blocked
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000301",
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !nuke`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(calls.sent[0].content, /Only admins can nuke/i);
+
+      // 2. Admin 403 surfaces Manage Channels + Manage Roles instructions without deleting anything
+      failForbidden = true;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000302", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const errMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000302");
+      assert.match(errMsg?.content ?? "", /Manage Channels/i);
+      assert.match(errMsg?.content ?? "", /Manage Roles/i);
+
+      // 3. Admin !nuke succeeds, posts silent auto-deleting notice in NEW_CHANNEL, and updates channelIds allowlist
+      failForbidden = false;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000303", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      const nukeNotice = calls.sent.find(
+        (m) => m.channelId === NEW_CHANNEL && m.content.includes("Channel nuked"),
+      );
+      assert.ok(nukeNotice);
+      assert.equal(nukeNotice.silent, true);
+      assert.equal(calls.deleted.some((d) => d.messageId === nukeNotice.id), true);
+
+      // Subsequent prompt in NEW_CHANNEL is accepted by updated channelIds allowlist
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000304",
+          channel_id: NEW_CHANNEL,
+          content: `<@${BOT_ID}> hello after nuke`,
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      assert.equal(cliRuns, 1);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

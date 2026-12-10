@@ -42,6 +42,13 @@ export interface DiscordGuild {
   features?: string[];
 }
 
+export interface DiscordPermissionOverwrite {
+  id: string;
+  type: number;
+  allow: string;
+  deny: string;
+}
+
 export interface DiscordChannel {
   id: string;
   type: number;
@@ -52,6 +59,8 @@ export interface DiscordChannel {
   nsfw?: boolean;
   parent_id?: string | null;
   rate_limit_per_user?: number;
+  default_auto_archive_duration?: number;
+  permission_overwrites?: DiscordPermissionOverwrite[];
 }
 
 export interface DiscordAttachment {
@@ -934,6 +943,78 @@ export class DiscordClient {
       channel_id: safeChannelId,
       deleted_count: deletedCount,
       missing_manage_messages: missingManageMessages,
+    };
+  }
+
+  async nukeChannel(channelId: string): Promise<{
+    old_channel_id: string;
+    new_channel_id: string;
+    name: string;
+    guild_id: string;
+    overwrites_copied: number;
+  }> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const existing = await this.request<DiscordChannel>("GET", `/channels/${safeChannelId}`);
+
+    if (!existing.guild_id) {
+      throw new Error("Cannot nuke a non-guild channel.");
+    }
+    if (existing.type !== 0 && existing.type !== 5) {
+      throw new Error(
+        `!nuke only supports text and announcement channels (got channel type ${getChannelTypeName(existing.type)}).`,
+      );
+    }
+
+    const overwrites = Array.isArray(existing.permission_overwrites)
+      ? existing.permission_overwrites.map((ow) => ({
+          id: ow.id,
+          type: ow.type,
+          allow: ow.allow,
+          deny: ow.deny,
+        }))
+      : [];
+
+    const createBody: Record<string, unknown> = {
+      name: existing.name || "channel",
+      type: existing.type,
+      nsfw: Boolean(existing.nsfw),
+      rate_limit_per_user: existing.rate_limit_per_user ?? 0,
+      permission_overwrites: overwrites,
+    };
+    if (existing.topic !== undefined && existing.topic !== null) {
+      createBody.topic = existing.topic;
+    }
+    if (existing.position !== undefined) {
+      createBody.position = existing.position;
+    }
+    if (existing.parent_id !== undefined) {
+      createBody.parent_id = existing.parent_id;
+    }
+    if (existing.default_auto_archive_duration !== undefined) {
+      createBody.default_auto_archive_duration = existing.default_auto_archive_duration;
+    }
+
+    // Create the cloned channel FIRST so the original channel is never lost if permissions are missing.
+    const created = await this.request<DiscordChannel>(
+      "POST",
+      `/guilds/${existing.guild_id}/channels`,
+      { body: createBody },
+    );
+
+    try {
+      await this.request<void>("DELETE", `/channels/${safeChannelId}`);
+    } catch (err) {
+      // Best-effort rollback of the duplicate clone if deleting the original failed
+      await this.request<void>("DELETE", `/channels/${created.id}`).catch(() => {});
+      throw err;
+    }
+
+    return {
+      old_channel_id: safeChannelId,
+      new_channel_id: created.id,
+      name: created.name ?? existing.name ?? "channel",
+      guild_id: existing.guild_id,
+      overwrites_copied: overwrites.length,
     };
   }
 
