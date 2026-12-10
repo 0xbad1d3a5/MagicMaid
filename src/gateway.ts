@@ -90,6 +90,28 @@ interface GatewayPayload {
   t?: string | null;
 }
 
+interface RawGuildRole {
+  id: string;
+  tags?: {
+    bot_id?: string;
+  };
+}
+
+interface RawGuildCreate {
+  id?: string;
+  roles?: RawGuildRole[];
+}
+
+interface RawGuildRoleEvent {
+  guild_id?: string;
+  role?: RawGuildRole;
+}
+
+interface RawGuildRoleDelete {
+  guild_id?: string;
+  role_id?: string;
+}
+
 interface RawMessageCreate {
   id: string;
   guild_id?: string;
@@ -98,6 +120,7 @@ interface RawMessageCreate {
   content?: string;
   timestamp: string;
   mentions?: Array<{ id: string }>;
+  mention_roles?: string[];
   attachments?: DiscordAttachment[];
   embeds?: unknown[];
   message_reference?: {
@@ -152,6 +175,7 @@ export class DiscordGateway {
   private ws: GatewayWebSocketLike | null = null;
   private state: GatewayConnectionState = "idle";
   private botUser: GatewayBotUser | null = null;
+  private readonly botRoleIdsByGuild = new Map<string, Set<string>>();
   private sessionId: string | null = null;
   private resumeGatewayUrl: string | null = null;
   private lastSequence: number | null = null;
@@ -203,6 +227,19 @@ export class DiscordGateway {
       reconnect_count: this.reconnectCount,
       last_error: this.lastError,
     };
+  }
+
+  getBotRoleIds(guildId?: string): string[] {
+    if (guildId) {
+      return Array.from(this.botRoleIdsByGuild.get(guildId) ?? []);
+    }
+    const all = new Set<string>();
+    for (const roleSet of this.botRoleIdsByGuild.values()) {
+      for (const roleId of roleSet) {
+        all.add(roleId);
+      }
+    }
+    return Array.from(all);
   }
 
   async start(): Promise<void> {
@@ -545,6 +582,9 @@ export class DiscordGateway {
         this.resumeGatewayUrl = ready.resume_gateway_url;
       }
       if (ready?.user) {
+        if (this.botUser && this.botUser.id !== ready.user.id) {
+          this.botRoleIdsByGuild.clear();
+        }
         this.botUser = {
           id: ready.user.id,
           username: ready.user.username,
@@ -568,8 +608,79 @@ export class DiscordGateway {
       return;
     }
 
+    if (eventType === "GUILD_CREATE") {
+      this.handleGuildCreate(data as RawGuildCreate | null);
+      return;
+    }
+
+    if (eventType === "GUILD_ROLE_CREATE" || eventType === "GUILD_ROLE_UPDATE") {
+      this.handleGuildRoleUpsert(data as RawGuildRoleEvent | null);
+      return;
+    }
+
+    if (eventType === "GUILD_ROLE_DELETE") {
+      this.handleGuildRoleDelete(data as RawGuildRoleDelete | null);
+      return;
+    }
+
     if (eventType === "MESSAGE_CREATE") {
       this.handleMessageCreate(data as RawMessageCreate | null);
+    }
+  }
+
+  private handleGuildCreate(raw: RawGuildCreate | null): void {
+    const botId = this.botUser?.id;
+    if (!raw?.id || !botId || !Array.isArray(raw.roles)) {
+      return;
+    }
+
+    const matched = new Set<string>();
+    for (const role of raw.roles) {
+      if (role?.id && role.tags?.bot_id === botId) {
+        matched.add(role.id);
+      }
+    }
+
+    if (matched.size > 0) {
+      this.botRoleIdsByGuild.set(raw.id, matched);
+    } else {
+      this.botRoleIdsByGuild.delete(raw.id);
+    }
+  }
+
+  private handleGuildRoleUpsert(raw: RawGuildRoleEvent | null): void {
+    const botId = this.botUser?.id;
+    if (!raw?.guild_id || !raw.role?.id || !botId) {
+      return;
+    }
+
+    let roleSet = this.botRoleIdsByGuild.get(raw.guild_id);
+    if (raw.role.tags?.bot_id === botId) {
+      if (!roleSet) {
+        roleSet = new Set<string>();
+        this.botRoleIdsByGuild.set(raw.guild_id, roleSet);
+      }
+      roleSet.add(raw.role.id);
+    } else if (roleSet) {
+      roleSet.delete(raw.role.id);
+      if (roleSet.size === 0) {
+        this.botRoleIdsByGuild.delete(raw.guild_id);
+      }
+    }
+  }
+
+  private handleGuildRoleDelete(raw: RawGuildRoleDelete | null): void {
+    if (!raw?.guild_id || !raw.role_id) {
+      return;
+    }
+
+    const roleSet = this.botRoleIdsByGuild.get(raw.guild_id);
+    if (!roleSet) {
+      return;
+    }
+    roleSet.delete(raw.role_id);
+    if (roleSet.size === 0) {
+      this.botRoleIdsByGuild.delete(raw.guild_id);
     }
   }
 
@@ -581,12 +692,21 @@ export class DiscordGateway {
 
     const content = typeof raw.content === "string" ? raw.content : "";
     const botId = this.botUser?.id;
-    const mentionsBot = Boolean(
+    const mentionsBotUser = Boolean(
       botId &&
         ((Array.isArray(raw.mentions) && raw.mentions.some((m) => m.id === botId)) ||
           content.includes(`<@${botId}>`) ||
           content.includes(`<@!${botId}>`)),
     );
+    const botRoleIds = this.botRoleIdsByGuild.get(raw.guild_id);
+    const mentionsBotRole = Boolean(
+      botRoleIds &&
+        botRoleIds.size > 0 &&
+        ((Array.isArray(raw.mention_roles) &&
+          raw.mention_roles.some((roleId) => botRoleIds.has(roleId))) ||
+          Array.from(botRoleIds).some((roleId) => content.includes(`<@&${roleId}>`))),
+    );
+    const mentionsBot = mentionsBotUser || mentionsBotRole;
 
     const record: DiscordEventRecord = {
       id: raw.id,

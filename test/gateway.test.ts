@@ -323,4 +323,127 @@ describe("DiscordGateway", () => {
       gateway.stop();
     }
   });
+
+  it("tracks bot-managed roles from GUILD_CREATE/GUILD_ROLE_* and marks managed role mentions as mentions_bot", async () => {
+    const BOT_ROLE_ID = "555555555555555501";
+    const OTHER_ROLE_ID = "555555555555555502";
+    const SECOND_BOT_ROLE_ID = "555555555555555503";
+
+    const sockets: FakeGatewaySocket[] = [];
+    const eventStore = new EventRingBuffer({ capacity: 50, storePath: null });
+    const gateway = new DiscordGateway({
+      client: { getGatewayBot: async () => ({ url: "wss://gateway.mock.test" }) },
+      eventStore,
+      tokenProvider: () => TEST_TOKEN,
+      webSocketFactory: (url) => {
+        const ws = new FakeGatewaySocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      await gateway.start();
+      sockets[0].emitOpen();
+      sockets[0].emitPayload({ op: GATEWAY_OP.HELLO, d: { heartbeat_interval: 30_000 } });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 1,
+        t: "READY",
+        d: {
+          session_id: "sess_roles",
+          resume_gateway_url: "wss://resume.mock.test",
+          user: { id: BOT_ID, username: "OwnerBot", discriminator: "0", global_name: "OwnerBot" },
+        },
+      });
+
+      // GUILD_CREATE includes the bot's managed role plus an unrelated role
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 2,
+        t: "GUILD_CREATE",
+        d: {
+          id: GUILD_ID,
+          roles: [
+            { id: BOT_ROLE_ID, name: "OwnerBot", tags: { bot_id: BOT_ID } },
+            { id: OTHER_ROLE_ID, name: "Moderators" },
+          ],
+        },
+      });
+      assert.deepEqual(gateway.getBotRoleIds(GUILD_ID), [BOT_ROLE_ID]);
+
+      // Mentioning the bot's managed role marks mentions_bot: true
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 3,
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "310000000000000001",
+          guild_id: GUILD_ID,
+          channel_id: CHANNEL_A,
+          author: { id: "777777777777777777", username: "alice", discriminator: "0" },
+          content: `<@&${BOT_ROLE_ID}> check status`,
+          timestamp: "2026-01-01T11:00:00.000Z",
+          mentions: [],
+          mention_roles: [BOT_ROLE_ID],
+        },
+      });
+
+      // Mentioning an unrelated role keeps mentions_bot: false
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 4,
+        t: "MESSAGE_CREATE",
+        d: {
+          id: "310000000000000002",
+          guild_id: GUILD_ID,
+          channel_id: CHANNEL_A,
+          author: { id: "777777777777777777", username: "alice", discriminator: "0" },
+          content: `<@&${OTHER_ROLE_ID}> hello mods`,
+          timestamp: "2026-01-01T11:00:01.000Z",
+          mentions: [],
+          mention_roles: [OTHER_ROLE_ID],
+        },
+      });
+
+      const events = eventStore.query({ include_bot: true });
+      const byId = new Map(events.map((e) => [e.id, e]));
+      assert.equal(byId.get("310000000000000001")?.mentions_bot, true);
+      assert.equal(byId.get("310000000000000002")?.mentions_bot, false);
+
+      // GUILD_ROLE_CREATE adds a new bot role; GUILD_ROLE_DELETE removes the old one
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 5,
+        t: "GUILD_ROLE_CREATE",
+        d: {
+          guild_id: GUILD_ID,
+          role: { id: SECOND_BOT_ROLE_ID, name: "OwnerBot2", tags: { bot_id: BOT_ID } },
+        },
+      });
+      assert.deepEqual(gateway.getBotRoleIds(GUILD_ID).sort(), [BOT_ROLE_ID, SECOND_BOT_ROLE_ID]);
+
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 6,
+        t: "GUILD_ROLE_DELETE",
+        d: { guild_id: GUILD_ID, role_id: BOT_ROLE_ID },
+      });
+      assert.deepEqual(gateway.getBotRoleIds(GUILD_ID), [SECOND_BOT_ROLE_ID]);
+
+      // GUILD_ROLE_UPDATE removing bot_id tag removes it from tracking
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 7,
+        t: "GUILD_ROLE_UPDATE",
+        d: {
+          guild_id: GUILD_ID,
+          role: { id: SECOND_BOT_ROLE_ID, name: "OwnerBot2" },
+        },
+      });
+      assert.deepEqual(gateway.getBotRoleIds(GUILD_ID), []);
+    } finally {
+      gateway.stop();
+    }
+  });
 });

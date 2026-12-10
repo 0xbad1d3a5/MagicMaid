@@ -104,8 +104,18 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
 
 describe("CopilotBridge helpers", () => {
   it("strips bot mentions cleanly and builds safe CLI args", () => {
+    const BOT_ROLE_ID = "555555555555555501";
+    const OTHER_ROLE_ID = "555555555555555502";
     assert.equal(stripBotMention(`<@${BOT_ID}>   !status`, BOT_ID), "!status");
     assert.equal(stripBotMention(`Hey <@!${BOT_ID}> run tests`, BOT_ID), "Hey run tests");
+    assert.equal(
+      stripBotMention(`<@&${BOT_ROLE_ID}>   !status`, BOT_ID, [BOT_ROLE_ID]),
+      "!status",
+    );
+    assert.equal(
+      stripBotMention(`Hey <@&${BOT_ROLE_ID}> check <@&${OTHER_ROLE_ID}>`, BOT_ID, [BOT_ROLE_ID]),
+      `Hey check <@&${OTHER_ROLE_ID}>`,
+    );
 
     const argsAll = buildCopilotCliArgs({
       sessionId: "sess-1",
@@ -365,6 +375,71 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls.sent.length, 2);
       assert.ok(calls.sent[1].content.includes(rotatedId));
       assert.equal(cliRuns, 0);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles bot-managed role mentions (<@&roleId>) for prompts, !status, and !reset", async () => {
+    const BOT_ROLE_ID = "555555555555555501";
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-role-mention-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const observedPrompts: string[] = [];
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        cliRunner: async (req) => {
+          observedPrompts.push(req.args[req.args.indexOf("-p") + 1]);
+          return { stdout: "Role mention handled", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      const originalId = bridge.getStatus().session_id!;
+
+      // !status via managed role mention
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000040",
+          content: `<@&${BOT_ROLE_ID}> !status`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+        [BOT_ROLE_ID],
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls.sent.length, 1);
+      assert.ok(calls.sent[0].content.includes(originalId));
+
+      // Normal prompt via managed role mention (stripped cleanly)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000041",
+          content: `<@&${BOT_ROLE_ID}> summarize repo status`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+        [BOT_ROLE_ID],
+      );
+      await bridge.waitForIdle();
+      assert.equal(observedPrompts.length, 1);
+      assert.equal(observedPrompts[0].includes(`<@&${BOT_ROLE_ID}>`), false);
+      assert.ok(observedPrompts[0].includes("summarize repo status"));
+
+      // !reset via managed role mention
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000042",
+          content: `<@&${BOT_ROLE_ID}> !reset`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+        [BOT_ROLE_ID],
+      );
+      await bridge.waitForIdle();
+      assert.notEqual(bridge.getStatus().session_id, originalId);
 
       bridge.stop();
     } finally {

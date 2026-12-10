@@ -149,7 +149,11 @@ export async function startDiscordHttpServer(
       gatewayUrl: config.gatewayUrl,
       webSocketFactory: options.webSocketFactory,
       onMessageCreate: (event) => {
-        copilotBridge.handleEvent(event, gateway.getStatus().bot_user?.id);
+        copilotBridge.handleEvent(
+          event,
+          gateway.getStatus().bot_user?.id,
+          gateway.getBotRoleIds(event.guild_id),
+        );
       },
       onLog: log,
     });

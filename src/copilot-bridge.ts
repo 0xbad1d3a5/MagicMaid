@@ -142,13 +142,29 @@ export function buildSanitizedChildEnv(
   return sanitized;
 }
 
-export function stripBotMention(content: string, botUserId?: string | null): string {
-  if (!botUserId) {
-    return content.trim();
+export function stripBotMention(
+  content: string,
+  botUserId?: string | null,
+  botRoleIds?: readonly string[],
+): string {
+  let result = content;
+
+  if (botUserId) {
+    const escaped = botUserId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mentionRe = new RegExp(`<@!?${escaped}>`, "g");
+    result = result.replace(mentionRe, "");
   }
-  const escaped = botUserId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mentionRe = new RegExp(`<@!?${escaped}>`, "g");
-  return content.replace(mentionRe, "").replace(/\s{2,}/g, " ").trim();
+
+  if (botRoleIds && botRoleIds.length > 0) {
+    for (const roleId of botRoleIds) {
+      if (!roleId) continue;
+      const escaped = roleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const roleMentionRe = new RegExp(`<@&${escaped}>`, "g");
+      result = result.replace(roleMentionRe, "");
+    }
+  }
+
+  return result.replace(/[ \t]{2,}/g, " ").trim();
 }
 
 export function formatBridgePrompt(event: DiscordEventRecord, cleanedText: string): string {
@@ -423,7 +439,11 @@ export class CopilotBridge {
     });
   }
 
-  handleEvent(event: DiscordEventRecord, botUserId?: string | null): void {
+  handleEvent(
+    event: DiscordEventRecord,
+    botUserId?: string | null,
+    botRoleIds?: readonly string[],
+  ): void {
     if (!this.config.enabled || this.disposed) {
       return;
     }
@@ -450,7 +470,7 @@ export class CopilotBridge {
       return;
     }
 
-    const cleanedText = stripBotMention(event.content, botUserId);
+    const cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
     const lowerCmd = cleanedText.toLowerCase();
 
     if (lowerCmd === "!status") {
