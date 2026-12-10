@@ -13,7 +13,6 @@ async function main(): Promise<void> {
   const initialConfig = loadConfig();
   const client = new DiscordClient({
     tokenProvider: () => loadConfig().botToken,
-    defaultDmUserIdProvider: () => loadConfig().defaultDmUserId,
     apiBaseUrl: initialConfig.apiBaseUrl,
     requestTimeoutMs: initialConfig.requestTimeoutMs,
     envFilePath: initialConfig.envFilePath,

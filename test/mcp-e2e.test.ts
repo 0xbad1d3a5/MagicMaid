@@ -14,8 +14,6 @@ const DIST_ENTRYPOINT = path.join(PROJECT_ROOT, "dist", "index.js");
 const MOCK_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.E2E.MOCKBOTTOKENVALUE98765";
 const GUILD_ID = "111111111111111111";
 const CHANNEL_ID = "222222222222222222";
-const DM_CHANNEL_ID = "666666666666666666";
-const USER_ID = "888888888888888888";
 const MESSAGE_ID = "333333333333333333";
 
 function extractText(result: { content?: Array<{ type: string; text?: string }> }): string {
@@ -66,35 +64,6 @@ describe("Discord MCP server end-to-end (stdio)", () => {
 
         if (method === "GET" && url === "/api/v10/users/@me/guilds") {
           return sendJson(200, [{ id: GUILD_ID, name: "Dev Guild", owner: false }]);
-        }
-
-        if (method === "POST" && url === "/api/v10/users/@me/channels") {
-          const recipientId = String(parsedBody?.recipient_id ?? "");
-          return sendJson(200, {
-            id: DM_CHANNEL_ID,
-            type: 1,
-            recipients: [
-              {
-                id: recipientId,
-                username: "devuser",
-                discriminator: "0",
-                global_name: "Dev User",
-              },
-            ],
-          });
-        }
-
-        if (method === "GET" && url.startsWith(`/api/v10/channels/${DM_CHANNEL_ID}/messages`)) {
-          return sendJson(200, [
-            {
-              id: "333333333333333399",
-              channel_id: DM_CHANNEL_ID,
-              author: { id: USER_ID, username: "devuser", discriminator: "0" },
-              content: "Hey bot via DM!",
-              timestamp: "2026-01-01T12:05:00.000Z",
-              type: 0,
-            },
-          ]);
         }
 
         if (method === "GET" && url === `/api/v10/guilds/${GUILD_ID}/channels`) {
@@ -199,8 +168,6 @@ describe("Discord MCP server end-to-end (stdio)", () => {
         ...process.env,
         DISCORD_BOT_TOKEN: MOCK_TOKEN,
         DISCORD_API_BASE_URL: baseUrl,
-        DISCORD_DEFAULT_DM_USER_ID: USER_ID,
-        DISCORD_ENV_FILE: "",
       },
       stderr: "pipe",
     });
@@ -219,7 +186,6 @@ describe("Discord MCP server end-to-end (stdio)", () => {
         "get_messages",
         "list_channels",
         "list_guilds",
-        "open_dm",
         "send_message",
       ]);
 
@@ -296,30 +262,7 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       const delJson = JSON.parse(extractText(delRes as never));
       assert.equal(delJson.deleted, true);
 
-      const dmExplicitRes = await client.callTool({
-        name: "open_dm",
-        arguments: { user_id: USER_ID },
-      });
-      const dmExplicitJson = JSON.parse(extractText(dmExplicitRes as never));
-      assert.equal(dmExplicitJson.channel_id, DM_CHANNEL_ID);
-      assert.equal(dmExplicitJson.type_name, "dm");
-      assert.equal(dmExplicitJson.recipient.username, "devuser");
-
-      const dmDefaultRes = await client.callTool({
-        name: "open_dm",
-        arguments: {},
-      });
-      const dmDefaultJson = JSON.parse(extractText(dmDefaultRes as never));
-      assert.equal(dmDefaultJson.channel_id, DM_CHANNEL_ID);
-
-      const dmMsgsRes = await client.callTool({
-        name: "get_messages",
-        arguments: { channel_id: dmDefaultJson.channel_id, limit: 5 },
-      });
-      const dmMsgsJson = JSON.parse(extractText(dmMsgsRes as never));
-      assert.equal(dmMsgsJson.messages[0].content, "Hey bot via DM!");
-
-      assert.ok(recordedRequests.length >= 11);
+      assert.ok(recordedRequests.length >= 8);
       assert.ok(recordedRequests.every((r) => r.auth === `Bot ${MOCK_TOKEN}`));
     } finally {
       await client.close();
@@ -329,7 +272,7 @@ describe("Discord MCP server end-to-end (stdio)", () => {
   it("returns an actionable tool error instead of crashing when token is missing", async () => {
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && k !== "DISCORD_BOT_TOKEN" && k !== "DISCORD_DEFAULT_DM_USER_ID") {
+      if (v !== undefined && k !== "DISCORD_BOT_TOKEN") {
         cleanEnv[k] = v;
       }
     }
@@ -351,13 +294,6 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       const res = await client.callTool({ name: "get_bot_info", arguments: {} });
       assert.equal(res.isError, true);
       assert.match(extractText(res as never), /DISCORD_BOT_TOKEN is not configured/i);
-
-      const dmErrRes = await client.callTool({ name: "open_dm", arguments: {} });
-      assert.equal(dmErrRes.isError, true);
-      assert.match(
-        extractText(dmErrRes as never),
-        /No user_id provided and DISCORD_DEFAULT_DM_USER_ID is not configured/i,
-      );
     } finally {
       await client.close();
     }

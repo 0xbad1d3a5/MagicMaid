@@ -36,7 +36,7 @@ describe("loadConfig", () => {
       const envFile = path.join(tmpDir, ".env");
       writeFileSync(
         envFile,
-        "DISCORD_BOT_TOKEN=dotenv-token-1234567890\nDISCORD_API_BASE_URL=https://dotenv.test/v10/\nDISCORD_DEFAULT_DM_USER_ID=777777777777777777\n",
+        "DISCORD_BOT_TOKEN=dotenv-token-1234567890\nDISCORD_API_BASE_URL=https://dotenv.test/v10/\n",
         "utf8",
       );
 
@@ -44,7 +44,6 @@ describe("loadConfig", () => {
         env: {
           DISCORD_BOT_TOKEN: "Bot env-token-9876543210",
           DISCORD_REQUEST_TIMEOUT_MS: "8000",
-          DISCORD_DEFAULT_DM_USER_ID: "888888888888888888",
         },
         envFilePath: envFile,
       });
@@ -53,7 +52,6 @@ describe("loadConfig", () => {
       assert.equal(config.tokenSource, "env");
       assert.equal(config.apiBaseUrl, "https://dotenv.test/v10");
       assert.equal(config.requestTimeoutMs, 8000);
-      assert.equal(config.defaultDmUserId, "888888888888888888");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -70,17 +68,11 @@ describe("loadConfig", () => {
       assert.equal(placeholderCfg.tokenSource, "missing");
       assert.equal(placeholderCfg.apiBaseUrl, DEFAULT_DISCORD_API_BASE_URL);
       assert.equal(placeholderCfg.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
-      assert.equal(placeholderCfg.defaultDmUserId, undefined);
 
-      writeFileSync(
-        envFile,
-        "DISCORD_BOT_TOKEN=real-secret-token-value\nDISCORD_DEFAULT_DM_USER_ID=777777777777777777\n",
-        "utf8",
-      );
+      writeFileSync(envFile, "DISCORD_BOT_TOKEN=real-secret-token-value\n", "utf8");
       const validCfg = loadConfig({ env: {}, envFilePath: envFile });
       assert.equal(validCfg.botToken, "real-secret-token-value");
       assert.equal(validCfg.tokenSource, "dotenv");
-      assert.equal(validCfg.defaultDmUserId, "777777777777777777");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

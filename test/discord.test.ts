@@ -204,66 +204,6 @@ describe("DiscordClient", () => {
     assert.equal(calls[1].method, "DELETE");
   });
 
-  it("opens a DM channel via POST /users/@me/channels with explicit or default user_id", async () => {
-    const USER_ID = "888888888888888888";
-    const DM_CHANNEL_ID = "666666666666666666";
-    const requests: Array<{ method: string; url: string; body: unknown }> = [];
-
-    const client = new DiscordClient({
-      botToken: TEST_TOKEN,
-      defaultDmUserId: USER_ID,
-      apiBaseUrl: "https://mock.discord.test/api/v10",
-      fetchFn: async (input, init) => {
-        requests.push({
-          method: init?.method ?? "GET",
-          url: String(input),
-          body: init?.body ? JSON.parse(String(init.body)) : undefined,
-        });
-        return jsonResponse({
-          id: DM_CHANNEL_ID,
-          type: 1,
-          recipients: [
-            {
-              id: USER_ID,
-              username: "devuser",
-              discriminator: "0",
-              global_name: "Dev User",
-            },
-          ],
-        });
-      },
-    });
-
-    const explicitDm = await client.openDm(USER_ID);
-    assert.deepEqual(explicitDm, {
-      channel_id: DM_CHANNEL_ID,
-      type: 1,
-      type_name: "dm",
-      recipient: {
-        id: USER_ID,
-        username: "devuser",
-        global_name: "Dev User",
-      },
-    });
-    assert.equal(requests[0].method, "POST");
-    assert.equal(requests[0].url, "https://mock.discord.test/api/v10/users/@me/channels");
-    assert.deepEqual(requests[0].body, { recipient_id: USER_ID });
-
-    const defaultDm = await client.openDm();
-    assert.equal(defaultDm.channel_id, DM_CHANNEL_ID);
-    assert.deepEqual(requests[1].body, { recipient_id: USER_ID });
-
-    const noDefaultClient = new DiscordClient({ botToken: TEST_TOKEN });
-    await assert.rejects(
-      () => noDefaultClient.openDm(),
-      /No user_id provided and DISCORD_DEFAULT_DM_USER_ID is not configured/i,
-    );
-    await assert.rejects(
-      () => noDefaultClient.openDm("not-a-snowflake"),
-      /Invalid user_id/i,
-    );
-  });
-
   it("retries short 429 rate limits and reports long 429 rate limits cleanly", async () => {
     let attempts = 0;
     const sleptMs: number[] = [];
