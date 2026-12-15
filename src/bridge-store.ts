@@ -14,6 +14,32 @@ export interface PersistedUserModelSettings {
   context_tier?: ContextTier | null;
 }
 
+export interface PersistedSessionEntry {
+  id: string;
+  name?: string;
+  is_main?: boolean;
+  created_at: string;
+  last_used_at: string;
+}
+
+export interface PersistedThreadSession {
+  thread_id: string;
+  guild_id: string;
+  parent_channel_id: string;
+  owner_user_id: string;
+  session_id: string | null;
+  name: string;
+  type: number;
+  auto_archive_duration?: number;
+  archived: boolean;
+  pinned?: boolean;
+  model?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  context_tier?: ContextTier | null;
+  created_at: string;
+  last_used_at: string;
+}
+
 export type PendingNukePhase = "creating" | "staging" | "revealed";
 
 export interface PersistedPendingNuke {
@@ -24,6 +50,13 @@ export interface PersistedPendingNuke {
   parent_id: string | null;
   phase: PendingNukePhase;
   started_at: string;
+}
+
+export interface PersistedBannerVideoRef {
+  channel_id: string;
+  message_id: string;
+  filename: string;
+  updated_at: string;
 }
 
 interface PersistedBridgeSettings extends PersistedUserModelSettings {
@@ -57,28 +90,43 @@ export class BridgeStore {
   private readonly legacySessionIdFilePath: string;
   private readonly explicitLegacySessionId?: string;
   private readonly sessionsFilePath: string;
+  private readonly sessionHistoryFilePath: string;
+  private readonly threadSessionsFilePath: string;
   private readonly settingsFilePath: string;
   private readonly activeProgressFilePath: string;
   private readonly pendingNukesFilePath: string;
+  private readonly bannerVideoRefsFilePath: string;
   private readonly onLog: (message: string) => void;
 
   constructor(options: {
     legacySessionIdFilePath: string;
     explicitLegacySessionId?: string;
     sessionsFilePath: string;
+    sessionHistoryFilePath?: string;
+    threadSessionsFilePath?: string;
     settingsFilePath: string;
     activeProgressFilePath: string;
     pendingNukesFilePath?: string;
+    bannerVideoRefsFilePath?: string;
     onLog: (message: string) => void;
   }) {
     this.legacySessionIdFilePath = options.legacySessionIdFilePath;
     this.explicitLegacySessionId = options.explicitLegacySessionId;
     this.sessionsFilePath = options.sessionsFilePath;
+    this.sessionHistoryFilePath =
+      options.sessionHistoryFilePath ??
+      path.join(path.dirname(options.sessionsFilePath), "copilot-session-history.json");
+    this.threadSessionsFilePath =
+      options.threadSessionsFilePath ??
+      path.join(path.dirname(options.sessionsFilePath), "copilot-thread-sessions.json");
     this.settingsFilePath = options.settingsFilePath;
     this.activeProgressFilePath = options.activeProgressFilePath;
     this.pendingNukesFilePath =
       options.pendingNukesFilePath ??
       path.join(path.dirname(options.activeProgressFilePath), "pending-nukes.json");
+    this.bannerVideoRefsFilePath =
+      options.bannerVideoRefsFilePath ??
+      path.join(path.dirname(options.activeProgressFilePath), "banner-video-refs.json");
     this.onLog = options.onLog;
   }
 
@@ -142,6 +190,170 @@ export class BridgeStore {
           `Failed to persist legacy session ID: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+    }
+  }
+
+  loadSessionHistoryMap(): Record<string, PersistedSessionEntry[]> {
+    const out: Record<string, PersistedSessionEntry[]> = {};
+    try {
+      if (!existsSync(this.sessionHistoryFilePath)) {
+        return out;
+      }
+      const raw = readFileSync(this.sessionHistoryFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { users?: unknown } | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return out;
+      }
+      const usersObj = parsed.users;
+      if (!usersObj || typeof usersObj !== "object" || Array.isArray(usersObj)) {
+        return out;
+      }
+      for (const [userId, rawList] of Object.entries(usersObj as Record<string, unknown>)) {
+        if (!Array.isArray(rawList)) {
+          continue;
+        }
+        const seen = new Set<string>();
+        const cleaned: PersistedSessionEntry[] = [];
+        for (const item of rawList) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            continue;
+          }
+          const rec = item as Record<string, unknown>;
+          const id = typeof rec.id === "string" ? rec.id.trim() : "";
+          if (!id || seen.has(id)) {
+            continue;
+          }
+          seen.add(id);
+          const nowIso = new Date().toISOString();
+          const createdAt =
+            typeof rec.created_at === "string" && rec.created_at.trim()
+              ? rec.created_at.trim()
+              : nowIso;
+          const lastUsedAt =
+            typeof rec.last_used_at === "string" && rec.last_used_at.trim()
+              ? rec.last_used_at.trim()
+              : createdAt;
+          const name =
+            typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined;
+          const isMain = rec.is_main === true && !cleaned.some((c) => c.is_main);
+          cleaned.push({
+            id,
+            ...(name ? { name } : {}),
+            ...(isMain ? { is_main: true } : {}),
+            created_at: createdAt,
+            last_used_at: lastUsedAt,
+          });
+        }
+        if (cleaned.length > 0) {
+          out[userId] = cleaned;
+        }
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to read session history file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return out;
+  }
+
+  persistSessionHistory(historyByUser: Record<string, PersistedSessionEntry[]>): void {
+    try {
+      atomicWriteFileSync(
+        this.sessionHistoryFilePath,
+        `${JSON.stringify({ users: historyByUser }, null, 2)}\n`,
+      );
+    } catch (err) {
+      this.onLog(
+        `Failed to persist session history: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  loadThreadSessionsMap(): Record<string, PersistedThreadSession> {
+    const out: Record<string, PersistedThreadSession> = {};
+    try {
+      if (!existsSync(this.threadSessionsFilePath)) {
+        return out;
+      }
+      const raw = readFileSync(this.threadSessionsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { threads?: unknown } | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return out;
+      }
+      const threadsObj = parsed.threads;
+      if (!threadsObj || typeof threadsObj !== "object" || Array.isArray(threadsObj)) {
+        return out;
+      }
+      for (const [threadId, val] of Object.entries(threadsObj as Record<string, unknown>)) {
+        if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+        const rec = val as Record<string, unknown>;
+        const tid = typeof rec.thread_id === "string" && rec.thread_id.trim() ? rec.thread_id.trim() : threadId;
+        const ownerId = typeof rec.owner_user_id === "string" ? rec.owner_user_id.trim() : "";
+        const parentId = typeof rec.parent_channel_id === "string" ? rec.parent_channel_id.trim() : "";
+        const guildId = typeof rec.guild_id === "string" ? rec.guild_id.trim() : "";
+        if (!tid || !ownerId || !parentId) continue;
+        const nowIso = new Date().toISOString();
+        const createdAt =
+          typeof rec.created_at === "string" && rec.created_at.trim()
+            ? rec.created_at.trim()
+            : nowIso;
+        const lastUsedAt =
+          typeof rec.last_used_at === "string" && rec.last_used_at.trim()
+            ? rec.last_used_at.trim()
+            : createdAt;
+        const sessionId =
+          typeof rec.session_id === "string" && rec.session_id.trim()
+            ? rec.session_id.trim()
+            : null;
+        const parsedModel =
+          typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : undefined;
+        const parsedEffort =
+          typeof rec.reasoning_effort === "string"
+            ? (parseReasoningEffort(rec.reasoning_effort) ?? undefined)
+            : undefined;
+        const parsedContext =
+          typeof rec.context_tier === "string"
+            ? (parseContextTier(rec.context_tier) ?? undefined)
+            : undefined;
+        out[tid] = {
+          thread_id: tid,
+          guild_id: guildId,
+          parent_channel_id: parentId,
+          owner_user_id: ownerId,
+          session_id: sessionId,
+          name:
+            typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "(unnamed thread)",
+          type: typeof rec.type === "number" ? rec.type : 11,
+          ...(typeof rec.auto_archive_duration === "number"
+            ? { auto_archive_duration: rec.auto_archive_duration }
+            : {}),
+          archived: rec.archived === true,
+          ...(rec.pinned === true ? { pinned: true } : {}),
+          ...(parsedModel !== undefined ? { model: parsedModel } : {}),
+          ...(parsedEffort !== undefined ? { reasoning_effort: parsedEffort } : {}),
+          ...(parsedContext !== undefined ? { context_tier: parsedContext } : {}),
+          created_at: createdAt,
+          last_used_at: lastUsedAt,
+        };
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to read thread sessions file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return out;
+  }
+
+  persistThreadSessions(threadsById: Record<string, PersistedThreadSession>): void {
+    try {
+      atomicWriteFileSync(
+        this.threadSessionsFilePath,
+        `${JSON.stringify({ threads: threadsById }, null, 2)}\n`,
+      );
+    } catch (err) {
+      this.onLog(
+        `Failed to persist thread sessions: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -306,6 +518,66 @@ export class BridgeStore {
     } catch (err) {
       this.onLog(
         `Failed to persist pending nukes file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  loadBannerVideoRefs(): Record<string, PersistedBannerVideoRef> {
+    const out: Record<string, PersistedBannerVideoRef> = {};
+    try {
+      if (!existsSync(this.bannerVideoRefsFilePath)) {
+        return out;
+      }
+      const raw = readFileSync(this.bannerVideoRefsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as { refs?: unknown } | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return out;
+      }
+      const refsObj = parsed.refs;
+      if (!refsObj || typeof refsObj !== "object" || Array.isArray(refsObj)) {
+        return out;
+      }
+      for (const [key, val] of Object.entries(refsObj as Record<string, unknown>)) {
+        if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+        const rec = val as Record<string, unknown>;
+        const channelId =
+          typeof rec.channel_id === "string" && rec.channel_id.trim()
+            ? rec.channel_id.trim()
+            : key;
+        const messageId = typeof rec.message_id === "string" ? rec.message_id.trim() : "";
+        const filename = typeof rec.filename === "string" ? rec.filename.trim() : "";
+        if (!channelId || !messageId || !filename) continue;
+        out[channelId] = {
+          channel_id: channelId,
+          message_id: messageId,
+          filename,
+          updated_at:
+            typeof rec.updated_at === "string" && rec.updated_at.trim()
+              ? rec.updated_at.trim()
+              : new Date().toISOString(),
+        };
+      }
+    } catch (err) {
+      this.onLog(
+        `Failed to read banner video refs file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return out;
+  }
+
+  persistBannerVideoRefs(refs: Record<string, PersistedBannerVideoRef>): void {
+    if (Object.keys(refs).length === 0) {
+      this.removeFileIfExists(this.bannerVideoRefsFilePath, "banner video refs file");
+      return;
+    }
+    try {
+      atomicWriteFileSync(
+        this.bannerVideoRefsFilePath,
+        `${JSON.stringify({ refs }, null, 2)}\n`,
+      );
+    } catch (err) {
+      this.onLog(
+        `Failed to persist banner video refs file: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

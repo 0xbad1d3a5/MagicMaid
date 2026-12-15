@@ -1,13 +1,19 @@
+import type {
+  DiscordGatewayAdapterCreator,
+  DiscordGatewayAdapterLibraryMethods,
+} from "@discordjs/voice";
 import { redactToken } from "./config.js";
 import type { DiscordAttachment, DiscordClient, DiscordUser } from "./discord.js";
 import type { DiscordEventRecord, EventRingBuffer } from "./events.js";
 
 // Server-channel intents only (no DIRECT_MESSAGES intent)
 export const GATEWAY_INTENT_GUILDS = 1 << 0; // 1
+export const GATEWAY_INTENT_GUILD_VOICE_STATES = 1 << 7; // 128
 export const GATEWAY_INTENT_GUILD_MESSAGES = 1 << 9; // 512
 export const GATEWAY_INTENT_MESSAGE_CONTENT = 1 << 15; // 32768
 export const DEFAULT_GATEWAY_INTENTS =
   GATEWAY_INTENT_GUILDS |
+  GATEWAY_INTENT_GUILD_VOICE_STATES |
   GATEWAY_INTENT_GUILD_MESSAGES |
   GATEWAY_INTENT_MESSAGE_CONTENT;
 
@@ -15,6 +21,7 @@ export const GATEWAY_OP = {
   DISPATCH: 0,
   HEARTBEAT: 1,
   IDENTIFY: 2,
+  VOICE_STATE_UPDATE: 4,
   RESUME: 6,
   RECONNECT: 7,
   INVALID_SESSION: 9,
@@ -67,6 +74,27 @@ export interface GatewayWebSocketLike {
 
 export type WebSocketFactory = (url: string) => GatewayWebSocketLike;
 
+export interface GatewayVoiceStateChangeEvent {
+  guildId: string;
+  userId: string;
+  isBot: boolean;
+  oldChannelId: string | null;
+  newChannelId: string | null;
+}
+
+export interface GatewayThreadInfo {
+  id: string;
+  guildId: string;
+  parentId: string | null;
+  ownerId: string | null;
+  name: string;
+  type: number;
+  archived: boolean;
+  locked: boolean;
+  autoArchiveDuration: number | null;
+  newlyCreated?: boolean;
+}
+
 export interface DiscordGatewayOptions {
   client: Pick<DiscordClient, "getGatewayBot">;
   eventStore: EventRingBuffer;
@@ -80,6 +108,14 @@ export interface DiscordGatewayOptions {
   maxReconnectDelayMs?: number;
   invalidSessionDelayMs?: number;
   onMessageCreate?: (event: DiscordEventRecord) => void;
+  onThreadCreate?: (thread: GatewayThreadInfo) => void;
+  onThreadUpdate?: (thread: GatewayThreadInfo) => void;
+  onThreadDelete?: (thread: { id: string; guildId: string; parentId: string | null }) => void;
+  onVoiceStateChange?: (event: GatewayVoiceStateChangeEvent) => void;
+  onGuildVoiceStatesLoaded?: (
+    guildId: string,
+    voiceStates: Array<{ userId: string; channelId: string }>,
+  ) => void;
   onReady?: () => void;
   onLog?: (message: string) => void;
 }
@@ -98,9 +134,43 @@ interface RawGuildRole {
   };
 }
 
+interface RawVoiceState {
+  guild_id?: string;
+  channel_id?: string | null;
+  user_id?: string;
+  session_id?: string;
+  member?: {
+    nick?: string | null;
+    user?: DiscordUser;
+  };
+}
+
+interface RawVoiceServerUpdate {
+  guild_id?: string;
+  token?: string;
+  endpoint?: string | null;
+}
+
+interface RawThreadChannel {
+  id?: string;
+  guild_id?: string;
+  parent_id?: string | null;
+  owner_id?: string | null;
+  name?: string | null;
+  type?: number;
+  newly_created?: boolean;
+  thread_metadata?: {
+    archived?: boolean;
+    locked?: boolean;
+    auto_archive_duration?: number;
+  };
+}
+
 interface RawGuildCreate {
   id?: string;
   roles?: RawGuildRole[];
+  voice_states?: RawVoiceState[];
+  threads?: RawThreadChannel[];
 }
 
 interface RawGuildRoleEvent {
@@ -172,6 +242,18 @@ export class DiscordGateway {
   private readonly maxReconnectDelayMs: number;
   private readonly invalidSessionDelayMs: number;
   private readonly onMessageCreate?: (event: DiscordEventRecord) => void;
+  private readonly onThreadCreate?: (thread: GatewayThreadInfo) => void;
+  private readonly onThreadUpdate?: (thread: GatewayThreadInfo) => void;
+  private readonly onThreadDelete?: (thread: {
+    id: string;
+    guildId: string;
+    parentId: string | null;
+  }) => void;
+  private readonly onVoiceStateChange?: (event: GatewayVoiceStateChangeEvent) => void;
+  private readonly onGuildVoiceStatesLoaded?: (
+    guildId: string,
+    voiceStates: Array<{ userId: string; channelId: string }>,
+  ) => void;
   private readonly onReady?: () => void;
   private readonly onLog?: (message: string) => void;
 
@@ -179,6 +261,13 @@ export class DiscordGateway {
   private state: GatewayConnectionState = "idle";
   private botUser: GatewayBotUser | null = null;
   private readonly botRoleIdsByGuild = new Map<string, Set<string>>();
+  private readonly threadsById = new Map<string, GatewayThreadInfo>();
+  private readonly voiceChannelByGuildUser = new Map<string, Map<string, string>>();
+  private readonly knownUsers = new Map<
+    string,
+    { username: string; global_name: string | null; bot?: boolean }
+  >();
+  private readonly voiceAdaptersByGuild = new Map<string, DiscordGatewayAdapterLibraryMethods>();
   private sessionId: string | null = null;
   private resumeGatewayUrl: string | null = null;
   private lastSequence: number | null = null;
@@ -206,6 +295,11 @@ export class DiscordGateway {
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
     this.invalidSessionDelayMs = options.invalidSessionDelayMs ?? 1_500;
     this.onMessageCreate = options.onMessageCreate;
+    this.onThreadCreate = options.onThreadCreate;
+    this.onThreadUpdate = options.onThreadUpdate;
+    this.onThreadDelete = options.onThreadDelete;
+    this.onVoiceStateChange = options.onVoiceStateChange;
+    this.onGuildVoiceStatesLoaded = options.onGuildVoiceStatesLoaded;
     this.onReady = options.onReady;
     this.onLog = options.onLog;
 
@@ -246,6 +340,61 @@ export class DiscordGateway {
     return Array.from(all);
   }
 
+  getUserVoiceChannelId(guildId: string, userId: string): string | null {
+    return this.voiceChannelByGuildUser.get(guildId)?.get(userId) ?? null;
+  }
+
+  getVoiceChannelMembers(guildId: string, channelId: string): string[] {
+    const guildMap = this.voiceChannelByGuildUser.get(guildId);
+    if (!guildMap) {
+      return [];
+    }
+    const botId = this.botUser?.id;
+    const members: string[] = [];
+    for (const [userId, chId] of guildMap.entries()) {
+      if (chId !== channelId) continue;
+      if (botId && userId === botId) continue;
+      if (this.knownUsers.get(userId)?.bot) continue;
+      members.push(userId);
+    }
+    return members;
+  }
+
+  getKnownUserLabel(userId: string): { username: string; global_name: string | null } | null {
+    const found = this.knownUsers.get(userId);
+    if (!found) return null;
+    return { username: found.username, global_name: found.global_name };
+  }
+
+  getThreadInfo(threadId: string): GatewayThreadInfo | null {
+    return this.threadsById.get(threadId) ?? null;
+  }
+
+  getVoiceAdapterCreator(guildId: string): DiscordGatewayAdapterCreator {
+    return (methods: DiscordGatewayAdapterLibraryMethods) => {
+      this.voiceAdaptersByGuild.set(guildId, methods);
+      return {
+        sendPayload: (payload: unknown): boolean => {
+          const socket = this.ws;
+          if (!socket || socket.readyState !== 1) {
+            return false;
+          }
+          try {
+            socket.send(JSON.stringify(payload));
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        destroy: (): void => {
+          if (this.voiceAdaptersByGuild.get(guildId) === methods) {
+            this.voiceAdaptersByGuild.delete(guildId);
+          }
+        },
+      };
+    };
+  }
+
   async start(): Promise<void> {
     if (!this.enabled) {
       this.state = "disabled";
@@ -258,6 +407,15 @@ export class DiscordGateway {
   stop(): void {
     this.stopped = true;
     this.clearTimers();
+    for (const adapter of Array.from(this.voiceAdaptersByGuild.values())) {
+      try {
+        adapter.destroy();
+      } catch {
+        // Ignore adapter destroy errors during shutdown
+      }
+    }
+    this.voiceAdaptersByGuild.clear();
+    this.voiceChannelByGuildUser.clear();
     const socket = this.ws;
     this.ws = null;
     if (socket) {
@@ -565,8 +723,8 @@ export class DiscordGateway {
         intents: this.intents,
         properties: {
           os: process.platform,
-          browser: "discord-mcp",
-          device: "discord-mcp",
+          browser: "magic-maid",
+          device: "magic-maid",
         },
       },
     });
@@ -634,14 +792,216 @@ export class DiscordGateway {
       return;
     }
 
+    if (eventType === "VOICE_STATE_UPDATE") {
+      this.handleVoiceStateUpdate(data as RawVoiceState | null);
+      return;
+    }
+
+    if (eventType === "VOICE_SERVER_UPDATE") {
+      this.handleVoiceServerUpdate(data as RawVoiceServerUpdate | null);
+      return;
+    }
+
+    if (eventType === "THREAD_CREATE") {
+      this.handleThreadUpsert(data as RawThreadChannel | null, true);
+      return;
+    }
+
+    if (eventType === "THREAD_UPDATE") {
+      this.handleThreadUpsert(data as RawThreadChannel | null, false);
+      return;
+    }
+
+    if (eventType === "THREAD_DELETE") {
+      this.handleThreadDelete(data as RawThreadChannel | null);
+      return;
+    }
+
     if (eventType === "MESSAGE_CREATE") {
       this.handleMessageCreate(data as RawMessageCreate | null);
     }
   }
 
-  private handleGuildCreate(raw: RawGuildCreate | null): void {
+  private toThreadInfo(raw: RawThreadChannel, fallbackGuildId?: string): GatewayThreadInfo | null {
+    const id = raw.id;
+    const guildId = raw.guild_id ?? fallbackGuildId;
+    if (!id || !guildId) {
+      return null;
+    }
+    const existing = this.threadsById.get(id);
+    return {
+      id,
+      guildId,
+      parentId: raw.parent_id !== undefined ? raw.parent_id : (existing?.parentId ?? null),
+      ownerId: raw.owner_id !== undefined ? raw.owner_id : (existing?.ownerId ?? null),
+      name:
+        typeof raw.name === "string" && raw.name.trim()
+          ? raw.name.trim()
+          : (existing?.name ?? "(unnamed thread)"),
+      type: typeof raw.type === "number" ? raw.type : (existing?.type ?? 11),
+      archived:
+        raw.thread_metadata?.archived !== undefined
+          ? Boolean(raw.thread_metadata.archived)
+          : (existing?.archived ?? false),
+      locked:
+        raw.thread_metadata?.locked !== undefined
+          ? Boolean(raw.thread_metadata.locked)
+          : (existing?.locked ?? false),
+      autoArchiveDuration:
+        typeof raw.thread_metadata?.auto_archive_duration === "number"
+          ? raw.thread_metadata.auto_archive_duration
+          : (existing?.autoArchiveDuration ?? null),
+      ...(raw.newly_created !== undefined ? { newlyCreated: Boolean(raw.newly_created) } : {}),
+    };
+  }
+
+  private handleThreadUpsert(raw: RawThreadChannel | null, isCreate: boolean): void {
+    if (!raw) return;
+    const info = this.toThreadInfo(raw);
+    if (!info) return;
+    this.threadsById.set(info.id, info);
+    const cb = isCreate ? this.onThreadCreate : this.onThreadUpdate;
+    if (cb) {
+      try {
+        cb(info);
+      } catch (err) {
+        this.log(
+          `${isCreate ? "onThreadCreate" : "onThreadUpdate"} callback error: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
+  private handleThreadDelete(raw: RawThreadChannel | null): void {
+    if (!raw?.id || !raw.guild_id) return;
+    const existing = this.threadsById.get(raw.id);
+    this.threadsById.delete(raw.id);
+    if (this.onThreadDelete) {
+      try {
+        this.onThreadDelete({
+          id: raw.id,
+          guildId: raw.guild_id,
+          parentId: raw.parent_id ?? existing?.parentId ?? null,
+        });
+      } catch (err) {
+        this.log(
+          `onThreadDelete callback error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private handleVoiceStateUpdate(raw: RawVoiceState | null): void {
+    if (!raw?.guild_id || !raw.user_id) {
+      return;
+    }
     const botId = this.botUser?.id;
-    if (!raw?.id || !botId || !Array.isArray(raw.roles)) {
+    let isBot = Boolean(botId && raw.user_id === botId);
+    if (raw.member?.user) {
+      isBot = isBot || Boolean(raw.member.user.bot);
+      this.knownUsers.set(raw.user_id, {
+        username: raw.member.user.username,
+        global_name: raw.member.nick ?? raw.member.user.global_name ?? null,
+        bot: Boolean(raw.member.user.bot),
+      });
+    } else if (this.knownUsers.get(raw.user_id)?.bot) {
+      isBot = true;
+    }
+
+    let guildVoiceMap = this.voiceChannelByGuildUser.get(raw.guild_id);
+    const oldChannelId = guildVoiceMap?.get(raw.user_id) ?? null;
+    const newChannelId = raw.channel_id ?? null;
+
+    if (newChannelId) {
+      if (!guildVoiceMap) {
+        guildVoiceMap = new Map<string, string>();
+        this.voiceChannelByGuildUser.set(raw.guild_id, guildVoiceMap);
+      }
+      guildVoiceMap.set(raw.user_id, newChannelId);
+    } else if (guildVoiceMap) {
+      guildVoiceMap.delete(raw.user_id);
+    }
+
+    if (botId && raw.user_id === botId) {
+      const adapter = this.voiceAdaptersByGuild.get(raw.guild_id);
+      if (adapter) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        adapter.onVoiceStateUpdate(raw as any);
+      }
+      return;
+    }
+
+    if (oldChannelId !== newChannelId && this.onVoiceStateChange) {
+      try {
+        this.onVoiceStateChange({
+          guildId: raw.guild_id,
+          userId: raw.user_id,
+          isBot,
+          oldChannelId,
+          newChannelId,
+        });
+      } catch (err) {
+        this.log(
+          `onVoiceStateChange callback error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private handleVoiceServerUpdate(raw: RawVoiceServerUpdate | null): void {
+    if (!raw?.guild_id) {
+      return;
+    }
+    const adapter = this.voiceAdaptersByGuild.get(raw.guild_id);
+    if (adapter) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      adapter.onVoiceServerUpdate(raw as any);
+    }
+  }
+
+  private handleGuildCreate(raw: RawGuildCreate | null): void {
+    if (!raw?.id) {
+      return;
+    }
+
+    const botId = this.botUser?.id;
+    if (Array.isArray(raw.voice_states)) {
+      const guildVoiceMap = new Map<string, string>();
+      const initialStates: Array<{ userId: string; channelId: string }> = [];
+      for (const vs of raw.voice_states) {
+        if (vs?.user_id && vs.channel_id) {
+          guildVoiceMap.set(vs.user_id, vs.channel_id);
+          if (!botId || vs.user_id !== botId) {
+            initialStates.push({ userId: vs.user_id, channelId: vs.channel_id });
+          }
+        }
+      }
+      this.voiceChannelByGuildUser.set(raw.id, guildVoiceMap);
+      if (initialStates.length > 0 && this.onGuildVoiceStatesLoaded) {
+        try {
+          this.onGuildVoiceStatesLoaded(raw.id, initialStates);
+        } catch (err) {
+          this.log(
+            `onGuildVoiceStatesLoaded callback error: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+    }
+
+    if (Array.isArray(raw.threads)) {
+      for (const rawThread of raw.threads) {
+        const info = this.toThreadInfo(rawThread, raw.id);
+        if (info) {
+          this.threadsById.set(info.id, info);
+        }
+      }
+    }
+
+    if (!botId || !Array.isArray(raw.roles)) {
       return;
     }
 
@@ -700,6 +1060,11 @@ export class DiscordGateway {
     if (!raw || !raw.guild_id || !raw.id || !raw.channel_id || !raw.author) {
       return;
     }
+    this.knownUsers.set(raw.author.id, {
+      username: raw.author.username,
+      global_name: raw.author.global_name ?? null,
+      bot: Boolean(raw.author.bot),
+    });
 
     const content = typeof raw.content === "string" ? raw.content : "";
     const botId = this.botUser?.id;

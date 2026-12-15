@@ -49,6 +49,10 @@ export const VALID_SANDBOX_DOCKER_BACKENDS = ["desktop", "wsl"] as const;
 
 export type SandboxDockerBackend = (typeof VALID_SANDBOX_DOCKER_BACKENDS)[number];
 
+export const VALID_SANDBOX_WORKSPACE_MODES = ["host", "volume"] as const;
+
+export type SandboxWorkspaceMode = (typeof VALID_SANDBOX_WORKSPACE_MODES)[number];
+
 export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = ["sql"];
 
 export const DEFAULT_USER_DENY_TOOLS: readonly string[] = [
@@ -74,6 +78,7 @@ export type TokenSource = "env" | "dotenv" | "missing";
 export interface CopilotBridgeConfig {
   enabled: boolean;
   mode: CopilotBridgeMode;
+  acpDaemonUrl?: string;
   allowedUserIds: string[];
   userRoles?: Record<string, UserRole>;
   channelIds: string[];
@@ -85,11 +90,15 @@ export interface CopilotBridgeConfig {
   pendingNukesFilePath?: string;
   sandboxRootDir?: string;
   sandboxMode?: SandboxMode;
+  sandboxWorkspaceMode?: SandboxWorkspaceMode;
+  sandboxDns?: string[];
   sandboxDockerBackend?: SandboxDockerBackend;
   sandboxWslDistro?: string;
   sandboxDockerHost?: string;
   sandboxImage?: string;
   sandboxNetwork?: string;
+  sandboxUserNetworks?: Record<string, string>;
+  sandboxUserMounts?: Record<string, string[]>;
   sandboxMemory?: string;
   sandboxCpus?: string;
   sandboxPidsLimit?: number;
@@ -121,6 +130,43 @@ export interface CopilotBridgeConfig {
   nukeSummaryModel?: string;
   nukeSummaryPromptFilePath?: string;
   nukeSummaryMaxMessages?: number;
+  asrUrl?: string;
+  asrFallbackUrl?: string;
+  asrModel?: string;
+  asrHotwords?: string;
+  asrTimeoutMs?: number;
+  voiceEnabled?: boolean;
+  ttsProvider?: "elvenreader" | "openai";
+  elvenreaderUrl?: string;
+  elvenreaderToken?: string;
+  elvenreaderVoice?: string;
+  elvenreaderDelivery?: string;
+  ttsUrl?: string;
+  ttsModel?: string;
+  ttsVoice?: string;
+  ttsInstructions?: string;
+  ttsRefAudioPath?: string;
+  ttsRefText?: string;
+  ttsSpeed?: number;
+  ttsTimeoutMs?: number;
+  voiceSilenceMs?: number;
+  voiceSpeakReplies?: boolean;
+  voicePostToText?: boolean;
+  voiceAuditToVcChat?: boolean;
+  voiceWakeWordEnabled?: boolean;
+  voiceWakeWords?: string[];
+  voiceFollowupWindowMs?: number;
+  voiceCoalesceMs?: number;
+  voiceAutoJoin?: boolean;
+  voiceAutoLeaveDelayMs?: number;
+  voiceDebugRecordEnabled?: boolean;
+  voiceDebugRecordDir?: string;
+  voiceTtsCacheDir?: string;
+  voiceModel?: string;
+  voiceReasoningEffort?: ReasoningEffort;
+  statusChannelId?: string;
+  statusRefreshIntervalMs?: number;
+  statusStateFilePath?: string;
 }
 
 export interface DiscordMcpConfig {
@@ -308,6 +354,14 @@ export function parseSandboxDockerBackend(raw: string | undefined): SandboxDocke
   return normalized === "wsl" ? "wsl" : "desktop";
 }
 
+export function parseSandboxWorkspaceMode(raw: string | undefined): SandboxWorkspaceMode {
+  if (!raw) {
+    return "host";
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "volume" ? "volume" : "host";
+}
+
 export function parseUserRoles(raw: string | undefined): Record<string, UserRole> {
   const roles: Record<string, UserRole> = {};
   if (!raw || !raw.trim()) {
@@ -346,6 +400,77 @@ export function parseUserRoles(raw: string | undefined): Record<string, UserRole
   }
 
   return roles;
+}
+
+export function parsePerUserStringMap(raw: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!raw || !raw.trim()) {
+    return result;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [userId, val] of Object.entries(parsed)) {
+          const cleanId = userId.trim();
+          const cleanVal = typeof val === "string" ? val.trim() : "";
+          if (cleanId && cleanVal) {
+            result[cleanId] = cleanVal;
+          }
+        }
+      }
+    } catch {
+      // Fail closed on malformed JSON
+    }
+    return result;
+  }
+
+  for (const entry of trimmed.split(",")) {
+    const part = entry.trim();
+    if (!part) continue;
+    const sep = part.indexOf(":");
+    if (sep <= 0) continue;
+    const userId = part.slice(0, sep).trim();
+    const val = part.slice(sep + 1).trim();
+    if (userId && val) {
+      result[userId] = val;
+    }
+  }
+  return result;
+}
+
+export function parsePerUserStringListMap(raw: string | undefined): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
+  if (!raw || !raw.trim()) {
+    return result;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [userId, val] of Object.entries(parsed)) {
+          const cleanId = userId.trim();
+          if (!cleanId) continue;
+          if (Array.isArray(val)) {
+            const list = val
+              .filter((v): v is string => typeof v === "string")
+              .map((v) => v.trim())
+              .filter(Boolean);
+            if (list.length > 0) {
+              result[cleanId] = list;
+            }
+          } else if (typeof val === "string" && val.trim()) {
+            result[cleanId] = [val.trim()];
+          }
+        }
+      }
+    } catch {
+      // Fail closed on malformed JSON
+    }
+  }
+  return result;
 }
 
 function parseCsvList(raw: string | undefined): string[] {
@@ -538,6 +663,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
   const copilotBridge: CopilotBridgeConfig = {
     enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
     mode: parseBridgeMode(readSetting("COPILOT_BRIDGE_MODE")),
+    acpDaemonUrl: readSetting("COPILOT_BRIDGE_ACP_DAEMON_URL")?.trim() || undefined,
     allowedUserIds,
     userRoles,
     channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),
@@ -549,13 +675,19 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     pendingNukesFilePath,
     sandboxRootDir,
     sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),
+    sandboxWorkspaceMode: parseSandboxWorkspaceMode(
+      readSetting("COPILOT_BRIDGE_SANDBOX_WORKSPACE_MODE"),
+    ),
+    sandboxDns: parseCsvList(readSetting("COPILOT_BRIDGE_SANDBOX_DNS")),
     sandboxDockerBackend: parseSandboxDockerBackend(
       readSetting("COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND"),
     ),
     sandboxWslDistro: readSetting("COPILOT_BRIDGE_SANDBOX_WSL_DISTRO")?.trim() || "Ubuntu",
     sandboxDockerHost: readSetting("COPILOT_BRIDGE_SANDBOX_DOCKER_HOST")?.trim() || undefined,
-    sandboxImage: readSetting("COPILOT_BRIDGE_SANDBOX_IMAGE")?.trim() || "discord-mcp-sandbox:latest",
+    sandboxImage: readSetting("COPILOT_BRIDGE_SANDBOX_IMAGE")?.trim() || "magic-maid-sandbox:latest",
     sandboxNetwork: readSetting("COPILOT_BRIDGE_SANDBOX_NETWORK")?.trim() || "none",
+    sandboxUserNetworks: parsePerUserStringMap(readSetting("COPILOT_BRIDGE_SANDBOX_USER_NETWORKS")),
+    sandboxUserMounts: parsePerUserStringListMap(readSetting("COPILOT_BRIDGE_SANDBOX_USER_MOUNTS")),
     sandboxMemory: readSetting("COPILOT_BRIDGE_SANDBOX_MEMORY")?.trim() || "2g",
     sandboxCpus: readSetting("COPILOT_BRIDGE_SANDBOX_CPUS")?.trim() || "2",
     sandboxPidsLimit: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT"), 256),
@@ -643,8 +775,119 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     })(),
     nukeSummaryMaxMessages: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_MAX_MESSAGES"),
-      150,
+      1000,
     ),
+    asrUrl:
+      readSetting("COPILOT_BRIDGE_ASR_URL")?.trim() ||
+      "http://127.0.0.1:8765/v1/audio/transcriptions",
+    asrFallbackUrl:
+      readSetting("COPILOT_BRIDGE_ASR_FALLBACK_URL")?.trim() ||
+      "http://10.0.1.4:7777/v1/audio/transcriptions",
+    asrModel: readSetting("COPILOT_BRIDGE_ASR_MODEL")?.trim() || "Qwen/Qwen3-ASR-0.6B",
+    asrHotwords:
+      readSetting("COPILOT_BRIDGE_ASR_HOTWORDS")?.trim() ||
+      "Teto, Kasane Teto, Goshujin-sama, Magic Maid, ElvenReader, VoxCPM, OmniVoice",
+    asrTimeoutMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_ASR_TIMEOUT_MS"), 30_000),
+    voiceEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_ENABLED"), true),
+    ttsProvider: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_TTS_PROVIDER")?.trim().toLowerCase();
+      if (raw === "openai") return "openai";
+      if (raw === "elvenreader") return "elvenreader";
+      return readSetting("COPILOT_BRIDGE_ELVENREADER_TOKEN")?.trim() ? "elvenreader" : "openai";
+    })(),
+    elvenreaderUrl:
+      readSetting("COPILOT_BRIDGE_ELVENREADER_URL")?.trim() || "http://127.0.0.1:3950/api/tts",
+    elvenreaderToken: readSetting("COPILOT_BRIDGE_ELVENREADER_TOKEN")?.trim() || undefined,
+    elvenreaderVoice: readSetting("COPILOT_BRIDGE_ELVENREADER_VOICE")?.trim() || "your-voice-id",
+    elvenreaderDelivery: readSetting("COPILOT_BRIDGE_ELVENREADER_DELIVERY")?.trim() || undefined,
+    ttsUrl:
+      readSetting("COPILOT_BRIDGE_TTS_URL")?.trim() ||
+      "http://10.0.1.4:7777/v1/audio/speech",
+    ttsModel:
+      readSetting("COPILOT_BRIDGE_TTS_MODEL")?.trim() ||
+      (readSetting("COPILOT_BRIDGE_ELVENREADER_TOKEN")?.trim() ? "voxcpm" : "omnivoice"),
+    ttsVoice: readSetting("COPILOT_BRIDGE_TTS_VOICE")?.trim() || "alloy",
+    ttsInstructions:
+      readSetting("COPILOT_BRIDGE_TTS_INSTRUCTIONS")?.trim() ||
+      "female, teenager, moderate pitch, japanese accent",
+    ttsRefAudioPath: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_TTS_REF_AUDIO")?.trim();
+      if (raw === "none" || raw === "off") return undefined;
+      const candidate = raw
+        ? path.isAbsolute(raw)
+          ? raw
+          : path.resolve(getProjectRoot(), raw)
+        : path.join(getProjectRoot(), ".data", "teto-voice-ref.wav");
+      return existsSync(candidate) ? candidate : undefined;
+    })(),
+    ttsRefText: (() => {
+      const inline = readSetting("COPILOT_BRIDGE_TTS_REF_TEXT")?.trim();
+      if (inline) return inline;
+      const rawPath = readSetting("COPILOT_BRIDGE_TTS_REF_TEXT_FILE")?.trim();
+      const candidate = rawPath
+        ? path.isAbsolute(rawPath)
+          ? rawPath
+          : path.resolve(getProjectRoot(), rawPath)
+        : path.join(getProjectRoot(), ".data", "teto-voice-ref.txt");
+      try {
+        return existsSync(candidate) ? readFileSync(candidate, "utf8").trim() : undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
+    ttsSpeed: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_TTS_SPEED")?.trim();
+      if (!raw) return 1.05;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0.5 && n <= 2.0 ? n : 1.05;
+    })(),
+    ttsTimeoutMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_TTS_TIMEOUT_MS"), 30_000),
+    voiceSilenceMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_VOICE_SILENCE_MS"), 500),
+    voiceSpeakReplies: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_SPEAK_REPLIES"), true),
+    voicePostToText: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_POST_TO_TEXT"), false),
+    voiceAuditToVcChat: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_AUDIT_TO_VC_CHAT"), true),
+    voiceWakeWordEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_WAKE_WORD_ENABLED"), true),
+    voiceWakeWords: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_VOICE_WAKE_WORDS");
+      if (raw !== undefined && raw.trim().length > 0) {
+        return parseCsvList(raw);
+      }
+      return undefined;
+    })(),
+    voiceFollowupWindowMs: parseNonNegativeInt(
+      readSetting("COPILOT_BRIDGE_VOICE_FOLLOWUP_WINDOW_MS"),
+      0,
+    ),
+    voiceCoalesceMs: parseNonNegativeInt(readSetting("COPILOT_BRIDGE_VOICE_COALESCE_MS"), 150),
+    voiceAutoJoin: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_AUTO_JOIN"), true),
+    voiceAutoLeaveDelayMs: parseNonNegativeInt(
+      readSetting("COPILOT_BRIDGE_VOICE_AUTO_LEAVE_DELAY_MS"),
+      2_000,
+    ),
+    voiceDebugRecordEnabled: parseBoolean(
+      readSetting("COPILOT_BRIDGE_VOICE_DEBUG_RECORD"),
+      true,
+    ),
+    voiceDebugRecordDir: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_VOICE_DEBUG_DIR")?.trim();
+      if (!raw) return path.join(getProjectRoot(), ".data", "voice-debug");
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
+    voiceTtsCacheDir: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_VOICE_TTS_CACHE_DIR")?.trim();
+      if (raw === "none" || raw === "off") return undefined;
+      if (!raw) return path.join(getProjectRoot(), ".data", "tts-cache");
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
+    voiceModel: readSetting("COPILOT_BRIDGE_VOICE_MODEL")?.trim() || "gemini-3.8-flash",
+    voiceReasoningEffort:
+      parseReasoningEffort(readSetting("COPILOT_BRIDGE_VOICE_REASONING_EFFORT")) ?? "low",
+    statusChannelId: readSetting("COPILOT_BRIDGE_STATUS_CHANNEL_ID")?.trim() || undefined,
+    statusRefreshIntervalMs: parsePositiveInt(
+      readSetting("COPILOT_BRIDGE_STATUS_INTERVAL_MS"),
+      30_000,
+    ),
+    statusStateFilePath: path.join(path.dirname(sessionIdFilePath), "status-dashboard.json"),
   };
 
   return {

@@ -10,6 +10,7 @@ import {
   type ReasoningEffort,
   type SandboxDockerBackend,
   type SandboxMode,
+  type SandboxWorkspaceMode,
   type UserRole,
 } from "./config.js";
 import type { AcpMcpServerSpec, CopilotAcpRestrictionOptions } from "./copilot-acp.js";
@@ -21,6 +22,7 @@ import {
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_WORKSPACE_MODE,
   DEFAULT_SANDBOX_WSL_DISTRO,
   DEFAULT_SANDBOX_WSL_DOCKER_HOST,
   getSandboxContainerName,
@@ -31,8 +33,11 @@ import { SANDBOX_MCP_SERVER_NAME, SANDBOX_MCP_TOOL_NAMES } from "./sandbox-mcp.j
 export interface RoleSandboxConfig {
   containerName: string;
   workspaceDir: string;
+  workspaceMode: SandboxWorkspaceMode;
   image: string;
   network: string;
+  dns: string[];
+  extraMounts: string[];
   memory: string;
   cpus: string;
   pidsLimit: number;
@@ -171,9 +176,16 @@ export function resolveRolePermissions(
 
   if (sandboxMode === "docker") {
     const workspaceDir = path.join(sandboxRoot, safeUserDir, "workspace");
+    const workspaceMode: SandboxWorkspaceMode =
+      config.sandboxWorkspaceMode ?? DEFAULT_SANDBOX_WORKSPACE_MODE;
     const hostCwd = path.join(sandboxRoot, safeUserDir, "host-cwd");
     const image = config.sandboxImage ?? DEFAULT_SANDBOX_IMAGE;
-    const network = config.sandboxNetwork ?? DEFAULT_SANDBOX_NETWORK;
+    const network =
+      config.sandboxUserNetworks?.[userId]?.trim() ||
+      config.sandboxNetwork ||
+      DEFAULT_SANDBOX_NETWORK;
+    const dns = [...(config.sandboxDns ?? [])];
+    const extraMounts = [...(config.sandboxUserMounts?.[userId] ?? [])];
     const memory = config.sandboxMemory ?? DEFAULT_SANDBOX_MEMORY;
     const cpus = config.sandboxCpus ?? DEFAULT_SANDBOX_CPUS;
     const pidsLimit = config.sandboxPidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
@@ -190,6 +202,7 @@ export function resolveRolePermissions(
     const mcpEnv = [
       { name: "SANDBOX_USER_ID", value: userId },
       { name: "SANDBOX_WORKSPACE_DIR", value: workspaceDir },
+      { name: "SANDBOX_WORKSPACE_MODE", value: workspaceMode },
       { name: "SANDBOX_IMAGE", value: image },
       { name: "SANDBOX_NETWORK", value: network },
       { name: "SANDBOX_MEMORY", value: memory },
@@ -201,6 +214,12 @@ export function resolveRolePermissions(
     ];
     if (dockerHost) {
       mcpEnv.push({ name: "SANDBOX_DOCKER_HOST", value: dockerHost });
+    }
+    if (dns.length > 0) {
+      mcpEnv.push({ name: "SANDBOX_DNS", value: dns.join(",") });
+    }
+    if (extraMounts.length > 0) {
+      mcpEnv.push({ name: "SANDBOX_EXTRA_MOUNTS", value: JSON.stringify(extraMounts) });
     }
     const mcpServers: AcpMcpServerSpec[] = [
       {
@@ -217,8 +236,11 @@ export function resolveRolePermissions(
       sandbox: {
         containerName,
         workspaceDir,
+        workspaceMode,
         image,
         network,
+        dns,
+        extraMounts,
         memory,
         cpus,
         pidsLimit,

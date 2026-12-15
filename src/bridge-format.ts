@@ -258,7 +258,7 @@ export class TurnProgressTracker {
   private readonly onMessageCreated?: (messageId: string) => void;
   private readonly onLog: (message: string) => void;
 
-  private readonly startedAtMs = Date.now();
+  private readonly startedAtMs: number;
   private readonly state: ProgressState = {
     latestMessageText: "",
     activeTool: null,
@@ -283,6 +283,8 @@ export class TurnProgressTracker {
     introEmoji?: string;
     introDurationMs?: number;
     introTexts?: readonly string[];
+    existingMessageId?: string | null;
+    startedAtMs?: number;
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
     onLog: (message: string) => void;
@@ -301,7 +303,14 @@ export class TurnProgressTracker {
       cleanedIntroTexts.length > 0
         ? cleanedIntroTexts[Math.floor(Math.random() * cleanedIntroTexts.length)]
         : undefined;
-    this.inIntro = Boolean(this.introEmoji && this.introDurationMs > 0);
+    this.startedAtMs =
+      typeof options.startedAtMs === "number" && Number.isFinite(options.startedAtMs)
+        ? options.startedAtMs
+        : Date.now();
+    this.progressMessageId = options.existingMessageId?.trim() || null;
+    this.inIntro = Boolean(
+      !this.progressMessageId && this.introEmoji && this.introDurationMs > 0,
+    );
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
     this.onLog = options.onLog;

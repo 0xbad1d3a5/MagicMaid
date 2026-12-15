@@ -432,6 +432,51 @@ describe("DiscordClient", () => {
     assert.equal(uploaded.size, 4);
   });
 
+  it("replaces file attachments in place via multipart PATCH in editMessage", async () => {
+    let capturedMethod: string | undefined;
+    let capturedForm: FormData | undefined;
+
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (_input, init) => {
+        capturedMethod = init?.method;
+        capturedForm = init?.body instanceof FormData ? init.body : undefined;
+        return jsonResponse({
+          id: MESSAGE_ID,
+          channel_id: CHANNEL_ID,
+          author: { id: "999", username: "Bot", discriminator: "0", bot: true },
+          content: "",
+          timestamp: "2026-12-10T00:00:00.000Z",
+          edited_timestamp: "2026-12-11T00:00:00.000Z",
+          attachments: [
+            {
+              id: "2",
+              filename: "magic-maid.mp4",
+              url: "https://cdn.discordapp.test/magic-maid.mp4",
+              size: 4,
+              content_type: "video/mp4",
+            },
+          ],
+        });
+      },
+    });
+
+    const edited = await client.editMessage(CHANNEL_ID, MESSAGE_ID, undefined, {
+      files: [{ filename: "magic-maid.mp4", data: new Uint8Array([5, 6, 7, 8]), contentType: "video/mp4" }],
+      replaceAttachments: true,
+    });
+
+    assert.equal(capturedMethod, "PATCH");
+    assert.equal(edited.id, MESSAGE_ID);
+    assert.equal(edited.attachments[0]?.filename, "magic-maid.mp4");
+    assert.ok(capturedForm);
+    assert.deepEqual(JSON.parse(String(capturedForm.get("payload_json"))), { attachments: [] });
+    const uploaded = capturedForm.get("files[0]");
+    assert.ok(uploaded instanceof File);
+    assert.equal(uploaded.name, "magic-maid.mp4");
+  });
+
   it("retries short 429 rate limits and reports long 429 rate limits cleanly", async () => {
     let attempts = 0;
     const sleptMs: number[] = [];
@@ -485,7 +530,7 @@ describe("DiscordClient", () => {
   });
 
   it("formats actionable errors for missing token, 401, 403, and never leaks the token", async () => {
-    const missingClient = new DiscordClient({ envFilePath: "C:\\DiscordMCP\\.env" });
+    const missingClient = new DiscordClient({ envFilePath: "C:\\MagicMaid\\.env" });
     await assert.rejects(
       () => missingClient.getBotInfo(),
       /DISCORD_BOT_TOKEN is not configured/i,
@@ -514,6 +559,97 @@ describe("DiscordClient", () => {
     await assert.rejects(
       () => forbiddenEditClient.editMessage(CHANNEL_ID, MESSAGE_ID, "updated"),
       /bots can only edit their own messages/i,
+    );
+  });
+
+  it("forwards messages with type=1 message_reference and executes webhooks without bot auth while redacting webhook tokens", async () => {
+    const TARGET_THREAD_ID = "222222222222222229";
+    const WEBHOOK_ID = "777777777777777777";
+    const WEBHOOK_TOKEN = "super_secret_webhook_token_12345";
+
+    let forwardPayload: Record<string, unknown> | undefined;
+    let webhookUrl = "";
+    let webhookAuthHeader: string | undefined;
+    let webhookPayload: Record<string, unknown> | undefined;
+
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (url.includes(`/channels/${TARGET_THREAD_ID}/messages`)) {
+          forwardPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonResponse({
+            id: "888888888888888881",
+            channel_id: TARGET_THREAD_ID,
+            author: { id: "1", username: "Teto", discriminator: "0", bot: true },
+            content: "",
+            timestamp: "2026-12-14T00:00:00.000Z",
+          });
+        }
+        if (url.includes(`/webhooks/${WEBHOOK_ID}/`)) {
+          webhookUrl = url;
+          webhookAuthHeader = headers.Authorization;
+          webhookPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonResponse({
+            id: "888888888888888882",
+            channel_id: TARGET_THREAD_ID,
+            author: { id: WEBHOOK_ID, username: "Owner", discriminator: "0000", bot: true },
+            content: "hello",
+            timestamp: "2026-12-14T00:00:01.000Z",
+          });
+        }
+        return jsonResponse({ message: "unexpected" }, 500);
+      },
+    });
+
+    const fwd = await client.forwardMessage(TARGET_THREAD_ID, CHANNEL_ID, MESSAGE_ID, {
+      silent: true,
+    });
+    assert.equal(fwd.id, "888888888888888881");
+    assert.deepEqual(forwardPayload, {
+      message_reference: {
+        type: 1,
+        channel_id: CHANNEL_ID,
+        message_id: MESSAGE_ID,
+      },
+      flags: 4096,
+    });
+
+    const rep = await client.executeWebhook(WEBHOOK_ID, WEBHOOK_TOKEN, {
+      content: "hello",
+      username: "Owner",
+      avatarUrl: "https://cdn.discordapp.com/avatars/1/abc.png",
+      threadId: TARGET_THREAD_ID,
+      silent: true,
+      allowMentions: false,
+    });
+    assert.equal(rep.id, "888888888888888882");
+    assert.equal(webhookAuthHeader, undefined);
+    assert.match(webhookUrl, /wait=true/);
+    assert.match(webhookUrl, new RegExp(`thread_id=${TARGET_THREAD_ID}`));
+    assert.deepEqual(webhookPayload, {
+      content: "hello",
+      username: "Owner",
+      avatar_url: "https://cdn.discordapp.com/avatars/1/abc.png",
+      allowed_mentions: { parse: [] },
+      flags: 4096,
+    });
+
+    const errClient = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async () => jsonResponse({ message: "Unknown Webhook", code: 10015 }, 404),
+    });
+    await assert.rejects(
+      () => errClient.executeWebhook(WEBHOOK_ID, WEBHOOK_TOKEN, { content: "hi" }),
+      (err: unknown) => {
+        assert.ok(err instanceof DiscordApiError);
+        assert.equal(err.status, 404);
+        assert.equal(err.message.includes(WEBHOOK_TOKEN), false);
+        return true;
+      },
     );
   });
 });

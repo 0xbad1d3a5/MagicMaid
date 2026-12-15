@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -8,6 +8,7 @@ import {
   buildDockerRunArgs,
   DockerSandbox,
   getSandboxContainerName,
+  getSandboxWorkspaceVolumeName,
   measureDirectoryBytes,
   normalizeSandboxPath,
   resolveDockerInvocation,
@@ -31,8 +32,8 @@ describe("DockerSandbox helpers & container hardening", () => {
     const args = buildDockerRunArgs({
       containerName: getSandboxContainerName("200000000000000002"),
       userId: "200000000000000002",
-      workspaceDir: "C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace",
-      image: "discord-mcp-sandbox:latest",
+      workspaceDir: "C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace",
+      image: "magic-maid-sandbox:latest",
       network: "none",
       memory: "2g",
       cpus: "2",
@@ -54,7 +55,7 @@ describe("DockerSandbox helpers & container hardening", () => {
     assert.ok(args.includes("/home/sandbox:rw,nosuid,nodev,uid=1000,gid=1000,size=128m"));
     assert.ok(
       args.includes(
-        "C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace:/workspace:rw",
+        "C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace:/workspace:rw",
       ),
     );
   });
@@ -129,7 +130,7 @@ describe("DockerSandbox helpers & container hardening", () => {
       const info = await sandbox.getInfo();
       assert.equal(info.running, true);
       assert.equal(info.read_only_rootfs, true);
-      assert.equal(info.container_name, "discord-mcp-sandbox-200000000000000002");
+      assert.equal(info.container_name, "magic-maid-sandbox-200000000000000002");
       assert.equal(info.network, "none");
       assert.equal(info.disk_limit_mb, 1024);
 
@@ -200,8 +201,8 @@ describe("DockerSandbox helpers & container hardening", () => {
 
   it("converts Windows paths to WSL paths and builds wsl.exe docker invocations for headless WSL2 backend", () => {
     assert.equal(
-      toWslPath("C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace"),
-      "/mnt/c/DiscordMCP/.data/sandboxes/200000000000000002/workspace",
+      toWslPath("C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace"),
+      "/mnt/c/MagicMaid/.data/sandboxes/200000000000000002/workspace",
     );
     assert.equal(toWslPath("C:/Users/Test"), "/mnt/c/Users/Test");
     assert.equal(toWslPath("/mnt/d/already/posix"), "/mnt/d/already/posix");
@@ -225,8 +226,8 @@ describe("DockerSandbox helpers & container hardening", () => {
     const wslArgs = buildDockerRunArgs({
       containerName: getSandboxContainerName("200000000000000002"),
       userId: "200000000000000002",
-      workspaceDir: "C:\\DiscordMCP\\.data\\sandboxes\\200000000000000002\\workspace",
-      image: "discord-mcp-sandbox:latest",
+      workspaceDir: "C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace",
+      image: "magic-maid-sandbox:latest",
       network: "none",
       memory: "2g",
       cpus: "2",
@@ -235,8 +236,150 @@ describe("DockerSandbox helpers & container hardening", () => {
     });
     assert.ok(
       wslArgs.includes(
-        "/mnt/c/DiscordMCP/.data/sandboxes/200000000000000002/workspace:/workspace:rw",
+        "/mnt/c/MagicMaid/.data/sandboxes/200000000000000002/workspace:/workspace:rw",
       ),
     );
+  });
+
+  it("supports per-user extraMounts and recreates container when network or mounts change", async () => {
+    const args = buildDockerRunArgs({
+      containerName: getSandboxContainerName("200000000000000002"),
+      userId: "200000000000000002",
+      workspaceDir: "C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace",
+      image: "magic-maid-sandbox:latest",
+      network: "gpu-only",
+      extraMounts: ["/var/lib/discord-sandbox-ssh/200000000000000002:/home/sandbox/.ssh:ro"],
+      memory: "2g",
+      cpus: "2",
+      pidsLimit: 256,
+      dockerBackend: "wsl",
+    });
+    assert.ok(args.includes("--network"));
+    assert.equal(args[args.indexOf("--network") + 1], "gpu-only");
+    assert.ok(
+      args.includes("/var/lib/discord-sandbox-ssh/200000000000000002:/home/sandbox/.ssh:ro"),
+    );
+
+    const calls: string[][] = [];
+    const ws = mkdtempSync(path.join(os.tmpdir(), "dmcp-sb-net-"));
+    try {
+      const sb = new DockerSandbox({
+        userId: "200000000000000002",
+        workspaceDir: ws,
+        network: "gpu-only",
+        extraMounts: ["/var/lib/discord-sandbox-ssh/200000000000000002:/home/sandbox/.ssh:ro"],
+        dockerRunner: async (dockerArgs) => {
+          calls.push(dockerArgs);
+          if (dockerArgs[0] === "inspect") {
+            return {
+              stdout: 'true|true|none|["/tmp/ws:/workspace:rw"]\n',
+              stderr: "",
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      await sb.ensureRunning();
+      assert.equal(calls[0][0], "inspect");
+      assert.equal(calls[1][0], "rm");
+      assert.equal(calls[2][0], "run");
+      assert.ok(
+        calls[2].includes("/var/lib/discord-sandbox-ssh/200000000000000002:/home/sandbox/.ssh:ro"),
+      );
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Docker-managed volume workspace mode and custom DNS without touching host workspace dir", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dmcp-sb-vol-"));
+    const unusedHostWorkspace = path.join(tmpDir, "should-not-exist");
+    try {
+      const volName = getSandboxWorkspaceVolumeName("200000000000000002");
+      assert.equal(volName, "magic-maid-sandbox-ws-200000000000000002");
+
+      const args = buildDockerRunArgs({
+        containerName: getSandboxContainerName("200000000000000002"),
+        userId: "200000000000000002",
+        workspaceDir: unusedHostWorkspace,
+        workspaceMode: "volume",
+        image: "magic-maid-sandbox:latest",
+        network: "internet-gpu",
+        dns: ["1.1.1.1", "8.8.8.8"],
+        memory: "2g",
+        cpus: "2",
+        pidsLimit: 256,
+        dockerBackend: "wsl",
+      });
+      assert.ok(args.includes(`${volName}:/workspace:rw`));
+      assert.ok(!args.some((a) => a.includes("should-not-exist")));
+      const dnsIdx = args.indexOf("--dns");
+      assert.ok(dnsIdx > 0);
+      assert.equal(args[dnsIdx + 1], "1.1.1.1");
+      assert.equal(args[dnsIdx + 2], "--dns");
+      assert.equal(args[dnsIdx + 3], "8.8.8.8");
+
+      const calls: string[][] = [];
+      let currentBinds = '["/mnt/d/old/workspace:/workspace:rw"]';
+      let currentDns = "null";
+      let volumeBytes = 1024 * 1024 - 5;
+
+      const sb = new DockerSandbox({
+        userId: "200000000000000002",
+        workspaceDir: unusedHostWorkspace,
+        workspaceMode: "volume",
+        network: "internet-gpu",
+        dns: ["1.1.1.1", "8.8.8.8"],
+        diskLimitMb: 1,
+        dockerRunner: async (dockerArgs) => {
+          calls.push(dockerArgs);
+          if (dockerArgs[0] === "inspect") {
+            if (dockerArgs.includes("{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}")) {
+              return { stdout: "true true\n", stderr: "", exitCode: 0, timedOut: false };
+            }
+            return {
+              stdout: `true|true|internet-gpu|${currentBinds}|${currentDns}\n`,
+              stderr: "",
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          if (dockerArgs[0] === "run") {
+            currentBinds = JSON.stringify([`${volName}:/workspace:rw`]);
+            currentDns = JSON.stringify(["1.1.1.1", "8.8.8.8"]);
+            return { stdout: "cid-vol\n", stderr: "", exitCode: 0, timedOut: false };
+          }
+          if (dockerArgs[0] === "exec" && dockerArgs.includes("python3")) {
+            return { stdout: `${volumeBytes} 0\n`, stderr: "", exitCode: 0, timedOut: false };
+          }
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // Migrating from host bind mount to named volume triggers clean recreate
+      await sb.ensureRunning();
+      assert.equal(calls[0][0], "inspect");
+      assert.equal(calls[1][0], "rm");
+      assert.equal(calls[2][0], "run");
+      assert.equal(existsSync(unusedHostWorkspace), false);
+
+      // Volume quota enforcement rejects write exceeding 1 MB limit
+      await assert.rejects(
+        () => sb.writeFile("big.txt", "exceeds remaining 5 bytes"),
+        /Workspace disk quota exceeded/i,
+      );
+
+      // getInfo reports volume mode, volume name, DNS, and container-measured usage
+      volumeBytes = 512 * 1024;
+      const info = await sb.getInfo();
+      assert.equal(info.workspace_mode, "volume");
+      assert.equal(info.workspace_volume, volName);
+      assert.deepEqual(info.dns, ["1.1.1.1", "8.8.8.8"]);
+      assert.equal(info.disk_used_mb, 0.5);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

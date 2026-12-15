@@ -6,7 +6,7 @@ import { createDiscordMcpServer } from "./server.js";
 
 function logError(prefix: string, err: unknown): void {
   const detail = err instanceof Error ? err.stack ?? err.message : String(err);
-  process.stderr.write(`[discord-mcp] ${prefix}: ${redactToken(detail)}\n`);
+  process.stderr.write(`[magic-maid] ${prefix}: ${redactToken(detail)}\n`);
 }
 
 async function main(): Promise<void> {

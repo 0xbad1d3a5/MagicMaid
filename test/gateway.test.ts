@@ -8,6 +8,7 @@ import {
   DEFAULT_GATEWAY_INTENTS,
   DiscordGateway,
   GATEWAY_INTENT_GUILD_MESSAGES,
+  GATEWAY_INTENT_GUILD_VOICE_STATES,
   GATEWAY_INTENT_GUILDS,
   GATEWAY_INTENT_MESSAGE_CONTENT,
   GATEWAY_OP,
@@ -93,7 +94,7 @@ function makeEvent(overrides: Partial<DiscordEventRecord> & { id: string }): Dis
 
 describe("EventRingBuffer", () => {
   it("enforces bounded capacity, filters queries, and persists across restarts", () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-events-"));
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-events-"));
     try {
       const storePath = path.join(tmpDir, "events.json");
       const buffer = new EventRingBuffer({
@@ -170,11 +171,14 @@ describe("EventRingBuffer", () => {
 });
 
 describe("DiscordGateway", () => {
-  it("requests only server-channel intents (GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT)", () => {
+  it("requests only server-channel intents (GUILDS | GUILD_VOICE_STATES | GUILD_MESSAGES | MESSAGE_CONTENT)", () => {
     const DIRECT_MESSAGES_INTENT = 1 << 12;
     assert.equal(
       DEFAULT_GATEWAY_INTENTS,
-      GATEWAY_INTENT_GUILDS | GATEWAY_INTENT_GUILD_MESSAGES | GATEWAY_INTENT_MESSAGE_CONTENT,
+      GATEWAY_INTENT_GUILDS |
+        GATEWAY_INTENT_GUILD_VOICE_STATES |
+        GATEWAY_INTENT_GUILD_MESSAGES |
+        GATEWAY_INTENT_MESSAGE_CONTENT,
     );
     assert.equal(DEFAULT_GATEWAY_INTENTS & DIRECT_MESSAGES_INTENT, 0);
   });
@@ -442,6 +446,201 @@ describe("DiscordGateway", () => {
         },
       });
       assert.deepEqual(gateway.getBotRoleIds(GUILD_ID), []);
+    } finally {
+      gateway.stop();
+    }
+  });
+
+  it("tracks user voice states and bridges VOICE_STATE_UPDATE/VOICE_SERVER_UPDATE to voice adapters", async () => {
+    const VOICE_CH = "999999999999999901";
+    const USER_ID = "777777777777777777";
+    const sockets: FakeGatewaySocket[] = [];
+    const eventStore = new EventRingBuffer({ capacity: 10, storePath: null });
+    const gateway = new DiscordGateway({
+      client: { getGatewayBot: async () => ({ url: "wss://gateway.mock.test" }) },
+      eventStore,
+      tokenProvider: () => TEST_TOKEN,
+      webSocketFactory: (url) => {
+        const ws = new FakeGatewaySocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      await gateway.start();
+      sockets[0].emitOpen();
+      sockets[0].emitPayload({ op: GATEWAY_OP.HELLO, d: { heartbeat_interval: 30_000 } });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 1,
+        t: "READY",
+        d: {
+          session_id: "sess_voice",
+          resume_gateway_url: "wss://resume.mock.test",
+          user: { id: BOT_ID, username: "Teto", discriminator: "0", global_name: "Teto" },
+        },
+      });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 2,
+        t: "GUILD_CREATE",
+        d: {
+          id: GUILD_ID,
+          roles: [],
+          voice_states: [{ user_id: USER_ID, channel_id: VOICE_CH }],
+        },
+      });
+      assert.equal(gateway.getUserVoiceChannelId(GUILD_ID, USER_ID), VOICE_CH);
+
+      const receivedStates: unknown[] = [];
+      const receivedServers: unknown[] = [];
+      const creator = gateway.getVoiceAdapterCreator(GUILD_ID);
+      const impl = creator({
+        onVoiceStateUpdate: (d) => receivedStates.push(d),
+        onVoiceServerUpdate: (d) => receivedServers.push(d),
+        destroy: () => {},
+      });
+
+      assert.equal(
+        impl.sendPayload({ op: GATEWAY_OP.VOICE_STATE_UPDATE, d: { guild_id: GUILD_ID, channel_id: VOICE_CH } }),
+        true,
+      );
+      assert.equal(sockets[0].sent.at(-1)?.op, GATEWAY_OP.VOICE_STATE_UPDATE);
+
+      // Bot's own VOICE_STATE_UPDATE forwards to adapter; other user's updates voice map only
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 3,
+        t: "VOICE_STATE_UPDATE",
+        d: { guild_id: GUILD_ID, user_id: BOT_ID, channel_id: VOICE_CH, session_id: "vsess_1" },
+      });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 4,
+        t: "VOICE_SERVER_UPDATE",
+        d: { guild_id: GUILD_ID, token: "vtok_1", endpoint: "us-west.discord.media:443" },
+      });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 5,
+        t: "VOICE_STATE_UPDATE",
+        d: { guild_id: GUILD_ID, user_id: USER_ID, channel_id: null },
+      });
+
+      assert.equal(receivedStates.length, 1);
+      assert.equal(receivedServers.length, 1);
+      assert.equal(gateway.getUserVoiceChannelId(GUILD_ID, USER_ID), null);
+      impl.destroy();
+    } finally {
+      gateway.stop();
+    }
+  });
+
+  it("tracks Discord threads across GUILD_CREATE, THREAD_CREATE, THREAD_UPDATE, and THREAD_DELETE", async () => {
+    const THREAD_1 = "888888888888888801";
+    const THREAD_2 = "888888888888888802";
+    const PARENT_CH = "888888888888888800";
+    const OWNER_ID = "777777777777777777";
+    const created: string[] = [];
+    const updated: Array<{ id: string; archived: boolean }> = [];
+    const deleted: string[] = [];
+
+    const sockets: FakeGatewaySocket[] = [];
+    const eventStore = new EventRingBuffer({ capacity: 10, storePath: null });
+    const gateway = new DiscordGateway({
+      client: { getGatewayBot: async () => ({ url: "wss://gateway.mock.test" }) },
+      eventStore,
+      tokenProvider: () => TEST_TOKEN,
+      webSocketFactory: (url) => {
+        const ws = new FakeGatewaySocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onThreadCreate: (t) => created.push(t.id),
+      onThreadUpdate: (t) => updated.push({ id: t.id, archived: t.archived }),
+      onThreadDelete: (t) => deleted.push(t.id),
+    });
+
+    try {
+      await gateway.start();
+      sockets[0].emitOpen();
+      sockets[0].emitPayload({ op: GATEWAY_OP.HELLO, d: { heartbeat_interval: 30_000 } });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 1,
+        t: "READY",
+        d: {
+          session_id: "sess_threads",
+          resume_gateway_url: "wss://resume.mock.test",
+          user: { id: BOT_ID, username: "Teto", discriminator: "0", global_name: "Teto" },
+        },
+      });
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 2,
+        t: "GUILD_CREATE",
+        d: {
+          id: GUILD_ID,
+          roles: [],
+          threads: [
+            {
+              id: THREAD_1,
+              guild_id: GUILD_ID,
+              parent_id: PARENT_CH,
+              owner_id: OWNER_ID,
+              name: "existing-thread",
+              type: 11,
+              thread_metadata: { archived: false, auto_archive_duration: 1440 },
+            },
+          ],
+        },
+      });
+      assert.equal(gateway.getThreadInfo(THREAD_1)?.ownerId, OWNER_ID);
+      assert.equal(gateway.getThreadInfo(THREAD_1)?.parentId, PARENT_CH);
+
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 3,
+        t: "THREAD_CREATE",
+        d: {
+          id: THREAD_2,
+          guild_id: GUILD_ID,
+          parent_id: PARENT_CH,
+          owner_id: OWNER_ID,
+          name: "new-thread",
+          type: 11,
+          thread_metadata: { archived: false, auto_archive_duration: 1440 },
+        },
+      });
+      assert.deepEqual(created, [THREAD_2]);
+      assert.equal(gateway.getThreadInfo(THREAD_2)?.name, "new-thread");
+
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 4,
+        t: "THREAD_UPDATE",
+        d: {
+          id: THREAD_2,
+          guild_id: GUILD_ID,
+          parent_id: PARENT_CH,
+          owner_id: OWNER_ID,
+          name: "renamed-thread",
+          type: 11,
+          thread_metadata: { archived: true, auto_archive_duration: 1440 },
+        },
+      });
+      assert.deepEqual(updated, [{ id: THREAD_2, archived: true }]);
+      assert.equal(gateway.getThreadInfo(THREAD_2)?.archived, true);
+
+      sockets[0].emitPayload({
+        op: GATEWAY_OP.DISPATCH,
+        s: 5,
+        t: "THREAD_DELETE",
+        d: { id: THREAD_2, guild_id: GUILD_ID, parent_id: PARENT_CH, type: 11 },
+      });
+      assert.deepEqual(deleted, [THREAD_2]);
+      assert.equal(gateway.getThreadInfo(THREAD_2), null);
     } finally {
       gateway.stop();
     }

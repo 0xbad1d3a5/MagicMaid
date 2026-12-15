@@ -4,8 +4,8 @@ Safely saves a fine-grained GitHub PAT (COPILOT_GITHUB_TOKEN) for unattended Cop
 
 .DESCRIPTION
 Prompts with masked input (so the PAT is not echoed or saved in PowerShell history)
-and stores COPILOT_GITHUB_TOKEN either in the gitignored .env file in C:\DiscordMCP
-(default, isolated to DiscordMCP with user-only NTFS ACLs) or in Windows User env vars (-UserEnv).
+and stores COPILOT_GITHUB_TOKEN either in the gitignored .env file in C:\MagicMaid
+(default, isolated to MagicMaid with user-only NTFS ACLs) or in Windows User env vars (-UserEnv).
 
 Create a fine-grained PAT on GitHub:
   https://github.com/settings/personal-access-tokens/new
@@ -89,4 +89,4 @@ try {
 }
 
 Write-Host "Saved COPILOT_GITHUB_TOKEN to $envFile (gitignored, user-only ACL)." -ForegroundColor Green
-Write-Host "Next: restart DiscordMCP (scripts\restart-http.ps1) and register the S4U Startup task." -ForegroundColor Yellow
+Write-Host "Next: restart MagicMaid (scripts\restart-http.ps1) and register the S4U Startup task." -ForegroundColor Yellow

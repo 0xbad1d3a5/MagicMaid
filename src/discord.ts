@@ -5,7 +5,7 @@ import {
 } from "./config.js";
 
 export const MAX_MESSAGE_LENGTH = 2000;
-export const DEFAULT_USER_AGENT = "DiscordBot (https://github.com/local/discord-mcp, 1.0.0)";
+export const DEFAULT_USER_AGENT = "DiscordBot (https://github.com/local/magic-maid, 1.0.0)";
 
 const SNOWFLAKE_RE = /^\d{17,22}$/;
 
@@ -30,7 +30,23 @@ export interface DiscordUser {
   username: string;
   discriminator: string;
   global_name?: string | null;
+  avatar?: string | null;
   bot?: boolean;
+}
+
+export interface DiscordGuildMember {
+  nick?: string | null;
+  avatar?: string | null;
+  user?: DiscordUser;
+}
+
+export interface DiscordWebhook {
+  id: string;
+  type: number;
+  guild_id?: string | null;
+  channel_id?: string | null;
+  name?: string | null;
+  token?: string;
 }
 
 export interface DiscordGuild {
@@ -49,6 +65,13 @@ export interface DiscordPermissionOverwrite {
   deny: string;
 }
 
+export interface DiscordThreadMetadata {
+  archived?: boolean;
+  auto_archive_duration?: number;
+  archive_timestamp?: string;
+  locked?: boolean;
+}
+
 export interface DiscordChannel {
   id: string;
   type: number;
@@ -58,9 +81,44 @@ export interface DiscordChannel {
   topic?: string | null;
   nsfw?: boolean;
   parent_id?: string | null;
+  owner_id?: string | null;
   rate_limit_per_user?: number;
   default_auto_archive_duration?: number;
   permission_overwrites?: DiscordPermissionOverwrite[];
+  thread_metadata?: DiscordThreadMetadata;
+}
+
+export interface ThreadSummary {
+  id: string;
+  guild_id: string | null;
+  parent_id: string | null;
+  owner_id: string | null;
+  name: string;
+  type: number;
+  archived: boolean;
+  locked: boolean;
+  auto_archive_duration: number | null;
+}
+
+export function isThreadChannelType(channelType: number | undefined | null): boolean {
+  return channelType === 10 || channelType === 11 || channelType === 12;
+}
+
+export function summarizeThread(channel: DiscordChannel): ThreadSummary {
+  return {
+    id: channel.id,
+    guild_id: channel.guild_id ?? null,
+    parent_id: channel.parent_id ?? null,
+    owner_id: channel.owner_id ?? null,
+    name: channel.name ?? "(unnamed thread)",
+    type: channel.type,
+    archived: Boolean(channel.thread_metadata?.archived),
+    locked: Boolean(channel.thread_metadata?.locked),
+    auto_archive_duration:
+      typeof channel.thread_metadata?.auto_archive_duration === "number"
+        ? channel.thread_metadata.auto_archive_duration
+        : null,
+  };
 }
 
 export interface DiscordAttachment {
@@ -114,6 +172,22 @@ export interface ChannelSummary {
   nsfw: boolean;
 }
 
+export interface DiscordEmbedField {
+  name: string;
+  value: string;
+  inline?: boolean;
+}
+
+export interface DiscordEmbed {
+  title?: string;
+  description?: string;
+  color?: number;
+  fields?: DiscordEmbedField[];
+  image?: { url: string };
+  footer?: { text: string };
+  timestamp?: string;
+}
+
 export interface MessageSummary {
   id: string;
   channel_id: string;
@@ -135,6 +209,7 @@ export interface MessageSummary {
     size: number;
   }>;
   embed_count: number;
+  embed_image_urls?: string[];
   reactions: Array<{
     emoji: string;
     count: number;
@@ -147,6 +222,11 @@ export interface GetMessagesResult {
   count: number;
   messages: MessageSummary[];
   warning?: string;
+}
+
+export interface DiscordApplicationEmoji {
+  id: string;
+  name: string;
 }
 
 export interface DiscordClientOptions {
@@ -276,6 +356,12 @@ function summarizeMessage(msg: DiscordMessage): MessageSummary {
       size: att.size,
     })),
     embed_count: msg.embeds?.length ?? 0,
+    embed_image_urls: (msg.embeds ?? [])
+      .map((e) => {
+        const rec = e as { image?: { url?: unknown } } | null | undefined;
+        return typeof rec?.image?.url === "string" ? rec.image.url : null;
+      })
+      .filter((u): u is string => Boolean(u)),
     reactions: (msg.reactions ?? []).map((reaction) => {
       const emojiLabel = reaction.emoji.id
         ? `${reaction.emoji.name ?? "emoji"}:${reaction.emoji.id}`
@@ -338,9 +424,12 @@ export class DiscordClient {
       formData?: FormData;
       timeoutMs?: number;
       context?: string;
+      noAuth?: boolean;
+      redactSecret?: string;
     } = {},
   ): Promise<T> {
-    const token = this.resolveToken();
+    const token = options.noAuth ? undefined : this.resolveToken();
+    const secretToRedact = options.redactSecret ?? token;
     const url = new URL(`${this.apiBaseUrl}${endpoint}`);
 
     if (options.query) {
@@ -352,10 +441,12 @@ export class DiscordClient {
     }
 
     const headers: Record<string, string> = {
-      Authorization: `Bot ${token}`,
       "User-Agent": this.userAgent,
       Accept: "application/json",
     };
+    if (token) {
+      headers.Authorization = `Bot ${token}`;
+    }
 
     let requestBody: string | FormData | undefined;
     if (options.formData !== undefined) {
@@ -366,6 +457,7 @@ export class DiscordClient {
     }
 
     const effectiveTimeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+    const safeEndpoint = redactToken(endpoint, secretToRedact);
 
     for (let attempt = 0; attempt <= this.maxRateLimitRetries; attempt++) {
       const controller = new AbortController();
@@ -383,16 +475,16 @@ export class DiscordClient {
         clearTimeout(timeout);
         if (err instanceof Error && err.name === "AbortError") {
           throw new DiscordApiError(
-            `Discord API request timed out after ${effectiveTimeoutMs}ms (${method} ${endpoint}).`,
+            `Discord API request timed out after ${effectiveTimeoutMs}ms (${method} ${safeEndpoint}).`,
             { status: 0 },
           );
         }
         const safeMessage = redactToken(
           err instanceof Error ? err.message : String(err),
-          token,
+          secretToRedact,
         );
         throw new DiscordApiError(
-          `Network error calling Discord API (${method} ${endpoint}): ${safeMessage}`,
+          `Network error calling Discord API (${method} ${safeEndpoint}): ${safeMessage}`,
           { status: 0 },
         );
       } finally {
@@ -446,7 +538,7 @@ export class DiscordClient {
             ? ` Retry after ${retryAfterSeconds}s.`
             : " Please wait briefly before retrying.";
         throw new DiscordApiError(
-          `Discord API ${scopeLabel}rate limit exceeded (HTTP 429) on ${method} ${endpoint}.${retryHint}`,
+          `Discord API ${scopeLabel}rate limit exceeded (HTTP 429) on ${method} ${safeEndpoint}.${retryHint}`,
           {
             status: 429,
             code: errInfo.code,
@@ -456,11 +548,18 @@ export class DiscordClient {
         );
       }
 
-      throw this.buildHttpError(response.status, method, endpoint, errInfo, token, options.context);
+      throw this.buildHttpError(
+        response.status,
+        method,
+        safeEndpoint,
+        errInfo,
+        secretToRedact,
+        options.context,
+      );
     }
 
     throw new DiscordApiError(
-      `Discord API request failed after retries (${method} ${endpoint}).`,
+      `Discord API request failed after retries (${method} ${safeEndpoint}).`,
       { status: 429 },
     );
   }
@@ -470,7 +569,7 @@ export class DiscordClient {
     method: string,
     endpoint: string,
     errInfo: { message?: string; code?: number; details?: string },
-    token: string,
+    token?: string,
     context?: string,
   ): DiscordApiError {
     const discordMsg = errInfo.message
@@ -542,6 +641,48 @@ export class DiscordClient {
     shards?: number;
   }> {
     return this.request<{ url: string; shards?: number }>("GET", "/gateway/bot");
+  }
+
+  async listApplicationEmojis(applicationId: string): Promise<DiscordApplicationEmoji[]> {
+    const safeAppId = assertSnowflake(applicationId, "application_id");
+    const data = await this.request<{ items?: Array<{ id?: string; name?: string }> }>(
+      "GET",
+      `/applications/${safeAppId}/emojis`,
+      { context: "list_application_emojis" },
+    );
+    return (data.items ?? [])
+      .filter((e): e is { id: string; name: string } => Boolean(e?.id && e?.name))
+      .map((e) => ({ id: e.id, name: e.name }));
+  }
+
+  async createApplicationEmoji(
+    applicationId: string,
+    name: string,
+    pngBytes: Uint8Array,
+  ): Promise<DiscordApplicationEmoji> {
+    const safeAppId = assertSnowflake(applicationId, "application_id");
+    const safeName = name.trim().replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 32);
+    if (!safeName || safeName.length < 2) {
+      throw new Error(`Invalid Discord emoji name: "${name}"`);
+    }
+    const image = `data:image/png;base64,${Buffer.from(pngBytes).toString("base64")}`;
+    const created = await this.request<{ id: string; name: string }>(
+      "POST",
+      `/applications/${safeAppId}/emojis`,
+      {
+        body: { name: safeName, image },
+        context: "create_application_emoji",
+      },
+    );
+    return { id: created.id, name: created.name };
+  }
+
+  async deleteApplicationEmoji(applicationId: string, emojiId: string): Promise<void> {
+    const safeAppId = assertSnowflake(applicationId, "application_id");
+    const safeEmojiId = assertSnowflake(emojiId, "emoji_id");
+    await this.request<void>("DELETE", `/applications/${safeAppId}/emojis/${safeEmojiId}`, {
+      context: "delete_application_emoji",
+    });
   }
 
   async listGuilds(
@@ -689,12 +830,14 @@ export class DiscordClient {
       replyToMessageId?: string;
       repliedUser?: boolean;
       silent?: boolean;
+      embeds?: DiscordEmbed[];
       files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
     } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
     const hasFiles = Array.isArray(options.files) && options.files.length > 0;
-    if (!hasFiles && (!content || content.trim().length === 0)) {
+    const hasEmbeds = Array.isArray(options.embeds) && options.embeds.length > 0;
+    if (!hasFiles && !hasEmbeds && (!content || content.trim().length === 0)) {
       throw new Error("Message content must not be empty.");
     }
     if (content.length > MAX_MESSAGE_LENGTH) {
@@ -706,6 +849,9 @@ export class DiscordClient {
     const payload: Record<string, unknown> = {};
     if (content && content.length > 0) {
       payload.content = content;
+    }
+    if (hasEmbeds && options.embeds) {
+      payload.embeds = options.embeds;
     }
     if (options.replyToMessageId) {
       const safeReplyId = assertSnowflake(options.replyToMessageId, "reply_to_message_id");
@@ -759,24 +905,178 @@ export class DiscordClient {
     return summarizeMessage(created);
   }
 
-  async editMessage(
-    channelId: string,
-    messageId: string,
-    content: string,
-    options: { repliedUser?: boolean } = {},
+  async forwardMessage(
+    targetChannelId: string,
+    sourceChannelId: string,
+    sourceMessageId: string,
+    options: { silent?: boolean } = {},
   ): Promise<MessageSummary> {
+    const safeTargetId = assertSnowflake(targetChannelId, "target_channel_id");
+    const safeSourceChannelId = assertSnowflake(sourceChannelId, "source_channel_id");
+    const safeSourceMessageId = assertSnowflake(sourceMessageId, "source_message_id");
+
+    const payload: Record<string, unknown> = {
+      message_reference: {
+        type: 1, // Discord FORWARD reference
+        channel_id: safeSourceChannelId,
+        message_id: safeSourceMessageId,
+      },
+    };
+    if (options.silent) {
+      payload.flags = DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG;
+    }
+
+    const created = await this.request<DiscordMessage>(
+      "POST",
+      `/channels/${safeTargetId}/messages`,
+      { body: payload },
+    );
+    return summarizeMessage(created);
+  }
+
+  async getGuildMember(guildId: string, userId: string): Promise<DiscordGuildMember> {
+    const safeGuildId = assertSnowflake(guildId, "guild_id");
+    const safeUserId = assertSnowflake(userId, "user_id");
+    return this.request<DiscordGuildMember>(
+      "GET",
+      `/guilds/${safeGuildId}/members/${safeUserId}`,
+    );
+  }
+
+  async listChannelWebhooks(channelId: string): Promise<DiscordWebhook[]> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
-    const safeMessageId = assertSnowflake(messageId, "message_id");
-    if (!content || content.trim().length === 0) {
-      throw new Error("Edited message content must not be empty.");
+    const list = await this.request<DiscordWebhook[]>(
+      "GET",
+      `/channels/${safeChannelId}/webhooks`,
+    );
+    return Array.isArray(list) ? list : [];
+  }
+
+  async createWebhook(channelId: string, name: string): Promise<DiscordWebhook> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const cleanName = name.trim().slice(0, 80) || "Teto Webhook";
+    return this.request<DiscordWebhook>(
+      "POST",
+      `/channels/${safeChannelId}/webhooks`,
+      { body: { name: cleanName } },
+    );
+  }
+
+  async executeWebhook(
+    webhookId: string,
+    webhookToken: string,
+    options: {
+      content?: string;
+      username?: string;
+      avatarUrl?: string;
+      threadId?: string;
+      silent?: boolean;
+      allowMentions?: boolean;
+      files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
+    },
+  ): Promise<MessageSummary> {
+    const safeWebhookId = assertSnowflake(webhookId, "webhook_id");
+    const safeToken = webhookToken.trim();
+    if (!safeToken) {
+      throw new Error("Webhook token must not be empty.");
+    }
+    const content = options.content ?? "";
+    const hasFiles = Array.isArray(options.files) && options.files.length > 0;
+    if (!hasFiles && content.trim().length === 0) {
+      throw new Error("Webhook message content must not be empty.");
     }
     if (content.length > MAX_MESSAGE_LENGTH) {
       throw new Error(
-        `Edited message content exceeds Discord's ${MAX_MESSAGE_LENGTH}-character limit (received ${content.length} characters).`,
+        `Webhook message content exceeds Discord's ${MAX_MESSAGE_LENGTH}-character limit.`,
       );
     }
 
-    const body: Record<string, unknown> = { content };
+    const payload: Record<string, unknown> = {};
+    if (content.length > 0) {
+      payload.content = content;
+    }
+    if (options.username && options.username.trim()) {
+      payload.username = options.username.trim().slice(0, 80);
+    }
+    if (options.avatarUrl && options.avatarUrl.trim()) {
+      payload.avatar_url = options.avatarUrl.trim();
+    }
+    if (options.allowMentions === false) {
+      payload.allowed_mentions = { parse: [] };
+    }
+    if (options.silent) {
+      payload.flags = DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG;
+    }
+
+    const query: Record<string, string | number | undefined> = {
+      wait: "true",
+      ...(options.threadId ? { thread_id: assertSnowflake(options.threadId, "thread_id") } : {}),
+    };
+    const endpoint = `/webhooks/${safeWebhookId}/${encodeURIComponent(safeToken)}`;
+
+    let created: DiscordMessage;
+    if (hasFiles && options.files) {
+      const formData = new FormData();
+      formData.append("payload_json", JSON.stringify(payload));
+      options.files.forEach((file, idx) => {
+        const bytes = new Uint8Array(file.data.byteLength);
+        bytes.set(file.data);
+        const blob = new Blob([bytes], {
+          type: file.contentType || "application/octet-stream",
+        });
+        formData.append(`files[${idx}]`, blob, file.filename);
+      });
+      created = await this.request<DiscordMessage>("POST", endpoint, {
+        query,
+        formData,
+        timeoutMs: Math.max(this.requestTimeoutMs, 60_000),
+        noAuth: true,
+        redactSecret: safeToken,
+      });
+    } else {
+      created = await this.request<DiscordMessage>("POST", endpoint, {
+        query,
+        body: payload,
+        noAuth: true,
+        redactSecret: safeToken,
+      });
+    }
+
+    return summarizeMessage(created);
+  }
+
+  async editMessage(
+    channelId: string,
+    messageId: string,
+    content?: string,
+    options: {
+      repliedUser?: boolean;
+      embeds?: DiscordEmbed[];
+      files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
+      replaceAttachments?: boolean;
+    } = {},
+  ): Promise<MessageSummary> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const safeMessageId = assertSnowflake(messageId, "message_id");
+    const hasFiles = Array.isArray(options.files) && options.files.length > 0;
+    const hasEmbeds = Array.isArray(options.embeds) && options.embeds.length > 0;
+    const text = content ?? "";
+    if (!hasFiles && !hasEmbeds && text.trim().length === 0) {
+      throw new Error("Edited message content must not be empty.");
+    }
+    if (text.length > MAX_MESSAGE_LENGTH) {
+      throw new Error(
+        `Edited message content exceeds Discord's ${MAX_MESSAGE_LENGTH}-character limit (received ${text.length} characters).`,
+      );
+    }
+
+    const body: Record<string, unknown> = {};
+    if (content !== undefined) {
+      body.content = content;
+    }
+    if (options.embeds !== undefined) {
+      body.embeds = options.embeds;
+    }
     if (options.repliedUser === false) {
       body.allowed_mentions = {
         parse: [],
@@ -788,14 +1088,40 @@ export class DiscordClient {
       };
     }
 
-    const updated = await this.request<DiscordMessage>(
-      "PATCH",
-      `/channels/${safeChannelId}/messages/${safeMessageId}`,
-      {
-        body,
-        context: "edit_message",
-      },
-    );
+    let updated: DiscordMessage;
+    if (hasFiles && options.files) {
+      if (options.replaceAttachments !== false) {
+        body.attachments = [];
+      }
+      const formData = new FormData();
+      formData.append("payload_json", JSON.stringify(body));
+      options.files.forEach((file, idx) => {
+        const bytes = new Uint8Array(file.data.byteLength);
+        bytes.set(file.data);
+        const blob = new Blob([bytes], {
+          type: file.contentType || "application/octet-stream",
+        });
+        formData.append(`files[${idx}]`, blob, file.filename);
+      });
+      updated = await this.request<DiscordMessage>(
+        "PATCH",
+        `/channels/${safeChannelId}/messages/${safeMessageId}`,
+        {
+          formData,
+          timeoutMs: Math.max(this.requestTimeoutMs, 60_000),
+          context: "edit_message",
+        },
+      );
+    } else {
+      updated = await this.request<DiscordMessage>(
+        "PATCH",
+        `/channels/${safeChannelId}/messages/${safeMessageId}`,
+        {
+          body,
+          context: "edit_message",
+        },
+      );
+    }
 
     return summarizeMessage(updated);
   }
@@ -819,6 +1145,29 @@ export class DiscordClient {
     };
   }
 
+  async updateChannel(
+    channelId: string,
+    options: {
+      topic?: string | null;
+      permissionOverwrites?: Array<{
+        id: string;
+        type: 0 | 1;
+        allow: string;
+        deny: string;
+      }>;
+    },
+  ): Promise<DiscordChannel> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const body: Record<string, unknown> = {};
+    if (options.topic !== undefined) {
+      body.topic = options.topic;
+    }
+    if (options.permissionOverwrites !== undefined) {
+      body.permission_overwrites = options.permissionOverwrites;
+    }
+    return this.request<DiscordChannel>("PATCH", `/channels/${safeChannelId}`, { body });
+  }
+
   async deleteChannel(
     channelId: string,
   ): Promise<{ deleted: true; channel_id: string }> {
@@ -828,6 +1177,135 @@ export class DiscordClient {
       deleted: true,
       channel_id: safeChannelId,
     };
+  }
+
+  async getChannel(channelId: string): Promise<DiscordChannel> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    return this.request<DiscordChannel>("GET", `/channels/${safeChannelId}`);
+  }
+
+  async listActiveThreads(
+    guildId: string,
+    parentChannelId?: string,
+  ): Promise<ThreadSummary[]> {
+    const safeGuildId = assertSnowflake(guildId, "guild_id");
+    const safeParentId = parentChannelId
+      ? assertSnowflake(parentChannelId, "parent_channel_id")
+      : undefined;
+    const resp = await this.request<{ threads?: DiscordChannel[] }>(
+      "GET",
+      `/guilds/${safeGuildId}/threads/active`,
+    );
+    const threads = Array.isArray(resp?.threads) ? resp.threads : [];
+    return threads
+      .filter(
+        (t) =>
+          isThreadChannelType(t.type) &&
+          (!safeParentId || t.parent_id === safeParentId) &&
+          !t.thread_metadata?.archived,
+      )
+      .map(summarizeThread);
+  }
+
+  async listArchivedThreads(channelId: string): Promise<ThreadSummary[]> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const byId = new Map<string, ThreadSummary>();
+    for (const kind of ["public", "private"] as const) {
+      try {
+        const resp = await this.request<{ threads?: DiscordChannel[] }>(
+          "GET",
+          `/channels/${safeChannelId}/threads/archived/${kind}`,
+          { query: { limit: 50 } },
+        );
+        const list = Array.isArray(resp?.threads) ? resp.threads : [];
+        for (const t of list) {
+          if (isThreadChannelType(t.type)) {
+            byId.set(t.id, { ...summarizeThread(t), archived: true });
+          }
+        }
+      } catch (err) {
+        // Private archived threads may return 403 if not a member or unsupported on channel type
+        if (kind === "public") {
+          throw err;
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  async createThread(
+    channelId: string,
+    options: {
+      name: string;
+      type?: 11 | 12;
+      autoArchiveDuration?: number;
+      messageId?: string;
+    },
+  ): Promise<ThreadSummary> {
+    const safeChannelId = assertSnowflake(channelId, "channel_id");
+    const cleanName = options.name.trim().slice(0, 100);
+    if (!cleanName) {
+      throw new Error("Thread name must not be empty.");
+    }
+    const body: Record<string, unknown> = {
+      name: cleanName,
+    };
+    if (
+      typeof options.autoArchiveDuration === "number" &&
+      [60, 1440, 4320, 10080].includes(options.autoArchiveDuration)
+    ) {
+      body.auto_archive_duration = options.autoArchiveDuration;
+    }
+
+    let endpoint: string;
+    if (options.messageId) {
+      const safeMsgId = assertSnowflake(options.messageId, "message_id");
+      endpoint = `/channels/${safeChannelId}/messages/${safeMsgId}/threads`;
+    } else {
+      body.type = options.type === 12 ? 12 : 11;
+      endpoint = `/channels/${safeChannelId}/threads`;
+    }
+
+    const created = await this.request<DiscordChannel>("POST", endpoint, { body });
+    return summarizeThread(created);
+  }
+
+  async addThreadMember(threadId: string, userId: string): Promise<void> {
+    const safeThreadId = assertSnowflake(threadId, "thread_id");
+    const safeUserId = assertSnowflake(userId, "user_id");
+    await this.request<void>("PUT", `/channels/${safeThreadId}/thread-members/${safeUserId}`);
+  }
+
+  async updateThread(
+    threadId: string,
+    options: {
+      archived?: boolean;
+      locked?: boolean;
+      autoArchiveDuration?: number;
+      name?: string;
+    },
+  ): Promise<ThreadSummary> {
+    const safeThreadId = assertSnowflake(threadId, "thread_id");
+    const body: Record<string, unknown> = {};
+    if (typeof options.archived === "boolean") {
+      body.archived = options.archived;
+    }
+    if (typeof options.locked === "boolean") {
+      body.locked = options.locked;
+    }
+    if (
+      typeof options.autoArchiveDuration === "number" &&
+      [60, 1440, 4320, 10080].includes(options.autoArchiveDuration)
+    ) {
+      body.auto_archive_duration = options.autoArchiveDuration;
+    }
+    if (typeof options.name === "string" && options.name.trim()) {
+      body.name = options.name.trim().slice(0, 100);
+    }
+    const updated = await this.request<DiscordChannel>("PATCH", `/channels/${safeThreadId}`, {
+      body,
+    });
+    return summarizeThread(updated);
   }
 
   async nukeChannel(

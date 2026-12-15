@@ -9,6 +9,7 @@ import {
   buildCopilotCliArgs,
   buildSanitizedChildEnv,
   CopilotBridge,
+  formatFairNukeTranscript,
   formatProgressMessage,
   spawnCopilotCli,
   splitDiscordMessage,
@@ -16,6 +17,7 @@ import {
   type CopilotBridgeDiscordClient,
   type CopilotCliRunRequest,
   type CopilotCliRunResult,
+  type NukeSnapshotMessage,
 } from "../dist/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/events.js";
 
@@ -1080,7 +1082,7 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 30));
       const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
-      assert.match(modelUpdatedMsg?.content ?? "", /Updated your Copilot model settings/i);
+      assert.match(modelUpdatedMsg?.content ?? "", /Updated \*\*main chat\*\*/i);
       assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
       const userStatusMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
       assert.ok(userStatusMsg?.content.includes(userStatus.session_id!));
@@ -2162,6 +2164,1482 @@ describe("CopilotBridge behavior", () => {
             m.replyToMessageId === "600000000000000813" &&
             m.content.includes("Copilot Bridge Status"),
         ),
+      );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("manages Copilot sessions via Discord threads with single-owner enforcement, persistence, removed !session commands, and !nuke active carryover + archived summarization", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-threads-"));
+    try {
+      const ACTIVE_THREAD = "920000000000000001";
+      const ARCHIVED_THREAD = "920000000000000002";
+      const NEW_CHANNEL = "920000000000000099";
+      const RECREATED_THREAD = "920000000000000101";
+      const RECREATED_THREAD_2 = "920000000000000102";
+
+      const { client, calls } = createFakeDiscordClient();
+      const addedMembers: Array<{ threadId: string; userId: string }> = [];
+      const createdThreads: Array<{ parentId: string; name: string; type?: number }> = [];
+      const deletedChannels: string[] = [];
+      const summaryPrompts: string[] = [];
+      let createSeq = 0;
+
+      client.listActiveThreads = async () => [
+        {
+          id: ACTIVE_THREAD,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "active-feature",
+          type: 11,
+          archived: false,
+          locked: false,
+          auto_archive_duration: 1440,
+        },
+      ];
+      client.listArchivedThreads = async () => [
+        {
+          id: ARCHIVED_THREAD,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "finished-bugfix",
+          type: 11,
+          archived: true,
+          locked: false,
+          auto_archive_duration: 1440,
+        },
+      ];
+      client.createThread = async (parentId, opts) => {
+        createdThreads.push({ parentId, name: opts.name, type: opts.type });
+        const nextId = createSeq++ === 0 ? RECREATED_THREAD : RECREATED_THREAD_2;
+        return {
+          id: nextId,
+          guild_id: GUILD_ID,
+          parent_id: parentId,
+          owner_id: BOT_ID,
+          name: opts.name,
+          type: opts.type ?? 11,
+          archived: false,
+          locked: false,
+          auto_archive_duration: opts.autoArchiveDuration ?? 1440,
+        };
+      };
+      client.addThreadMember = async (threadId, userId) => {
+        addedMembers.push({ threadId, userId });
+      };
+      client.deleteChannel = async (channelId) => {
+        deletedChannels.push(channelId);
+        return { id: channelId, name: "deleted" };
+      };
+      client.getMessages = async (channelId) => {
+        if (channelId === ARCHIVED_THREAD) {
+          return {
+            messages: [
+              {
+                id: "920000000000000801",
+                channel_id: ARCHIVED_THREAD,
+                author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                content: "Fixed the shader compile crash in pipeline",
+                timestamp: "2026-12-11T10:00:00.000Z",
+                attachments: [],
+                embeds: 0,
+                reply_to_message_id: null,
+              },
+            ],
+          };
+        }
+        if (channelId === RECREATED_THREAD) {
+          return {
+            messages: [
+              {
+                id: "920000000000000802",
+                channel_id: RECREATED_THREAD,
+                author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                content: "Drafted the thread clear plan and verified benchmarks",
+                timestamp: "2026-12-11T17:45:00.000Z",
+                attachments: [],
+                embeds: 0,
+                reply_to_message_id: null,
+              },
+            ],
+          };
+        }
+        return { messages: [] };
+      };
+      client.nukeChannel = async (channelId, opts) => {
+        const result = {
+          guild_id: GUILD_ID,
+          old_channel_id: channelId,
+          new_channel_id: NEW_CHANNEL,
+          name: "magic-maid",
+          parent_id: null,
+          position: 0,
+          overwrites_copied: 2,
+          env_updated: false,
+          env_file_path: null,
+        };
+        if (opts?.beforeDelete) {
+          await opts.beforeDelete({
+            guild_id: GUILD_ID,
+            old_channel_id: channelId,
+            new_channel_id: NEW_CHANNEL,
+            name: "magic-maid",
+            parent_id: null,
+          });
+        }
+        return result;
+      };
+
+      const usedSessionIds: Array<{ channelId: string; sessionId: string; prompt: string }> = [];
+      const config: CopilotBridgeConfig = {
+        ...makeConfig(tmpDir),
+        allowedUserIds: [ALLOWED_USER, OTHER_USER],
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+        nukeSummaryEnabled: true,
+      };
+
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async (req) => {
+          const sid = req.args[req.args.indexOf("--session-id") + 1] ?? "";
+          const promptIdx = req.args.indexOf("-p");
+          const prompt = promptIdx >= 0 ? req.args[promptIdx + 1] ?? "" : "";
+          if (prompt.includes("<archived_threads>")) {
+            summaryPrompts.push(prompt);
+            return { stdout: "- Fixed shader compile crash (archived thread)", stderr: "", exitCode: 0, timedOut: false };
+          }
+          const chMatch = /channel (\d+)/.exec(prompt);
+          usedSessionIds.push({ channelId: chMatch?.[1] ?? "", sessionId: sid, prompt });
+          return { stdout: `ok:${sid.slice(0, 8)}`, stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      const mainSid = bridge.getStatus().users.find((u) => u.user_id === ALLOWED_USER)!.session_id!;
+
+      // 1. Old !sessions / !session commands are NO LONGER intercepted as manual session commands
+      bridge.handleEvent(makeEvent({ id: "600000000000000901", content: `<@${BOT_ID}> !sessions` }), BOT_ID);
+      await bridge.waitForIdle();
+      const oldCmdReply = calls.sent.find((m) => m.replyToMessageId === "600000000000000901");
+      assert.equal(oldCmdReply?.content, `ok:${mainSid.slice(0, 8)}`);
+
+      // 2. Creating an active thread gives it a distinct Copilot session from main
+      bridge.handleThreadCreate({
+        id: ACTIVE_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "active-feature",
+        type: 11,
+        archived: false,
+        autoArchiveDuration: 1440,
+      });
+      bridge.handleThreadCreate({
+        id: ARCHIVED_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "finished-bugfix",
+        type: 11,
+        archived: true,
+        autoArchiveDuration: 1440,
+      });
+
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000902",
+          channel_id: ACTIVE_THREAD,
+          content: `<@${BOT_ID}> work inside thread`,
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      const threadEntry = bridge.getThreadSessions().find((t) => t.thread_id === ACTIVE_THREAD);
+      assert.ok(threadEntry?.session_id);
+      assert.notEqual(threadEntry.session_id, mainSid);
+      assert.equal(usedSessionIds.at(-1)?.sessionId, threadEntry.session_id);
+
+      // 3. Single-owner enforcement: OTHER_USER cannot access ALLOWED_USER's thread session!
+      const turnsBefore = usedSessionIds.length;
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000000903",
+          channel_id: ACTIVE_THREAD,
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> let me peek`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(usedSessionIds.length, turnsBefore);
+      const blockedReply = calls.sent.find((m) => m.replyToMessageId === "600000000000000903");
+      assert.match(
+        blockedReply?.content ?? "",
+        new RegExp(`Only the thread creator \\(<@${ALLOWED_USER}>\\) can access this thread's Copilot session`, "i"),
+      );
+
+      // 4. Thread session mappings persist across bridge restart!
+      bridge.stop();
+      const restarted = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async (req) => {
+          const sid = req.args[req.args.indexOf("--session-id") + 1] ?? "";
+          const promptIdx = req.args.indexOf("-p");
+          const prompt = promptIdx >= 0 ? req.args[promptIdx + 1] ?? "" : "";
+          if (prompt.includes("<archived_threads>") || prompt.includes("<transcript>")) {
+            summaryPrompts.push(prompt);
+            return { stdout: "- Summary bullet from Maid's Report", stderr: "", exitCode: 0, timedOut: false };
+          }
+          const chMatch = /channel (\d+)/.exec(prompt);
+          usedSessionIds.push({ channelId: chMatch?.[1] ?? "", sessionId: sid, prompt });
+          return { stdout: `ok:${sid.slice(0, 8)}`, stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      const restoredEntry = restarted.getThreadSessions().find((t) => t.thread_id === ACTIVE_THREAD);
+      assert.equal(restoredEntry?.session_id, threadEntry.session_id);
+      assert.equal(restoredEntry?.owner_user_id, ALLOWED_USER);
+
+      // 5. Main channel !nuke carries over ONLY active threads (preserving exact session_id & owner)
+      //    and summarizes archived threads in the new main channel's Maid's Report!
+      restarted.handleEvent(
+        makeEvent({ id: "600000000000000904", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(createdThreads.length, 1);
+      assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
+      assert.equal(createdThreads[0].name, "active-feature");
+      assert.deepEqual(addedMembers, [{ threadId: RECREATED_THREAD, userId: ALLOWED_USER }]);
+
+      // Old thread IDs (both active and archived) are cleared; new thread ID maps to the preserved session_id!
+      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ACTIVE_THREAD), false);
+      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ARCHIVED_THREAD), false);
+      const carriedEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD);
+      assert.equal(carriedEntry?.session_id, threadEntry.session_id);
+      assert.equal(carriedEntry?.owner_user_id, ALLOWED_USER);
+      assert.equal(carriedEntry?.parent_channel_id, NEW_CHANNEL);
+
+      // Archived thread content was included in Maid's Report summary prompt!
+      assert.equal(summaryPrompts.length, 1);
+      assert.match(summaryPrompts[0], /finished-bugfix/);
+      assert.match(summaryPrompts[0], /Fixed the shader compile crash in pipeline/);
+
+      // 6. !nuke inside a thread recreates & clears that thread just like channel !nuke:
+      //    preserves Copilot session_id, posts Maid's Report in the new thread, re-adds owner, and deletes old thread!
+      restarted.handleEvent(
+        makeEvent({
+          id: "600000000000000905",
+          channel_id: RECREATED_THREAD,
+          content: `<@${BOT_ID}> !nuke`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(deletedChannels, [RECREATED_THREAD]);
+      assert.equal(createdThreads.length, 2);
+      assert.equal(createdThreads[1].parentId, NEW_CHANNEL);
+      assert.equal(createdThreads[1].name, "active-feature");
+      assert.deepEqual(addedMembers.at(-1), { threadId: RECREATED_THREAD_2, userId: ALLOWED_USER });
+      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === RECREATED_THREAD), false);
+      const nukedThreadEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD_2);
+      assert.equal(nukedThreadEntry?.session_id, threadEntry.session_id);
+      assert.equal(nukedThreadEntry?.owner_user_id, ALLOWED_USER);
+      assert.equal(nukedThreadEntry?.parent_channel_id, NEW_CHANNEL);
+      // Maid's Report summarized the cleared thread into the replacement thread
+      assert.equal(summaryPrompts.length, 2);
+      assert.match(summaryPrompts[1], /Drafted the thread clear plan and verified benchmarks/);
+      assert.ok(
+        calls.edited.some(
+          (e) =>
+            e.channelId === RECREATED_THREAD_2 &&
+            e.content.includes("Maid's Report") &&
+            e.content.includes("Summary bullet from Maid's Report"),
+        ),
+      );
+
+      restarted.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports thread !pin / !unpin with silent auto-unarchive, startup reconciliation, and guaranteed !nuke survival", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-pin-"));
+    try {
+      const PINNED_THREAD = "930000000000000001";
+      const DELETED_PINNED_THREAD = "930000000000000002";
+      const NEW_CHANNEL = "930000000000000099";
+      const RECREATED_PINNED = "930000000000000101";
+
+      const { client, calls } = createFakeDiscordClient();
+      const updatedThreads: Array<{
+        threadId: string;
+        archived?: boolean;
+        autoArchiveDuration?: number;
+        name?: string;
+      }> = [];
+      const createdThreads: Array<{ parentId: string; name: string; autoArchiveDuration?: number }> = [];
+
+      client.updateThread = async (threadId, opts) => {
+        updatedThreads.push({
+          threadId,
+          archived: opts.archived,
+          autoArchiveDuration: opts.autoArchiveDuration,
+          ...(opts.name ? { name: opts.name } : {}),
+        });
+        return {
+          id: threadId,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: opts.name ?? "⚲ long-project",
+          type: 11,
+          archived: Boolean(opts.archived),
+          locked: false,
+          auto_archive_duration: opts.autoArchiveDuration ?? 10080,
+        };
+      };
+      client.getChannel = async (channelId) => {
+        if (channelId === CHANNEL_ID || channelId === NEW_CHANNEL) {
+          return {
+            id: channelId,
+            guild_id: GUILD_ID,
+            name: "magic-maid",
+            type: 0,
+          };
+        }
+        if (channelId === DELETED_PINNED_THREAD) {
+          const err = new Error("Unknown Channel") as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        return {
+          id: channelId,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "long-project",
+          type: 11,
+          thread_metadata: { archived: true, auto_archive_duration: 10080 },
+        };
+      };
+      client.listActiveThreads = async () => [];
+      client.listArchivedThreads = async () => [
+        {
+          id: PINNED_THREAD,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "long-project",
+          type: 11,
+          archived: true,
+          locked: false,
+          auto_archive_duration: 10080,
+        },
+      ];
+      client.createThread = async (parentId, opts) => {
+        createdThreads.push({
+          parentId,
+          name: opts.name,
+          autoArchiveDuration: opts.autoArchiveDuration,
+        });
+        return {
+          id: RECREATED_PINNED,
+          guild_id: GUILD_ID,
+          parent_id: parentId,
+          owner_id: BOT_ID,
+          name: opts.name,
+          type: opts.type ?? 11,
+          archived: false,
+          locked: false,
+          auto_archive_duration: opts.autoArchiveDuration ?? 10080,
+        };
+      };
+      client.addThreadMember = async () => {};
+      client.getMessages = async () => ({ messages: [] });
+      client.nukeChannel = async (channelId) => ({
+        guild_id: GUILD_ID,
+        old_channel_id: channelId,
+        new_channel_id: NEW_CHANNEL,
+        name: "magic-maid",
+        parent_id: null,
+        position: 0,
+        overwrites_copied: 1,
+        env_updated: false,
+        env_file_path: null,
+      });
+
+      const config: CopilotBridgeConfig = {
+        ...makeConfig(tmpDir),
+        allowedUserIds: [ALLOWED_USER, OTHER_USER],
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+      };
+
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      });
+
+      // 1. !pin in main channel returns helpful hint
+      bridge.handleEvent(makeEvent({ id: "600000000000001001", content: `<@${BOT_ID}> !pin` }), BOT_ID);
+      await new Promise((r) => setTimeout(r, 20));
+      const mainPinReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001001");
+      assert.match(mainPinReply?.content ?? "", /inside a Discord thread/i);
+
+      // 2. Register thread + !pin inside thread
+      bridge.handleThreadCreate({
+        id: PINNED_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "long-project",
+        type: 11,
+        archived: false,
+      });
+      bridge.handleThreadCreate({
+        id: DELETED_PINNED_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "gone-offline",
+        type: 11,
+        archived: false,
+      });
+
+      // Non-owner cannot pin someone else's thread
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000001002",
+          channel_id: PINNED_THREAD,
+          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
+          content: `<@${BOT_ID}> !pin`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, undefined);
+
+      // Owner pins both threads
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000001003", channel_id: PINNED_THREAD, content: `<@${BOT_ID}> !pin` }),
+        BOT_ID,
+      );
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000001004", channel_id: DELETED_PINNED_THREAD, content: `<@${BOT_ID}> !pin` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pinnedEntry = bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD);
+      assert.equal(pinnedEntry?.pinned, true);
+      assert.equal(pinnedEntry?.name, "⚲ long-project");
+      assert.ok(
+        updatedThreads.some(
+          (u) =>
+            u.threadId === PINNED_THREAD &&
+            u.archived === false &&
+            u.autoArchiveDuration === 10080 &&
+            u.name === "⚲ long-project",
+        ),
+      );
+
+      // !status inside pinned thread shows 📌 pinned (while sidebar title uses ⚲)
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000001005", channel_id: PINNED_THREAD, content: `<@${BOT_ID}> !status` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const statusReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001005");
+      assert.match(statusReply?.content ?? "", /📌 pinned/);
+
+      // 3. Gateway THREAD_UPDATE archiving a pinned thread triggers silent auto-unarchive
+      const updateCountBefore = updatedThreads.length;
+      bridge.handleThreadUpdate({
+        id: PINNED_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "⚲ long-project",
+        type: 11,
+        archived: true,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(updatedThreads.length, updateCountBefore + 1);
+      assert.deepEqual(updatedThreads.at(-1), {
+        threadId: PINNED_THREAD,
+        archived: false,
+        autoArchiveDuration: 10080,
+      });
+      assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.archived, false);
+
+      // 3b. Manual rename of a pinned thread without ⚲ automatically re-applies ⚲ (and strips legacy 📌/📍)
+      const countBeforeRename = updatedThreads.length;
+      bridge.handleThreadUpdate({
+        id: PINNED_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "📌renamed-project",
+        type: 11,
+        archived: false,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(updatedThreads.length, countBeforeRename + 1);
+      assert.deepEqual(updatedThreads.at(-1), {
+        threadId: PINNED_THREAD,
+        archived: undefined,
+        autoArchiveDuration: undefined,
+        name: "⚲ renamed-project",
+      });
+      assert.equal(
+        bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.name,
+        "⚲ renamed-project",
+      );
+
+      // 4. Restart persists pinned flag; reconcilePinnedThreads auto-unarchives archived pinned thread, ensures ⚲ prefix, & prunes 404
+      bridge.stop();
+      const restarted = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      });
+      assert.equal(restarted.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, true);
+      const countBeforeReconcile = updatedThreads.length;
+      await restarted.reconcilePinnedThreads();
+      assert.ok(updatedThreads.length >= countBeforeReconcile + 1);
+      assert.ok(
+        updatedThreads
+          .slice(countBeforeReconcile)
+          .some((u) => u.threadId === PINNED_THREAD && u.archived === false),
+      );
+      assert.ok(
+        updatedThreads
+          .slice(countBeforeReconcile)
+          .some((u) => u.threadId === PINNED_THREAD && u.name === "⚲ long-project"),
+      );
+      assert.equal(
+        restarted.getThreadSessions().some((t) => t.thread_id === DELETED_PINNED_THREAD),
+        false,
+      );
+
+      // 5. Main channel !nuke carries over pinned thread even when Discord lists it as archived, preserving pinned + ⚲ name + session_id!
+      const originalSid = pinnedEntry!.session_id;
+      restarted.handleEvent(
+        makeEvent({ id: "600000000000001006", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(createdThreads.length, 1);
+      assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
+      assert.equal(createdThreads[0].name, "⚲ long-project");
+      assert.equal(createdThreads[0].autoArchiveDuration, 10080);
+      const carriedPinned = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
+      assert.equal(carriedPinned?.pinned, true);
+      assert.equal(carriedPinned?.name, "⚲ long-project");
+      assert.equal(carriedPinned?.session_id, originalSid);
+
+      // 6. !unpin strips 📍 prefix and disables auto-unarchive
+      restarted.handleEvent(
+        makeEvent({ id: "600000000000001007", channel_id: RECREATED_PINNED, content: `<@${BOT_ID}> !unpin` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const afterUnpinEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
+      assert.equal(afterUnpinEntry?.pinned, undefined);
+      assert.equal(afterUnpinEntry?.name, "long-project");
+      assert.ok(
+        updatedThreads.some((u) => u.threadId === RECREATED_PINNED && u.name === "long-project"),
+      );
+      const countAfterUnpin = updatedThreads.length;
+      restarted.handleThreadUpdate({
+        id: RECREATED_PINNED,
+        guildId: GUILD_ID,
+        parentId: NEW_CHANNEL,
+        ownerId: ALLOWED_USER,
+        name: "long-project",
+        type: 11,
+        archived: true,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(updatedThreads.length, countAfterUnpin);
+
+      restarted.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks main-channel !nuke while any child thread has an active turn or in-flight thread !nuke", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-guard-"));
+    try {
+      const CHILD_THREAD = "940000000000000001";
+      const NEW_CHANNEL = "940000000000000099";
+      const { client, calls } = createFakeDiscordClient();
+      let nukeCount = 0;
+      let releaseThreadTurn!: () => void;
+      const threadTurnGate = new Promise<void>((resolve) => {
+        releaseThreadTurn = resolve;
+      });
+      let threadTurnStarted!: () => void;
+      const threadTurnStartedPromise = new Promise<void>((resolve) => {
+        threadTurnStarted = resolve;
+      });
+
+      client.listActiveThreads = async () => [];
+      client.listArchivedThreads = async () => [];
+      client.getMessages = async () => ({ messages: [] });
+      client.nukeChannel = async (channelId) => {
+        nukeCount += 1;
+        return {
+          guild_id: GUILD_ID,
+          old_channel_id: channelId,
+          new_channel_id: NEW_CHANNEL,
+          name: "magic-maid",
+          parent_id: null,
+          position: 0,
+          overwrites_copied: 1,
+          env_updated: false,
+          env_file_path: null,
+        };
+      };
+
+      const config: CopilotBridgeConfig = {
+        ...makeConfig(tmpDir),
+        allowedUserIds: [ALLOWED_USER, OTHER_USER],
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+      };
+
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        cliRunner: async () => {
+          threadTurnStarted();
+          await threadTurnGate;
+          return { stdout: "done in thread", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      bridge.handleThreadCreate({
+        id: CHILD_THREAD,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: OTHER_USER,
+        name: "friend-iot",
+        type: 11,
+        archived: false,
+      });
+
+      // Start an active turn in OTHER_USER's child thread
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000001101",
+          channel_id: CHILD_THREAD,
+          author: { id: OTHER_USER, username: "friend_user", global_name: "Friend", bot: false },
+          content: `<@${BOT_ID}> run long task`,
+        }),
+        BOT_ID,
+      );
+      await threadTurnStartedPromise;
+
+      // Admin tries to !nuke the main channel while OTHER_USER's thread turn is active -> BLOCKED
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000001102", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(nukeCount, 0);
+      const blockedReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001102");
+      assert.match(
+        blockedReply?.content ?? "",
+        new RegExp(`active Copilot turn is currently running in thread <#${CHILD_THREAD}>`, "i"),
+      );
+
+      // Once the child thread turn completes, main-channel !nuke succeeds cleanly
+      releaseThreadTurn();
+      await bridge.waitForIdle();
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000001103", content: `<@${BOT_ID}> !nuke` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(nukeCount, 1);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces 24h cutoff on !nuke fetch and fairly budgets per-user threads so bursts never evict earlier users", async () => {
+    // 1. Unit test per-user water-filling budget allocation
+    const msgs: NukeSnapshotMessage[] = [
+      {
+        id: "1",
+        authorId: OTHER_USER,
+        authorLabel: "Friend",
+        isBot: false,
+        replyToMessageId: null,
+        timestamp: "2026-12-11T10:00:00.000Z",
+        content: "Can you inspect the new ASR model and set it up on the GPU host?",
+        attachments: [],
+      },
+      {
+        id: "2",
+        authorId: BOT_ID,
+        authorLabel: "Teto",
+        isBot: true,
+        replyToMessageId: "1",
+        timestamp: "2026-12-11T10:01:00.000Z",
+        content: "The GPU server is wedged after a model failed to stop.",
+        attachments: [],
+      },
+    ];
+    for (let i = 0; i < 25; i++) {
+      msgs.push({
+        id: String(10 + i),
+        authorId: ALLOWED_USER,
+        authorLabel: "Owner",
+        isBot: false,
+        replyToMessageId: null,
+        timestamp: `2026-12-11T17:${String(i).padStart(2, "0")}:00.000Z`,
+        content: `Burst message ${i}: ${"x".repeat(120)}`,
+        attachments: [],
+      });
+    }
+
+    const fair = formatFairNukeTranscript(msgs, 900);
+    assert.ok(fair.length <= 900);
+    assert.match(fair, /Friend\]: Can you inspect the new ASR model/);
+    assert.match(fair, /Teto \(bot\)\]: The GPU server is wedged/);
+    assert.match(fair, /Burst message 24:/);
+    // Chronological order preserved (Friend before Owner's latest burst)
+    assert.ok(fair.indexOf("Friend") < fair.indexOf("Burst message 24"));
+
+    // 2. End-to-end !nuke 24h cutoff test: messages older than 24h stop pagination and are omitted
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-24h-"));
+    try {
+      const { client } = createFakeDiscordClient();
+      const NEW_CH = "444444444444444911";
+      let pageCalls = 0;
+      const capturedPrompts: string[] = [];
+
+      client.getMessages = async (channelId) => {
+        pageCalls += 1;
+        return {
+          channel_id: channelId,
+          count: 3,
+          messages: [
+            {
+              id: "600000000000001003",
+              channel_id: channelId,
+              author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+              content: "Recent topic 2 hours ago",
+              timestamp: "2026-12-11T16:00:00.000Z",
+              edited_timestamp: null,
+              reply_to_message_id: null,
+              attachments: [],
+              embed_count: 0,
+              reactions: [],
+            },
+            {
+              id: "600000000000001002",
+              channel_id: channelId,
+              author: { id: OTHER_USER, username: "friend", global_name: "Friend", bot: false },
+              content: "Friend 20 hours ago",
+              timestamp: "2026-12-10T22:00:00.000Z",
+              edited_timestamp: null,
+              reply_to_message_id: null,
+              attachments: [],
+              embed_count: 0,
+              reactions: [],
+            },
+            {
+              id: "600000000000001001",
+              channel_id: channelId,
+              author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+              content: "Ancient topic 30 hours ago",
+              timestamp: "2026-12-10T12:00:00.000Z",
+              edited_timestamp: null,
+              reply_to_message_id: null,
+              attachments: [],
+              embed_count: 0,
+              reactions: [],
+            },
+          ],
+        };
+      };
+      client.nukeChannel = async (channelId, opts) => {
+        const res = {
+          old_channel_id: channelId,
+          new_channel_id: NEW_CH,
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 1,
+        };
+        if (opts?.beforeDelete) await opts.beforeDelete(res);
+        return res;
+      };
+
+      const bridge = new CopilotBridge({
+        config: {
+          ...makeConfig(tmpDir),
+          nukeSummaryEnabled: true,
+          nukeSummaryMaxMessages: 1000,
+        },
+        client,
+        cliRunner: async (req) => {
+          capturedPrompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
+          return { stdout: "All tidy!", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000001004",
+          content: `<@${BOT_ID}> !nuke`,
+          timestamp: "2026-12-11T18:00:00.000Z",
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(pageCalls, 1);
+      assert.equal(capturedPrompts.length, 1);
+      assert.match(capturedPrompts[0], /Recent topic 2 hours ago/);
+      assert.match(capturedPrompts[0], /Friend 20 hours ago/);
+      assert.doesNotMatch(capturedPrompts[0], /Ancient topic 30 hours ago/);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-formats narrow Markdown tables as compact code blocks and wide tables as PNG attachments on replies", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-tables-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+      let turn = 0;
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        tablePngRenderer: async (tables) => tables.map(() => fakePng),
+        cliRunner: async () => {
+          turn += 1;
+          if (turn === 1) {
+            return {
+              stdout: "Narrow:\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+              stderr: "",
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            stdout:
+              "Wide comparison:\n| Section | Japanese | English | Status |\n| --- | --- | --- | --- |\n| Verse 1 | オマジナイの衣装ひとつ抱いて | Holding close my lucky little dress | Locked |",
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      });
+
+      bridge.handleEvent(makeEvent({ id: "600000000000001101", content: `<@${BOT_ID}> narrow` }), BOT_ID);
+      await bridge.waitForIdle();
+      const r1 = calls.sent.find((m) => m.replyToMessageId === "600000000000001101");
+      assert.match(r1?.content ?? "", /```\n┌───┬───┐/);
+      assert.equal(r1?.files, undefined);
+
+      bridge.handleEvent(makeEvent({ id: "600000000000001102", content: `<@${BOT_ID}> wide` }), BOT_ID);
+      await bridge.waitForIdle();
+      const r2 = calls.sent.find((m) => m.replyToMessageId === "600000000000001102");
+      assert.equal(r2?.content, "Wide comparison:");
+      assert.equal(r2?.files?.length, 1);
+      assert.equal(r2?.files?.[0].filename, "table.png");
+      assert.equal(r2?.files?.[0].contentType, "image/png");
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("posts thread banners on creation (lock -> PNG + forwarded main video + lyrics -> webhook repost & delete -> unlock), thread !nuke, and main !nuke carry-over", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-banners-"));
+    try {
+      const bannerPngPath = path.join(tmpDir, "magic-maid-banner.png");
+      const bannerVidPath = path.join(tmpDir, "magic-maid.mp4");
+      const bannerTextPath = path.join(tmpDir, "banner-caption.txt");
+      writeFileSync(bannerPngPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+      writeFileSync(bannerVidPath, new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]));
+      writeFileSync(bannerTextPath, "Today, I'm a maid under a spell", "utf8");
+
+      const INITIAL_MAIN_VIDEO_MSG_ID = "700000000000000010";
+      writeFileSync(
+        path.join(tmpDir, "banner-video-refs.json"),
+        JSON.stringify({
+          refs: {
+            [CHANNEL_ID]: {
+              channel_id: CHANNEL_ID,
+              message_id: INITIAL_MAIN_VIDEO_MSG_ID,
+              filename: "magic-maid.mp4",
+              updated_at: "2026-12-14T00:00:01.000Z",
+            },
+          },
+        }),
+        "utf8",
+      );
+      const NEW_THREAD_1 = "710000000000000001";
+      const NEW_THREAD_2 = "710000000000000002";
+      const NUKED_THREAD_1 = "710000000000000003";
+      const NEW_MAIN_CHANNEL = "720000000000000001";
+      const CARRIED_THREAD = "710000000000000004";
+      const FALLBACK_THREAD = "710000000000000005";
+
+      const { client, calls } = createFakeDiscordClient();
+      const timeline: string[] = [];
+      let nextMsgSeq = 750000000000000000n;
+      const nextId = () => {
+        nextMsgSeq += 1n;
+        return nextMsgSeq.toString();
+      };
+
+      const origSend = client.sendMessage.bind(client);
+      client.sendMessage = async (channelId, content, options) => {
+        const res = await origSend(channelId, content, options);
+        const tag = options?.files?.length
+          ? `upload:${options.files.map((f) => f.filename).join(",")}`
+          : `text:${content.slice(0, 24)}`;
+        timeline.push(`send(${channelId},${tag})`);
+        return res;
+      };
+
+      let failForward = false;
+      const forwarded: Array<{ target: string; sourceChannel: string; sourceMessage: string }> = [];
+      client.forwardMessage = async (targetChannelId, sourceChannelId, sourceMessageId) => {
+        if (failForward) {
+          throw new Error("HTTP 404: Unknown Message");
+        }
+        const id = nextId();
+        forwarded.push({
+          target: targetChannelId,
+          sourceChannel: sourceChannelId,
+          sourceMessage: sourceMessageId,
+        });
+        timeline.push(`forward(${targetChannelId}<-${sourceChannelId}/${sourceMessageId})`);
+        return {
+          id,
+          channel_id: targetChannelId,
+          author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+          content: "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      };
+
+      const threadLocks: Array<{ threadId: string; locked?: boolean }> = [];
+      client.updateThread = async (threadId, opts) => {
+        threadLocks.push({ threadId, locked: opts.locked });
+        timeline.push(`lock(${threadId},${String(opts.locked)})`);
+        return {
+          id: threadId,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "thread",
+          type: 11,
+          archived: Boolean(opts.archived),
+          locked: Boolean(opts.locked),
+          auto_archive_duration: opts.autoArchiveDuration ?? 1440,
+        };
+      };
+
+      client.getGuildMember = async (_guildId, userId) => ({
+        nick: "Goshujin",
+        avatar: "server_av_hash",
+        user: {
+          id: userId,
+          username: "owner_user",
+          discriminator: "0",
+          global_name: "Owner",
+          avatar: "global_av_hash",
+        },
+      });
+
+      const webhooksCreated: string[] = [];
+      client.listChannelWebhooks = async () => [];
+      client.createWebhook = async (channelId, name) => {
+        webhooksCreated.push(`${channelId}:${name}`);
+        return {
+          id: "790000000000000001",
+          type: 1,
+          channel_id: channelId,
+          name,
+          token: "mock-wh-token",
+        };
+      };
+
+      const webhookExecs: Array<{
+        threadId?: string;
+        username?: string;
+        avatarUrl?: string;
+        content?: string;
+        id: string;
+      }> = [];
+      client.executeWebhook = async (_whId, _whToken, opts) => {
+        const id = nextId();
+        webhookExecs.push({
+          threadId: opts.threadId,
+          username: opts.username,
+          avatarUrl: opts.avatarUrl,
+          content: opts.content,
+          id,
+        });
+        timeline.push(`webhook(${opts.threadId},${opts.username}:${opts.content})`);
+        return {
+          id,
+          channel_id: opts.threadId ?? CHANNEL_ID,
+          author: { id: "790000000000000001", username: opts.username ?? "User", global_name: null, bot: true },
+          content: opts.content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      };
+
+      const origDelete = client.deleteMessage!.bind(client);
+      client.deleteMessage = async (channelId, messageId) => {
+        timeline.push(`delete(${channelId},${messageId})`);
+        return origDelete(channelId, messageId);
+      };
+
+      client.getMessages = async (channelId) => {
+        if (channelId === NEW_THREAD_1) {
+          return {
+            channel_id: channelId,
+            count: 3,
+            messages: [
+              {
+                id: "700000000000000503",
+                channel_id: channelId,
+                author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+                content: "Real thread discussion to summarize",
+                timestamp: new Date().toISOString(),
+                edited_timestamp: null,
+                reply_to_message_id: null,
+                attachments: [],
+                embed_count: 0,
+                reactions: [],
+              },
+              {
+                id: "700000000000000502",
+                channel_id: channelId,
+                author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                content: "Today, I'm a maid under a spell",
+                timestamp: new Date().toISOString(),
+                edited_timestamp: null,
+                reply_to_message_id: null,
+                attachments: [],
+                embed_count: 0,
+                reactions: [],
+              },
+              {
+                id: "700000000000000501",
+                channel_id: channelId,
+                author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+                content: "",
+                timestamp: new Date().toISOString(),
+                edited_timestamp: null,
+                reply_to_message_id: null,
+                attachments: [
+                  {
+                    id: "att-png",
+                    filename: "magic-maid-banner.png",
+                    url: "https://cdn.discordapp.com/attachments/1/2/magic-maid-banner.png",
+                    content_type: "image/png",
+                    size: 38000,
+                  },
+                ],
+                embed_count: 0,
+                reactions: [],
+              },
+            ],
+          };
+        }
+        return { channel_id: channelId, count: 0, messages: [] };
+      };
+
+      let createThreadCount = 0;
+      client.createThread = async (parentId, opts) => {
+        createThreadCount += 1;
+        const id = createThreadCount === 1 ? NUKED_THREAD_1 : CARRIED_THREAD;
+        return {
+          id,
+          guild_id: GUILD_ID,
+          parent_id: parentId,
+          owner_id: BOT_ID,
+          name: opts.name,
+          type: opts.type ?? 11,
+          archived: false,
+          locked: false,
+          auto_archive_duration: opts.autoArchiveDuration ?? 1440,
+        };
+      };
+      client.addThreadMember = async () => {};
+      client.deleteChannel = async (channelId) => ({ deleted: true, channel_id: channelId });
+      client.listActiveThreads = async () => [
+        {
+          id: NUKED_THREAD_1,
+          guild_id: GUILD_ID,
+          parent_id: CHANNEL_ID,
+          owner_id: ALLOWED_USER,
+          name: "t1",
+          type: 11,
+          archived: false,
+          locked: false,
+          auto_archive_duration: 1440,
+        },
+      ];
+      client.listArchivedThreads = async () => [];
+      client.nukeChannel = async (channelId, opts) => {
+        const res = {
+          old_channel_id: channelId,
+          new_channel_id: NEW_MAIN_CHANNEL,
+          name: "magic-maid",
+          guild_id: GUILD_ID,
+          overwrites_copied: 1,
+        };
+        if (opts?.beforeDelete) {
+          await opts.beforeDelete(res);
+        }
+        return res;
+      };
+
+      const cliPrompts: string[] = [];
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          nukeBannerFilePaths: [bannerPngPath, bannerVidPath],
+          nukeBannerTextFilePath: bannerTextPath,
+          nukeSummaryEnabled: true,
+          nukeSummaryModel: "claude-haiku-4.5",
+        }),
+        client,
+        threadBannerOpeningWaitMs: 50,
+        clearNoticeAutoDeleteMs: 10,
+        cliRunner: async (req) => {
+          const pIdx = req.args.indexOf("-p");
+          const prompt = pIdx >= 0 ? req.args[pIdx + 1] : "";
+          cliPrompts.push(prompt);
+          if (prompt.includes("<transcript>")) {
+            return { stdout: "- Summarized real discussion", stderr: "", exitCode: 0, timedOut: false };
+          }
+          return { stdout: "Thread reply!", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // 1. New thread with @bot opening message: auto-discovers main video, locks, posts banner, webhook-reposts & deletes, unlocks, and replies to reposted ID!
+      bridge.handleThreadCreate({
+        id: NEW_THREAD_1,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "t1",
+        type: 11,
+        archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
+        newlyCreated: true,
+      });
+      bridge.handleEvent(
+        makeEvent({
+          id: "700000000000000101",
+          channel_id: NEW_THREAD_1,
+          content: `<@${BOT_ID}> help me in thread`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      const rep1 = webhookExecs.find((w) => w.threadId === NEW_THREAD_1);
+      assert.ok(rep1);
+      assert.equal(rep1.username, "Goshujin");
+      assert.match(rep1.avatarUrl ?? "", /server_av_hash\.png/);
+      assert.equal(rep1.content, `<@${BOT_ID}> help me in thread`);
+      assert.equal(
+        calls.deleted.some((d) => d.channelId === NEW_THREAD_1 && d.messageId === "700000000000000101"),
+        true,
+      );
+      // Verify exact sequence for NEW_THREAD_1: lock(true) -> upload PNG -> forward video -> lyrics -> webhook repost -> delete orig -> lock(false) -> reply to reposted ID
+      const t1Events = timeline.filter((e) => e.includes(NEW_THREAD_1));
+      assert.equal(t1Events[0], `lock(${NEW_THREAD_1},true)`);
+      assert.equal(t1Events[1], `send(${NEW_THREAD_1},upload:magic-maid-banner.png)`);
+      assert.equal(t1Events[2], `forward(${NEW_THREAD_1}<-${CHANNEL_ID}/${INITIAL_MAIN_VIDEO_MSG_ID})`);
+      assert.match(t1Events[3], /^send\(.*,text:Today, I'm a maid/);
+      assert.match(t1Events[4], /^webhook\(/);
+      assert.equal(t1Events[5], `delete(${NEW_THREAD_1},700000000000000101)`);
+      assert.equal(t1Events[6], `lock(${NEW_THREAD_1},false)`);
+      // Teto replied to the REPOSTED webhook message ID, not the deleted original!
+      const reply1 = calls.sent.find(
+        (m) => m.channelId === NEW_THREAD_1 && m.content === "Thread reply!",
+      );
+      assert.equal(reply1?.replyToMessageId, rep1.id);
+      assert.equal(webhooksCreated.length, 1);
+
+      // 2. New thread with NON-mention opening message ("sdf"): still banners, reposts via cached webhook & remembered video, deletes, unlocks, and does NOT invoke Copilot
+      const cliCountBefore = cliPrompts.length;
+      bridge.handleThreadCreate({
+        id: NEW_THREAD_2,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "sdf",
+        type: 11,
+        archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
+        newlyCreated: true,
+      });
+      bridge.handleEvent(
+        makeEvent({
+          id: "700000000000000201",
+          channel_id: NEW_THREAD_2,
+          content: "sdf",
+          mentions_bot: false,
+        }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.equal(cliPrompts.length, cliCountBefore);
+      assert.equal(webhooksCreated.length, 1); // reused cached webhook!
+      assert.equal(webhookExecs.some((w) => w.threadId === NEW_THREAD_2 && w.content === "sdf"), true);
+      assert.equal(
+        calls.deleted.some((d) => d.channelId === NEW_THREAD_2 && d.messageId === "700000000000000201"),
+        true,
+      );
+
+      // 3. Thread !nuke posts banner (PNG + forwarded main video + lyrics) BEFORE Maid's Report and filters prior banner/lyrics out of summary
+      bridge.handleEvent(
+        makeEvent({
+          id: "700000000000000301",
+          channel_id: NEW_THREAD_1,
+          content: `<@${BOT_ID}> !nuke`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+
+      const nukedThreadEvents = timeline.filter((e) => e.includes(NUKED_THREAD_1));
+      assert.equal(nukedThreadEvents[0], `send(${NUKED_THREAD_1},upload:magic-maid-banner.png)`);
+      assert.equal(
+        nukedThreadEvents[1],
+        `forward(${NUKED_THREAD_1}<-${CHANNEL_ID}/${INITIAL_MAIN_VIDEO_MSG_ID})`,
+      );
+      assert.match(nukedThreadEvents[2], /^send\(.*,text:Today, I'm a maid/);
+      assert.match(nukedThreadEvents[3], /Maid's Report/);
+      const summaryPrompt = cliPrompts.at(-1) ?? "";
+      assert.match(summaryPrompt, /Real thread discussion to summarize/);
+      assert.doesNotMatch(summaryPrompt, /Today, I'm a maid under a spell/);
+      assert.doesNotMatch(summaryPrompt, /magic-maid-banner\.png/);
+
+      // 4. Main channel !nuke uploads PNG + video natively, remembers the NEW video message ID, and carried-over threads forward the NEW main video!
+      bridge.handleEvent(
+        makeEvent({
+          id: "700000000000000401",
+          channel_id: CHANNEL_ID,
+          content: `<@${BOT_ID}> !nuke`,
+          mentions_bot: true,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+
+      const newMainVideoMsg = calls.sent.find(
+        (m) =>
+          m.channelId === NEW_MAIN_CHANNEL &&
+          m.files?.some((f) => f.filename === "magic-maid.mp4"),
+      );
+      assert.ok(newMainVideoMsg);
+      const carriedForward = forwarded.find((f) => f.target === CARRIED_THREAD);
+      assert.deepEqual(carriedForward, {
+        target: CARRIED_THREAD,
+        sourceChannel: NEW_MAIN_CHANNEL,
+        sourceMessage: newMainVideoMsg.id,
+      });
+
+      // 5. Fallback: if forwarding fails, thread banner gracefully falls back to native video upload
+      failForward = true;
+      bridge.handleThreadCreate({
+        id: FALLBACK_THREAD,
+        guildId: GUILD_ID,
+        parentId: NEW_MAIN_CHANNEL,
+        ownerId: ALLOWED_USER,
+        name: "fallback",
+        type: 11,
+        archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
+        newlyCreated: true,
+      });
+      await bridge.waitForIdle();
+
+      assert.equal(
+        calls.sent.some(
+          (m) =>
+            m.channelId === FALLBACK_THREAD &&
+            m.files?.some((f) => f.filename === "magic-maid.mp4"),
+        ),
+        true,
+      );
+      assert.deepEqual(
+        threadLocks.filter((l) => l.threadId === FALLBACK_THREAD).map((l) => l.locked),
+        [true, false],
+      );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes !model per-chat while using main chat model as user default for newly created threads", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-per-chat-model-"));
+    try {
+      const THREAD_A = "950000000000000001";
+      const THREAD_B = "950000000000000002";
+      const { client, calls } = createFakeDiscordClient();
+      const recordedModels: Array<{ channel: string; model: string | null }> = [];
+      let lastChannel = CHANNEL_ID;
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          model: "gemini-4-neon",
+          reasoningEffort: "high",
+          contextTier: "long_context",
+        }),
+        client,
+        cliRunner: async ({ args }) => {
+          const idx = args.indexOf("--model");
+          const model = idx >= 0 ? (args[idx + 1] ?? null) : null;
+          recordedModels.push({ channel: lastChannel, model });
+          return { exitCode: 0, stdout: `ok:${model}`, stderr: "", timedOut: false };
+        },
+      });
+
+      // 1. Register Thread A while main chat is gemini-4-neon
+      bridge.handleThreadCreate({
+        id: THREAD_A,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "thread-a",
+        type: 11,
+        archived: false,
+      });
+
+      // 2. Run !model claude-opus-5.5 in main chat -> updates main chat (user default) without touching Thread A
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000002001", content: `<@${BOT_ID}> !model claude-opus-5.5` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 3. Register new Thread B -> inherits user's current main-chat default (claude-opus-5.5)
+      bridge.handleThreadCreate({
+        id: THREAD_B,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "thread-b",
+        type: 11,
+        archived: false,
+      });
+
+      // 4. Verify Thread A still uses gemini-4-neon while Thread B uses claude-opus-5.5
+      lastChannel = THREAD_A;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000002002", channel_id: THREAD_A, content: `<@${BOT_ID}> ping A` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      lastChannel = THREAD_B;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000002003", channel_id: THREAD_B, content: `<@${BOT_ID}> ping B` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      assert.deepEqual(recordedModels, [
+        { channel: THREAD_A, model: "gemini-4-neon" },
+        { channel: THREAD_B, model: "claude-opus-5.5" },
+      ]);
+
+      // 5. Run !model gpt-6.3-astra inside Thread B -> changes ONLY Thread B (main stays claude-opus-5.5, Thread A stays gemini-4-neon)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000002004",
+          channel_id: THREAD_B,
+          content: `<@${BOT_ID}> !model gpt-6.3-astra`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      lastChannel = CHANNEL_ID;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000002005", channel_id: CHANNEL_ID, content: `<@${BOT_ID}> ping main` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      lastChannel = THREAD_B;
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000002006", channel_id: THREAD_B, content: `<@${BOT_ID}> ping B2` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+      assert.deepEqual(recordedModels.slice(2), [
+        { channel: CHANNEL_ID, model: "claude-opus-5.5" },
+        { channel: THREAD_B, model: "gpt-6.3-astra" },
+      ]);
+
+      // 6. !model reset in Thread B restores user default (main chat's claude-opus-5.5)
+      bridge.handleEvent(
+        makeEvent({
+          id: "600000000000002007",
+          channel_id: THREAD_B,
+          content: `<@${BOT_ID}> !model reset`,
+        }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const threadBResetReply = calls.sent.find((m) => m.replyToMessageId === "600000000000002007");
+      assert.match(threadBResetReply?.content ?? "", /claude-opus-5\.5/);
+      assert.equal(
+        bridge.getThreadSessions().find((t) => t.thread_id === THREAD_A)?.model,
+        "gemini-4-neon",
+      );
+      assert.equal(
+        bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.model,
+        "claude-opus-5.5",
       );
 
       bridge.stop();

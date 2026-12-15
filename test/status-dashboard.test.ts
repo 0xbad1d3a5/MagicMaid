@@ -1,0 +1,860 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+  computeMonthlyProjection,
+  renderCopilotUsageChart,
+} from "../dist/copilot-usage.js";
+import { DiscordApiError, type DiscordEmbed } from "../dist/discord.js";
+import type { DiscordEventRecord } from "../dist/events.js";
+import {
+  formatModelBadge,
+  resolveModelFromCatalog,
+  shortenModelName,
+  syncModelApplicationEmojis,
+} from "../dist/model-badges.js";
+import {
+  computeLockdownOverwrites,
+  StatusDashboard,
+  type StatusDashboardDiscordClient,
+} from "../dist/status-dashboard.js";
+
+const GUILD_ID = "300000000000000001";
+const STATUS_CH = "1582152000000000040";
+const BOT_ID = "1580397000000000002";
+const USER_ID = "200000000000000002";
+
+describe("StatusDashboard (locked #status channel + live updating embed)", () => {
+  it("computes lockdown overwrites preserving VIEW_CHANNEL while denying send/react/threads for users and allowing bot", () => {
+    const existing = [
+      { id: GUILD_ID, type: 0, allow: "0", deny: "1024" },
+      { id: USER_ID, type: 1, allow: "1024", deny: "0" },
+      { id: BOT_ID, type: 1, allow: "1024", deny: "0" },
+    ];
+    const locked = computeLockdownOverwrites(existing, GUILD_ID, BOT_ID);
+
+    const everyone = locked.find((o) => o.id === GUILD_ID)!;
+    const user = locked.find((o) => o.id === USER_ID)!;
+    const bot = locked.find((o) => o.id === BOT_ID)!;
+
+    // @everyone still denied VIEW_CHANNEL (1024) AND denied SEND_MESSAGES (2048)
+    assert.ok((BigInt(everyone.deny) & (1n << 10n)) !== 0n);
+    assert.ok((BigInt(everyone.deny) & (1n << 11n)) !== 0n);
+
+    // User keeps VIEW_CHANNEL (1024) but is denied SEND_MESSAGES (2048), reactions, and threads
+    assert.ok((BigInt(user.allow) & (1n << 10n)) !== 0n);
+    assert.ok((BigInt(user.deny) & (1n << 11n)) !== 0n);
+    assert.ok((BigInt(user.deny) & (1n << 35n)) !== 0n);
+
+    // Bot is allowed VIEW_CHANNEL, SEND_MESSAGES, MANAGE_MESSAGES, EMBED_LINKS, READ_MESSAGE_HISTORY
+    assert.ok((BigInt(bot.allow) & (1n << 10n)) !== 0n);
+    assert.ok((BigInt(bot.allow) & (1n << 11n)) !== 0n);
+    assert.ok((BigInt(bot.allow) & (1n << 13n)) !== 0n);
+    assert.ok((BigInt(bot.allow) & (1n << 14n)) !== 0n);
+    assert.equal(bot.deny, "0");
+  });
+
+  it("locks down channel, sweeps stray messages, posts & edits live status embed in place, and auto-deletes new messages & threads", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-status-"));
+    try {
+      const bannerImg = path.join(tmpDir, "banner.png");
+      const bannerTxt = path.join(tmpDir, "lyrics.txt");
+      writeFileSync(bannerImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      writeFileSync(bannerTxt, "Magic Maid Lyrics", "utf8");
+
+      let seq = 1;
+      let busy = false;
+      const sent: Array<{
+        id: string;
+        content: string;
+        embeds?: DiscordEmbed[];
+        files?: string[];
+        silent?: boolean;
+      }> = [];
+      const edited: Array<{ id: string; embeds?: DiscordEmbed[]; files?: string[] }> = [];
+      const deletedMsgs: string[] = [];
+      const deletedChannels: string[] = [];
+      let updatedOverwritesCount = 0;
+      let dashRef: StatusDashboard | null = null;
+
+      const client: StatusDashboardDiscordClient = {
+        getChannel: async () => ({
+          id: STATUS_CH,
+          guild_id: GUILD_ID,
+          name: "status",
+          type: 0,
+          permission_overwrites: [
+            { id: GUILD_ID, type: 0, allow: "0", deny: "1024" },
+            { id: USER_ID, type: 1, allow: "1024", deny: "0" },
+          ],
+        }),
+        updateChannel: async (_id, opts) => {
+          updatedOverwritesCount = opts.permissionOverwrites?.length ?? 0;
+          return { id: STATUS_CH, guild_id: GUILD_ID, name: "status", type: 0 };
+        },
+        getMessages: async () => ({
+          channel_id: STATUS_CH,
+          count: 2,
+          messages: [
+            {
+              id: "1582152000000000060",
+              channel_id: STATUS_CH,
+              author: { id: "200000000000000001", username: "owner_user", global_name: "Owner", bot: false },
+              content: "can you see this chat",
+              timestamp: new Date().toISOString(),
+              edited_timestamp: null,
+              reply_to_message_id: null,
+              attachments: [],
+              embed_count: 0,
+              reactions: [],
+            },
+            {
+              id: "1582152000000000000",
+              channel_id: STATUS_CH,
+              author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+              content: "Yes!",
+              timestamp: new Date().toISOString(),
+              edited_timestamp: null,
+              reply_to_message_id: null,
+              attachments: [],
+              embed_count: 0,
+              reactions: [],
+            },
+          ],
+        }),
+        sendMessage: async (_ch, content, opts) => {
+          const id = `98000000000000000${seq++}`;
+          sent.push({
+            id,
+            content,
+            embeds: opts?.embeds,
+            files: opts?.files?.map((f) => f.filename),
+            silent: opts?.silent,
+          });
+          // Simulate Discord Gateway emitting MESSAGE_CREATE BEFORE REST sendMessage resolves!
+          if (dashRef) {
+            dashRef.handleMessageCreate({
+              guild_id: GUILD_ID,
+              channel_id: STATUS_CH,
+              id,
+              author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+              content,
+              timestamp: new Date().toISOString(),
+              reply_to_message_id: null,
+              mentions_bot: false,
+              attachments: [],
+              embed_count: opts?.embeds?.length ?? 0,
+            });
+          }
+          const hasChartFile = Boolean(opts?.files?.some((f) => f.filename === "copilot-usage.png"));
+          return {
+            id,
+            channel_id: STATUS_CH,
+            author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+            content,
+            timestamp: new Date().toISOString(),
+            edited_timestamp: null,
+            reply_to_message_id: null,
+            attachments: [],
+            embed_count: opts?.embeds?.length ?? 0,
+            embed_image_urls: hasChartFile
+              ? ["https://cdn.discordapp.com/attachments/1582152000000000040/999/copilot-usage.png"]
+              : [],
+            reactions: [],
+          };
+        },
+        editMessage: async (_ch, messageId, _content, opts) => {
+          edited.push({
+            id: messageId,
+            embeds: opts?.embeds,
+            files: opts?.files?.map((f) => f.filename),
+          });
+          return {
+            id: messageId,
+            channel_id: STATUS_CH,
+            author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+            content: "",
+            timestamp: new Date().toISOString(),
+            edited_timestamp: new Date().toISOString(),
+            reply_to_message_id: null,
+            attachments: [],
+            embed_count: opts?.embeds?.length ?? 0,
+            embed_image_urls: opts?.embeds
+              ?.map((e) => e.image?.url)
+              .filter((u): u is string => Boolean(u)) ?? [],
+            reactions: [],
+          };
+        },
+        deleteMessage: async (_ch, messageId) => {
+          deletedMsgs.push(messageId);
+          return { deleted: true as const, channel_id: STATUS_CH, message_id: messageId };
+        },
+        deleteChannel: async (chId) => {
+          deletedChannels.push(chId);
+          return { deleted: true as const, channel_id: chId };
+        },
+      };
+
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes(":3848/health")) {
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              pid: 36680,
+              uptime_seconds: 120,
+              worker_count: 2,
+              connected_workers: 2,
+              running_turns: busy ? 1 : 0,
+              pending_turns: 0,
+              workers: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(":8765/health")) {
+          return new Response(
+            JSON.stringify({ status: "ok", model: "Qwen/Qwen3-ASR-0.6B", vram_allocated_mb: 1514.7 }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(":3950/api/ping")) {
+          return new Response(JSON.stringify({ service: "elvenreader-server", version: "0.2.0" }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({ upstream_running: [], scheduler: { active: [], queued: [] } }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const dash = new StatusDashboard({
+        channelId: STATUS_CH,
+        stateFilePath: path.join(tmpDir, "status-dashboard.json"),
+        refreshIntervalMs: 60_000,
+        client,
+        acpDaemonUrl: "http://127.0.0.1:3848",
+        asrHealthUrl: "http://127.0.0.1:8765/health",
+        elvenreaderPingUrl: "http://127.0.0.1:3950/api/ping",
+        gpuQueueStatusUrl: "http://192.0.2.4:7777/queue/api/status",
+        bannerFilePaths: [bannerImg],
+        bannerTextFilePath: bannerTxt,
+        usageProvider: async () => ({
+          quota: {
+            ok: true,
+            plan: "enterprise",
+            sku: "copilot_enterprise_seat_multi_quota",
+            resetDate: "2027-01-01",
+            resetDateUtc: "2027-01-01T00:00:00.000Z",
+            tokenBasedBilling: true,
+            unlimited: false,
+            entitlement: 1_000_000,
+            creditsUsed: 156_000,
+            remaining: 844_000,
+            percentRemaining: 84.4,
+            overageCount: 0,
+            overagePermitted: true,
+          },
+          local: {
+            today: {
+              apiCalls: 1200,
+              userTurns: 150,
+              aiCredits: 13_000,
+              premiumRequests: 250,
+              inputTokens: 100_000_000,
+              cacheReadTokens: 94_000_000,
+              outputTokens: 1_000_000,
+              cacheHitPercent: 94,
+            },
+            month: {
+              apiCalls: 9400,
+              userTurns: 1500,
+              aiCredits: 157_300,
+              premiumRequests: 4200,
+              inputTokens: 3_000_000_000,
+              cacheReadTokens: 2_700_000_000,
+              outputTokens: 11_000_000,
+              cacheHitPercent: 90,
+            },
+            dailyMonth: [
+              { date: "2026-12-10", aiCredits: 38_000, apiCalls: 1700 },
+              { date: "2026-12-11", aiCredits: 26_000, apiCalls: 1400 },
+              { date: "2026-12-12", aiCredits: 15_000, apiCalls: 800 },
+              { date: "2026-12-13", aiCredits: 20_000, apiCalls: 900 },
+              { date: "2026-12-14", aiCredits: 18_000, apiCalls: 1100 },
+            ],
+            byUserMonth: {
+              "200000000000000001": { aiCredits: 82_000, apiCalls: 4000 },
+            },
+          },
+        }),
+        usageChartRenderer: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        fetchFn: mockFetch,
+        providers: {
+          getHttpUptimeSeconds: () => 95,
+          getActiveMcpSessions: () => 3,
+          getGatewayStatus: () => ({
+            state: "connected",
+            connected: true,
+            bot_user: { id: BOT_ID, username: "Teto", global_name: null },
+            uptime_seconds: 94,
+            buffered_events: 100,
+            buffered_mentions: 10,
+            last_event_at: new Date().toISOString(),
+            reconnect_count: 0,
+            last_error: null,
+          }),
+          getBridgeStatus: () => ({
+            enabled: true,
+            mode: "acp",
+            acp_daemon: { enabled: true, url: "http://127.0.0.1:3848" },
+            acp_connected: true,
+            acp_pid: 28012,
+            session_id: "aaaaaaaa-0000-4000-8000-000000000001",
+            model: "gemini-4-neon",
+            reasoning_effort: "high",
+            context_tier: "long_context",
+            allow_all: true,
+            busy,
+            queue_length: 0,
+            processed_count: 5,
+            last_run_at: new Date().toISOString(),
+            last_error: null,
+            mentions_only: true,
+            allowed_user_count: 1,
+            users: [
+              {
+                user_id: "200000000000000001",
+                role: "admin",
+                session_id: "aaaaaaaa-0000-4000-8000-000000000001",
+                model: "gemini-4-neon",
+                reasoning_effort: "high",
+                context_tier: "long_context",
+                acp_connected: true,
+                acp_pid: 28012,
+                busy,
+                queue_length: 0,
+                processed_count: 5,
+                last_run_at: new Date().toISOString(),
+                last_error: null,
+                model_outage: null,
+              },
+            ],
+          }),
+          getThreadSessions: () => [
+            {
+              thread_id: "1581926000000000087",
+              guild_id: GUILD_ID,
+              parent_channel_id: "1581922000000000065",
+              owner_user_id: "200000000000000001",
+              session_id: "cccccccc-0000-4000-8000-000000000003",
+              name: "⚲ ElvenReader",
+              type: 11,
+              archived: false,
+              pinned: true,
+              created_at: new Date().toISOString(),
+              last_used_at: new Date().toISOString(),
+            },
+          ],
+          getThreadRuntimeStatus: () => ({ connected: true, pid: 1111, busy: false, queue_length: 0 }),
+          getVoiceStatus: () => ({
+            enabled: true,
+            connected_guilds: 0,
+            asr_model: "Qwen/Qwen3-ASR-0.6B",
+            tts_model: "voxcpm",
+            tts_voice: "your-voice-id",
+            debug_recording: true,
+            debug_dir: tmpDir,
+            recent_recordings: 0,
+            sessions: [],
+          }),
+        },
+      });
+      dashRef = dash;
+
+      await dash.start();
+
+      // 1. Locked down channel, swept both old messages, posted banner stack (image + lyrics) ABOVE the status embed
+      assert.equal(updatedOverwritesCount, 3);
+      assert.deepEqual(deletedMsgs, ["1582152000000000060", "1582152000000000000"]);
+      assert.equal(sent.length, 3);
+      assert.deepEqual(sent[0].files, ["banner.png"]);
+      assert.equal(sent[0].silent, true);
+      assert.equal(sent[1].content, "Magic Maid Lyrics");
+      assert.equal(sent[1].silent, true);
+      const statusMsg = sent[2];
+      assert.equal(statusMsg.silent, true);
+      const embeds = statusMsg.embeds ?? [];
+      assert.equal(embeds.length, 3);
+      assert.equal(embeds[0].title, "✦ MagicMaid Status");
+      assert.match(embeds[0].description ?? "", /All Systems Operational/);
+      assert.match(embeds[0].fields?.[0]?.value ?? "", /up `1m 35s`/);
+      assert.doesNotMatch(embeds[0].fields?.[0]?.value ?? "", /PID /);
+      assert.equal(embeds[0].fields?.[1]?.name, "Voice & GPU Services");
+      assert.equal(embeds[1].title, "Users & Threads");
+      assert.match(embeds[1].description ?? "", /82\.0k AIC/);
+      assert.match(embeds[1].description ?? "", /<#1581926000000000087>/);
+      assert.doesNotMatch(embeds[1].description ?? "", /aaaaaaaa/);
+      assert.doesNotMatch(embeds[1].description ?? "", /\(ElvenReader/);
+      assert.doesNotMatch(embeds[1].description ?? "", /cccccccc/);
+      const quotaCard = embeds[2];
+      assert.equal(quotaCard.title, "Usage & Quota");
+      assert.match(quotaCard.description ?? "", /Account Quota:/);
+      assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
+      assert.match(quotaCard.description ?? "", /15\.6%/);
+      assert.match(quotaCard.description ?? "", /156\.0k \/ 1\.00M AIC/);
+      assert.doesNotMatch(quotaCard.description ?? "", /Per-User Usage/);
+      assert.doesNotMatch(quotaCard.description ?? "", /Local Today/);
+      assert.doesNotMatch(quotaCard.description ?? "", /Local Month/);
+      assert.equal(quotaCard.image?.url, "attachment://copilot-usage.png");
+      assert.deepEqual(statusMsg.files, ["copilot-usage.png"]);
+
+      // 2. Unchanged refresh skips redundant PATCH
+      await dash.refresh(false);
+      assert.equal(edited.length, 0);
+
+      // 3. State change triggers JSON-only in-place edit reusing CDN image URL (no PNG re-upload / no flash!)
+      busy = true;
+      await dash.refresh(false);
+      assert.equal(edited.length, 1);
+      assert.equal(edited[0].id, statusMsg.id);
+      assert.equal(edited[0].files, undefined);
+      assert.equal(edited[0].embeds?.[2]?.image?.url, "attachment://copilot-usage.png");
+      assert.match(edited[0].embeds?.[0]?.description ?? "", /🟢 Operational · ⚡ 1 active turn/);
+      assert.equal(edited[0].embeds?.[0]?.color, 0x2ecc71);
+      assert.equal(edited[0].embeds?.[1]?.color, 0x3498db);
+
+      // 4. Any new message in #status is intercepted and immediately deleted; status & banner messages are protected
+      const statusSelfEvent: DiscordEventRecord = {
+        guild_id: GUILD_ID,
+        channel_id: STATUS_CH,
+        id: statusMsg.id,
+        author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+        content: "",
+        timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        mentions_bot: false,
+        attachments: [],
+        embed_count: 1,
+      };
+      assert.equal(dash.handleMessageCreate(statusSelfEvent), true);
+      assert.equal(deletedMsgs.includes(statusMsg.id), false);
+      assert.equal(deletedMsgs.includes(sent[0].id), false);
+      assert.equal(deletedMsgs.includes(sent[1].id), false);
+
+      const strayEvent: DiscordEventRecord = {
+        ...statusSelfEvent,
+        id: "1582159000000000099",
+        author: { id: "200000000000000001", username: "owner_user", global_name: "Owner", bot: false },
+        content: "stray message",
+      };
+      assert.equal(dash.handleMessageCreate(strayEvent), true);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(deletedMsgs.includes("1582159000000000099"));
+
+      // 5. Stray thread created under #status is immediately deleted
+      assert.equal(
+        dash.handleThreadCreate({
+          id: "1582160000000000000",
+          guildId: GUILD_ID,
+          parentId: STATUS_CH,
+          ownerId: "200000000000000001",
+          name: "bad-thread",
+          type: 11,
+          archived: false,
+          locked: false,
+          autoArchiveDuration: 1440,
+        }),
+        true,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(deletedChannels, ["1582160000000000000"]);
+
+      dash.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("never creates duplicate status boxes on transient edit failures and only reposts on 404 Unknown Message", async () => {
+    let seq = 1;
+    let editError: Error | null = null;
+    const channelMessages: Array<{
+      id: string;
+      channel_id: string;
+      author: { id: string; username: string; global_name: string | null; bot: boolean };
+      content: string;
+      timestamp: string;
+      edited_timestamp: string | null;
+      reply_to_message_id: null;
+      attachments: never[];
+      embed_count: number;
+      reactions: never[];
+    }> = [];
+    const sentIds: string[] = [];
+    const editedIds: string[] = [];
+    const deletedIds: string[] = [];
+
+    const client: StatusDashboardDiscordClient = {
+      getChannel: async () => ({
+        id: STATUS_CH,
+        guild_id: GUILD_ID,
+        name: "status",
+        type: 0,
+        permission_overwrites: [],
+      }),
+      updateChannel: async () => ({ id: STATUS_CH, guild_id: GUILD_ID, name: "status", type: 0 }),
+      getMessages: async () => ({
+        channel_id: STATUS_CH,
+        count: channelMessages.length,
+        messages: [...channelMessages].reverse(),
+      }),
+      sendMessage: async (_ch, content, opts) => {
+        const id = `99000000000000000${seq++}`;
+        sentIds.push(id);
+        const msg = {
+          id,
+          channel_id: STATUS_CH,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content,
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [] as never[],
+          embed_count: opts?.embeds?.length ?? 0,
+          reactions: [] as never[],
+        };
+        channelMessages.push(msg);
+        return msg;
+      },
+      editMessage: async (_ch, messageId) => {
+        if (editError) throw editError;
+        editedIds.push(messageId);
+        return {
+          id: messageId,
+          channel_id: STATUS_CH,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: new Date().toISOString(),
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 1,
+          reactions: [],
+        };
+      },
+      deleteMessage: async (_ch, messageId) => {
+        deletedIds.push(messageId);
+        const idx = channelMessages.findIndex((m) => m.id === messageId);
+        if (idx >= 0) channelMessages.splice(idx, 1);
+        return { deleted: true as const, channel_id: STATUS_CH, message_id: messageId };
+      },
+    };
+
+    const dash = new StatusDashboard({
+      channelId: STATUS_CH,
+      refreshIntervalMs: 60_000,
+      client,
+      usageProvider: async () => ({ local: null, quota: null }),
+      providers: {
+        getHttpUptimeSeconds: () => 10,
+        getActiveMcpSessions: () => 0,
+        getGatewayStatus: () => ({
+          state: "connected",
+          connected: true,
+          bot_user: { id: BOT_ID, username: "Teto", global_name: null },
+          uptime_seconds: 10,
+          buffered_events: 0,
+          buffered_mentions: 0,
+          last_event_at: null,
+          reconnect_count: 0,
+          last_error: null,
+        }),
+        getBridgeStatus: () => ({
+          enabled: true,
+          mode: "acp",
+          acp_connected: true,
+          acp_pid: 1,
+          session_id: "sess-1",
+          model: "gemini-4-neon",
+          allow_all: true,
+          busy: false,
+          queue_length: 0,
+          processed_count: 0,
+          last_run_at: null,
+          last_error: null,
+          mentions_only: true,
+          allowed_user_count: 0,
+          users: [],
+        }),
+        getThreadSessions: () => [],
+        getThreadRuntimeStatus: () => null,
+        getVoiceStatus: () => ({
+          enabled: false,
+          connected_guilds: 0,
+          asr_model: "",
+          tts_model: "",
+          tts_voice: "",
+          debug_recording: false,
+          debug_dir: "",
+          recent_recordings: 0,
+          sessions: [],
+        }),
+      },
+    });
+
+    await dash.start();
+    assert.equal(sentIds.length, 1);
+    const firstId = sentIds[0];
+
+    // 1. Transient timeout (status 0) must keep statusMessageId and NOT repost
+    editError = new DiscordApiError("Discord API request timed out after 15000ms", { status: 0 });
+    await dash.refresh(true);
+    assert.equal(sentIds.length, 1);
+    assert.equal(dash.currentStatusMessageId, firstId);
+
+    // 2. Transient 502 error also keeps statusMessageId and does NOT repost
+    editError = new DiscordApiError("Bad Gateway", { status: 502 });
+    await dash.refresh(true);
+    assert.equal(sentIds.length, 1);
+    assert.equal(dash.currentStatusMessageId, firstId);
+
+    // 3. Once network recovers, edits the exact same message in place
+    editError = null;
+    await dash.refresh(true);
+    assert.equal(sentIds.length, 1);
+    assert.deepEqual(editedIds, [firstId]);
+
+    // 4. Actual 404 / 10008 Unknown Message (e.g. message deleted) clears ID and cleanly reposts once
+    channelMessages.length = 0;
+    editError = new DiscordApiError("Unknown Message", { status: 404, code: 10008 });
+    await dash.refresh(true);
+    assert.equal(sentIds.length, 2);
+    assert.equal(dash.currentStatusMessageId, sentIds[1]);
+
+    // 5. If two duplicate embeds somehow exist when starting fresh, reconcile adopts newest and deletes the older one
+    channelMessages.push({
+      id: "990000000000000099",
+      channel_id: STATUS_CH,
+      author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+      content: "",
+      timestamp: new Date().toISOString(),
+      edited_timestamp: null,
+      reply_to_message_id: null,
+      attachments: [],
+      embed_count: 1,
+      reactions: [],
+    });
+    editError = null;
+    const dash2 = new StatusDashboard({
+      channelId: STATUS_CH,
+      refreshIntervalMs: 60_000,
+      client,
+      usageProvider: async () => ({ local: null, quota: null }),
+      providers: {
+        getHttpUptimeSeconds: () => 20,
+        getActiveMcpSessions: () => 0,
+        getGatewayStatus: () => ({
+          state: "connected",
+          connected: true,
+          bot_user: { id: BOT_ID, username: "Teto", global_name: null },
+          uptime_seconds: 20,
+          buffered_events: 0,
+          buffered_mentions: 0,
+          last_event_at: null,
+          reconnect_count: 0,
+          last_error: null,
+        }),
+        getBridgeStatus: () => ({
+          enabled: true,
+          mode: "acp",
+          acp_connected: true,
+          acp_pid: 1,
+          session_id: "sess-1",
+          model: "gemini-4-neon",
+          allow_all: true,
+          busy: false,
+          queue_length: 0,
+          processed_count: 0,
+          last_run_at: null,
+          last_error: null,
+          mentions_only: true,
+          allowed_user_count: 0,
+          users: [],
+        }),
+        getThreadSessions: () => [],
+        getThreadRuntimeStatus: () => null,
+        getVoiceStatus: () => ({
+          enabled: false,
+          connected_guilds: 0,
+          asr_model: "",
+          tts_model: "",
+          tts_voice: "",
+          debug_recording: false,
+          debug_dir: "",
+          recent_recordings: 0,
+          sessions: [],
+        }),
+      },
+    });
+    await dash2.refresh(true);
+    assert.equal(sentIds.length, 2, "Should adopt existing embed instead of posting a 3rd");
+    assert.equal(dash2.currentStatusMessageId, "990000000000000099");
+    assert.ok(deletedIds.includes(sentIds[1]), "Should delete older duplicate status embed");
+    assert.equal(channelMessages.length, 1);
+
+    dash.stop();
+    dash2.stop();
+  });
+
+  it("computes monthly projection to reset date and renders a real dark-mode PNG via render-usage-chart.py", async () => {
+    const now = new Date("2026-12-15T00:00:00.000Z");
+    const projection = computeMonthlyProjection(
+      {
+        quota: {
+          ok: true,
+          plan: "enterprise",
+          sku: "copilot_enterprise_seat_multi_quota",
+          resetDate: "2027-01-01",
+          resetDateUtc: "2027-01-01T00:00:00.000Z",
+          tokenBasedBilling: true,
+          unlimited: false,
+          entitlement: 1_000_000,
+          creditsUsed: 160_000,
+          remaining: 840_000,
+          percentRemaining: 84.0,
+          overageCount: 0,
+          overagePermitted: true,
+        },
+        local: {
+          today: {
+            apiCalls: 0,
+            userTurns: 0,
+            aiCredits: 0,
+            premiumRequests: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            cacheHitPercent: 0,
+          },
+          month: {
+            apiCalls: 8000,
+            userTurns: 1200,
+            aiCredits: 160_000,
+            premiumRequests: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            cacheHitPercent: 90,
+          },
+          dailyMonth: [
+            { date: "2026-12-08", aiCredits: 20_000, apiCalls: 1000 },
+            { date: "2026-12-09", aiCredits: 30_000, apiCalls: 1500 },
+            { date: "2026-12-10", aiCredits: 35_000, apiCalls: 1700 },
+            { date: "2026-12-11", aiCredits: 25_000, apiCalls: 1200 },
+            { date: "2026-12-12", aiCredits: 15_000, apiCalls: 800 },
+            { date: "2026-12-13", aiCredits: 15_000, apiCalls: 800 },
+            { date: "2026-12-14", aiCredits: 20_000, apiCalls: 1000 },
+          ],
+          byUserMonth: {},
+        },
+      },
+      now,
+    );
+
+    assert.ok(projection);
+    assert.equal(projection.totalDays, 31);
+    assert.equal(projection.elapsedDays, 14);
+    assert.equal(projection.remainingDays, 17);
+    assert.ok(projection.projectedEndRecent > projection.projectedEndMtd);
+    assert.ok(projection.projectedEndRecent > 500_000 && projection.projectedEndRecent < 560_000);
+    assert.equal(projection.projectedExhaustionDay, null);
+
+    const png = await renderCopilotUsageChart(projection);
+    assert.ok(png && png.length > 5_000, "Expected non-trivial rendered PNG buffer");
+    // Check PNG magic bytes
+    assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  });
+
+  it("formats compact (Company)(Effort)(Context) model badges with placeholders for unknown models and syncs application emojis", async () => {
+    assert.equal(shortenModelName("gemini-4-neon"), "Neon");
+    assert.equal(shortenModelName("claude-opus-5.5"), "Opus 5.5");
+    assert.equal(shortenModelName("gpt-6.3-astra"), "6.3 Astra");
+    assert.equal(shortenModelName("grok-4.7"), "4.7");
+    assert.equal(shortenModelName("mai-code-2-flash"), "Code 2 Flash");
+    assert.equal(shortenModelName("deepseek-r2"), "Deepseek R2");
+
+    const uploaded: string[] = [];
+    const emojiMap = await syncModelApplicationEmojis({
+      applicationId: BOT_ID,
+      client: {
+        listApplicationEmojis: async () => [{ id: "1001", name: "co_gemini" }],
+        createApplicationEmoji: async (_appId, name, bytes) => {
+          assert.ok(bytes.length > 100);
+          uploaded.push(name);
+          return { id: String(2000 + uploaded.length), name };
+        },
+      },
+    });
+
+    assert.equal(emojiMap.get("co_gemini"), "<:co_gemini:1001>");
+    assert.ok(uploaded.includes("co_claude"));
+    assert.ok(uploaded.includes("co_unknown"));
+    assert.ok(uploaded.includes("eff_high"));
+    assert.ok(uploaded.includes("eff_unknown"));
+    assert.ok(uploaded.includes("ctx_long"));
+    assert.ok(uploaded.includes("ctx_unknown"));
+    assert.equal(uploaded.includes("co_gemini"), false, "Should not re-upload already existing emoji");
+
+    const neonBadge = formatModelBadge({
+      model: "gemini-4-neon",
+      reasoningEffort: "high",
+      contextTier: "long_context",
+      emojiMap,
+    });
+    assert.equal(
+      neonBadge,
+      `${emojiMap.get("co_gemini")}${emojiMap.get("eff_high")}${emojiMap.get("ctx_long")} **Neon**`,
+    );
+
+    const unknownBadge = formatModelBadge({
+      model: "deepseek-r2",
+      reasoningEffort: "turbo_future",
+      contextTier: "mega_future",
+      emojiMap,
+    });
+    assert.equal(
+      unknownBadge,
+      `${emojiMap.get("co_unknown")}${emojiMap.get("eff_unknown")}${emojiMap.get("ctx_unknown")} **Deepseek R2**`,
+    );
+
+    const catalog = [
+      "gemini-4-neon",
+      "gemini-4-argon",
+      "claude-sonnet-5",
+      "claude-sonnet-5.5",
+      "claude-opus-5.5",
+      "gpt-6.3-astra",
+    ];
+    assert.deepEqual(resolveModelFromCatalog("neon", catalog), {
+      status: "matched",
+      model: "gemini-4-neon",
+    });
+    assert.deepEqual(resolveModelFromCatalog("opus", catalog), {
+      status: "matched",
+      model: "claude-opus-5.5",
+    });
+    assert.deepEqual(resolveModelFromCatalog("6.3-astra", catalog), {
+      status: "matched",
+      model: "gpt-6.3-astra",
+    });
+    assert.deepEqual(resolveModelFromCatalog("sonnet", catalog), {
+      status: "ambiguous",
+      candidates: ["claude-sonnet-5", "claude-sonnet-5.5"],
+    });
+    assert.equal(resolveModelFromCatalog("nonexistent-model", catalog).status, "not_found");
+  });
+});

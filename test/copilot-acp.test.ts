@@ -9,6 +9,7 @@ import {
   CopilotAcpClient,
   type AcpProgressUpdate,
 } from "../dist/copilot-acp.js";
+import { pruneSessionEventsIfNeeded } from "../dist/session-prune.js";
 import {
   buildSanitizedChildEnv,
   CopilotBridge,
@@ -53,6 +54,7 @@ saveState(bootState);
 let currentModel = "claude-sonnet-5.5";
 let currentEffort = "medium";
 let currentContext = "default";
+const loadedSessionsInProcess = new Set();
 let buf = "";
 let pendingPermissionResolve = null;
 let pendingPromptTimer = null;
@@ -139,24 +141,41 @@ function handle(msg) {
       });
       return;
     }
-    // Replay a historical chunk during session/load (must NOT bleed into next prompt!)
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "hist-1",
-          content: { type: "text", text: "HISTORICAL_REPLAY_NOISE" },
+    if (loadedSessionsInProcess.has(sid)) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32603, message: "Session " + sid + " is already loaded" },
+      });
+      return;
+    }
+    const loadDelayMs = Number(st.sessionLoadDelayMs || 0);
+    const finishLoad = () => {
+      loadedSessionsInProcess.add(sid);
+      // Replay a historical chunk during session/load (must NOT bleed into next prompt!)
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "hist-1",
+            content: { type: "text", text: "HISTORICAL_REPLAY_NOISE" },
+          },
         },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: { sessionId: sid, configOptions: getConfigOptions() },
-    });
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: sid, configOptions: getConfigOptions() },
+      });
+    };
+    if (loadDelayMs > 0) {
+      setTimeout(finishLoad, loadDelayMs);
+    } else {
+      finishLoad();
+    }
     return;
   }
 
@@ -207,6 +226,26 @@ function handle(msg) {
         pendingPromptId = null;
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       }, 10_000);
+      return;
+    }
+
+    if (text.includes("DELAY_180MS")) {
+      pendingPromptId = msg.id;
+      pendingPromptTimer = setTimeout(() => {
+        pendingPromptId = null;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "delayed-ok pid=" + process.pid + " sid=" + sid },
+            },
+          },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 180);
       return;
     }
 
@@ -1361,6 +1400,388 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("uses dedicated sessionLoadTimeoutMs and recovers cleanly when session/load reports already loaded", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-already-loaded-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const sid = "bbbbbbbb-0000-4000-8000-000000000002";
+
+      // Delay session/load by 220ms: exceeds short rpcTimeoutMs/sessionLoadTimeoutMs on first test,
+      // then finishes in background so the next call hits "Session ... is already loaded".
+      writeFileSync(
+        statePath,
+        JSON.stringify({
+          sessions: { [sid]: { turns: 3 } },
+          spawns: 0,
+          configCalls: [],
+          permissionOutcomes: [],
+          cancels: 0,
+          sessionLoadDelayMs: 220,
+        }),
+        "utf8",
+      );
+
+      // 1. Dedicated sessionLoadTimeoutMs > rpcTimeoutMs lets a slow session/load succeed on first try
+      const slowOkClient = new CopilotAcpClient({
+        command: process.execPath,
+        prefixArgs: [fakeAcpScript],
+        cwd: tmpDir,
+        env: buildSanitizedChildEnv(process.env),
+        allowAll: true,
+        allowAllTools: true,
+        rpcTimeoutMs: 120,
+        sessionLoadTimeoutMs: 2_000,
+        sessionPruneOptions: false,
+      });
+      try {
+        const loadedSid = await slowOkClient.ensureReady(sid);
+        assert.equal(loadedSid, sid);
+        assert.equal(slowOkClient.connected, true);
+      } finally {
+        slowOkClient.stop();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      // 2. If session/load still times out and finishes in background, next ensureReady/prompt adopts "already loaded"
+      const logs: string[] = [];
+      const recoveryClient = new CopilotAcpClient({
+        command: process.execPath,
+        prefixArgs: [fakeAcpScript],
+        cwd: tmpDir,
+        env: buildSanitizedChildEnv(process.env),
+        allowAll: true,
+        allowAllTools: true,
+        rpcTimeoutMs: 500,
+        sessionLoadTimeoutMs: 80,
+        sessionPruneOptions: false,
+        initialModel: "claude-opus-5.5",
+        onLog: (m) => logs.push(m),
+      });
+      try {
+        await assert.rejects(() => recoveryClient.ensureReady(sid), /timed out/i);
+        assert.equal(recoveryClient.connected, false);
+
+        // Wait for background session/load to finish inside the live ACP process
+        await new Promise((r) => setTimeout(r, 250));
+
+        // Next prompt hits "Session ... is already loaded", adopts sid, syncs model, and succeeds
+        const res = await recoveryClient.prompt("recovered?", {
+          preferredSessionId: sid,
+          timeoutMs: 5_000,
+        });
+        assert.equal(res.timedOut, false);
+        assert.ok(res.text.includes(`SID=${sid}`));
+        assert.equal(recoveryClient.currentSessionId, sid);
+        assert.ok(logs.some((l) => l.includes("already loaded; adopting active session")));
+      } finally {
+        recoveryClient.stop();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("prunes pre-compaction image payloads from events.jsonl while preserving parentId links and active tail assets", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-prune-"));
+    try {
+      const sid = "test-prune-session-1";
+      const sessionDir = path.join(tmpDir, sid);
+      mkdirSync(sessionDir, { recursive: true });
+      const eventsPath = path.join(sessionDir, "events.jsonl");
+
+      const bigB64 = "A".repeat(4096);
+      const oldAssetId = `sha256:${"1".repeat(64)}`;
+      const keptAssetId = `sha256:${"2".repeat(64)}`;
+      const postAssetId = `sha256:${"3".repeat(64)}`;
+
+      const events = [
+        { type: "session.start", data: { sessionId: sid }, id: "e1", parentId: null },
+        // Old unreferenced binary asset -> should be dropped, e3 parentId relinked to e1
+        {
+          type: "session.binary_asset",
+          data: { assetId: oldAssetId, type: "image", mimeType: "image/png", data: bigB64 },
+          id: "e2",
+          parentId: "e1",
+        },
+        // Pre-compaction tool result with image + text contents -> image stripped, text kept
+        {
+          type: "tool.execution_complete",
+          data: {
+            toolCallId: "tc1",
+            result: {
+              content: "Image generated",
+              contents: [
+                { type: "image", mimeType: "image/png", data: bigB64 },
+                { type: "text", text: "keep-me" },
+              ],
+              binaryResultsForLlm: [{ type: "image", assetId: oldAssetId }],
+            },
+          },
+          id: "e3",
+          parentId: "e2",
+        },
+        // Old binary asset STILL referenced after compaction -> must be kept!
+        {
+          type: "session.binary_asset",
+          data: { assetId: keptAssetId, type: "image", mimeType: "image/png", data: bigB64 },
+          id: "e4",
+          parentId: "e3",
+        },
+        // Pre-compaction tool result with ONLY image contents -> contents property removed
+        {
+          type: "tool.execution_complete",
+          data: {
+            toolCallId: "tc2",
+            result: {
+              content: "Viewed image",
+              contents: [{ type: "image", mimeType: "image/png", data: bigB64 }],
+            },
+          },
+          id: "e5",
+          parentId: "e4",
+        },
+        // Compaction event
+        {
+          type: "session.compaction_complete",
+          data: { success: true, outcome: "applied", summaryContent: "summary" },
+          id: "e6",
+          parentId: "e5",
+        },
+        // Post-compaction turn referencing keptAssetId and adding postAssetId -> both untouched
+        {
+          type: "user.message",
+          data: { content: `edit ${keptAssetId}` },
+          id: "e7",
+          parentId: "e6",
+        },
+        {
+          type: "session.binary_asset",
+          data: { assetId: postAssetId, type: "image", mimeType: "image/png", data: bigB64 },
+          id: "e8",
+          parentId: "e7",
+        },
+      ];
+
+      writeFileSync(
+        eventsPath,
+        `${events.map((e) => JSON.stringify(e)).join("\n")}\n`,
+        "utf8",
+      );
+
+      // Below threshold -> skipped
+      const skipped = await pruneSessionEventsIfNeeded(sid, {
+        sessionStateDir: tmpDir,
+        thresholdBytes: 10 * 1024 * 1024,
+      });
+      assert.equal(skipped.pruned, false);
+      assert.equal(skipped.reason, "below threshold");
+
+      // Above threshold with safetyBufferLines=0 -> prunes e2, strips images in e3 & e5, keeps e4 & e8
+      const res = await pruneSessionEventsIfNeeded(sid, {
+        sessionStateDir: tmpDir,
+        thresholdBytes: 1,
+        safetyBufferLines: 0,
+        minSavingsBytes: 1,
+      });
+      assert.equal(res.pruned, true);
+      assert.equal(res.droppedBinaryAssets, 1);
+      assert.equal(res.strippedToolImageContents, 2);
+      assert.equal(res.relinkedParents, 1);
+      assert.ok(res.prunedBytes < res.originalBytes);
+
+      const after = readFileSync(eventsPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const ids = after.map((e) => e.id);
+      assert.deepEqual(ids, ["e1", "e3", "e4", "e5", "e6", "e7", "e8"]);
+
+      // Verify parentId chain is unbroken (e3 now points directly to e1)
+      const byId = new Map(after.map((e) => [e.id as string, e]));
+      assert.equal(byId.get("e3")?.parentId, "e1");
+      assert.deepEqual((byId.get("e3")?.data as { result: { contents: unknown[] } }).result.contents, [
+        { type: "text", text: "keep-me" },
+      ]);
+      assert.equal("contents" in ((byId.get("e5")?.data as { result: Record<string, unknown> }).result), false);
+      // Kept referenced asset e4 and post-compaction asset e8 retain full base64 data
+      assert.equal((byId.get("e4")?.data as { data: string }).data.length, 4096);
+      assert.equal((byId.get("e8")?.data as { data: string }).data.length, 4096);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("runs each Discord thread on its own isolated ACP process in parallel with main, never cross-cancels, and reaps idle thread ACPs", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-threads-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const { client, sent } = createFakeDiscordClient();
+      const THREAD_A = "910000000000000001";
+      const THREAD_B = "910000000000000002";
+
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        model: "claude-sonnet-5.5",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        threadAcpIdleTimeoutMs: 250,
+      });
+      try {
+        await bridge.warmUp();
+        const pidMain = bridge.getStatus().acp_pid!;
+        const mainSid = bridge.getStatus().session_id!;
+
+        const makeEv = (
+          id: string,
+          content: string,
+          channelId: string = CHANNEL_ID,
+        ): DiscordEventRecord => ({
+          guild_id: GUILD_ID,
+          channel_id: channelId,
+          id,
+          author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+          content,
+          timestamp: "2026-12-11T17:50:00.000Z",
+          reply_to_message_id: null,
+          mentions_bot: true,
+          attachments: [],
+          embed_count: 0,
+        });
+
+        // 1. Register Thread A and Thread B
+        bridge.handleThreadCreate({
+          id: THREAD_A,
+          guildId: GUILD_ID,
+          parentId: CHANNEL_ID,
+          ownerId: ALLOWED_USER,
+          name: "thread-alpha",
+          type: 11,
+          archived: false,
+        });
+        bridge.handleThreadCreate({
+          id: THREAD_B,
+          guildId: GUILD_ID,
+          parentId: CHANNEL_ID,
+          ownerId: ALLOWED_USER,
+          name: "thread-beta",
+          type: 11,
+          archived: false,
+        });
+
+        // 2. Send turns in Main AND Thread A simultaneously — BOTH must run in parallel without cancelling each other!
+        bridge.handleEvent(makeEv("750000000000000001", `<@${BOT_ID}> DELAY_180MS main task`), BOT_ID);
+        bridge.handleEvent(
+          makeEv("750000000000000002", `<@${BOT_ID}> DELAY_180MS thread alpha task`, THREAD_A),
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        const replyMain1 = sent.find((m) => m.replyToMessageId === "750000000000000001");
+        const replyThreadA1 = sent.find((m) => m.replyToMessageId === "750000000000000002");
+        assert.ok(replyMain1?.content.includes(mainSid), "Main turn must not be cancelled by Thread A");
+        assert.ok(replyMain1?.content.includes(`pid=${pidMain}`));
+
+        const threadASid = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_A)?.session_id;
+        const threadAPid = bridge.getThreadRuntimeStatus(THREAD_A)?.pid;
+        assert.ok(threadASid);
+        assert.ok(threadAPid);
+        assert.notEqual(threadASid, mainSid);
+        assert.notEqual(threadAPid, pidMain);
+        assert.ok(replyThreadA1?.content.includes(threadASid));
+        assert.ok(replyThreadA1?.content.includes(`pid=${threadAPid}`));
+        assert.equal(bridge.getStatus().session_id, mainSid);
+
+        // 3. Thread B gets its own third distinct ACP PID & session
+        bridge.handleEvent(
+          makeEv("750000000000000003", `<@${BOT_ID}> hello thread beta`, THREAD_B),
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+        const threadBSid = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.session_id;
+        const threadBPid = bridge.getThreadRuntimeStatus(THREAD_B)?.pid;
+        assert.ok(threadBSid);
+        assert.ok(threadBPid);
+        assert.notEqual(threadBSid, mainSid);
+        assert.notEqual(threadBSid, threadASid);
+        assert.notEqual(threadBPid, pidMain);
+        assert.notEqual(threadBPid, threadAPid);
+
+        // 4. !stop in Thread A cancels ONLY Thread A's slow turn while Main's concurrent turn finishes!
+        bridge.handleEvent(
+          makeEv("750000000000000004", `<@${BOT_ID}> SLOW_TIMEOUT in thread A`, THREAD_A),
+          BOT_ID,
+        );
+        bridge.handleEvent(
+          makeEv("750000000000000005", `<@${BOT_ID}> DELAY_180MS main unaffected`),
+          BOT_ID,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        bridge.handleEvent(makeEv("750000000000000006", `<@${BOT_ID}> !stop`, THREAD_A), BOT_ID);
+        await bridge.waitForIdle();
+
+        const stopReply = sent.find((m) => m.replyToMessageId === "750000000000000006");
+        assert.match(stopReply?.content ?? "", /Stopped/i);
+        const mainUnaffectedReply = sent.find((m) => m.replyToMessageId === "750000000000000005");
+        assert.ok(mainUnaffectedReply?.content.includes(mainSid));
+
+        // 5. !reset inside Thread A resets ONLY Thread A, leaving mainSid and threadBSid untouched
+        bridge.handleEvent(makeEv("750000000000000007", `<@${BOT_ID}> !reset`, THREAD_A), BOT_ID);
+        await bridge.waitForIdle();
+        const threadASidReset = bridge
+          .getThreadSessions()
+          .find((t) => t.thread_id === THREAD_A)?.session_id;
+        assert.ok(threadASidReset);
+        assert.notEqual(threadASidReset, threadASid);
+        assert.equal(bridge.getStatus().session_id, mainSid);
+        assert.equal(
+          bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.session_id,
+          threadBSid,
+        );
+
+        // 6. Idle reaping stops inactive thread ACPs while main stays warm; next message in Thread A lazily respawns & reloads threadASidReset
+        await new Promise((r) => setTimeout(r, 320));
+        assert.equal(bridge.getThreadRuntimeStatus(THREAD_A), null);
+        assert.equal(bridge.getThreadRuntimeStatus(THREAD_B), null);
+        assert.equal(bridge.getStatus().acp_connected, true);
+        assert.equal(bridge.getStatus().acp_pid, pidMain);
+
+        bridge.handleEvent(
+          makeEv("750000000000000008", `<@${BOT_ID}> wake thread alpha after idle reap`, THREAD_A),
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+        const replyThreadARespawned = sent.find((m) => m.replyToMessageId === "750000000000000008");
+        const respawnedPid = bridge.getThreadRuntimeStatus(THREAD_A)?.pid;
+        assert.ok(respawnedPid);
+        assert.notEqual(respawnedPid, threadAPid);
+        assert.ok(replyThreadARespawned?.content.includes(threadASidReset));
+      } finally {
+        bridge.stop();
       }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

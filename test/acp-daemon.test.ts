@@ -1,0 +1,354 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { startAcpDaemonServer } from "../dist/acp-daemon.js";
+import type { CopilotBridgeConfig } from "../dist/config.js";
+import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/events.js";
+
+const GUILD_ID = "300000000000000001";
+const CHANNEL_ID = "1581922000000000065";
+const THREAD_ID = "950000000000000001";
+const ALLOWED_USER = "200000000000000001";
+const BOT_ID = "1580397000000000002";
+
+function writeMockAcpScript(tmpDir: string): string {
+  const jsPath = path.join(tmpDir, "mock-daemon-acp.mjs");
+  const script = `
+import readline from "node:readline";
+import { randomUUID } from "node:crypto";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const sessions = new Set();
+let pendingTimer = null;
+let pendingId = null;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const sid = randomUUID();
+    sessions.add(sid);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    const sid = msg.params?.sessionId;
+    sessions.add(sid);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+      const id = pendingId;
+      pendingId = null;
+      if (id !== null) {
+        send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      }
+    }
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sid = msg.params?.sessionId;
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    const delayMatch = /DELAY_(\\d+)MS/.exec(text);
+    const delayMs = delayMatch ? Number(delayMatch[1]) : 30;
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "tool_call", title: "running_work", status: "running" },
+      },
+    });
+
+    pendingId = msg.id;
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null;
+      pendingId = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "SURVIVED pid=" + process.pid + " sid=" + sid },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, delayMs);
+    return;
+  }
+});
+`;
+  writeFileSync(jsPath, script, "utf8");
+  return jsPath;
+}
+
+function createFakeDiscordClient() {
+  let seq = 1;
+  const sent: Array<{
+    id: string;
+    channelId: string;
+    content: string;
+    replyToMessageId?: string;
+    silent?: boolean;
+  }> = [];
+  const edited: Array<{ channelId: string; messageId: string; content: string }> = [];
+  const deleted: Array<{ channelId: string; messageId: string }> = [];
+
+  const client: CopilotBridgeDiscordClient = {
+    sendMessage: async (channelId, content, options) => {
+      const id = `990000000000000${String(seq++).padStart(3, "0")}`;
+      sent.push({
+        id,
+        channelId,
+        content,
+        replyToMessageId: options?.replyToMessageId,
+        silent: options?.silent,
+      });
+      return {
+        id,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content,
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        reply_to_message_id: options?.replyToMessageId ?? null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      };
+    },
+    editMessage: async (channelId, messageId, content) => {
+      const safeContent = content ?? "";
+      edited.push({ channelId, messageId, content: safeContent });
+      return {
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: safeContent,
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      };
+    },
+    deleteMessage: async (channelId, messageId) => {
+      deleted.push({ channelId, messageId });
+      return { deleted: true as const, channel_id: channelId, message_id: messageId };
+    },
+    addReaction: async (channelId, messageId, emoji) => ({
+      added: true as const,
+      channel_id: channelId,
+      message_id: messageId,
+      emoji,
+    }),
+    triggerTyping: async () => {},
+  };
+
+  return { client, sent, edited, deleted };
+}
+
+function makeEvent(id: string, content: string, channelId = CHANNEL_ID): DiscordEventRecord {
+  return {
+    guild_id: GUILD_ID,
+    channel_id: channelId,
+    id,
+    author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+    content,
+    timestamp: new Date().toISOString(),
+    reply_to_message_id: null,
+    mentions_bot: true,
+    attachments: [],
+    embed_count: 0,
+  };
+}
+
+describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
+  it("keeps in-flight turns alive across CopilotBridge restart and delivers replies whether finished during restart or still running", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-daemon-"));
+    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    try {
+      const cliPath = writeMockAcpScript(tmpDir);
+      const { client, sent, deleted } = createFakeDiscordClient();
+
+      const makeConfig = (): CopilotBridgeConfig => ({
+        enabled: true,
+        mode: "acp",
+        acpDaemonUrl: daemon.url,
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        activeProgressFilePath: path.join(tmpDir, "active-progress.json"),
+        cliPath,
+        cwd: tmpDir,
+        model: "gemini-4-neon",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 50,
+        progressIntroDurationMs: 0,
+        maxQueueSize: 10,
+      });
+
+      // === Scenario A: Turn completes DURING the http.js restart window ===
+      const bridge1 = new CopilotBridge({ config: makeConfig(), client });
+      await bridge1.warmUp();
+      assert.equal(bridge1.getStatus().acp_daemon.enabled, true);
+      const originalMainPid = bridge1.getStatus().acp_pid!;
+      const originalMainSid = bridge1.getStatus().session_id!;
+      assert.ok(originalMainPid);
+
+      bridge1.handleThreadCreate({
+        id: THREAD_ID,
+        guildId: GUILD_ID,
+        parentId: CHANNEL_ID,
+        ownerId: ALLOWED_USER,
+        name: "daemon-test",
+        type: 11,
+        archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
+      });
+
+      // Kick off a 300ms turn in the thread
+      bridge1.handleEvent(
+        makeEvent("810000000000000001", `<@${BOT_ID}> DELAY_300MS survive restart`, THREAD_ID),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Progress message should have been posted in the thread
+      const progressA = sent.find((m) => m.channelId === THREAD_ID && m.silent);
+      assert.ok(progressA, "Expected initial silent progress message in thread");
+
+      // Simulate http.js restarting mid-turn!
+      await bridge1.gracefulStop({ drainTimeoutMs: 0 });
+
+      // Progress message MUST NOT be deleted on daemon-backed graceful detach, and worker stays alive!
+      assert.equal(
+        deleted.some((d) => d.messageId === progressA.id),
+        false,
+        "Detached shutdown must not delete active turn progress message",
+      );
+      const healthDuringRestart = daemon.getHealth();
+      assert.ok(healthDuringRestart.worker_count >= 2);
+      const threadWorkerDuring = healthDuringRestart.workers.find(
+        (w) => w.workerKey === `thread:${THREAD_ID}`,
+      );
+      assert.ok(threadWorkerDuring?.pid);
+
+      // Wait for the turn to finish inside acp-daemon while no http.js is running!
+      for (let i = 0; i < 30; i++) {
+        if (daemon.getHealth().running_turns === 0) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(daemon.getHealth().running_turns, 0);
+      assert.equal(daemon.getHealth().pending_turns, 1);
+
+      // Start fresh bridge2 (restarted http.js) and reattach!
+      const bridge2 = new CopilotBridge({ config: makeConfig(), client });
+      const reattachedA = await bridge2.reattachPendingTurns();
+      assert.equal(reattachedA, 1);
+      await bridge2.cleanupStrandedProgressMessages();
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Verify bridge2 delivered the completed reply, cleaned up progressA, and kept the exact same PIDs!
+      const replyA = sent.find(
+        (m) => m.replyToMessageId === "810000000000000001" && !m.silent,
+      );
+      assert.ok(replyA, "Restarted bridge must deliver reply that finished during restart");
+      assert.ok(replyA.content.includes(`pid=${threadWorkerDuring!.pid}`));
+      assert.ok(deleted.some((d) => d.messageId === progressA.id));
+      assert.equal(bridge2.getStatus().acp_pid, originalMainPid);
+      assert.equal(bridge2.getStatus().session_id, originalMainSid);
+      assert.equal(daemon.getHealth().pending_turns, 0);
+
+      // === Scenario B: Turn is STILL RUNNING when restarted bridge2 comes back ===
+      bridge2.handleEvent(
+        makeEvent("810000000000000002", `<@${BOT_ID}> DELAY_500MS still running`, CHANNEL_ID),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 110));
+      const progressB = sent.find(
+        (m) => m.channelId === CHANNEL_ID && m.replyToMessageId === "810000000000000002" && m.silent,
+      );
+      assert.ok(progressB);
+
+      // Restart into bridge3 immediately while turn is still running
+      await bridge2.gracefulStop({ drainTimeoutMs: 0 });
+      assert.equal(daemon.getHealth().running_turns, 1);
+
+      const bridge3 = new CopilotBridge({ config: makeConfig(), client });
+      const reattachedB = await bridge3.reattachPendingTurns();
+      assert.equal(reattachedB, 1);
+      // cleanupStrandedProgressMessages MUST NOT delete progressB because bridge3 reattached it!
+      const cleaned = await bridge3.cleanupStrandedProgressMessages();
+      assert.equal(cleaned, 0);
+      assert.equal(deleted.some((d) => d.messageId === progressB.id), false);
+
+      await bridge3.waitForIdle();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const replyB = sent.find(
+        (m) => m.replyToMessageId === "810000000000000002" && !m.silent,
+      );
+      assert.ok(replyB, "Restarted bridge must stream and deliver still-running turn");
+      assert.ok(replyB.content.includes(`pid=${originalMainPid}`));
+      assert.ok(replyB.content.includes(`sid=${originalMainSid}`));
+      assert.ok(deleted.some((d) => d.messageId === progressB.id));
+      assert.equal(daemon.getHealth().pending_turns, 0);
+
+      // === Scenario C: Thread deletion explicitly destroys the daemon worker ===
+      bridge3.handleThreadDelete({ id: THREAD_ID, guildId: GUILD_ID, parentId: CHANNEL_ID });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        daemon.getHealth().workers.some((w) => w.workerKey === `thread:${THREAD_ID}`),
+        false,
+        "Deleting a thread must terminate its worker in acp-daemon",
+      );
+
+      bridge3.stop();
+    } finally {
+      await daemon.close();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+});

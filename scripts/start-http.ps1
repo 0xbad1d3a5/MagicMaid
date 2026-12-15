@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Starts the shared local DiscordMCP Streamable HTTP server (dist/http.js).
+Starts the shared local MagicMaid Streamable HTTP server (dist/http.js).
 
 .DESCRIPTION
 Runs the local Streamable HTTP MCP server bound to 127.0.0.1 (default port 3847)
@@ -65,7 +65,7 @@ $effectivePort = if ($env:DISCORD_MCP_PORT) { $env:DISCORD_MCP_PORT } else { "38
 $healthUrl = "http://${effectiveHost}:${effectivePort}/health"
 
 if (-not $Background) {
-    Write-Host "Starting DiscordMCP HTTP server in foreground (MCP: http://${effectiveHost}:${effectivePort}/mcp)..." -ForegroundColor Cyan
+    Write-Host "Starting MagicMaid HTTP server in foreground (MCP: http://${effectiveHost}:${effectivePort}/mcp)..." -ForegroundColor Cyan
     Push-Location $projectRoot
     try {
         & $nodePath $entrypoint
@@ -94,7 +94,7 @@ $healthResponse = $null
 for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Milliseconds 500
     if ($proc.HasExited) {
-        throw "DiscordMCP HTTP server exited early (code $($proc.ExitCode)). Check $stderrLog."
+        throw "MagicMaid HTTP server exited early (code $($proc.ExitCode)). Check $stderrLog."
     }
     try {
         $healthResponse = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
@@ -110,7 +110,7 @@ if (-not $ready) {
     exit 1
 }
 
-Write-Host "DiscordMCP HTTP server running in background (PID $($proc.Id))." -ForegroundColor Green
+Write-Host "MagicMaid HTTP server running in background (PID $($proc.Id))." -ForegroundColor Green
 Write-Host "  MCP URL:    http://${effectiveHost}:${effectivePort}/mcp" -ForegroundColor Cyan
 Write-Host "  Health URL: $healthUrl" -ForegroundColor Cyan
 Write-Host "  Gateway:    $($healthResponse.gateway.state)" -ForegroundColor Cyan

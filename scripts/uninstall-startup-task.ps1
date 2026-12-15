@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-Stops and removes the DiscordMCP Windows Task Scheduler startup task.
+Stops and removes the MagicMaid Windows Task Scheduler startup task.
 
 .PARAMETER TaskName
-Scheduled task name to remove (default: DiscordMCP-HTTP).
+Scheduled task name to remove (default: MagicMaid-HTTP).
 #>
 [CmdletBinding()]
 param(
-    [string]$TaskName = "DiscordMCP-HTTP"
+    [string]$TaskName = "MagicMaid-HTTP"
 )
 
 Set-StrictMode -Version Latest

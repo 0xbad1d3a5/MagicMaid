@@ -6,6 +6,11 @@ dist/
 
 # Local runtime state & persisted event buffer
 .data/
+assets/local/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
 
 # Local secrets & environment files (never commit tokens)
 .env

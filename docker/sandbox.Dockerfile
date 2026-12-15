@@ -18,8 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     nodejs \
     npm \
+    openssh-client \
     procps \
     ripgrep \
+    rsync \
     sqlite3 \
     unzip \
     zip \

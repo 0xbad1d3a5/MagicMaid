@@ -190,7 +190,7 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       stderr: "pipe",
     });
 
-    const client = new Client({ name: "discord-mcp-e2e-test", version: "1.0.0" });
+    const client = new Client({ name: "magic-maid-e2e-test", version: "1.0.0" });
     await client.connect(transport);
 
     try {
@@ -248,7 +248,7 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       assert.equal(sendJson.reply_to_message_id, MESSAGE_ID);
 
       // Verify UTF-8 emojis + local file_paths upload directly through MCP send_message
-      const tmpUploadDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-upload-"));
+      const tmpUploadDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-upload-"));
       try {
         const samplePng = path.join(tmpUploadDir, "teto.png");
         writeFileSync(samplePng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -327,7 +327,7 @@ describe("Discord MCP server end-to-end (stdio)", () => {
       stderr: "pipe",
     });
 
-    const client = new Client({ name: "discord-mcp-missing-token-test", version: "1.0.0" });
+    const client = new Client({ name: "magic-maid-missing-token-test", version: "1.0.0" });
     await client.connect(transport);
 
     try {

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-export const DEFAULT_SANDBOX_IMAGE = "discord-mcp-sandbox:latest";
+export const DEFAULT_SANDBOX_IMAGE = "magic-maid-sandbox:latest";
 export const DEFAULT_SANDBOX_NETWORK = "none";
 export const DEFAULT_SANDBOX_MEMORY = "2g";
 export const DEFAULT_SANDBOX_CPUS = "2";
@@ -11,6 +11,7 @@ export const DEFAULT_SANDBOX_DISK_LIMIT_MB = 1024;
 export const DEFAULT_SANDBOX_TMP_SIZE = "256m";
 export const DEFAULT_SANDBOX_HOME_SIZE = "128m";
 export const DEFAULT_SANDBOX_DOCKER_BACKEND = "desktop" as const;
+export const DEFAULT_SANDBOX_WORKSPACE_MODE = "host" as const;
 export const DEFAULT_SANDBOX_WSL_DISTRO = "Ubuntu";
 export const DEFAULT_SANDBOX_WSL_DOCKER_HOST = "unix:///run/discord-sandbox-docker.sock";
 export const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 30_000;
@@ -18,8 +19,10 @@ export const MAX_SANDBOX_EXEC_TIMEOUT_MS = 120_000;
 export const MAX_SANDBOX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_SANDBOX_WRITE_BYTES = 512 * 1024;
 const QUOTA_POLL_INTERVAL_MS = 400;
+const VOLUME_QUOTA_POLL_INTERVAL_MS = 800;
 
 export type SandboxDockerBackendType = "desktop" | "wsl";
+export type SandboxWorkspaceModeType = "host" | "volume";
 
 export interface DockerRunResult {
   stdout: string;
@@ -36,8 +39,11 @@ export type DockerCommandRunner = (
 export interface DockerSandboxOptions {
   userId: string;
   workspaceDir: string;
+  workspaceMode?: SandboxWorkspaceModeType;
   image?: string;
   network?: string;
+  dns?: string[];
+  extraMounts?: string[];
   memory?: string;
   cpus?: string;
   pidsLimit?: number;
@@ -66,12 +72,16 @@ export interface SandboxInfo {
   docker_backend: string;
   image: string;
   network: string;
+  dns?: string[];
   memory: string;
   cpus: string;
   pids_limit: number;
   disk_used_mb: number;
   disk_limit_mb: number;
   workspace: string;
+  workspace_mode: SandboxWorkspaceModeType;
+  workspace_volume?: string;
+  extra_mounts?: string[];
 }
 
 export function toWslPath(hostPath: string): string {
@@ -158,7 +168,11 @@ export function sanitizeSandboxUserId(userId: string): string {
 }
 
 export function getSandboxContainerName(userId: string): string {
-  return `discord-mcp-sandbox-${sanitizeSandboxUserId(userId)}`;
+  return `magic-maid-sandbox-${sanitizeSandboxUserId(userId)}`;
+}
+
+export function getSandboxWorkspaceVolumeName(userId: string): string {
+  return `magic-maid-sandbox-ws-${sanitizeSandboxUserId(userId)}`;
 }
 
 export function normalizeSandboxPath(inputPath: string | undefined, defaultPath = "/workspace"): string {
@@ -187,8 +201,11 @@ export function buildDockerRunArgs(options: {
   containerName: string;
   userId: string;
   workspaceDir: string;
+  workspaceMode?: SandboxWorkspaceModeType;
   image: string;
   network: string;
+  dns?: string[];
+  extraMounts?: string[];
   memory: string;
   cpus: string;
   pidsLimit: number;
@@ -199,8 +216,27 @@ export function buildDockerRunArgs(options: {
     1,
     Math.round((options.diskLimitMb ?? DEFAULT_SANDBOX_DISK_LIMIT_MB) * 1024 * 1024),
   );
+  const workspaceMode = options.workspaceMode ?? DEFAULT_SANDBOX_WORKSPACE_MODE;
   const mountSource =
     options.dockerBackend === "wsl" ? toWslPath(options.workspaceDir) : options.workspaceDir;
+  const workspaceMountSpec =
+    workspaceMode === "volume"
+      ? `${getSandboxWorkspaceVolumeName(options.userId)}:/workspace:rw`
+      : `${mountSource}:/workspace:rw`;
+  const dnsArgs: string[] = [];
+  for (const server of options.dns ?? []) {
+    const trimmed = server.trim();
+    if (trimmed) {
+      dnsArgs.push("--dns", trimmed);
+    }
+  }
+  const extraMountArgs: string[] = [];
+  for (const mountSpec of options.extraMounts ?? []) {
+    const trimmed = mountSpec.trim();
+    if (trimmed) {
+      extraMountArgs.push("-v", trimmed);
+    }
+  }
   return [
     "run",
     "-d",
@@ -215,6 +251,7 @@ export function buildDockerRunArgs(options: {
     "--security-opt=no-new-privileges:true",
     "--network",
     options.network,
+    ...dnsArgs,
     "--memory",
     options.memory,
     "--memory-swap",
@@ -230,13 +267,14 @@ export function buildDockerRunArgs(options: {
     "--tmpfs",
     `/home/sandbox:rw,nosuid,nodev,uid=1000,gid=1000,size=${DEFAULT_SANDBOX_HOME_SIZE}`,
     "-v",
-    `${mountSource}:/workspace:rw`,
+    workspaceMountSpec,
+    ...extraMountArgs,
     "-w",
     "/workspace",
     "--label",
-    "managed-by=discord-mcp",
+    "managed-by=magic-maid",
     "--label",
-    `discord-mcp.user-id=${sanitizeSandboxUserId(options.userId)}`,
+    `magic-maid.user-id=${sanitizeSandboxUserId(options.userId)}`,
     options.image,
     "sleep",
     "infinity",
@@ -423,12 +461,43 @@ const PY_LIST_FILES = [
   "sys.stdout.write('\\n'.join(entries) if entries else '(empty directory)')",
 ].join("\n");
 
+const PY_MEASURE_WORKSPACE = [
+  "import sys, os",
+  "root = '/workspace'",
+  "target = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else ''",
+  "total = 0",
+  "target_bytes = 0",
+  "if os.path.exists(root):",
+  "    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):",
+  "        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]",
+  "        for fn in filenames:",
+  "            fp = os.path.join(dirpath, fn)",
+  "            try:",
+  "                st = os.lstat(fp)",
+  "                if not os.path.islink(fp) and os.path.isfile(fp):",
+  "                    total += st.st_size",
+  "            except OSError:",
+  "                pass",
+  "if target:",
+  "    try:",
+  "        st = os.lstat(target)",
+  "        if not os.path.islink(target) and os.path.isfile(target):",
+  "            target_bytes = st.st_size",
+  "    except OSError:",
+  "        pass",
+  "print(f'{total} {target_bytes}')",
+].join("\n");
+
 export class DockerSandbox {
   readonly userId: string;
   readonly containerName: string;
   readonly workspaceDir: string;
+  readonly workspaceMode: SandboxWorkspaceModeType;
+  readonly workspaceVolumeName: string;
   readonly image: string;
   readonly network: string;
+  readonly dns: string[];
+  readonly extraMounts: string[];
   readonly memory: string;
   readonly cpus: string;
   readonly pidsLimit: number;
@@ -443,8 +512,12 @@ export class DockerSandbox {
     this.userId = options.userId;
     this.containerName = getSandboxContainerName(options.userId);
     this.workspaceDir = options.workspaceDir;
+    this.workspaceMode = options.workspaceMode ?? DEFAULT_SANDBOX_WORKSPACE_MODE;
+    this.workspaceVolumeName = getSandboxWorkspaceVolumeName(options.userId);
     this.image = options.image ?? DEFAULT_SANDBOX_IMAGE;
     this.network = options.network ?? DEFAULT_SANDBOX_NETWORK;
+    this.dns = (options.dns ?? []).map((d) => d.trim()).filter(Boolean);
+    this.extraMounts = (options.extraMounts ?? []).map((m) => m.trim()).filter(Boolean);
     this.memory = options.memory ?? DEFAULT_SANDBOX_MEMORY;
     this.cpus = options.cpus ?? DEFAULT_SANDBOX_CPUS;
     this.pidsLimit = options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT;
@@ -467,23 +540,126 @@ export class DockerSandbox {
   }
 
   getWorkspaceUsageBytes(): number {
+    if (this.workspaceMode === "volume") {
+      return 0;
+    }
     return measureDirectoryBytes(this.workspaceDir);
   }
 
+  async measureWorkspaceUsage(
+    targetContainerPath?: string,
+  ): Promise<{ totalBytes: number; targetBytes: number }> {
+    if (this.workspaceMode === "host") {
+      let targetBytes = 0;
+      if (targetContainerPath) {
+        const relFromWorkspace = path.posix.relative("/workspace", targetContainerPath);
+        if (relFromWorkspace && !relFromWorkspace.startsWith("..")) {
+          const hostTarget = path.join(this.workspaceDir, ...relFromWorkspace.split("/"));
+          try {
+            const st = lstatSync(hostTarget);
+            if (st.isFile()) {
+              targetBytes = st.size;
+            }
+          } catch {
+            // File doesn't exist yet
+          }
+        }
+      }
+      return { totalBytes: measureDirectoryBytes(this.workspaceDir), targetBytes };
+    }
+
+    const args = [
+      "exec",
+      "-u",
+      "1000:1000",
+      "-w",
+      "/workspace",
+      this.containerName,
+      "python3",
+      "-c",
+      PY_MEASURE_WORKSPACE,
+    ];
+    if (targetContainerPath) {
+      args.push(targetContainerPath);
+    }
+    const res = await this.dockerRunner(args, { timeoutMs: 10_000 });
+    if (res.exitCode !== 0) {
+      return { totalBytes: 0, targetBytes: 0 };
+    }
+    const [rawTotal, rawTarget] = res.stdout.trim().split(/\s+/);
+    const totalBytes = Number.parseInt(rawTotal ?? "", 10);
+    const targetBytes = Number.parseInt(rawTarget ?? "", 10);
+    return {
+      totalBytes: Number.isFinite(totalBytes) && totalBytes >= 0 ? totalBytes : 0,
+      targetBytes: Number.isFinite(targetBytes) && targetBytes >= 0 ? targetBytes : 0,
+    };
+  }
+
   async ensureRunning(): Promise<void> {
-    mkdirSync(this.workspaceDir, { recursive: true });
+    if (this.workspaceMode === "host") {
+      mkdirSync(this.workspaceDir, { recursive: true });
+    }
 
     const inspect = await this.dockerRunner(
-      ["inspect", "--format", "{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}", this.containerName],
+      [
+        "inspect",
+        "--format",
+        "{{.State.Running}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.NetworkMode}}|{{json .HostConfig.Binds}}|{{json .HostConfig.Dns}}",
+        this.containerName,
+      ],
       { timeoutMs: 10_000 },
     );
 
     if (inspect.exitCode === 0) {
-      const parts = inspect.stdout.trim().toLowerCase().split(/\s+/);
-      const isRunning = parts[0] === "true";
-      const isReadOnly = parts.length < 2 || parts[1] === "true";
+      const raw = inspect.stdout.trim();
+      const parts = raw.includes("|") ? raw.split("|") : raw.toLowerCase().split(/\s+/);
+      const isRunning = parts[0]?.toLowerCase() === "true";
+      const isReadOnly = parts.length < 2 || parts[1]?.toLowerCase() === "true";
+      const currentNetwork = parts.length >= 3 ? parts[2]?.trim() : undefined;
+      const networkMatches = !currentNetwork || currentNetwork === this.network;
+      let mountsMatch = true;
+      const volumeWorkspaceSpec = `${this.workspaceVolumeName}:/workspace:rw`;
+      if (parts.length >= 4 && parts[3]?.trim()) {
+        try {
+          const currentBinds = JSON.parse(parts[3].trim()) as string[] | null;
+          if (Array.isArray(currentBinds)) {
+            if (this.workspaceMode === "volume") {
+              if (!currentBinds.includes(volumeWorkspaceSpec)) {
+                mountsMatch = false;
+              }
+            } else if (currentBinds.includes(volumeWorkspaceSpec)) {
+              mountsMatch = false;
+            }
+            for (const reqMount of this.extraMounts) {
+              if (!currentBinds.includes(reqMount)) {
+                mountsMatch = false;
+                break;
+              }
+            }
+          } else if (this.extraMounts.length > 0 || this.workspaceMode === "volume") {
+            mountsMatch = false;
+          }
+        } catch {
+          // Ignore malformed bind output from mocks
+        }
+      }
+      let dnsMatch = true;
+      if (parts.length >= 5 && parts[4]?.trim() && this.dns.length > 0) {
+        try {
+          const currentDns = JSON.parse(parts[4].trim()) as string[] | null;
+          if (
+            !Array.isArray(currentDns) ||
+            currentDns.length !== this.dns.length ||
+            this.dns.some((d, idx) => currentDns[idx] !== d)
+          ) {
+            dnsMatch = false;
+          }
+        } catch {
+          // Ignore malformed DNS output from mocks
+        }
+      }
 
-      if (isReadOnly) {
+      if (isReadOnly && networkMatches && mountsMatch && dnsMatch) {
         if (isRunning) {
           return;
         }
@@ -492,7 +668,7 @@ export class DockerSandbox {
           return;
         }
       }
-      // Outdated non-read-only container or broken stopped container — recreate cleanly (preserves /workspace)
+      // Outdated container config or broken stopped container — recreate cleanly (preserves /workspace)
       await this.dockerRunner(["rm", "-f", this.containerName], { timeoutMs: 10_000 });
     }
 
@@ -500,8 +676,11 @@ export class DockerSandbox {
       containerName: this.containerName,
       userId: this.userId,
       workspaceDir: this.workspaceDir,
+      workspaceMode: this.workspaceMode,
       image: this.image,
       network: this.network,
+      dns: this.dns,
+      extraMounts: this.extraMounts,
       memory: this.memory,
       cpus: this.cpus,
       pidsLimit: this.pidsLimit,
@@ -531,7 +710,11 @@ export class DockerSandbox {
     const parts = inspect.stdout.trim().toLowerCase().split(/\s+/);
     const running = inspect.exitCode === 0 && parts[0] === "true";
     const readOnlyRootfs = inspect.exitCode === 0 && (parts.length < 2 || parts[1] === "true");
-    const usedBytes = this.getWorkspaceUsageBytes();
+    const usedBytes =
+      running || this.workspaceMode === "host"
+        ? (await this.measureWorkspaceUsage().catch(() => ({ totalBytes: 0, targetBytes: 0 })))
+            .totalBytes
+        : 0;
     return {
       container_name: this.containerName,
       running,
@@ -540,12 +723,16 @@ export class DockerSandbox {
         this.dockerBackend === "wsl" ? `wsl:${this.wslDistro}` : "desktop",
       image: this.image,
       network: this.network,
+      ...(this.dns.length > 0 ? { dns: [...this.dns] } : {}),
       memory: this.memory,
       cpus: this.cpus,
       pids_limit: this.pidsLimit,
       disk_used_mb: bytesToMb(usedBytes),
       disk_limit_mb: this.diskLimitMb,
       workspace: "/workspace",
+      workspace_mode: this.workspaceMode,
+      ...(this.workspaceMode === "volume" ? { workspace_volume: this.workspaceVolumeName } : {}),
+      ...(this.extraMounts.length > 0 ? { extra_mounts: [...this.extraMounts] } : {}),
     };
   }
 
@@ -561,17 +748,30 @@ export class DockerSandbox {
         : DEFAULT_SANDBOX_EXEC_TIMEOUT_MS;
     const timeoutMs = Math.max(1_000, Math.min(MAX_SANDBOX_EXEC_TIMEOUT_MS, rawTimeoutMs));
 
-    const beforeBytes = this.getWorkspaceUsageBytes();
+    const beforeBytes = (await this.measureWorkspaceUsage()).totalBytes;
     const abortController = new AbortController();
     let quotaExceeded = false;
+    let pollInFlight = false;
+    const pollIntervalMs =
+      this.workspaceMode === "volume" ? VOLUME_QUOTA_POLL_INTERVAL_MS : QUOTA_POLL_INTERVAL_MS;
 
     const watcher = setInterval(() => {
-      const currentBytes = this.getWorkspaceUsageBytes();
-      if (currentBytes > this.diskLimitBytes && currentBytes > beforeBytes) {
-        quotaExceeded = true;
-        abortController.abort();
+      if (pollInFlight || quotaExceeded) {
+        return;
       }
-    }, QUOTA_POLL_INTERVAL_MS);
+      pollInFlight = true;
+      void this.measureWorkspaceUsage()
+        .then(({ totalBytes: currentBytes }) => {
+          if (currentBytes > this.diskLimitBytes && currentBytes > beforeBytes) {
+            quotaExceeded = true;
+            abortController.abort();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          pollInFlight = false;
+        });
+    }, pollIntervalMs);
 
     let res: DockerRunResult;
     try {
@@ -593,7 +793,7 @@ export class DockerSandbox {
       clearInterval(watcher);
     }
 
-    const afterBytes = this.getWorkspaceUsageBytes();
+    const afterBytes = (await this.measureWorkspaceUsage()).totalBytes;
     if (!quotaExceeded && afterBytes > this.diskLimitBytes && afterBytes > beforeBytes) {
       quotaExceeded = true;
     }
@@ -662,19 +862,8 @@ export class DockerSandbox {
       throw new Error("Write path must be a file inside /workspace, not /workspace itself.");
     }
 
-    const relFromWorkspace = path.posix.relative("/workspace", target);
-    const hostTarget = path.join(this.workspaceDir, ...relFromWorkspace.split("/"));
-    let existingBytes = 0;
-    try {
-      const st = lstatSync(hostTarget);
-      if (st.isFile()) {
-        existingBytes = st.size;
-      }
-    } catch {
-      // File doesn't exist yet
-    }
-
-    const currentBytes = this.getWorkspaceUsageBytes();
+    const { totalBytes: currentBytes, targetBytes: existingBytes } =
+      await this.measureWorkspaceUsage(target);
     const projectedBytes = Math.max(0, currentBytes - existingBytes) + newBytes;
     if (projectedBytes > this.diskLimitBytes) {
       throw new Error(

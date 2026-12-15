@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-Registers a Windows Task Scheduler task to run the shared DiscordMCP HTTP server automatically.
+Registers a Windows Task Scheduler task to run the shared MagicMaid HTTP server automatically.
 
 .DESCRIPTION
 Creates or updates a Windows Scheduled Task that launches `scripts\run-service.ps1`, which
-supervises `node.exe C:\DiscordMCP\dist\http.js` and keeps WSL2 `discord-sandbox-dockerd`
+supervises `node.exe C:\MagicMaid\dist\http.js` and keeps WSL2 `discord-sandbox-dockerd`
 warm when `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl`.
 No Discord tokens are stored in Task Scheduler arguments — the server reads DISCORD_BOT_TOKEN
-from C:\DiscordMCP\.env (gitignored) or your Windows User environment variables.
+from C:\MagicMaid\.env (gitignored) or your Windows User environment variables.
 
 Supports two trigger modes:
   - Startup: runs unattended at Windows boot BEFORE logon (requires an elevated PowerShell).
@@ -18,7 +18,7 @@ Supports two trigger modes:
   - Logon  : runs automatically when your Windows user signs in (no admin required).
 
 .PARAMETER TaskName
-Scheduled task name (default: DiscordMCP-HTTP).
+Scheduled task name (default: MagicMaid-HTTP).
 
 .PARAMETER Trigger
 When to launch the server: 'Logon' (default) or 'Startup'.
@@ -34,7 +34,7 @@ Immediately start the scheduled task after registering and check /health.
 #>
 [CmdletBinding()]
 param(
-    [string]$TaskName = "DiscordMCP-HTTP",
+    [string]$TaskName = "MagicMaid-HTTP",
     [ValidateSet("Logon", "Startup")]
     [string]$Trigger = "Logon",
     [System.Management.Automation.PSCredential]$Credential,
@@ -101,13 +101,13 @@ if ($Trigger -eq "Startup") {
             -Trigger $taskTrigger `
             -Principal $principal `
             -Settings $settings `
-            -Description "Shared local DiscordMCP Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
+            -Description "Shared local MagicMaid Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
             -Force | Out-Null
     } else {
         if (-not $Credential) {
             Write-Host "Enter your Windows / Microsoft account password for $currentUser (NOT your Windows Hello PIN)." -ForegroundColor Cyan
             Write-Host "Stored encrypted by Windows Task Scheduler (LSA) so DPAPI, Credential Manager, and WSL2 Docker all work cleanly before logon." -ForegroundColor DarkGray
-            $Credential = Get-Credential -UserName $currentUser -Message "Windows / Microsoft account password for unattended pre-logon DiscordMCP startup task"
+            $Credential = Get-Credential -UserName $currentUser -Message "Windows / Microsoft account password for unattended pre-logon MagicMaid startup task"
         }
         $plainPassword = $Credential.GetNetworkCredential().Password
         Register-ScheduledTask `
@@ -118,7 +118,7 @@ if ($Trigger -eq "Startup") {
             -Password $plainPassword `
             -RunLevel Highest `
             -Settings $settings `
-            -Description "Shared local DiscordMCP Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
+            -Description "Shared local MagicMaid Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
             -Force | Out-Null
     }
 } else {
@@ -133,7 +133,7 @@ if ($Trigger -eq "Startup") {
         -Trigger $taskTrigger `
         -Principal $principal `
         -Settings $settings `
-        -Description "Shared local DiscordMCP Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
+        -Description "Shared local MagicMaid Streamable HTTP MCP server with live Discord Gateway v10 listener and WSL2 Docker sandbox keep-alive" `
         -Force | Out-Null
 }
 

@@ -1,4 +1,4 @@
-# DiscordMCP
+# MagicMaid
 
 A lightweight, fast, standalone local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for the official **Discord Bot REST API v10** and **Discord Gateway v10** — scoped strictly to **server channels** (no DM tools or DM intents).
 
@@ -60,7 +60,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 ## 2. Build & Store the Bot Token Securely
 
 ```powershell
-cd C:\DiscordMCP
+cd C:\MagicMaid
 npm install
 npm run build
 ```
@@ -75,7 +75,7 @@ Run the included helper script (masks input so the token never appears on screen
 .\scripts\set-token.ps1
 ```
 
-This creates `C:\DiscordMCP\.env` (gitignored). Both `dist/http.js` and `dist/index.js` resolve `.env` relative to the project root (not `process.cwd()`).
+This creates `C:\MagicMaid\.env` (gitignored). Both `dist/http.js` and `dist/index.js` resolve `.env` relative to the project root (not `process.cwd()`).
 
 ### Option B — Windows User Environment Variable
 
@@ -87,7 +87,7 @@ Or copy `.env.example` to `.env` manually and fill in `DISCORD_BOT_TOKEN`.
 
 **Token resolution order:**
 1. `DISCORD_BOT_TOKEN` environment variable (takes precedence)
-2. `C:\DiscordMCP\.env` fallback
+2. `C:\MagicMaid\.env` fallback
 
 ---
 
@@ -114,7 +114,7 @@ Invoke-RestMethod http://127.0.0.1:3847/health
 
 ### Auto-start on Windows (Task Scheduler)
 
-No secrets are stored in Task Scheduler arguments — the task runs `node.exe C:\DiscordMCP\dist\http.js` and reads `DISCORD_BOT_TOKEN` from `C:\DiscordMCP\.env` or your Windows User environment variables.
+No secrets are stored in Task Scheduler arguments — the task runs `node.exe C:\MagicMaid\dist\http.js` and reads `DISCORD_BOT_TOKEN` from `C:\MagicMaid\.env` or your Windows User environment variables.
 
 ```powershell
 # Run automatically at Windows user logon (no admin privileges required)
@@ -202,7 +202,7 @@ If you prefer not to keep the shared HTTP/Gateway process running (REST tools on
     "discord": {
       "type": "local",
       "command": "node",
-      "args": ["C:\\DiscordMCP\\dist\\index.js"],
+      "args": ["C:\\MagicMaid\\dist\\index.js"],
       "tools": ["*"]
     }
   }
@@ -246,7 +246,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND` | No | `desktop` | Docker backend: `desktop` (Docker Desktop) or `wsl` (headless WSL2 `discord-sandbox-dockerd.service` that works before Windows logon). |
 | `COPILOT_BRIDGE_SANDBOX_WSL_DISTRO` | No | `Ubuntu` | WSL2 distro name used when `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl`. |
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_HOST` | No | `unix:///run/discord-sandbox-docker.sock` (wsl) | Optional Docker daemon host URI (`-H`). |
-| `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `discord-mcp-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t discord-mcp-sandbox:latest -f docker/sandbox.Dockerfile .`). |
+| `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `magic-maid-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t magic-maid-sandbox:latest -f docker/sandbox.Dockerfile .`). |
 | `COPILOT_BRIDGE_SANDBOX_NETWORK` | No | `none` | Docker network mode for user sandboxes (`none` = air-gapped from host, LAN, VPN, and internet). |
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
@@ -254,7 +254,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB` | No | `1024` | Persistent `/workspace` disk quota in MB (default 1 GB), paired with `--read-only` rootfs, bounded tmpfs (`/tmp` 256 MB, `/home/sandbox` 128 MB), and `--ulimit fsize`. |
 | `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
-| `COPILOT_BRIDGE_CWD` | No | `C:\DiscordMCP` | Working directory for `admin` Copilot CLI runs. |
+| `COPILOT_BRIDGE_CWD` | No | `C:\MagicMaid` | Working directory for `admin` Copilot CLI runs. |
 | `COPILOT_BRIDGE_MODEL` | No | *(CLI default)* | Optional Copilot CLI `--model` override. |
 | `COPILOT_BRIDGE_REASONING_EFFORT` | No | *(CLI default)* | Optional `--reasoning-effort` override (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `COPILOT_BRIDGE_CONTEXT_TIER` | No | *(CLI default)* | Optional `--context` override (`default`, `long_context`). |

@@ -34,7 +34,7 @@ describe("parseEnvFile", () => {
 
 describe("loadConfig", () => {
   it("prefers environment variables over .env file", () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-cfg-"));
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-cfg-"));
     try {
       const envFile = path.join(tmpDir, ".env");
       writeFileSync(
@@ -61,7 +61,7 @@ describe("loadConfig", () => {
   });
 
   it("falls back to .env file when env var is unset and ignores placeholders", () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-cfg-"));
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-cfg-"));
     try {
       const envFile = path.join(tmpDir, ".env");
       writeFileSync(envFile, "DISCORD_BOT_TOKEN=your_discord_bot_token_here\n", "utf8");

@@ -7,12 +7,14 @@ import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { DiscordVoiceManager } from "./bridge-voice.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { CopilotBridge, type CopilotCliRunner } from "./copilot-bridge.js";
 import { DiscordClient } from "./discord.js";
 import { EventRingBuffer } from "./events.js";
 import { DiscordGateway, type WebSocketFactory } from "./gateway.js";
 import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
+import { StatusDashboard } from "./status-dashboard.js";
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -48,7 +50,7 @@ interface SessionEntry {
 }
 
 function defaultLog(message: string): void {
-  process.stderr.write(`[discord-mcp-http] ${redactToken(message)}\n`);
+  process.stderr.write(`[magic-maid-http] ${redactToken(message)}\n`);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -140,6 +142,8 @@ export async function startDiscordHttpServer(
       onLog: log,
     });
 
+  let statusDashboard: StatusDashboard | null = null;
+
   const gateway =
     options.gateway ??
     new DiscordGateway({
@@ -150,24 +154,144 @@ export async function startDiscordHttpServer(
       gatewayUrl: config.gatewayUrl,
       webSocketFactory: options.webSocketFactory,
       onMessageCreate: (event) => {
+        if (statusDashboard?.handleMessageCreate(event)) {
+          return;
+        }
         copilotBridge.handleEvent(
           event,
           gateway.getStatus().bot_user?.id,
           gateway.getBotRoleIds(event.guild_id),
         );
       },
+      onThreadCreate: (thread) => {
+        if (statusDashboard?.handleThreadCreate(thread)) {
+          return;
+        }
+        copilotBridge.handleThreadCreate(thread);
+      },
+      onThreadUpdate: (thread) => {
+        copilotBridge.handleThreadUpdate(thread);
+      },
+      onThreadDelete: (thread) => {
+        copilotBridge.handleThreadDelete(thread);
+      },
+      onVoiceStateChange: (change) => {
+        copilotBridge.handleVoiceStateChange(change);
+      },
+      onGuildVoiceStatesLoaded: (guildId, voiceStates) => {
+        copilotBridge.handleGuildVoiceStatesLoaded(guildId, voiceStates);
+      },
       onReady: () => {
+        void (async () => {
+          try {
+            await copilotBridge.reattachPendingTurns();
+          } catch (err) {
+            log(`ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          try {
+            await copilotBridge.cleanupStrandedProgressMessages();
+          } catch (err) {
+            log(`Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
         void copilotBridge.recoverPendingNukes().catch((err) => {
           log(`Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`);
         });
-        void copilotBridge.cleanupStrandedProgressMessages().catch((err) => {
-          log(`Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+        void copilotBridge.reconcilePinnedThreads().catch((err) => {
+          log(`Pinned thread reconciliation error: ${err instanceof Error ? err.message : String(err)}`);
         });
+        if (statusDashboard) {
+          void statusDashboard.start().catch((err) => {
+            log(`Status dashboard startup error: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
       },
       onLog: log,
     });
 
+  const voiceManager = new DiscordVoiceManager({
+    enabled: config.copilotBridge.voiceEnabled ?? true,
+    allowedUserIds: config.copilotBridge.allowedUserIds,
+    asrUrl: config.copilotBridge.asrUrl,
+    asrFallbackUrl: config.copilotBridge.asrFallbackUrl,
+    asrModel: config.copilotBridge.asrModel,
+    asrHotwords: config.copilotBridge.asrHotwords,
+    asrTimeoutMs: config.copilotBridge.asrTimeoutMs,
+    ttsProvider: config.copilotBridge.ttsProvider,
+    elvenreaderUrl: config.copilotBridge.elvenreaderUrl,
+    elvenreaderToken: config.copilotBridge.elvenreaderToken,
+    elvenreaderVoice: config.copilotBridge.elvenreaderVoice,
+    elvenreaderDelivery: config.copilotBridge.elvenreaderDelivery,
+    ttsUrl: config.copilotBridge.ttsUrl,
+    ttsModel: config.copilotBridge.ttsModel,
+    ttsVoice: config.copilotBridge.ttsVoice,
+    ttsInstructions: config.copilotBridge.ttsInstructions,
+    ttsRefAudioPath: config.copilotBridge.ttsRefAudioPath,
+    ttsRefText: config.copilotBridge.ttsRefText,
+    ttsSpeed: config.copilotBridge.ttsSpeed,
+    ttsTimeoutMs: config.copilotBridge.ttsTimeoutMs,
+    silenceMs: config.copilotBridge.voiceSilenceMs,
+    speakRepliesDefault: config.copilotBridge.voiceSpeakReplies ?? true,
+    ttsCacheDir: config.copilotBridge.voiceTtsCacheDir,
+    debugRecordEnabled: config.copilotBridge.voiceDebugRecordEnabled ?? true,
+    debugRecordDir: config.copilotBridge.voiceDebugRecordDir,
+    onTranscript: (transcript) => {
+      void copilotBridge.handleVoiceTranscript(transcript).catch((err) => {
+        log(`Voice transcript routing error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    },
+    onLog: log,
+  });
+  copilotBridge.attachVoice(voiceManager, gateway);
+  copilotBridge.attachThreads(gateway);
+
   const sessions = new Map<string, SessionEntry>();
+
+  if (config.copilotBridge.statusChannelId) {
+    const asrUrl = config.copilotBridge.asrUrl ?? "http://127.0.0.1:8765/v1/audio/transcriptions";
+    let asrHealthUrl: string | null = null;
+    try {
+      asrHealthUrl = new URL("/health", asrUrl).toString();
+    } catch {
+      asrHealthUrl = null;
+    }
+    const elvenUrl = config.copilotBridge.elvenreaderUrl ?? "http://127.0.0.1:3950/api/tts";
+    let elvenreaderPingUrl: string | null = null;
+    try {
+      elvenreaderPingUrl = new URL("/api/ping", elvenUrl).toString();
+    } catch {
+      elvenreaderPingUrl = null;
+    }
+    const bannerFilePaths =
+      config.copilotBridge.nukeBannerFilePaths && config.copilotBridge.nukeBannerFilePaths.length > 0
+        ? config.copilotBridge.nukeBannerFilePaths
+        : config.copilotBridge.nukeBannerFilePath
+          ? [config.copilotBridge.nukeBannerFilePath]
+          : [];
+    statusDashboard = new StatusDashboard({
+      channelId: config.copilotBridge.statusChannelId,
+      stateFilePath: config.copilotBridge.statusStateFilePath,
+      refreshIntervalMs: config.copilotBridge.statusRefreshIntervalMs,
+      client,
+      providers: {
+        getHttpUptimeSeconds: () => Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+        getActiveMcpSessions: () => sessions.size,
+        getGatewayStatus: () => gateway.getStatus(),
+        getBridgeStatus: () => copilotBridge.getStatus(),
+        getThreadSessions: () => copilotBridge.getThreadSessions(),
+        getThreadRuntimeStatus: (tid) => copilotBridge.getThreadRuntimeStatus(tid),
+        getVoiceStatus: () => voiceManager.getStatus(),
+        getBotRoleIds: (gid) => gateway.getBotRoleIds(gid),
+      },
+      acpDaemonUrl: config.copilotBridge.acpDaemonUrl ?? null,
+      asrHealthUrl,
+      elvenreaderPingUrl,
+      gpuQueueStatusUrl: "http://10.0.1.4:7777/queue/api/status",
+      bannerFilePaths,
+      bannerTextFilePath: config.copilotBridge.nukeBannerTextFilePath ?? null,
+      onLog: log,
+    });
+  }
 
   const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!isAllowedOrigin(req.headers.origin)) {
@@ -222,7 +346,13 @@ export async function startDiscordHttpServer(
     }
 
     if (method === "POST" && isInitializeRequest(parsedBody)) {
-      const server = createDiscordMcpServer(client, { eventStore, gateway, copilotBridge });
+      const server = createDiscordMcpServer(client, {
+        eventStore,
+        gateway,
+        copilotBridge,
+        voiceManager,
+        voiceGateway: gateway,
+      });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
@@ -268,6 +398,7 @@ export async function startDiscordHttpServer(
         active_sessions: sessions.size,
         gateway: gateway.getStatus(),
         copilot_bridge: copilotBridge.getStatus(),
+        voice: voiceManager.getStatus(),
       });
       return;
     }
@@ -284,9 +415,151 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname.startsWith("/voice/")) {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      const method = (req.method ?? "GET").toUpperCase();
+      if (pathname === "/voice/status" && method === "GET") {
+        sendJson(res, 200, voiceManager.getStatus());
+        return;
+      }
+      if (method !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      (async () => {
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) {
+          sendJson(res, bodyResult.status, { error: bodyResult.message });
+          return;
+        }
+        const body = (bodyResult.value ?? {}) as Record<string, unknown>;
+        if (pathname === "/voice/prewarm") {
+          const texts = Array.isArray(body.texts)
+            ? body.texts.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+            : [];
+          if (texts.length === 0) {
+            sendJson(res, 400, { error: "Non-empty texts array is required." });
+            return;
+          }
+          const result = voiceManager.prewarmPhrases(texts.slice(0, 64));
+          sendJson(res, 200, result);
+          return;
+        }
+        const guildId = typeof body.guild_id === "string" ? body.guild_id.trim() : "";
+        if (!/^\d{17,22}$/.test(guildId)) {
+          sendJson(res, 400, { error: "Valid guild_id is required." });
+          return;
+        }
+        if (pathname === "/voice/join") {
+          const channelId = typeof body.channel_id === "string" ? body.channel_id.trim() : "";
+          const textChannelId =
+            typeof body.text_channel_id === "string" ? body.text_channel_id.trim() : "";
+          if (!/^\d{17,22}$/.test(channelId) || !/^\d{17,22}$/.test(textChannelId)) {
+            sendJson(res, 400, { error: "Valid channel_id and text_channel_id are required." });
+            return;
+          }
+          const status = await voiceManager.join({
+            guildId,
+            channelId,
+            textChannelId,
+            adapterCreator: gateway.getVoiceAdapterCreator(guildId),
+          });
+          sendJson(res, 200, status);
+          return;
+        }
+        if (pathname === "/voice/leave") {
+          sendJson(res, 200, { guild_id: guildId, disconnected: voiceManager.leave(guildId) });
+          return;
+        }
+        if (pathname === "/voice/speak") {
+          const text = typeof body.text === "string" ? body.text.trim() : "";
+          if (!text) {
+            sendJson(res, 400, { error: "Non-empty text is required." });
+            return;
+          }
+          const interrupt = body.interrupt === true;
+          const spoke = await voiceManager.speak(guildId, text, { force: true, interrupt });
+          sendJson(res, 200, { guild_id: guildId, spoke });
+          return;
+        }
+        sendJson(res, 404, { error: "Unknown /voice endpoint" });
+      })().catch((err) => {
+        const msg = redactToken(err instanceof Error ? err.message : String(err));
+        sendJson(res, 500, { error: msg });
+      });
+      return;
+    }
+
+    if (pathname === "/status/refresh") {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      if ((req.method ?? "GET").toUpperCase() !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      if (!statusDashboard) {
+        sendJson(res, 404, { error: "Status dashboard is not configured." });
+        return;
+      }
+      void statusDashboard
+        .refresh(true)
+        .then(() => {
+          sendJson(res, 200, {
+            ok: true,
+            channel_id: statusDashboard!.channelId,
+            message_id: statusDashboard!.currentStatusMessageId,
+          });
+        })
+        .catch((err) => {
+          sendJson(res, 500, { error: redactToken(err instanceof Error ? err.message : String(err)) });
+        });
+      return;
+    }
+
+    if (pathname === "/admin/shutdown") {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      if ((req.method ?? "GET").toUpperCase() !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        shutting_down: true,
+        acp_daemon_enabled: copilotBridge.getStatus().acp_daemon.enabled,
+      });
+      setTimeout(() => {
+        log("Received /admin/shutdown; detaching cleanly and exiting...");
+        void close({ drainTimeoutMs: 0 }).finally(() => {
+          if (isExecutedDirectly()) {
+            process.exit(0);
+          }
+        });
+      }, 25);
+      return;
+    }
+
     sendJson(res, 404, {
       error: "Not found",
-      endpoints: ["/mcp", "/health"],
+      endpoints: [
+        "/mcp",
+        "/health",
+        "/voice/status",
+        "/voice/join",
+        "/voice/leave",
+        "/voice/speak",
+        "/admin/shutdown",
+      ],
     });
   });
 
@@ -379,7 +652,9 @@ export async function startDiscordHttpServer(
       wslKeepAlive = null;
     }
 
-    // Stop Gateway first so no new Discord messages start turns while draining
+    // Stop Status Dashboard, Voice & Gateway first so no new messages/edits fire while shutting down
+    statusDashboard?.stop();
+    voiceManager.dispose();
     gateway.stop();
     await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });
     eventStore.dispose();

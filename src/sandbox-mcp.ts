@@ -13,9 +13,11 @@ import {
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_WORKSPACE_MODE,
   DEFAULT_SANDBOX_WSL_DISTRO,
   DockerSandbox,
   type SandboxDockerBackendType,
+  type SandboxWorkspaceModeType,
 } from "./docker-sandbox.js";
 
 export const SANDBOX_MCP_SERVER_NAME = "sandbox";
@@ -154,11 +156,36 @@ async function main(): Promise<void> {
   const rawBackend = process.env.SANDBOX_DOCKER_BACKEND?.trim().toLowerCase();
   const dockerBackend: SandboxDockerBackendType =
     rawBackend === "wsl" ? "wsl" : DEFAULT_SANDBOX_DOCKER_BACKEND;
+  const rawWorkspaceMode = process.env.SANDBOX_WORKSPACE_MODE?.trim().toLowerCase();
+  const workspaceMode: SandboxWorkspaceModeType =
+    rawWorkspaceMode === "volume" ? "volume" : DEFAULT_SANDBOX_WORKSPACE_MODE;
+  const dns = (process.env.SANDBOX_DNS ?? "")
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+  let extraMounts: string[] = [];
+  const rawExtraMounts = process.env.SANDBOX_EXTRA_MOUNTS?.trim();
+  if (rawExtraMounts) {
+    try {
+      const parsed = JSON.parse(rawExtraMounts) as unknown;
+      if (Array.isArray(parsed)) {
+        extraMounts = parsed
+          .filter((m): m is string => typeof m === "string")
+          .map((m) => m.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      // Ignore malformed SANDBOX_EXTRA_MOUNTS
+    }
+  }
   const sandbox = new DockerSandbox({
     userId,
     workspaceDir,
+    workspaceMode,
     image: process.env.SANDBOX_IMAGE?.trim() || DEFAULT_SANDBOX_IMAGE,
     network: process.env.SANDBOX_NETWORK?.trim() || DEFAULT_SANDBOX_NETWORK,
+    dns,
+    extraMounts,
     memory: process.env.SANDBOX_MEMORY?.trim() || DEFAULT_SANDBOX_MEMORY,
     cpus: process.env.SANDBOX_CPUS?.trim() || DEFAULT_SANDBOX_CPUS,
     pidsLimit: Number.isFinite(parsedPids) && parsedPids > 0 ? parsedPids : DEFAULT_SANDBOX_PIDS_LIMIT,

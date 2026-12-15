@@ -3,8 +3,9 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { DiscordVoiceManager } from "./bridge-voice.js";
 import { redactToken } from "./config.js";
-import type { CopilotBridgeStatus } from "./copilot-bridge.js";
+import type { BridgeVoiceGateway, CopilotBridgeStatus } from "./copilot-bridge.js";
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "./discord.js";
 import type { EventRingBuffer } from "./events.js";
 import type { GatewayStatus } from "./gateway.js";
@@ -30,7 +31,7 @@ function guessUploadContentType(filename: string): string {
   return "application/octet-stream";
 }
 
-export const SERVER_NAME = "discord-mcp";
+export const SERVER_NAME = "magic-maid";
 export const SERVER_VERSION = "1.0.0";
 
 export interface DiscordMcpServerOptions {
@@ -41,6 +42,8 @@ export interface DiscordMcpServerOptions {
   copilotBridge?: {
     getStatus(): CopilotBridgeStatus;
   };
+  voiceManager?: DiscordVoiceManager;
+  voiceGateway?: BridgeVoiceGateway;
 }
 
 const snowflakeSchema = z
@@ -221,6 +224,29 @@ export function createDiscordMcpServer(
       runTool(() => client.getMessages(channel_id, { limit, before, after, around })),
   );
 
+  const loadUploadFiles = (filePaths?: string[]) =>
+    (filePaths ?? []).map((filePath) => {
+      if (!existsSync(filePath)) {
+        throw new Error(`Attachment file not found: ${filePath}`);
+      }
+      const st = statSync(filePath);
+      if (!st.isFile()) {
+        throw new Error(`Attachment path is not a regular file: ${filePath}`);
+      }
+      if (st.size > MAX_MCP_UPLOAD_FILE_BYTES) {
+        throw new Error(
+          `Attachment file exceeds ${Math.round(MAX_MCP_UPLOAD_FILE_BYTES / (1024 * 1024))} MiB limit: ${filePath}`,
+        );
+      }
+      const filename = path.basename(filePath);
+      const data = new Uint8Array(readFileSync(filePath));
+      return {
+        filename,
+        data,
+        contentType: guessUploadContentType(filename),
+      };
+    });
+
   server.registerTool(
     "send_message",
     {
@@ -256,27 +282,7 @@ export function createDiscordMcpServer(
     },
     async ({ channel_id, content, reply_to_message_id, silent, file_paths }) =>
       runTool(() => {
-        const files = (file_paths ?? []).map((filePath) => {
-          if (!existsSync(filePath)) {
-            throw new Error(`Attachment file not found: ${filePath}`);
-          }
-          const st = statSync(filePath);
-          if (!st.isFile()) {
-            throw new Error(`Attachment path is not a regular file: ${filePath}`);
-          }
-          if (st.size > MAX_MCP_UPLOAD_FILE_BYTES) {
-            throw new Error(
-              `Attachment file exceeds ${Math.round(MAX_MCP_UPLOAD_FILE_BYTES / (1024 * 1024))} MiB limit: ${filePath}`,
-            );
-          }
-          const filename = path.basename(filePath);
-          const data = new Uint8Array(readFileSync(filePath));
-          return {
-            filename,
-            data,
-            contentType: guessUploadContentType(filename),
-          };
-        });
+        const files = loadUploadFiles(file_paths);
         return client.sendMessage(channel_id, content ?? "", {
           replyToMessageId: reply_to_message_id,
           silent,
@@ -290,15 +296,20 @@ export function createDiscordMcpServer(
     {
       title: "Edit Bot Message",
       description:
-        "Edit the text content of a message previously sent by this bot (up to 2000 characters).",
+        "Edit the text content and/or replace file attachments of a message previously sent by this bot.",
       inputSchema: {
         channel_id: snowflakeSchema.describe("Discord channel ID."),
         message_id: snowflakeSchema.describe("ID of the bot's message to edit."),
         content: z
           .string()
-          .min(1, "Edited message content must not be empty.")
           .max(MAX_MESSAGE_LENGTH, `Message content cannot exceed ${MAX_MESSAGE_LENGTH} characters.`)
-          .describe("New message text (1-2000 characters)."),
+          .optional()
+          .describe("New message text (0-2000 characters; optional if file_paths is provided)."),
+        file_paths: z
+          .array(z.string().min(1))
+          .max(MAX_MCP_UPLOAD_FILES)
+          .optional()
+          .describe("Optional list of local absolute file paths to replace existing attachments."),
       },
       annotations: {
         readOnlyHint: false,
@@ -307,8 +318,14 @@ export function createDiscordMcpServer(
         openWorldHint: true,
       },
     },
-    async ({ channel_id, message_id, content }) =>
-      runTool(() => client.editMessage(channel_id, message_id, content)),
+    async ({ channel_id, message_id, content, file_paths }) =>
+      runTool(() => {
+        const files = loadUploadFiles(file_paths);
+        return client.editMessage(channel_id, message_id, content, {
+          files: files.length > 0 ? files : undefined,
+          replaceAttachments: files.length > 0,
+        });
+      }),
   );
 
   server.registerTool(
@@ -438,7 +455,104 @@ export function createDiscordMcpServer(
         runTool(async () => ({
           ...gateway.getStatus(),
           ...(copilotBridge ? { copilot_bridge: copilotBridge.getStatus() } : {}),
+          ...(options.voiceManager ? { voice: options.voiceManager.getStatus() } : {}),
         })),
+    );
+  }
+
+  if (options.voiceManager && options.voiceGateway) {
+    const voiceManager = options.voiceManager;
+    const voiceGateway = options.voiceGateway;
+
+    server.registerTool(
+      "join_voice_channel",
+      {
+        title: "Join Discord Voice Channel",
+        description:
+          "Join a Discord voice channel, listen to allowlisted speakers via local ASR, and speak replies via local TTS.",
+        inputSchema: {
+          guild_id: snowflakeSchema.describe("Discord server (guild) ID."),
+          channel_id: snowflakeSchema.describe("Discord voice channel ID to join."),
+          text_channel_id: snowflakeSchema.describe(
+            "Discord text channel ID where live transcripts and full replies are posted.",
+          ),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      async ({ guild_id, channel_id, text_channel_id }) =>
+        runTool(() =>
+          voiceManager.join({
+            guildId: guild_id,
+            channelId: channel_id,
+            textChannelId: text_channel_id,
+            adapterCreator: voiceGateway.getVoiceAdapterCreator(guild_id),
+          }),
+        ),
+    );
+
+    server.registerTool(
+      "leave_voice_channel",
+      {
+        title: "Leave Discord Voice Channel",
+        description: "Disconnect the bot from the active voice channel in a Discord server.",
+        inputSchema: {
+          guild_id: snowflakeSchema.describe("Discord server (guild) ID."),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      async ({ guild_id }) =>
+        runTool(async () => ({
+          guild_id,
+          disconnected: voiceManager.leave(guild_id),
+        })),
+    );
+
+    server.registerTool(
+      "speak_in_voice",
+      {
+        title: "Speak In Discord Voice Channel",
+        description: "Synthesize text with local TTS and speak it aloud in the currently connected voice channel.",
+        inputSchema: {
+          guild_id: snowflakeSchema.describe("Discord server (guild) ID."),
+          text: z.string().trim().min(1).max(2000).describe("Text to speak aloud in the voice channel."),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      async ({ guild_id, text }) =>
+        runTool(async () => ({
+          guild_id,
+          spoke: await voiceManager.speak(guild_id, text, { force: true }),
+        })),
+    );
+
+    server.registerTool(
+      "get_voice_status",
+      {
+        title: "Get Voice Channel Status",
+        description: "Return active Discord voice channel sessions, ASR/TTS models, and listener counts.",
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async () => runTool(async () => voiceManager.getStatus()),
     );
   }
 

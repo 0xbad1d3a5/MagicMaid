@@ -1,0 +1,976 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+  DiscordVoiceManager,
+  computePcm16Rms,
+  downsampleStereo48kToMono16k,
+  encodePcm16ToWav,
+  isVoiceCancelCommand,
+  matchWakeWord,
+  parseVoiceDelegateDirective,
+  pcm16MonoTo48kStereo,
+  prepareTextForSpeech,
+  splitSpeechChunks,
+  synthesizeSpeechWav,
+  transcribeWavBuffer,
+  wavToPcm48kStereo,
+  type VoiceSessionStatus,
+} from "../dist/bridge-voice.js";
+import type { CopilotAcpClient } from "../dist/copilot-acp.js";
+import {
+  CopilotBridge,
+  type BridgeVoiceController,
+  type BridgeVoiceGateway,
+  type CopilotBridgeDiscordClient,
+} from "../dist/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/events.js";
+
+const GUILD_ID = "300000000000000001";
+const TEXT_CHANNEL_ID = "1581159000000000070";
+const VOICE_CHANNEL_ID = "1581432000000000001";
+const USER_ID = "200000000000000001";
+const BOT_ID = "1580397000000000002";
+
+function makeMessageEvent(content: string, id = "1581432000000000000"): DiscordEventRecord {
+  return {
+    id,
+    guild_id: GUILD_ID,
+    channel_id: TEXT_CHANNEL_ID,
+    author: { id: USER_ID, username: "owner_user", global_name: "Owner", bot: false },
+    content,
+    timestamp: new Date().toISOString(),
+    reply_to_message_id: null,
+    referenced_message: null,
+    mentions_bot: true,
+    attachments: [],
+    embed_count: 0,
+  };
+}
+
+describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
+  it("downsamples 48kHz stereo PCM to 16kHz mono PCM, measures RMS, and wraps valid WAV headers", () => {
+    // 300 stereo frames at 48kHz -> 100 mono samples at 16kHz, constant amplitude 1200
+    const stereo = Buffer.alloc(300 * 4);
+    for (let i = 0; i < 300 * 2; i++) {
+      stereo.writeInt16LE(1200, i * 2);
+    }
+
+    const mono = downsampleStereo48kToMono16k(stereo);
+    assert.equal(mono.length, 100 * 2);
+    assert.equal(mono.readInt16LE(0), 1200);
+    assert.equal(Math.round(computePcm16Rms(mono)), 1200);
+    assert.equal(computePcm16Rms(Buffer.alloc(200)), 0);
+
+    const wav = encodePcm16ToWav(mono, 16_000, 1);
+    assert.equal(wav.length, 44 + mono.length);
+    assert.equal(wav.subarray(0, 4).toString("ascii"), "RIFF");
+    assert.equal(wav.subarray(8, 12).toString("ascii"), "WAVE");
+    assert.equal(wav.readUInt32LE(24), 16_000);
+    assert.equal(wav.readUInt16LE(22), 1);
+    assert.equal(wav.readUInt32LE(40), mono.length);
+
+    // Zero-FFmpeg upsample: 24kHz mono WAV -> 48kHz stereo PCM (2x frames, 4 bytes/frame)
+    const mono24k = Buffer.alloc(120 * 2);
+    for (let i = 0; i < 120; i++) mono24k.writeInt16LE(900, i * 2);
+    const wav24k = encodePcm16ToWav(mono24k, 24_000, 1);
+    const pcm48k = wavToPcm48kStereo(wav24k);
+    assert.ok(pcm48k);
+    assert.equal(pcm48k.length, 240 * 4);
+    assert.equal(pcm48k.readInt16LE(0), 900);
+    assert.equal(pcm48k.readInt16LE(2), 900);
+
+    // 48kHz mono -> 48kHz stereo fast path (for streaming ElvenReader VoxCPM2)
+    const mono48k = Buffer.alloc(60 * 2);
+    for (let i = 0; i < 60; i++) mono48k.writeInt16LE(1400, i * 2);
+    const stereo48k = pcm16MonoTo48kStereo(mono48k, 48_000);
+    assert.equal(stereo48k.length, 60 * 4);
+    assert.equal(stereo48k.readInt16LE(0), 1400);
+    assert.equal(stereo48k.readInt16LE(2), 1400);
+
+    // Multi-sentence speech chunking & [[DELEGATE: ...]] parsing
+    const chunks = splitSpeechChunks(
+      "First quick sentence! Second sentence is a bit longer to exceed the single chunk threshold. Third sentence adds even more words so it splits cleanly for pipelined TTS.",
+    );
+    assert.ok(chunks.length >= 2);
+    assert.equal(chunks[0], "First quick sentence!");
+
+    assert.deepEqual(
+      parseVoiceDelegateDirective("On it, Master! Handing that over now.\n[[DELEGATE: Restart the model server on the GPU host]]"),
+      {
+        spokenReply: "On it, Master! Handing that over now.",
+        delegateTask: "Restart the model server on the GPU host",
+      },
+    );
+  });
+
+  it("cleans Markdown, code blocks, links, and Discord tags for natural TTS speech", () => {
+    const md = [
+      "### **Status** <a:tea_pour:123456>",
+      "- Check `192.0.2.4` [dashboard](https://example.com/status)!",
+      "```ts",
+      "console.log('secret');",
+      "```",
+    ].join("\n");
+    const spoken = prepareTextForSpeech(md);
+    assert.doesNotMatch(spoken, /```|https?:|<a:|###|\*\*/);
+    assert.match(spoken, /Status/);
+    assert.match(spoken, /dashboard/);
+    assert.match(spoken, /posted the code block in chat/i);
+    assert.equal(
+      prepareTextForSpeech("Welcome back, Goshujin-sama! Kasane Teto and Teto's tea are ready."),
+      "Welcome back, ご主人さま! 重音テト and テト's tea are ready.",
+    );
+  });
+
+  it("calls ASR and TTS HTTP endpoints with expected payloads", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/v1/audio/transcriptions")) {
+        assert.ok(init?.body instanceof FormData);
+        assert.equal(init.body.get("model"), "Qwen/Qwen3-ASR-0.6B");
+        assert.equal(init.body.get("prompt"), "Teto, Goshujin-sama");
+        return new Response(
+          JSON.stringify({ text: "language English<asr_text>Hey Teto, check the server." }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/audio/speech")) {
+        const body = JSON.parse(String(init?.body)) as { model: string; input: string; voice: string };
+        assert.equal(body.model, "omnivoice");
+        assert.equal(body.input, "Server looks great!");
+        const wav = encodePcm16ToWav(Buffer.alloc(320), 24_000, 1);
+        return new Response(new Uint8Array(wav), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const wavIn = encodePcm16ToWav(Buffer.alloc(320), 16_000, 1);
+    const asr = await transcribeWavBuffer(wavIn, {
+      asrPrompt: "Teto, Goshujin-sama",
+      fetchFn: mockFetch,
+    });
+    assert.deepEqual(asr, { language: "English", text: "Hey Teto, check the server." });
+
+    const ttsOut = await synthesizeSpeechWav("Server looks great!", {
+      ttsModel: "omnivoice",
+      fetchFn: mockFetch,
+    });
+    assert.equal(ttsOut.subarray(0, 4).toString("ascii"), "RIFF");
+  });
+
+  it("supports !join, !voice mute/unmute, !say, !leave, and routes VC transcripts through Copilot + TTS reply", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-test-"));
+    const sentMessages: Array<{ channelId: string; content: string }> = [];
+    const spokenReplies: Array<{ guildId: string; text: string; force?: boolean }> = [];
+    const joinedCalls: Array<{ guildId: string; channelId: string; textChannelId: string }> = [];
+    let activeSession: VoiceSessionStatus | null = null;
+    let promptCount = 0;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => {
+        const id = `msg-${sentMessages.length + 1}`;
+        sentMessages.push({ channelId, content: content ?? "" });
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      deleteMessage: async () => {},
+      addReaction: async () => {},
+      triggerTyping: async () => {},
+      listChannels: async () => [
+        {
+          id: VOICE_CHANNEL_ID,
+          name: "Lounge",
+          type: 2,
+          type_name: "voice",
+          category_id: null,
+          category_name: null,
+          position: 0,
+          topic: null,
+          nsfw: false,
+        },
+      ],
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async (opts) => {
+        joinedCalls.push({
+          guildId: opts.guildId,
+          channelId: opts.channelId,
+          textChannelId: opts.textChannelId,
+        });
+        activeSession = {
+          guild_id: opts.guildId,
+          voice_channel_id: opts.channelId,
+          text_channel_id: opts.textChannelId,
+          state: "ready",
+          speaking: false,
+          speak_replies: true,
+          active_listeners: 0,
+          utterances_transcribed: 0,
+          last_transcript_at: null,
+          last_error: null,
+        };
+        return activeSession;
+      },
+      leave: (guildId) => {
+        if (!activeSession || activeSession.guild_id !== guildId) return false;
+        activeSession = null;
+        return true;
+      },
+      speak: async (guildId, rawText, opts) => {
+        spokenReplies.push({ guildId, text: rawText, force: opts?.force });
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: (guildId, enabled) => {
+        if (!activeSession || activeSession.guild_id !== guildId) return false;
+        activeSession.speak_replies = enabled;
+        return true;
+      },
+      getSessionStatus: (guildId) =>
+        activeSession && activeSession.guild_id === guildId ? activeSession : null,
+      dispose: () => {
+        activeSession = null;
+      },
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({
+        sendPayload: () => true,
+        destroy: () => {},
+      }),
+    };
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        ttsModel: "omnivoice",
+        asrModel: "qwen3-asr",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      cliRunner: async (req) => {
+        promptCount += 1;
+        assert.match(req.args.join(" "), /Spoken aloud in voice channel/);
+        return { stdout: "All GPUs are cool and ready!", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+
+    try {
+      // 1. !join connects to user's current voice channel
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !join`, "1581432000000000001"), BOT_ID);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(joinedCalls.length, 1);
+      assert.equal(joinedCalls[0].channelId, VOICE_CHANNEL_ID);
+      assert.match(sentMessages.at(-1)?.content ?? "", /Joined <#1581432000000000001>/);
+
+      // 2. Spoken utterance routes to Copilot, audits to VC text chat (not main text), and speaks back via TTS
+      const beforeMainTextCount = sentMessages.filter((m) => m.channelId === TEXT_CHANNEL_ID).length;
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Hey Teto, how are the GPUs?",
+        language: "English",
+        durationSeconds: 2.1,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(promptCount, 1);
+      assert.equal(
+        sentMessages.filter((m) => m.channelId === TEXT_CHANNEL_ID).length,
+        beforeMainTextCount,
+      );
+      assert.ok(
+        sentMessages.some(
+          (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("Hey Teto, how are the GPUs?"),
+        ),
+      );
+      assert.ok(
+        sentMessages.some(
+          (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("All GPUs are cool and ready!"),
+        ),
+      );
+      assert.equal(spokenReplies.length, 1);
+      assert.equal(spokenReplies[0].text, "All GPUs are cool and ready!");
+
+      // 3. !say speaks directly in VC
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !say Testing one two`, "1581432000000000002"), BOT_ID);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(spokenReplies.length, 2);
+      assert.equal(spokenReplies[1].text, "Testing one two");
+      assert.equal(spokenReplies[1].force, true);
+
+      // 4. !voice mute & !leave
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !voice mute`, "1581432000000000003"), BOT_ID);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(activeSession?.speak_replies, false);
+
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !leave`, "1581432000000000004"), BOT_ID);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(activeSession, null);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-joins when an allowlisted user enters VC and auto-leaves once everyone leaves", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-auto-"));
+    const membersByChannel = new Map<string, Set<string>>();
+    let activeSession: VoiceSessionStatus | null = null;
+    let joinCount = 0;
+    let leaveCount = 0;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => ({
+        id: "m-1",
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      addReaction: async () => {},
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async (opts) => {
+        joinCount += 1;
+        activeSession = {
+          guild_id: opts.guildId,
+          voice_channel_id: opts.channelId,
+          text_channel_id: opts.textChannelId,
+          state: "ready",
+          speaking: false,
+          speak_replies: true,
+          active_listeners: 0,
+          utterances_transcribed: 0,
+          last_transcript_at: null,
+          last_error: null,
+        };
+        return activeSession;
+      },
+      leave: (guildId) => {
+        if (!activeSession || activeSession.guild_id !== guildId) return false;
+        leaveCount += 1;
+        activeSession = null;
+        return true;
+      },
+      speak: async () => true,
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: (guildId) =>
+        activeSession && activeSession.guild_id === guildId ? activeSession : null,
+      dispose: () => {
+        activeSession = null;
+      },
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => null,
+      getVoiceChannelMembers: (_guildId, channelId) =>
+        Array.from(membersByChannel.get(channelId) ?? []),
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({
+        sendPayload: () => true,
+        destroy: () => {},
+      }),
+    };
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceAutoJoin: true,
+        voiceAutoLeaveDelayMs: 30,
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+    });
+
+    try {
+      const OTHER_USER = "999999999999999999";
+
+      // 1. Non-allowlisted user joining does NOT auto-join
+      membersByChannel.set(VOICE_CHANNEL_ID, new Set([OTHER_USER]));
+      bridge.handleVoiceStateChange({
+        guildId: GUILD_ID,
+        userId: OTHER_USER,
+        isBot: false,
+        oldChannelId: null,
+        newChannelId: VOICE_CHANNEL_ID,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(joinCount, 0);
+
+      // 2. Allowlisted user joins -> auto-joins immediately
+      membersByChannel.get(VOICE_CHANNEL_ID)!.add(USER_ID);
+      bridge.handleVoiceStateChange({
+        guildId: GUILD_ID,
+        userId: USER_ID,
+        isBot: false,
+        oldChannelId: null,
+        newChannelId: VOICE_CHANNEL_ID,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(joinCount, 1);
+      assert.equal(activeSession?.voice_channel_id, VOICE_CHANNEL_ID);
+
+      // 3. Allowlisted user leaves while OTHER_USER is still in VC -> stays connected
+      membersByChannel.get(VOICE_CHANNEL_ID)!.delete(USER_ID);
+      bridge.handleVoiceStateChange({
+        guildId: GUILD_ID,
+        userId: USER_ID,
+        isBot: false,
+        oldChannelId: VOICE_CHANNEL_ID,
+        newChannelId: null,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(leaveCount, 0);
+      assert.notEqual(activeSession, null);
+
+      // 4. Last user leaves -> auto-leaves after grace delay
+      membersByChannel.get(VOICE_CHANNEL_ID)!.delete(OTHER_USER);
+      bridge.handleVoiceStateChange({
+        guildId: GUILD_ID,
+        userId: OTHER_USER,
+        isBot: false,
+        oldChannelId: VOICE_CHANNEL_ID,
+        newChannelId: null,
+      });
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(leaveCount, 1);
+      assert.equal(activeSession, null);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("answers quick VC questions on persistent fast voice ACP and delegates big tasks to main session", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-fast-"));
+    const spokenReplies: string[] = [];
+    const mainPrompts: string[] = [];
+    const fastPrompts: string[] = [];
+    let fastCalls = 0;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => ({
+        id: `m-${Math.random().toString(36).slice(2, 8)}`,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      deleteMessage: async () => {},
+      addReaction: async () => {},
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async (_guildId, rawText) => {
+        spokenReplies.push(rawText);
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => null,
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+
+    const fakeFastAcp = {
+      connected: true,
+      pid: 1234,
+      currentSessionId: "voice-sess-1",
+      ensureReady: async () => "voice-sess-1",
+      prompt: async (promptText: string) => {
+        fastPrompts.push(promptText);
+        fastCalls += 1;
+        if (fastCalls === 1) {
+          return { text: "Loud and clear, Master!", stopReason: "end_turn", timedOut: false };
+        }
+        return {
+          text: "On it, Master! Passing that to my main session now.\n[[DELEGATE: Refactor the render pipeline and run tests]]",
+          stopReason: "end_turn",
+          timedOut: false,
+        };
+      },
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+        voiceModel: "gemini-3.8-flash",
+        voiceReasoningEffort: "low",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+      cliRunner: async (req) => {
+        mainPrompts.push(req.args.join(" "));
+        return { stdout: "Done! Render pipeline refactored and all tests pass.", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+
+    try {
+      // 1. Casual utterance handled directly by fast voice ACP (main session untouched)
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Can you hear me?",
+        language: "English",
+        durationSeconds: 1.5,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(fastPrompts.length, 1);
+      assert.equal(mainPrompts.length, 0);
+      assert.deepEqual(spokenReplies, ["Loud and clear, Master!"]);
+
+      // 2. Heavy task triggers fast spoken handoff + automatic delegation to main session + final spoken result
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Refactor the render pipeline and run tests",
+        language: "English",
+        durationSeconds: 3.0,
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(fastPrompts.length, 2);
+      assert.equal(mainPrompts.length, 1);
+      assert.match(mainPrompts[0], /Refactor the render pipeline and run tests/);
+      assert.deepEqual(spokenReplies, [
+        "Loud and clear, Master!",
+        "On it, Master! Passing that to my main session now.",
+        "Done! Render pipeline refactored and all tests pass.",
+      ]);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces wake-word gating, coalesces rapid fragments, serializes fast turns, handles cancel, and audits to VC chat", async () => {
+    // 1. Unit-check wake-word & cancel phrase helpers
+    assert.deepEqual(matchWakeWord("Hey Teto, what time is it?"), {
+      matched: true,
+      wakeWord: "teto",
+      wakeOnly: false,
+    });
+    assert.equal(matchWakeWord("Hey Teto").wakeOnly, true);
+    assert.equal(matchWakeWord("Can you hear me, Tito?").matched, true);
+    assert.equal(matchWakeWord("Tatto, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("Petko, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("just talking to myself here").matched, false);
+    assert.equal(isVoiceCancelCommand("stop"), true);
+    assert.equal(isVoiceCancelCommand("Hey Teto nevermind!"), true);
+    assert.equal(isVoiceCancelCommand("Teto stop talking please"), true);
+    assert.equal(isVoiceCancelCommand("Hey Teto don't stop the music"), false);
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-wake-"));
+    const vcAuditMessages: string[] = [];
+    const mainTextMessages: string[] = [];
+    const fastPrompts: string[] = [];
+    const spokenReplies: string[] = [];
+    let stopSpeakingCalls = 0;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => {
+        if (channelId === VOICE_CHANNEL_ID) vcAuditMessages.push(content ?? "");
+        else mainTextMessages.push(content ?? "");
+        return {
+          id: `m-${Math.random().toString(36).slice(2, 8)}`,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      addReaction: async () => {},
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async (_guildId, rawText) => {
+        spokenReplies.push(rawText);
+        return true;
+      },
+      stopSpeaking: () => {
+        stopSpeakingCalls += 1;
+      },
+      setSpeakReplies: () => true,
+      getSessionStatus: () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+
+    let releaseFirstTurn: (() => void) | null = null;
+    let abortedTurns = 0;
+    const fakeFastAcp = {
+      connected: true,
+      pid: 4321,
+      currentSessionId: "voice-sess-wake",
+      ensureReady: async () => "voice-sess-wake",
+      prompt: async (promptText: string, opts: { signal?: AbortSignal }) => {
+        fastPrompts.push(promptText);
+        if (fastPrompts.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve;
+            opts.signal?.addEventListener("abort", () => {
+              abortedTurns += 1;
+              resolve();
+            });
+          });
+          if (opts.signal?.aborted) {
+            return { text: "", stopReason: "cancelled", timedOut: false, cancelled: true };
+          }
+          return { text: "Merged reply, Goshujin-sama!", stopReason: "end_turn", timedOut: false };
+        }
+        if (fastPrompts.length === 2) {
+          await new Promise<void>((resolve) => {
+            opts.signal?.addEventListener("abort", () => {
+              abortedTurns += 1;
+              resolve();
+            });
+            setTimeout(resolve, 250);
+          });
+          if (opts.signal?.aborted) {
+            return { text: "", stopReason: "cancelled", timedOut: false, cancelled: true };
+          }
+          return { text: "Should have been cancelled", stopReason: "end_turn", timedOut: false };
+        }
+        return { text: "OK!", stopReason: "end_turn", timedOut: false };
+      },
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceWakeWordEnabled: true,
+        voiceFollowupWindowMs: 5_000,
+        voiceCoalesceMs: 40,
+        voiceAuditToVcChat: true,
+        voiceModel: "gemini-3.8-flash",
+        voiceReasoningEffort: "low",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+    });
+
+    try {
+      // A. Background chatter without wake word is ignored (but audited to VC chat)
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "just muttering to myself",
+        language: "English",
+        durationSeconds: 1.4,
+      });
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(fastPrompts.length, 0);
+      assert.equal(mainTextMessages.length, 0);
+      assert.ok(vcAuditMessages.some((m) => m.includes("ignored — no wake word")));
+
+      // B. Rapid split sentence ("Hey Teto..." + "...what is two plus two?") coalesces into ONE prompt
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Hey Teto,",
+        language: "English",
+        durationSeconds: 0.8,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "what is two plus two?",
+        language: "English",
+        durationSeconds: 1.2,
+      });
+      await new Promise((r) => setTimeout(r, 75));
+      assert.equal(fastPrompts.length, 1);
+      assert.match(fastPrompts[0], /Hey Teto, what is two plus two\?/);
+
+      // C. New utterance arriving while turn #1 is busy queues cleanly (no abort storm!)
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "actually tell me a joke",
+        language: "English",
+        durationSeconds: 1.3,
+      });
+      assert.equal(abortedTurns, 0);
+      assert.equal(fastPrompts.length, 1);
+
+      // Release turn #1 -> stale turn #1 TTS is skipped because turn #2 is waiting, then turn #2 starts
+      releaseFirstTurn!();
+      await new Promise((r) => setTimeout(r, 75));
+      assert.equal(fastPrompts.length, 2);
+      assert.equal(spokenReplies.length, 0);
+
+      // D. Explicit "stop" cancels turn #2 immediately and stops TTS
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "stop",
+        language: "English",
+        durationSeconds: 0.6,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(abortedTurns, 1);
+      assert.ok(stopSpeakingCalls >= 1);
+      assert.ok(vcAuditMessages.some((m) => m.includes("stopped")));
+      assert.equal(mainTextMessages.length, 0);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("lazily pre-records and caches 48kHz PCM clips on disk and skips already-cached phrases", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-tts-cache-"));
+    let synthCalls = 0;
+    const mockFetch = (async () => {
+      synthCalls += 1;
+      const mono = Buffer.alloc(4800 * 2, 1); // 0.1s 48kHz mono PCM
+      return new Response(new Uint8Array(mono), {
+        status: 200,
+        headers: { "x-sample-rate": "48000", "x-engine": "voxcpm" },
+      });
+    }) as unknown as typeof fetch;
+
+    const vm = new DiscordVoiceManager({
+      enabled: true,
+      allowedUserIds: [USER_ID],
+      ttsProvider: "elvenreader",
+      elvenreaderUrl: "http://127.0.0.1:3950/api/tts",
+      elvenreaderToken: "tok",
+      elvenreaderVoice: "your-voice-id",
+      ttsCacheDir: tmpDir,
+      fetchFn: mockFetch,
+    });
+
+    try {
+      const r1 = vm.prewarmPhrases(["Gwen entered Mid Lane.", "Gwen entered Top River."]);
+      assert.deepEqual(r1, { queued: 2, already_cached: 0 });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(synthCalls, 2);
+
+      // Second prewarm request sees both phrases already cached (zero extra TTS calls!)
+      const r2 = vm.prewarmPhrases(["Gwen entered Mid Lane.", "Gwen entered Top River."]);
+      assert.deepEqual(r2, { queued: 0, already_cached: 2 });
+      assert.equal(synthCalls, 2);
+    } finally {
+      vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

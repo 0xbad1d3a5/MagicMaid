@@ -2,8 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { appendCopilotPolicyAndModelArgs } from "./bridge-roles.js";
 import { redactToken, type ContextTier, type ReasoningEffort } from "./config.js";
+import {
+  pruneSessionEventsIfNeeded,
+  resolveCopilotSessionStateDir,
+  type SessionPruneOptions,
+} from "./session-prune.js";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_SESSION_LOAD_TIMEOUT_MS = 180_000;
 const CANCEL_GRACE_MS = 2_000;
 const KILL_GRACE_MS = 2_000;
 const MAX_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -82,6 +88,8 @@ export interface CopilotAcpClientOptions extends CopilotAcpRestrictionOptions {
   initialReasoningEffort?: ReasoningEffort | null;
   initialContextTier?: ContextTier | null;
   rpcTimeoutMs?: number;
+  sessionLoadTimeoutMs?: number;
+  sessionPruneOptions?: SessionPruneOptions | false;
   cancelGraceMs?: number;
   tokenProvider?: () => string | undefined;
   onSessionIdChanged?: (sessionId: string) => void;
@@ -149,6 +157,14 @@ function isSessionNotFoundError(err: unknown): boolean {
   return typeof obj.message === "string" && /not found/i.test(obj.message);
 }
 
+function isSessionAlreadyLoadedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const obj = err as { message?: string };
+  return typeof obj.message === "string" && /already loaded/i.test(obj.message);
+}
+
 function getOptionValues(option: AcpConfigOption): string[] {
   if (!Array.isArray(option.options)) {
     return [];
@@ -169,6 +185,8 @@ export class CopilotAcpClient {
   private readonly restrictions: CopilotAcpRestrictionOptions;
   private readonly mcpServers: AcpMcpServerSpec[];
   private readonly rpcTimeoutMs: number;
+  private readonly sessionLoadTimeoutMs: number;
+  private readonly sessionPruneOptions: SessionPruneOptions | false | undefined;
   private readonly cancelGraceMs: number;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onSessionIdChanged?: (sessionId: string) => void;
@@ -179,6 +197,7 @@ export class CopilotAcpClient {
   private stdoutBuffer = "";
   private nextRpcId = 1;
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly attemptedLoadSessions = new Set<string>();
   private activeAccumulator: PromptAccumulator | null = null;
 
   private initialized = false;
@@ -218,6 +237,9 @@ export class CopilotAcpClient {
         }))
       : [];
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.sessionLoadTimeoutMs =
+      options.sessionLoadTimeoutMs ?? Math.max(this.rpcTimeoutMs, DEFAULT_SESSION_LOAD_TIMEOUT_MS);
+    this.sessionPruneOptions = options.sessionPruneOptions;
     this.cancelGraceMs = options.cancelGraceMs ?? CANCEL_GRACE_MS;
     this.tokenProvider = options.tokenProvider;
     this.onSessionIdChanged = options.onSessionIdChanged;
@@ -471,6 +493,121 @@ export class CopilotAcpClient {
     return created;
   }
 
+  async switchSession(targetSessionId: string): Promise<string> {
+    if (this.disposed) {
+      throw new Error("Copilot ACP client has been stopped.");
+    }
+    const target = targetSessionId.trim();
+    if (!target) {
+      throw new Error("Target session ID cannot be empty.");
+    }
+
+    // If ACP isn't running/initialized yet, boot process + initialize, then strictly load target
+    if (!this.child || this.child.exitCode !== null || this.child.killed || !this.initialized) {
+      if (!this.child || this.child.exitCode !== null || this.child.killed) {
+        this.spawnProcess();
+      }
+      if (!this.initialized) {
+        await this.sendRequest(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientInfo: { name: "magic-maid", version: "1.0.0" },
+            clientCapabilities: {
+              _meta: { "github.com/copilot": { interactive: false } },
+            },
+          },
+          this.rpcTimeoutMs,
+        );
+        this.initialized = true;
+        this.log(`ACP initialized (pid=${this.pid})`);
+      }
+    }
+
+    if (this.sessionId === target && this.connected) {
+      await this.syncDesiredSettingsToSession(target);
+      return target;
+    }
+
+    const oldSessionId = this.sessionId;
+    if (oldSessionId && oldSessionId !== target) {
+      await this.sendRequest("session/close", { sessionId: oldSessionId }, 5_000).catch(() => {});
+    }
+
+    if (
+      this.sessionPruneOptions !== false &&
+      !this.attemptedLoadSessions.has(target)
+    ) {
+      try {
+        await pruneSessionEventsIfNeeded(target, {
+          sessionStateDir: resolveCopilotSessionStateDir(this.env),
+          env: this.env,
+          ...this.sessionPruneOptions,
+          onLog: (msg) => this.log(msg),
+        });
+      } catch (pruneErr) {
+        this.log(
+          `Pre-load session prune skipped: ${pruneErr instanceof Error ? pruneErr.message : String(pruneErr)}`,
+        );
+      }
+    }
+    this.attemptedLoadSessions.add(target);
+
+    try {
+      const loaded = await this.sendRequest<{
+        sessionId?: string;
+        configOptions?: AcpConfigOption[];
+      }>(
+        "session/load",
+        {
+          sessionId: target,
+          cwd: this.cwd,
+          mcpServers: this.mcpServers,
+        },
+        this.sessionLoadTimeoutMs,
+      );
+      const sid = loaded?.sessionId ?? target;
+      if (Array.isArray(loaded?.configOptions)) {
+        this.configOptions = loaded.configOptions;
+      }
+      this.sessionId = sid;
+      this.onSessionIdChanged?.(sid);
+      this.log(`ACP switched to session ${sid}`);
+      await this.syncDesiredSettingsToSession(sid);
+      return sid;
+    } catch (err) {
+      if (isSessionAlreadyLoadedError(err)) {
+        this.sessionId = target;
+        this.onSessionIdChanged?.(target);
+        this.log(`ACP session ${target} is already loaded; adopting active session`);
+        await this.syncDesiredSettingsToSession(target);
+        return target;
+      }
+      // Roll back to previous session if possible so failed switch never strands the user
+      if (oldSessionId && oldSessionId !== target) {
+        await this.sendRequest<{ sessionId?: string }>(
+          "session/load",
+          {
+            sessionId: oldSessionId,
+            cwd: this.cwd,
+            mcpServers: this.mcpServers,
+          },
+          this.sessionLoadTimeoutMs,
+        )
+          .then((restored) => {
+            this.sessionId = restored?.sessionId ?? oldSessionId;
+          })
+          .catch(() => {
+            this.sessionId = null;
+          });
+      }
+      if (isSessionNotFoundError(err)) {
+        throw new Error(`Session \`${target}\` was not found on disk or has expired.`);
+      }
+      throw err;
+    }
+  }
+
   stop(): void {
     this.disposed = true;
     this.terminateProcess();
@@ -490,7 +627,7 @@ export class CopilotAcpClient {
         "initialize",
         {
           protocolVersion: 1,
-          clientInfo: { name: "discord-mcp", version: "1.0.0" },
+          clientInfo: { name: "magic-maid", version: "1.0.0" },
           clientCapabilities: {
             _meta: { "github.com/copilot": { interactive: false } },
           },
@@ -503,6 +640,24 @@ export class CopilotAcpClient {
 
     let sid: string;
     if (preferredSessionId) {
+      if (
+        this.sessionPruneOptions !== false &&
+        !this.attemptedLoadSessions.has(preferredSessionId)
+      ) {
+        try {
+          await pruneSessionEventsIfNeeded(preferredSessionId, {
+            sessionStateDir: resolveCopilotSessionStateDir(this.env),
+            env: this.env,
+            ...this.sessionPruneOptions,
+            onLog: (msg) => this.log(msg),
+          });
+        } catch (pruneErr) {
+          this.log(
+            `Pre-load session prune skipped: ${pruneErr instanceof Error ? pruneErr.message : String(pruneErr)}`,
+          );
+        }
+      }
+      this.attemptedLoadSessions.add(preferredSessionId);
       try {
         const loaded = await this.sendRequest<{
           sessionId?: string;
@@ -514,7 +669,7 @@ export class CopilotAcpClient {
             cwd: this.cwd,
             mcpServers: this.mcpServers,
           },
-          this.rpcTimeoutMs,
+          this.sessionLoadTimeoutMs,
         );
         sid = loaded?.sessionId ?? preferredSessionId;
         if (Array.isArray(loaded?.configOptions)) {
@@ -523,11 +678,16 @@ export class CopilotAcpClient {
         this.sessionId = sid;
         this.log(`ACP loaded existing session ${sid}`);
       } catch (err) {
-        if (!isSessionNotFoundError(err)) {
+        if (isSessionAlreadyLoadedError(err)) {
+          sid = preferredSessionId;
+          this.sessionId = sid;
+          this.log(`ACP session ${sid} is already loaded; adopting active session`);
+        } else if (isSessionNotFoundError(err)) {
+          this.log(`ACP session ${preferredSessionId} not found; creating a new session`);
+          sid = await this.openNewSession();
+        } else {
           throw err;
         }
-        this.log(`ACP session ${preferredSessionId} not found; creating a new session`);
-        sid = await this.openNewSession();
       }
     } else {
       sid = await this.openNewSession();
@@ -643,6 +803,7 @@ export class CopilotAcpClient {
     this.stdoutBuffer = "";
     this.initialized = false;
     this.configOptions = [];
+    this.attemptedLoadSessions.clear();
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (this.child !== child) return;
@@ -681,6 +842,7 @@ export class CopilotAcpClient {
     this.initialized = false;
     this.stdoutBuffer = "";
     this.configOptions = [];
+    this.attemptedLoadSessions.clear();
 
     const err = new Error(reason);
     for (const [id, entry] of this.pending.entries()) {
@@ -698,6 +860,7 @@ export class CopilotAcpClient {
     this.initialized = false;
     this.stdoutBuffer = "";
     this.configOptions = [];
+    this.attemptedLoadSessions.clear();
 
     const err = new Error("Copilot ACP process terminated.");
     for (const [id, entry] of this.pending.entries()) {
@@ -835,7 +998,7 @@ export class CopilotAcpClient {
       id,
       error: {
         code: -32601,
-        message: `Method not supported by discord-mcp ACP client: ${method}`,
+        message: `Method not supported by magic-maid ACP client: ${method}`,
       },
     });
   }

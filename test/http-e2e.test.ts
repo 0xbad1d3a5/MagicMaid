@@ -117,7 +117,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
   }
 
   before(async () => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-mcp-http-e2e-"));
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-http-e2e-"));
     eventStorePath = path.join(tmpDir, "events.json");
 
     mockDiscordServer = http.createServer((req, res) => {
@@ -356,9 +356,13 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         "get_gateway_status",
         "get_messages",
         "get_recent_events",
+        "get_voice_status",
+        "join_voice_channel",
+        "leave_voice_channel",
         "list_channels",
         "list_guilds",
         "send_message",
+        "speak_in_voice",
       ];
       assert.deepEqual(toolsA.tools.map((t) => t.name).sort(), expectedTools);
       assert.deepEqual(toolsB.tools.map((t) => t.name).sort(), expectedTools);
