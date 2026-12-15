@@ -126,68 +126,7 @@ export function shortenModelName(model: string | null | undefined): string {
     .join(" ");
 }
 
-export type ResolveModelResult =
-  | { status: "matched"; model: string }
-  | { status: "unvalidated"; model: string }
-  | { status: "ambiguous"; candidates: string[] }
-  | { status: "not_found"; available: string[] };
-
-function normalizeModelToken(s: string): string {
-  return s.trim().toLowerCase().replace(/[\s_]+/g, "-");
-}
-
-/**
- * Validates a requested model name against ACP's live available model catalog,
- * supporting exact IDs as well as unambiguous short names (e.g. "neon" -> "gemini-4-neon",
- * "opus" -> "claude-opus-5.5"). Rejects unknown or ambiguous inputs.
- */
-export function resolveModelFromCatalog(
-  input: string,
-  catalog: readonly string[],
-): ResolveModelResult {
-  const raw = input.trim();
-  if (!raw) {
-    return catalog.length > 0
-      ? { status: "not_found", available: [...catalog] }
-      : { status: "unvalidated", model: raw };
-  }
-  if (catalog.length === 0) {
-    return { status: "unvalidated", model: raw };
-  }
-
-  const norm = normalizeModelToken(raw);
-
-  // 1. Exact case-insensitive match
-  const exact = catalog.find((m) => normalizeModelToken(m) === norm);
-  if (exact) {
-    return { status: "matched", model: exact };
-  }
-
-  // 2. Exact match against shortened display name (e.g. "neon" -> "gemini-4-neon", "opus-5.5" -> "claude-opus-5.5")
-  const shortMatches = catalog.filter((m) => normalizeModelToken(shortenModelName(m)) === norm);
-  if (shortMatches.length === 1) {
-    return { status: "matched", model: shortMatches[0] };
-  }
-  if (shortMatches.length > 1) {
-    return { status: "ambiguous", candidates: shortMatches };
-  }
-
-  // 3. Unambiguous suffix or whole-token match (e.g. "opus" -> "claude-opus-5.5", "6.3-astra" -> "gpt-6.3-astra")
-  const tokenMatches = catalog.filter((m) => {
-    const ml = normalizeModelToken(m);
-    if (ml.endsWith(`-${norm}`)) return true;
-    const parts = ml.split("-");
-    return parts.includes(norm);
-  });
-  if (tokenMatches.length === 1) {
-    return { status: "matched", model: tokenMatches[0] };
-  }
-  if (tokenMatches.length > 1) {
-    return { status: "ambiguous", candidates: tokenMatches };
-  }
-
-  return { status: "not_found", available: [...catalog] };
-}
+export { resolveModelFromCatalog, type ResolveModelResult } from "./bridge-models.js";
 
 export function formatModelBadge(options: {
   model: string | null | undefined;

@@ -198,8 +198,17 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         embed_count: 0,
         reactions: [],
       }),
-      deleteMessage: async () => {},
-      addReaction: async () => {},
+      deleteMessage: async (channelId, messageId) => ({
+        deleted: true,
+        channel_id: channelId,
+        message_id: messageId,
+      }),
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
       triggerTyping: async () => {},
       listChannels: async () => [
         {
@@ -348,7 +357,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       // 4. !voice mute & !leave
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !voice mute`, "1581432000000000003"), BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
-      assert.equal(activeSession?.speak_replies, false);
+      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, false);
 
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !leave`, "1581432000000000004"), BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
@@ -391,7 +400,12 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         embed_count: 0,
         reactions: [],
       }),
-      addReaction: async () => {},
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
       triggerTyping: async () => {},
     };
 
@@ -490,7 +504,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       });
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(joinCount, 1);
-      assert.equal(activeSession?.voice_channel_id, VOICE_CHANNEL_ID);
+      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.voice_channel_id, VOICE_CHANNEL_ID);
 
       // 3. Allowlisted user leaves while OTHER_USER is still in VC -> stays connected
       membersByChannel.get(VOICE_CHANNEL_ID)!.delete(USER_ID);
@@ -555,8 +569,17 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         embed_count: 0,
         reactions: [],
       }),
-      deleteMessage: async () => {},
-      addReaction: async () => {},
+      deleteMessage: async (channelId, messageId) => ({
+        deleted: true,
+        channel_id: channelId,
+        message_id: messageId,
+      }),
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
       triggerTyping: async () => {},
     };
 
@@ -737,7 +760,12 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         embed_count: 0,
         reactions: [],
       }),
-      addReaction: async () => {},
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
       triggerTyping: async () => {},
     };
 

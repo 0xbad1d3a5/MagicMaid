@@ -95,17 +95,18 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
       if (options.editDelayMs) {
         await new Promise((r) => setTimeout(r, options.editDelayMs));
       }
+      const text = content ?? "";
       calls.edited.push({
         channelId,
         messageId,
-        content,
+        content: text,
         repliedUser: editOptions?.repliedUser,
       });
       return {
         id: messageId,
         channel_id: channelId,
         author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
-        content,
+        content: text,
         timestamp: "2026-01-01T00:00:00.000Z",
         edited_timestamp: "2026-01-01T00:00:01.000Z",
         reply_to_message_id: null,
@@ -2234,11 +2235,13 @@ describe("CopilotBridge behavior", () => {
       };
       client.deleteChannel = async (channelId) => {
         deletedChannels.push(channelId);
-        return { id: channelId, name: "deleted" };
+        return { deleted: true, channel_id: channelId };
       };
       client.getMessages = async (channelId) => {
         if (channelId === ARCHIVED_THREAD) {
           return {
+            channel_id: channelId,
+            count: 1,
             messages: [
               {
                 id: "920000000000000801",
@@ -2246,8 +2249,10 @@ describe("CopilotBridge behavior", () => {
                 author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
                 content: "Fixed the shader compile crash in pipeline",
                 timestamp: "2026-12-11T10:00:00.000Z",
+                edited_timestamp: null,
                 attachments: [],
-                embeds: 0,
+                embed_count: 0,
+                reactions: [],
                 reply_to_message_id: null,
               },
             ],
@@ -2255,6 +2260,8 @@ describe("CopilotBridge behavior", () => {
         }
         if (channelId === RECREATED_THREAD) {
           return {
+            channel_id: channelId,
+            count: 1,
             messages: [
               {
                 id: "920000000000000802",
@@ -2262,14 +2269,16 @@ describe("CopilotBridge behavior", () => {
                 author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
                 content: "Drafted the thread clear plan and verified benchmarks",
                 timestamp: "2026-12-11T17:45:00.000Z",
+                edited_timestamp: null,
                 attachments: [],
-                embeds: 0,
+                embed_count: 0,
+                reactions: [],
                 reply_to_message_id: null,
               },
             ],
           };
         }
-        return { messages: [] };
+        return { channel_id: channelId, count: 0, messages: [] };
       };
       client.nukeChannel = async (channelId, opts) => {
         const result = {
@@ -2290,6 +2299,7 @@ describe("CopilotBridge behavior", () => {
             new_channel_id: NEW_CHANNEL,
             name: "magic-maid",
             parent_id: null,
+            overwrites_copied: 2,
           });
         }
         return result;
@@ -2299,7 +2309,7 @@ describe("CopilotBridge behavior", () => {
       const config: CopilotBridgeConfig = {
         ...makeConfig(tmpDir),
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
-        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
         nukeSummaryEnabled: true,
       };
 
@@ -2337,6 +2347,7 @@ describe("CopilotBridge behavior", () => {
         name: "active-feature",
         type: 11,
         archived: false,
+        locked: false,
         autoArchiveDuration: 1440,
       });
       bridge.handleThreadCreate({
@@ -2347,6 +2358,7 @@ describe("CopilotBridge behavior", () => {
         name: "finished-bugfix",
         type: 11,
         archived: true,
+        locked: false,
         autoArchiveDuration: 1440,
       });
 
@@ -2563,7 +2575,7 @@ describe("CopilotBridge behavior", () => {
         };
       };
       client.addThreadMember = async () => {};
-      client.getMessages = async () => ({ messages: [] });
+      client.getMessages = async (channelId) => ({ channel_id: channelId, count: 0, messages: [] });
       client.nukeChannel = async (channelId) => ({
         guild_id: GUILD_ID,
         old_channel_id: channelId,
@@ -2579,7 +2591,7 @@ describe("CopilotBridge behavior", () => {
       const config: CopilotBridgeConfig = {
         ...makeConfig(tmpDir),
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
-        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
       };
 
       const bridge = new CopilotBridge({
@@ -2603,6 +2615,8 @@ describe("CopilotBridge behavior", () => {
         name: "long-project",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
       bridge.handleThreadCreate({
         id: DELETED_PINNED_THREAD,
@@ -2612,6 +2626,8 @@ describe("CopilotBridge behavior", () => {
         name: "gone-offline",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
 
       // Non-owner cannot pin someone else's thread
@@ -2670,6 +2686,8 @@ describe("CopilotBridge behavior", () => {
         name: "⚲ long-project",
         type: 11,
         archived: true,
+        locked: false,
+        autoArchiveDuration: 10080,
       });
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(updatedThreads.length, updateCountBefore + 1);
@@ -2690,6 +2708,8 @@ describe("CopilotBridge behavior", () => {
         name: "📌renamed-project",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 10080,
       });
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(updatedThreads.length, countBeforeRename + 1);
@@ -2767,6 +2787,8 @@ describe("CopilotBridge behavior", () => {
         name: "long-project",
         type: 11,
         archived: true,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(updatedThreads.length, countAfterUnpin);
@@ -2795,7 +2817,7 @@ describe("CopilotBridge behavior", () => {
 
       client.listActiveThreads = async () => [];
       client.listArchivedThreads = async () => [];
-      client.getMessages = async () => ({ messages: [] });
+      client.getMessages = async (channelId) => ({ channel_id: channelId, count: 0, messages: [] });
       client.nukeChannel = async (channelId) => {
         nukeCount += 1;
         return {
@@ -2814,7 +2836,7 @@ describe("CopilotBridge behavior", () => {
       const config: CopilotBridgeConfig = {
         ...makeConfig(tmpDir),
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
-        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "restricted" },
+        userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
       };
 
       const bridge = new CopilotBridge({
@@ -2835,6 +2857,8 @@ describe("CopilotBridge behavior", () => {
         name: "friend-iot",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
 
       // Start an active turn in OTHER_USER's child thread
@@ -3555,6 +3579,8 @@ describe("CopilotBridge behavior", () => {
         name: "thread-a",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
 
       // 2. Run !model claude-opus-5.5 in main chat -> updates main chat (user default) without touching Thread A
@@ -3573,6 +3599,8 @@ describe("CopilotBridge behavior", () => {
         name: "thread-b",
         type: 11,
         archived: false,
+        locked: false,
+        autoArchiveDuration: 1440,
       });
 
       // 4. Verify Thread A still uses gemini-4-neon while Thread B uses claude-opus-5.5

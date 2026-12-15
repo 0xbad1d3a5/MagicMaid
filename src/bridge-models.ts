@@ -1,0 +1,759 @@
+import type { AcpClientLike } from "./acp-daemon-protocol.js";
+import { splitDiscordMessage } from "./bridge-format.js";
+import {
+  MODEL_DIAGNOSTIC_TIMEOUT_MS,
+  type CopilotCliRunner,
+  type QueueItem,
+  type ThreadRuntime,
+  type UserRuntime,
+} from "./bridge-helpers.js";
+import {
+  buildModelDiagnosticPrompt,
+  collectRecentCopilotLogDiagnostics,
+  isModelUnavailableReplyText,
+  pickBestAvailableModel,
+  type ModelOutageState,
+} from "./bridge-model-health.js";
+import { buildSanitizedChildEnv, resolveCopilotCliInvocation } from "./bridge-roles.js";
+import type { PersistedThreadSession } from "./bridge-store.js";
+import {
+  parseContextTier,
+  parseReasoningEffort,
+  redactToken,
+  VALID_CONTEXT_TIERS,
+  VALID_REASONING_EFFORTS,
+  type ContextTier,
+  type CopilotBridgeConfig,
+  type ReasoningEffort,
+} from "./config.js";
+import { MAX_MESSAGE_LENGTH } from "./discord.js";
+import type { DiscordEventRecord } from "./events.js";
+import { shortenModelName } from "./model-badges.js";
+
+export type ResolveModelResult =
+  | { status: "matched"; model: string }
+  | { status: "unvalidated"; model: string }
+  | { status: "ambiguous"; candidates: string[] }
+  | { status: "not_found"; available: string[] };
+
+function normalizeModelToken(s: string): string {
+  return s.trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+/**
+ * Validates a requested model name against ACP's live available model catalog,
+ * supporting exact IDs as well as unambiguous short names (e.g. "neon" -> "gemini-4-neon",
+ * "opus" -> "claude-opus-5.5"). Rejects unknown or ambiguous inputs.
+ */
+export function resolveModelFromCatalog(
+  input: string,
+  catalog: readonly string[],
+): ResolveModelResult {
+  const raw = input.trim();
+  if (!raw) {
+    return catalog.length > 0
+      ? { status: "not_found", available: [...catalog] }
+      : { status: "unvalidated", model: raw };
+  }
+  if (catalog.length === 0) {
+    return { status: "unvalidated", model: raw };
+  }
+
+  const norm = normalizeModelToken(raw);
+
+  // 1. Exact case-insensitive match
+  const exact = catalog.find((m) => normalizeModelToken(m) === norm);
+  if (exact) {
+    return { status: "matched", model: exact };
+  }
+
+  // 2. Exact match against shortened display name (e.g. "neon" -> "gemini-4-neon", "opus-5.5" -> "claude-opus-5.5")
+  const shortMatches = catalog.filter((m) => normalizeModelToken(shortenModelName(m)) === norm);
+  if (shortMatches.length === 1) {
+    return { status: "matched", model: shortMatches[0] };
+  }
+  if (shortMatches.length > 1) {
+    return { status: "ambiguous", candidates: shortMatches };
+  }
+
+  // 3. Unambiguous suffix or whole-token match (e.g. "opus" -> "claude-opus-5.5", "6.3-astra" -> "gpt-6.3-astra")
+  const tokenMatches = catalog.filter((m) => {
+    const ml = normalizeModelToken(m);
+    if (ml.endsWith(`-${norm}`)) return true;
+    const parts = ml.split("-");
+    return parts.includes(norm);
+  });
+  if (tokenMatches.length === 1) {
+    return { status: "matched", model: tokenMatches[0] };
+  }
+  if (tokenMatches.length > 1) {
+    return { status: "ambiguous", candidates: tokenMatches };
+  }
+
+  return { status: "not_found", available: [...catalog] };
+}
+
+export interface ModelControllerDeps {
+  readonly config: CopilotBridgeConfig;
+  readonly cliRunner: CopilotCliRunner;
+  readonly tokenProvider?: () => string | undefined;
+  readonly baseEnv: NodeJS.ProcessEnv;
+  readonly copilotLogsDir?: string;
+  readonly modelRefreshCooldownMs: number;
+  readonly modelRestartAttempts: number;
+  readonly modelRestartDelayMs: number;
+  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
+  readonly threadSessions: ReadonlyMap<string, PersistedThreadSession>;
+  readonly threadRuntimes: ReadonlyMap<string, ThreadRuntime>;
+  isDisposed(): boolean;
+  persistAllSessions(): void;
+  persistAllSettings(): void;
+  persistThreadSessions(): void;
+  enqueueUser(runtime: UserRuntime, item: QueueItem): void;
+  enqueueThread(runtime: UserRuntime, tr: ThreadRuntime, item: QueueItem): void;
+  postFinalChunks(
+    channelId: string,
+    triggerMessageId: string | undefined,
+    progressMessageId: string | null,
+    chunks: string[],
+  ): Promise<void>;
+  safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
+  log(message: string): void;
+}
+
+export class ModelController {
+  private readonly deps: ModelControllerDeps;
+
+  constructor(deps: ModelControllerDeps) {
+    this.deps = deps;
+  }
+
+  getEffectiveModelSettings(
+    runtime: UserRuntime,
+    threadEntry?: PersistedThreadSession | null,
+  ): {
+    model: string | null;
+    reasoningEffort: ReasoningEffort | null;
+    contextTier: ContextTier | null;
+  } {
+    if (threadEntry && threadEntry.model !== undefined) {
+      return {
+        model: threadEntry.model,
+        reasoningEffort:
+          threadEntry.reasoning_effort !== undefined
+            ? threadEntry.reasoning_effort
+            : runtime.activeReasoningEffort,
+        contextTier:
+          threadEntry.context_tier !== undefined
+            ? threadEntry.context_tier
+            : runtime.activeContextTier,
+      };
+    }
+    return {
+      model: runtime.activeModel,
+      reasoningEffort: runtime.activeReasoningEffort,
+      contextTier: runtime.activeContextTier,
+    };
+  }
+
+  /**
+   * Freeze any legacy thread entries that don't yet have an explicit model snapshot
+   * to the user's previous main-chat settings before main-chat settings change.
+   */
+  freezeLegacyThreadModels(runtime: UserRuntime): void {
+    let changed = false;
+    for (const entry of this.deps.threadSessions.values()) {
+      if (entry.owner_user_id === runtime.userId && entry.model === undefined) {
+        entry.model = runtime.activeModel;
+        entry.reasoning_effort = runtime.activeReasoningEffort;
+        entry.context_tier = runtime.activeContextTier;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.deps.persistThreadSessions();
+    }
+  }
+
+  getAvailableModelCatalog(
+    runtime: UserRuntime,
+    threadEntry?: PersistedThreadSession | null,
+  ): string[] {
+    const tr = threadEntry ? this.deps.threadRuntimes.get(threadEntry.thread_id) : undefined;
+    const fromThread = tr?.acpClient?.getAvailableModels() ?? [];
+    if (fromThread.length > 0) return fromThread;
+    const fromUser = runtime.acpClient?.getAvailableModels() ?? [];
+    if (fromUser.length > 0) return fromUser;
+    for (const rt of this.deps.userRuntimes.values()) {
+      const models = rt.acpClient?.getAvailableModels() ?? [];
+      if (models.length > 0) return models;
+    }
+    return [];
+  }
+
+  handleModelCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    cleanedText: string,
+    threadEntry?: PersistedThreadSession | null,
+  ): void {
+    const tokens = cleanedText.trim().split(/\s+/);
+    const args = tokens.slice(1);
+    const scopeLabel = threadEntry ? "this thread" : "main chat";
+    const current = this.getEffectiveModelSettings(runtime, threadEntry);
+
+    if (args.length === 0) {
+      const lines = [
+        `**Copilot Model Settings (${scopeLabel})**`,
+        `- Model: \`${current.model ?? "CLI default"}\``,
+        `- Reasoning effort: \`${current.reasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${current.contextTier ?? "CLI default"}\``,
+      ];
+      if (runtime.permissions.canManageModel) {
+        lines.push(`Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
+      }
+      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    if (!runtime.permissions.canManageModel) {
+      void this.deps.safeSendReply(
+        event.channel_id,
+        "⛔ Your role does not have permission to change Copilot model settings.",
+        event.id,
+      );
+      return;
+    }
+
+    if (args.length === 1 && args[0].toLowerCase() === "reset") {
+      if (threadEntry) {
+        threadEntry.model = runtime.activeModel;
+        threadEntry.reasoning_effort = runtime.activeReasoningEffort;
+        threadEntry.context_tier = runtime.activeContextTier;
+        this.deps.persistThreadSessions();
+        const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
+        if (tr?.acpClient) {
+          this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
+        }
+        const resetSettings = this.getEffectiveModelSettings(runtime, threadEntry);
+        this.deps.log(
+          `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Reset thread model settings to user default`,
+        );
+        const lines = [
+          "Reset **this thread's** Copilot model settings to your user default (main chat):",
+          `- Model: \`${resetSettings.model ?? "CLI default"}\``,
+          `- Reasoning effort: \`${resetSettings.reasoningEffort ?? "CLI default"}\``,
+          `- Context tier: \`${resetSettings.contextTier ?? "CLI default"}\``,
+        ];
+        void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+        return;
+      }
+
+      this.freezeLegacyThreadModels(runtime);
+      runtime.activeModel = this.deps.config.model ?? null;
+      runtime.activeReasoningEffort = this.deps.config.reasoningEffort ?? null;
+      runtime.activeContextTier = this.deps.config.contextTier ?? null;
+      runtime.hasCustomSettings = false;
+      runtime.modelOutage = null;
+      this.deps.persistAllSettings();
+      if (runtime.acpClient) {
+        this.deps.enqueueUser(runtime, { kind: "apply_settings" });
+      }
+      this.deps.log(
+        `[user:${runtime.userId}] Reset main chat (user default) model settings to environment defaults`,
+      );
+      const lines = [
+        "Reset **main chat** (and default for new threads) to environment defaults:",
+        `- Model: \`${runtime.activeModel ?? "CLI default"}\``,
+        `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+        `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
+      ];
+      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    if (args.length > 3) {
+      void this.deps.safeSendReply(
+        event.channel_id,
+        `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\`.`,
+        event.id,
+      );
+      return;
+    }
+
+    const rawModelInput = args[0].trim();
+    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+    const resolved = resolveModelFromCatalog(rawModelInput, catalog);
+    if (resolved.status === "ambiguous") {
+      void this.deps.safeSendReply(
+        event.channel_id,
+        `❌ Model \`${rawModelInput}\` is ambiguous. Did you mean one of: ${resolved.candidates
+          .map((m) => `\`${m}\``)
+          .join(", ")}?`,
+        event.id,
+      );
+      return;
+    }
+    if (resolved.status === "not_found") {
+      const list = resolved.available.map((m) => `\`${m}\``).join(", ");
+      void this.deps.safeSendReply(
+        event.channel_id,
+        `❌ Unknown model \`${rawModelInput}\` (not in Copilot's available model catalog).\nAvailable models: ${list}`,
+        event.id,
+      );
+      return;
+    }
+    const nextModel = resolved.model;
+    const resolvedNote =
+      nextModel.toLowerCase() !== rawModelInput.toLowerCase()
+        ? ` (resolved from \`${rawModelInput}\`)`
+        : "";
+    let nextEffort: ReasoningEffort | null = current.reasoningEffort;
+    let nextContext: ContextTier | null = current.contextTier;
+
+    if (args.length === 2) {
+      const parsedEffort = parseReasoningEffort(args[1]);
+      const parsedContext = parseContextTier(args[1]);
+      if (parsedEffort) {
+        nextEffort = parsedEffort;
+      } else if (parsedContext) {
+        nextContext = parsedContext;
+      } else {
+        void this.deps.safeSendReply(
+          event.channel_id,
+          `Invalid option \`${args[1]}\`. Valid \`reasoning_effort\`: ${VALID_REASONING_EFFORTS.join(", ")}. Valid \`context_tier\`: ${VALID_CONTEXT_TIERS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+    } else if (args.length === 3) {
+      const parsedEffort = parseReasoningEffort(args[1]);
+      if (!parsedEffort) {
+        void this.deps.safeSendReply(
+          event.channel_id,
+          `Invalid \`reasoning_effort\` \`${args[1]}\`. Valid values: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+      const parsedContext = parseContextTier(args[2]);
+      if (!parsedContext) {
+        void this.deps.safeSendReply(
+          event.channel_id,
+          `Invalid \`context_tier\` \`${args[2]}\`. Valid values: ${VALID_CONTEXT_TIERS.join(", ")}.`,
+          event.id,
+        );
+        return;
+      }
+      nextEffort = parsedEffort;
+      nextContext = parsedContext;
+    }
+
+    if (threadEntry) {
+      threadEntry.model = nextModel;
+      threadEntry.reasoning_effort = nextEffort;
+      threadEntry.context_tier = nextContext;
+      this.deps.persistThreadSessions();
+      const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
+      if (tr?.acpClient) {
+        this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
+      }
+      this.deps.log(
+        `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Updated thread model settings: model=${nextModel}, reasoning_effort=${nextEffort ?? "default"}, context_tier=${nextContext ?? "default"}`,
+      );
+      const lines = [
+        "Updated **this thread's** Copilot model settings (persisted):",
+        `- Model: \`${nextModel}\`${resolvedNote}`,
+        `- Reasoning effort: \`${nextEffort ?? "CLI default"}\``,
+        `- Context tier: \`${nextContext ?? "CLI default"}\``,
+      ];
+      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      return;
+    }
+
+    this.freezeLegacyThreadModels(runtime);
+    runtime.activeModel = nextModel;
+    runtime.activeReasoningEffort = nextEffort;
+    runtime.activeContextTier = nextContext;
+    runtime.hasCustomSettings = true;
+    runtime.modelOutage = null;
+    this.deps.persistAllSettings();
+    if (runtime.acpClient) {
+      this.deps.enqueueUser(runtime, { kind: "apply_settings" });
+    }
+    this.deps.log(
+      `[user:${runtime.userId}] Updated main chat (user default) model settings: model=${runtime.activeModel}, reasoning_effort=${runtime.activeReasoningEffort ?? "default"}, context_tier=${runtime.activeContextTier ?? "default"}`,
+    );
+
+    const lines = [
+      "Updated **main chat** (and default for new threads; existing threads unchanged):",
+      `- Model: \`${runtime.activeModel}\`${resolvedNote}`,
+      `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
+      `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
+    ];
+    void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+  }
+
+  async executeApplySettings(
+    runtime: UserRuntime,
+    acpClient: AcpClientLike | null,
+    threadEntry?: PersistedThreadSession,
+  ): Promise<void> {
+    if (!acpClient) {
+      return;
+    }
+    const effective = this.getEffectiveModelSettings(runtime, threadEntry);
+    await acpClient.applyModelSettings({
+      model: effective.model,
+      reasoningEffort: effective.reasoningEffort,
+      contextTier: effective.contextTier,
+    });
+  }
+
+  private async attemptAcpPolicyRefresh(
+    runtime: UserRuntime,
+    favoredModel: string,
+    maxAttempts: number,
+  ): Promise<{
+    recovered: boolean;
+    availableModels: string[];
+    attemptsMade: number;
+    lastError: string | null;
+  }> {
+    const acp = runtime.acpClient;
+    if (!acp || this.deps.config.mode !== "acp" || typeof acp.restart !== "function") {
+      return {
+        recovered: false,
+        availableModels: [],
+        attemptsMade: 0,
+        lastError: "ACP mode is not active; cannot restart ACP process.",
+      };
+    }
+
+    let attemptsMade = 0;
+    let availableModels: string[] = [];
+    let lastError: string | null = null;
+    const targetLower = favoredModel.trim().toLowerCase();
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.deps.isDisposed()) {
+        break;
+      }
+      attemptsMade = attempt;
+      try {
+        const res = await acp.restart(runtime.sessionId);
+        if (res.sessionId && res.sessionId !== runtime.sessionId) {
+          runtime.sessionId = res.sessionId;
+          this.deps.persistAllSessions();
+        }
+        availableModels = res.availableModels;
+        lastError = null;
+        const found = availableModels.some((m) => m.trim().toLowerCase() === targetLower);
+        this.deps.log(
+          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts}: ${availableModels.length} model(s) visible, favored=${favoredModel} (${found ? "AVAILABLE" : "MISSING"})`,
+        );
+        if (found) {
+          return { recovered: true, availableModels, attemptsMade, lastError: null };
+        }
+      } catch (err) {
+        lastError = redactToken(
+          err instanceof Error ? err.message : String(err),
+          this.deps.tokenProvider?.(),
+        ).slice(0, 260);
+        this.deps.log(
+          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts} failed: ${lastError}`,
+        );
+      }
+
+      if (attempt < maxAttempts && this.deps.modelRestartDelayMs > 0 && !this.deps.isDisposed()) {
+        await new Promise((r) => setTimeout(r, this.deps.modelRestartDelayMs));
+      }
+    }
+
+    return { recovered: false, availableModels, attemptsMade, lastError };
+  }
+
+  private async runModelDiagnosticOnly(options: {
+    favoredModel: string;
+    errorReason: string;
+    restartAttempts: number;
+    availableModels: readonly string[];
+  }): Promise<{ diagnosticModel: string | null; diagnosticSummary: string | null }> {
+    const diagModel = pickBestAvailableModel(options.availableModels, [options.favoredModel]);
+    if (!diagModel) {
+      return { diagnosticModel: null, diagnosticSummary: null };
+    }
+
+    const logExcerpt = collectRecentCopilotLogDiagnostics(
+      this.deps.copilotLogsDir,
+      this.deps.tokenProvider?.(),
+    );
+    const prompt = buildModelDiagnosticPrompt({
+      favoredModel: options.favoredModel,
+      errorReason: options.errorReason,
+      restartAttempts: options.restartAttempts,
+      availableModels: options.availableModels,
+      logExcerpt,
+    });
+
+    try {
+      const invocation = resolveCopilotCliInvocation(
+        this.deps.config.cliPath,
+        process.platform,
+        this.deps.baseEnv,
+      );
+      const cliArgs = [
+        ...invocation.prefixArgs,
+        "-p",
+        prompt,
+        "--silent",
+        "--no-custom-instructions",
+        "--disable-builtin-mcps",
+        "--deny-tool",
+        "shell",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "read",
+        "--deny-tool",
+        "url",
+        "--deny-tool",
+        "memory",
+        "--model",
+        diagModel,
+      ];
+      const childEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
+        copilotGithubToken: this.deps.config.copilotGithubToken,
+      });
+
+      const res = await this.deps.cliRunner({
+        command: invocation.command,
+        args: cliArgs,
+        cwd: this.deps.config.cwd,
+        env: childEnv,
+        timeoutMs: MODEL_DIAGNOSTIC_TIMEOUT_MS,
+      });
+
+      const out = redactToken(res.stdout.trim(), this.deps.tokenProvider?.());
+      if (
+        !res.timedOut &&
+        res.exitCode === 0 &&
+        out.length > 0 &&
+        !isModelUnavailableReplyText(out)
+      ) {
+        return {
+          diagnosticModel: diagModel,
+          diagnosticSummary: out.slice(0, 1_100),
+        };
+      }
+      this.deps.log(
+        `Model diagnostic via ${diagModel} did not succeed (timedOut=${res.timedOut}, exitCode=${res.exitCode ?? "null"})`,
+      );
+    } catch (err) {
+      this.deps.log(
+        `Model diagnostic via ${diagModel} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    return { diagnosticModel: diagModel, diagnosticSummary: null };
+  }
+
+  private formatPausedOutageReply(
+    outage: ModelOutageState,
+    actionKind: "chat" | "nuke",
+    refreshedNow: boolean,
+  ): string {
+    const actionLabel =
+      actionKind === "nuke"
+        ? "`!nuke` was **not** run (channel untouched)"
+        : "Normal chats & `!nuke` are **paused**";
+    const availPreview =
+      outage.availableModels.length > 0
+        ? outage.availableModels.slice(0, 10).map((m) => `\`${m}\``).join(", ") +
+          (outage.availableModels.length > 10
+            ? ` (+${outage.availableModels.length - 10} more)`
+            : "")
+        : "_none reported_";
+
+    const lines = [
+      `⚠️ **Favored model \`${outage.favoredModel}\` is still unavailable** — ${actionLabel}.`,
+      refreshedNow
+        ? `- Restarted Copilot ACP to refresh the model policy list, and \`${outage.favoredModel}\` is still missing.`
+        : `- Last error: \`${outage.reason.slice(0, 180)}\``,
+      `- Models currently in catalog (${outage.availableModels.length}): ${availPreview}`,
+    ];
+    if (outage.diagnosticSummary) {
+      lines.push(
+        "",
+        `**Diagnostic (via \`${outage.diagnosticModel}\`, read-only):**`,
+        outage.diagnosticSummary,
+      );
+    }
+    lines.push(
+      "",
+      `I'll re-check automatically on your next message, or switch models explicitly with \`!model <name>\`.`,
+    );
+    return lines.join("\n").slice(0, MAX_MESSAGE_LENGTH);
+  }
+
+  async handleModelOutage(
+    runtime: UserRuntime,
+    channelId: string,
+    triggerMessageId: string,
+    favoredModel: string,
+    reason: string,
+    progressMessageId: string | null,
+    actionKind: "chat" | "nuke",
+  ): Promise<"recovered" | "outage"> {
+    const cleanReason = redactToken(reason, this.deps.tokenProvider?.()).slice(0, 220);
+    runtime.lastError = `Model outage (${favoredModel}): ${cleanReason}`;
+    this.deps.log(
+      `[user:${runtime.userId}] Detected favored model outage for ${favoredModel}: ${cleanReason}`,
+    );
+
+    // 1. Give a clear, understandable error message FIRST before attempting restarts/diagnostics
+    const initialMsg =
+      `⚠️ **Favored model \`${favoredModel}\` stopped responding** (\`${cleanReason}\`).\n` +
+      `Pausing normal chats and \`!nuke\` (nothing was executed) while I restart Copilot ACP to refresh the model policy list…`;
+    await this.deps.postFinalChunks(channelId, triggerMessageId, progressMessageId, [initialMsg]);
+
+    // 2. Attempt ACP process restart(s) to get a fresh server model policy list
+    const refresh = await this.attemptAcpPolicyRefresh(
+      runtime,
+      favoredModel,
+      this.deps.modelRestartAttempts,
+    );
+
+    if (refresh.recovered) {
+      runtime.modelOutage = null;
+      runtime.lastError = null;
+      const retryHint = actionKind === "nuke" ? "re-run `!nuke`" : "resend your message";
+      await this.deps.safeSendReply(
+        channelId,
+        `✅ Restarted Copilot ACP (${refresh.attemptsMade} attempt${refresh.attemptsMade === 1 ? "" : "s"}) and refreshed the model policy list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is back online!** Please ${retryHint}.`,
+        triggerMessageId,
+      );
+      return "recovered";
+    }
+
+    // 3. Still unavailable: use the best available model ONLY to debug the model issue (never user chats/commands)
+    const diag = await this.runModelDiagnosticOnly({
+      favoredModel,
+      errorReason: refresh.lastError
+        ? `${cleanReason}; restart error: ${refresh.lastError}`
+        : cleanReason,
+      restartAttempts: refresh.attemptsMade,
+      availableModels: refresh.availableModels,
+    });
+
+    const outageState: ModelOutageState = {
+      favoredModel,
+      reason: cleanReason,
+      detectedAt: new Date().toISOString(),
+      lastRefreshAttemptAt: Date.now(),
+      restartAttempts: refresh.attemptsMade,
+      availableModels: refresh.availableModels,
+      diagnosticModel: diag.diagnosticModel,
+      diagnosticSummary: diag.diagnosticSummary,
+    };
+    runtime.modelOutage = outageState;
+
+    const report = this.formatPausedOutageReply(outageState, actionKind, true);
+    const chunks = splitDiscordMessage(report, MAX_MESSAGE_LENGTH);
+    for (let i = 0; i < chunks.length; i++) {
+      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
+    }
+    return "outage";
+  }
+
+  async guardModelHealthBeforeAction(
+    runtime: UserRuntime,
+    channelId: string,
+    triggerMessageId: string,
+    actionKind: "chat" | "nuke",
+    progressMessageId: string | null,
+  ): Promise<{ ok: boolean }> {
+    // 1. Already in model-outage mode: never execute chats or !nuke until favored model recovers
+    if (runtime.modelOutage) {
+      const outage = runtime.modelOutage;
+      const elapsed = Date.now() - outage.lastRefreshAttemptAt;
+      if (
+        elapsed >= this.deps.modelRefreshCooldownMs &&
+        runtime.acpClient &&
+        this.deps.config.mode === "acp"
+      ) {
+        const refresh = await this.attemptAcpPolicyRefresh(runtime, outage.favoredModel, 1);
+        outage.lastRefreshAttemptAt = Date.now();
+        outage.restartAttempts += refresh.attemptsMade;
+        if (refresh.availableModels.length > 0 || !refresh.lastError) {
+          outage.availableModels = refresh.availableModels;
+        }
+        if (refresh.recovered) {
+          runtime.modelOutage = null;
+          runtime.lastError = null;
+          if (actionKind === "nuke") {
+            await this.deps.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
+              `✅ Refreshed Copilot ACP model policy list — **\`${outage.favoredModel}\` is back online!** Re-run \`!nuke\` to proceed.`,
+            ]);
+            return { ok: false };
+          }
+          return { ok: true };
+        }
+        const reply = this.formatPausedOutageReply(outage, actionKind, true);
+        await this.deps.postFinalChunks(
+          channelId,
+          triggerMessageId,
+          progressMessageId,
+          splitDiscordMessage(reply, MAX_MESSAGE_LENGTH),
+        );
+        return { ok: false };
+      }
+
+      const reply = this.formatPausedOutageReply(outage, actionKind, false);
+      await this.deps.postFinalChunks(
+        channelId,
+        triggerMessageId,
+        progressMessageId,
+        splitDiscordMessage(reply, MAX_MESSAGE_LENGTH),
+      );
+      return { ok: false };
+    }
+
+    // 2. Preflight catalog check if ACP is already connected and advertises a non-empty model catalog
+    if (this.deps.config.mode === "acp" && runtime.acpClient?.connected) {
+      const available = runtime.acpClient.getAvailableModels?.() ?? [];
+      if (available.length > 0) {
+        const availLower = new Set(available.map((m) => m.toLowerCase()));
+        if (runtime.activeModel && !availLower.has(runtime.activeModel.toLowerCase())) {
+          await this.handleModelOutage(
+            runtime,
+            channelId,
+            triggerMessageId,
+            runtime.activeModel,
+            `Model \`${runtime.activeModel}\` is missing from the Copilot model catalog (${available.length} visible).`,
+            progressMessageId,
+            actionKind,
+          );
+          return { ok: false };
+        }
+        if (actionKind === "nuke" && this.deps.config.nukeSummaryEnabled) {
+          const summaryModel = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
+          if (!availLower.has(summaryModel.toLowerCase())) {
+            await this.handleModelOutage(
+              runtime,
+              channelId,
+              triggerMessageId,
+              summaryModel,
+              `Summary model \`${summaryModel}\` is missing from the Copilot model catalog (${available.length} visible).`,
+              progressMessageId,
+              "nuke",
+            );
+            return { ok: false };
+          }
+        }
+      }
+    }
+
+    return { ok: true };
+  }
+}

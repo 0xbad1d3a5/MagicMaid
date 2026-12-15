@@ -526,12 +526,13 @@ function createFakeDiscordClient(): {
         };
       },
       async editMessage(channelId, messageId, content) {
-        sent.push({ channelId, content });
+        const text = content ?? "";
+        sent.push({ channelId, content: text });
         return {
           id: messageId,
           channel_id: channelId,
           author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
-          content,
+          content: text,
           timestamp: "2026-01-01T00:00:00.000Z",
           edited_timestamp: "2026-01-01T00:00:01.000Z",
           reply_to_message_id: null,
@@ -833,7 +834,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
             id: messageId,
             channel_id: channelId,
             author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
-            content,
+            content: content ?? "",
             timestamp: "2026-01-01T00:00:00.000Z",
             edited_timestamp: "2026-01-01T00:00:01.000Z",
             reply_to_message_id: null,
@@ -977,12 +978,13 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           };
         },
         async editMessage(channelId, messageId, content) {
-          edited.push({ id: messageId, content });
+          const text = content ?? "";
+          edited.push({ id: messageId, content: text });
           return {
             id: messageId,
             channel_id: channelId,
             author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
-            content,
+            content: text,
             timestamp: "2026-01-01T00:00:00.000Z",
             edited_timestamp: "2026-01-01T00:00:01.000Z",
             reply_to_message_id: null,
@@ -1682,6 +1684,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           name: "thread-alpha",
           type: 11,
           archived: false,
+          locked: false,
+          autoArchiveDuration: 1440,
         });
         bridge.handleThreadCreate({
           id: THREAD_B,
@@ -1691,6 +1695,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           name: "thread-beta",
           type: 11,
           archived: false,
+          locked: false,
+          autoArchiveDuration: 1440,
         });
 
         // 2. Send turns in Main AND Thread A simultaneously — BOTH must run in parallel without cancelling each other!
