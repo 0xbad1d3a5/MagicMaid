@@ -7,14 +7,14 @@ import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { DiscordVoiceManager } from "./bridge-voice.js";
+import { DiscordVoiceManager } from "./voice/bridge-voice.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
-import { CopilotBridge, type CopilotCliRunner } from "./copilot-bridge.js";
-import { DiscordClient } from "./discord.js";
-import { EventRingBuffer } from "./events.js";
-import { DiscordGateway, type WebSocketFactory } from "./gateway.js";
-import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
-import { StatusDashboard } from "./status-dashboard.js";
+import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
+import { DiscordClient } from "./discord/discord.js";
+import { EventRingBuffer } from "./discord/events.js";
+import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
+import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/server.js";
+import { StatusDashboard } from "./dashboard/status-dashboard.js";
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);

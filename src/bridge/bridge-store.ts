@@ -6,7 +6,7 @@ import {
   parseReasoningEffort,
   type ContextTier,
   type ReasoningEffort,
-} from "./config.js";
+} from "../config.js";
 
 export interface PersistedUserModelSettings {
   model?: string | null;

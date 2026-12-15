@@ -6,20 +6,20 @@ import { describe, it } from "node:test";
 import {
   computeMonthlyProjection,
   renderCopilotUsageChart,
-} from "../dist/copilot-usage.js";
-import { DiscordApiError, type DiscordEmbed } from "../dist/discord.js";
-import type { DiscordEventRecord } from "../dist/events.js";
+} from "../dist/dashboard/copilot-usage.js";
+import { DiscordApiError, type DiscordEmbed } from "../dist/discord/discord.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
 import {
   formatModelBadge,
   resolveModelFromCatalog,
   shortenModelName,
   syncModelApplicationEmojis,
-} from "../dist/model-badges.js";
+} from "../dist/dashboard/model-badges.js";
 import {
   computeLockdownOverwrites,
   StatusDashboard,
   type StatusDashboardDiscordClient,
-} from "../dist/status-dashboard.js";
+} from "../dist/dashboard/status-dashboard.js";
 
 const GUILD_ID = "300000000000000001";
 const STATUS_CH = "1582152000000000040";

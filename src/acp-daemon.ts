@@ -12,7 +12,7 @@ import type {
   AcpTurnSummary,
   AcpWorkerSpec,
   AcpWorkerState,
-} from "./acp-daemon-protocol.js";
+} from "./acp/acp-daemon-protocol.js";
 import { loadConfig, redactToken } from "./config.js";
 import {
   CopilotAcpClient,
@@ -20,7 +20,7 @@ import {
   type AcpModelSettings,
   type AcpProgressUpdate,
   type AcpPromptResult,
-} from "./copilot-acp.js";
+} from "./acp/copilot-acp.js";
 
 const DEFAULT_ACP_DAEMON_HOST = "127.0.0.1";
 const DEFAULT_ACP_DAEMON_PORT = 3848;

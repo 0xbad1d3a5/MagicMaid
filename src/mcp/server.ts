@@ -3,12 +3,12 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import type { DiscordVoiceManager } from "./bridge-voice.js";
-import { redactToken } from "./config.js";
-import type { BridgeVoiceGateway, CopilotBridgeStatus } from "./copilot-bridge.js";
-import { DiscordClient, MAX_MESSAGE_LENGTH } from "./discord.js";
-import type { EventRingBuffer } from "./events.js";
-import type { GatewayStatus } from "./gateway.js";
+import type { DiscordVoiceManager } from "../voice/bridge-voice.js";
+import { redactToken } from "../config.js";
+import type { BridgeVoiceGateway, CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
+import { DiscordClient, MAX_MESSAGE_LENGTH } from "../discord/discord.js";
+import type { EventRingBuffer } from "../discord/events.js";
+import type { GatewayStatus } from "../discord/gateway.js";
 
 const MAX_MCP_UPLOAD_FILES = 10;
 const MAX_MCP_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB

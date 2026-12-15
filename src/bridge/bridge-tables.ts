@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { getProjectRoot, resolvePythonExecutable, resolvePythonHelperPath } from "./paths.js";
+import { getProjectRoot, resolvePythonExecutable, resolvePythonHelperPath } from "../paths.js";
 
 export type TableAlignment = "left" | "center" | "right";
 

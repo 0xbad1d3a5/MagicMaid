@@ -1,4 +1,4 @@
-import type { AcpClientLike } from "./acp-daemon-protocol.js";
+import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import { splitDiscordMessage } from "./bridge-format.js";
 import {
   MODEL_DIAGNOSTIC_TIMEOUT_MS,
@@ -25,10 +25,10 @@ import {
   type ContextTier,
   type CopilotBridgeConfig,
   type ReasoningEffort,
-} from "./config.js";
-import { MAX_MESSAGE_LENGTH } from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
-import { shortenModelName } from "./model-badges.js";
+} from "../config.js";
+import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
+import { shortenModelName } from "../dashboard/model-badges.js";
 
 export type ResolveModelResult =
   | { status: "matched"; model: string }

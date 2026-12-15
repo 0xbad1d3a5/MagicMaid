@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig, redactToken } from "./config.js";
-import { DiscordClient } from "./discord.js";
-import { createDiscordMcpServer } from "./server.js";
+import { DiscordClient } from "./discord/discord.js";
+import { createDiscordMcpServer } from "./mcp/server.js";
 
 function logError(prefix: string, err: unknown): void {
   const detail = err instanceof Error ? err.stack ?? err.message : String(err);

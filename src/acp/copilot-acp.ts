@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { appendCopilotPolicyAndModelArgs } from "./bridge-roles.js";
-import { redactToken, type ContextTier, type ReasoningEffort } from "./config.js";
+import { appendCopilotPolicyAndModelArgs } from "../bridge/bridge-roles.js";
+import { redactToken, type ContextTier, type ReasoningEffort } from "../config.js";
 import {
   pruneSessionEventsIfNeeded,
   resolveCopilotSessionStateDir,

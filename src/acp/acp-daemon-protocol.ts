@@ -7,7 +7,7 @@ import type {
   AcpPromptResult,
   CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
-import type { ContextTier, ReasoningEffort } from "./config.js";
+import type { ContextTier, ReasoningEffort } from "../config.js";
 
 export interface AcpTurnMetadata {
   userId: string;

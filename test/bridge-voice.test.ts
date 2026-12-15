@@ -18,15 +18,15 @@ import {
   transcribeWavBuffer,
   wavToPcm48kStereo,
   type VoiceSessionStatus,
-} from "../dist/bridge-voice.js";
-import type { CopilotAcpClient } from "../dist/copilot-acp.js";
+} from "../dist/voice/bridge-voice.js";
+import type { CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
   CopilotBridge,
   type BridgeVoiceController,
   type BridgeVoiceGateway,
   type CopilotBridgeDiscordClient,
-} from "../dist/copilot-bridge.js";
-import type { DiscordEventRecord } from "../dist/events.js";
+} from "../dist/bridge/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";

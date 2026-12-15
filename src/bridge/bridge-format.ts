@@ -1,7 +1,7 @@
-import { redactToken, type SandboxMode, type UserRole } from "./config.js";
-import type { AcpProgressUpdate } from "./copilot-acp.js";
-import { MAX_MESSAGE_LENGTH, type DiscordClient } from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
+import { redactToken, type SandboxMode, type UserRole } from "../config.js";
+import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
+import { MAX_MESSAGE_LENGTH, type DiscordClient } from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
 
 export interface ProgressState {
   latestMessageText: string;

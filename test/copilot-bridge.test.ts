@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig } from "../dist/config.js";
-import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/copilot-acp.js";
+import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
   buildCopilotCliArgs,
   buildSanitizedChildEnv,
@@ -18,8 +18,8 @@ import {
   type CopilotCliRunRequest,
   type CopilotCliRunResult,
   type NukeSnapshotMessage,
-} from "../dist/copilot-bridge.js";
-import type { DiscordEventRecord } from "../dist/events.js";
+} from "../dist/bridge/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";

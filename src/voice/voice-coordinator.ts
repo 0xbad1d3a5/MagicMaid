@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { AcpClientLike } from "./acp-daemon-protocol.js";
+import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type {
   BridgeVoiceController,
   BridgeVoiceGateway,
@@ -7,12 +7,12 @@ import type {
   PromptVoiceContext,
   QueueItem,
   UserRuntime,
-} from "./bridge-helpers.js";
+} from "../bridge/bridge-helpers.js";
 import {
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
   type RolePermissionProfile,
-} from "./bridge-roles.js";
+} from "../bridge/bridge-roles.js";
 import {
   DEFAULT_VOICE_WAKE_WORDS,
   isVoiceCancelCommand,
@@ -25,12 +25,12 @@ import {
   redactToken,
   type CopilotBridgeConfig,
   type ReasoningEffort,
-} from "./config.js";
-import { CopilotAcpClient } from "./copilot-acp.js";
-import { MAX_MESSAGE_LENGTH } from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
-import type { GatewayVoiceStateChangeEvent } from "./gateway.js";
-import { AcpDaemonClient, RemoteAcpClient } from "./remote-acp-client.js";
+} from "../config.js";
+import { CopilotAcpClient } from "../acp/copilot-acp.js";
+import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
+import type { GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
+import { AcpDaemonClient, RemoteAcpClient } from "../acp/remote-acp-client.js";
 
 export interface VoiceCoordinatorDeps {
   readonly config: CopilotBridgeConfig;

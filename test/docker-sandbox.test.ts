@@ -14,7 +14,7 @@ import {
   resolveDockerInvocation,
   toWslPath,
   type DockerCommandRunner,
-} from "../dist/docker-sandbox.js";
+} from "../dist/bridge/docker-sandbox.js";
 
 describe("DockerSandbox helpers & container hardening", () => {
   it("normalizes sandbox paths and blocks workspace escape on writes", () => {

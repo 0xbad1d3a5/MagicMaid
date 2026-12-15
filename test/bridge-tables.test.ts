@@ -6,7 +6,7 @@ import {
   measureCompactTableWidth,
   renderTablesToPngs,
   type ParsedMarkdownTable,
-} from "../dist/bridge-tables.js";
+} from "../dist/bridge/bridge-tables.js";
 
 describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
   it("computes monospace display width accurately for ASCII, CJK, and emojis", () => {

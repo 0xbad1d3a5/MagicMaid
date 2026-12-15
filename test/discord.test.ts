@@ -5,7 +5,7 @@ import {
   DiscordApiError,
   DiscordClient,
   encodeEmojiForReaction,
-} from "../dist/discord.js";
+} from "../dist/discord/discord.js";
 
 const GUILD_ID = "111111111111111111";
 const CHANNEL_ID = "222222222222222222";

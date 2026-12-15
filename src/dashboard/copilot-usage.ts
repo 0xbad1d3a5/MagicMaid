@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { resolvePythonHelperPath } from "./paths.js";
+import { resolvePythonHelperPath } from "../paths.js";
 
 const execFileAsync = promisify(execFile);
 

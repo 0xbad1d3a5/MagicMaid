@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { atomicWriteFileSync } from "./bridge-store.js";
+import { atomicWriteFileSync } from "../bridge/bridge-store.js";
 import { assertSnowflake } from "./discord.js";
 
 export interface DiscordEventAttachment {

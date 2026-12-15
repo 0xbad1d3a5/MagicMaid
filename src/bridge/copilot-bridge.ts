@@ -6,7 +6,7 @@ import type {
   AcpTurnMetadata,
   AcpTurnSummary,
   AcpWorkerSpec,
-} from "./acp-daemon-protocol.js";
+} from "../acp/acp-daemon-protocol.js";
 import {
   extractConciseSentences,
   formatBridgePrompt,
@@ -77,30 +77,30 @@ import {
   type RenderedTableFile,
   type TablePngRenderer,
 } from "./bridge-tables.js";
-import type { VoiceTranscriptEvent } from "./bridge-voice.js";
+import type { VoiceTranscriptEvent } from "../voice/bridge-voice.js";
 import {
   redactToken,
   type CopilotBridgeConfig,
   type UserRole,
-} from "./config.js";
-import { CopilotAcpClient } from "./copilot-acp.js";
+} from "../config.js";
+import { CopilotAcpClient } from "../acp/copilot-acp.js";
 import {
   DiscordApiError,
   isThreadChannelType,
   MAX_MESSAGE_LENGTH,
-} from "./discord.js";
+} from "../discord/discord.js";
 import { DockerSandbox } from "./docker-sandbox.js";
-import type { DiscordEventRecord } from "./events.js";
+import type { DiscordEventRecord } from "../discord/events.js";
 import type {
   GatewayThreadInfo,
   GatewayVoiceStateChangeEvent,
-} from "./gateway.js";
+} from "../discord/gateway.js";
 import {
   AcpClientDetachedError,
   AcpDaemonClient,
   RemoteAcpClient,
-} from "./remote-acp-client.js";
-import { VoiceCoordinator } from "./voice-coordinator.js";
+} from "../acp/remote-acp-client.js";
+import { VoiceCoordinator } from "../voice/voice-coordinator.js";
 
 export {
   buildCopilotCliArgs,

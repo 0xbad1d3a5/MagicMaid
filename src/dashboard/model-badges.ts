@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { atomicWriteFileSync } from "./bridge-store.js";
-import type { DiscordApplicationEmoji } from "./discord.js";
-import { resolveAssetsPath } from "./paths.js";
+import { atomicWriteFileSync } from "../bridge/bridge-store.js";
+import type { DiscordApplicationEmoji } from "../discord/discord.js";
+import { resolveAssetsPath } from "../paths.js";
 
 export interface ModelEmojiDiscordClient {
   listApplicationEmojis?: (applicationId: string) => Promise<DiscordApplicationEmoji[]>;
@@ -126,7 +126,7 @@ export function shortenModelName(model: string | null | undefined): string {
     .join(" ");
 }
 
-export { resolveModelFromCatalog, type ResolveModelResult } from "./bridge-models.js";
+export { resolveModelFromCatalog, type ResolveModelResult } from "../bridge/bridge-models.js";
 
 export function formatModelBadge(options: {
   model: string | null | undefined;

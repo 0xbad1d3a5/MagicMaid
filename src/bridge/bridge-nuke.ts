@@ -37,14 +37,14 @@ import type {
   PersistedPendingNuke,
   PersistedThreadSession,
 } from "./bridge-store.js";
-import { redactToken, type CopilotBridgeConfig } from "./config.js";
+import { redactToken, type CopilotBridgeConfig } from "../config.js";
 import {
   DiscordApiError,
   MAX_MESSAGE_LENGTH,
   type DiscordClient,
   type MessageSummary,
-} from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
+} from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
 
 export interface NukeControllerDeps {
   readonly config: CopilotBridgeConfig;

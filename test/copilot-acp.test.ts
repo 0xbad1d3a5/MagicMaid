@@ -8,8 +8,8 @@ import {
   buildCopilotAcpArgs,
   CopilotAcpClient,
   type AcpProgressUpdate,
-} from "../dist/copilot-acp.js";
-import { pruneSessionEventsIfNeeded } from "../dist/session-prune.js";
+} from "../dist/acp/copilot-acp.js";
+import { pruneSessionEventsIfNeeded } from "../dist/acp/session-prune.js";
 import {
   buildSanitizedChildEnv,
   CopilotBridge,
@@ -17,8 +17,8 @@ import {
   isModelUnavailableReplyText,
   pickBestAvailableModel,
   type CopilotBridgeDiscordClient,
-} from "../dist/copilot-bridge.js";
-import type { DiscordEventRecord } from "../dist/events.js";
+} from "../dist/bridge/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";

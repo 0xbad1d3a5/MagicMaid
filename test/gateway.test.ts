@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { EventRingBuffer, type DiscordEventRecord } from "../dist/events.js";
+import { EventRingBuffer, type DiscordEventRecord } from "../dist/discord/events.js";
 import {
   DEFAULT_GATEWAY_INTENTS,
   DiscordGateway,
@@ -13,7 +13,7 @@ import {
   GATEWAY_INTENT_MESSAGE_CONTENT,
   GATEWAY_OP,
   type GatewayWebSocketLike,
-} from "../dist/gateway.js";
+} from "../dist/discord/gateway.js";
 
 const BOT_ID = "999999999999999999";
 const GUILD_ID = "111111111111111111";

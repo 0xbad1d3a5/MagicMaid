@@ -9,7 +9,7 @@ import { after, before, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { DiscordMcpConfig } from "../dist/config.js";
-import { GATEWAY_OP } from "../dist/gateway.js";
+import { GATEWAY_OP } from "../dist/discord/gateway.js";
 import { startDiscordHttpServer, type RunningDiscordHttpServer } from "../dist/http.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

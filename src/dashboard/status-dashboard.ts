@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { AcpDaemonHealth } from "./acp-daemon-protocol.js";
-import { atomicWriteFileSync, type PersistedThreadSession } from "./bridge-store.js";
-import type { VoiceManagerStatus } from "./bridge-voice.js";
-import type { CopilotBridgeStatus } from "./copilot-bridge.js";
+import type { AcpDaemonHealth } from "../acp/acp-daemon-protocol.js";
+import { atomicWriteFileSync, type PersistedThreadSession } from "../bridge/bridge-store.js";
+import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
+import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {
   computeMonthlyProjection,
   fetchGitHubCopilotQuota,
@@ -15,9 +15,9 @@ import {
   type GitHubCopilotQuota,
   type MonthlyUsageProjection,
 } from "./copilot-usage.js";
-import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
-import type { GatewayStatus, GatewayThreadInfo } from "./gateway.js";
+import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
+import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { formatModelBadge, syncModelApplicationEmojis } from "./model-badges.js";
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;

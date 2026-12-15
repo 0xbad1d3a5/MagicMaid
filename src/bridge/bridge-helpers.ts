@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
-import type { AcpClientLike } from "./acp-daemon-protocol.js";
+import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type { TurnProgressTracker } from "./bridge-format.js";
 import type { ModelOutageState } from "./bridge-model-health.js";
 import {
@@ -14,21 +14,21 @@ import type {
   VoiceDebugRecording,
   VoiceSessionStatus,
   VoiceTranscriptEvent,
-} from "./bridge-voice.js";
+} from "../voice/bridge-voice.js";
 import type {
   ContextTier,
   CopilotBridgeConfig,
   CopilotBridgeMode,
   ReasoningEffort,
   UserRole,
-} from "./config.js";
+} from "../config.js";
 import type {
   AcpImageAttachment,
   CopilotAcpRestrictionOptions,
-} from "./copilot-acp.js";
-import type { DiscordClient } from "./discord.js";
-import type { DiscordEventRecord } from "./events.js";
-import type { GatewayThreadInfo } from "./gateway.js";
+} from "../acp/copilot-acp.js";
+import type { DiscordClient } from "../discord/discord.js";
+import type { DiscordEventRecord } from "../discord/events.js";
+import type { GatewayThreadInfo } from "../discord/gateway.js";
 
 export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 export const DEFAULT_TYPING_INTERVAL_MS = 8_000;

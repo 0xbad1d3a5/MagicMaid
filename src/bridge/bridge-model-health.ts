@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redactToken } from "./config.js";
+import { redactToken } from "../config.js";
 
 export interface ModelOutageState {
   favoredModel: string;

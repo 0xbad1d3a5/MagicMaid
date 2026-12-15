@@ -18,7 +18,7 @@ import {
   DockerSandbox,
   type SandboxDockerBackendType,
   type SandboxWorkspaceModeType,
-} from "./docker-sandbox.js";
+} from "./bridge/docker-sandbox.js";
 
 export const SANDBOX_MCP_SERVER_NAME = "sandbox";
 

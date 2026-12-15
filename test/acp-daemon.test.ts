@@ -5,8 +5,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import type { CopilotBridgeConfig } from "../dist/config.js";
-import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/copilot-bridge.js";
-import type { DiscordEventRecord } from "../dist/events.js";
+import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
 
 const GUILD_ID = "300000000000000001";
 const CHANNEL_ID = "1581922000000000065";

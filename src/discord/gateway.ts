@@ -2,7 +2,7 @@ import type {
   DiscordGatewayAdapterCreator,
   DiscordGatewayAdapterLibraryMethods,
 } from "@discordjs/voice";
-import { redactToken } from "./config.js";
+import { redactToken } from "../config.js";
 import type { DiscordAttachment, DiscordClient, DiscordUser } from "./discord.js";
 import type { DiscordEventRecord, EventRingBuffer } from "./events.js";
 
