@@ -12,6 +12,36 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 
 ---
 
+## Project Structure
+
+```text
+MagicMaid/
+├── assets/
+│   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context)
+│   └── local/             # Git-ignored persona media: banner/, prompts/, gifs/
+├── src/
+│   ├── index.ts           # Entrypoint: stdio MCP server
+│   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
+│   ├── acp-daemon.ts      # Entrypoint: persistent detached Copilot ACP daemon (:3848)
+│   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
+│   ├── config.ts          # Environment & configuration parser
+│   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
+│   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
+│   ├── mcp/               # MCP tool definitions & server registration
+│   ├── acp/               # Copilot ACP protocol, remote daemon client, session pruner
+│   ├── bridge/            # Discord <-> Copilot bridge, nuke/banners, models, roles, tables, sandbox
+│   ├── voice/             # Discord VC audio, local ASR, ElvenReader TTS, wake-word coordinator
+│   └── dashboard/         # Optional locked #status channel, Copilot usage/quota, emoji badges
+├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer)
+├── plugins/lol-tracker/   # Standalone out-of-process LoL minimap tracker plugin
+├── docker/                # sandbox.Dockerfile and qwen3-asr container
+├── scripts/               # Windows service supervisor, reload, and setup PowerShell scripts
+├── test/                  # Automated Node test suite
+└── .data/                 # Git-ignored runtime state, logs, caches, and Python .venv
+```
+
+---
+
 ## Exposed MCP Tools
 
 ### Server Channel REST Tools (Stdio & HTTP)

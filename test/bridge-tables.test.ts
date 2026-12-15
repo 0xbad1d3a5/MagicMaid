@@ -113,7 +113,7 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     assert.match(res.text, /• \*\*Verse 1\*\* — Japanese: 何も無いけど寂しくなった · English: Nothing is wrong/);
   });
 
-  it("renders a real dark-mode PNG via scripts/render-table.py for wide CJK/English tables", async () => {
+  it("renders a real dark-mode PNG via python/render-table.py for wide CJK/English tables", async () => {
     const wideTable: ParsedMarkdownTable = {
       headers: ["Section", "JP", "English", "Status"],
       alignments: ["left", "left", "left", "center"],

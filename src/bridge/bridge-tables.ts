@@ -21,7 +21,7 @@ export type TablePngRenderer = (tables: ParsedMarkdownTable[]) => Promise<Uint8A
 export interface FormatDiscordTablesOptions {
   /** Maximum monospace columns that fit cleanly on a cellphone Discord screen (default: 38). */
   maxMobileWidth?: number;
-  /** Optional custom batch PNG renderer (defaults to scripts/render-table.py via Python + Pillow). */
+  /** Optional custom batch PNG renderer (defaults to python/render-table.py via Python + Pillow). */
   renderPng?: TablePngRenderer;
   onLog?: (message: string) => void;
 }
