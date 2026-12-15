@@ -1620,7 +1620,6 @@ export class CopilotBridge {
       "**✦ MagicMaid Commands** *(mention me with any command or message)*",
       "",
       "**Chat & Sessions**",
-      "• `!help` — Show this command list",
       "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
       "  *Examples:* `!model neon high default` · `!model opus` · `!model reset`",
       "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
