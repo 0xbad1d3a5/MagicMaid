@@ -351,4 +351,119 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+
+  it("warmUp() reattaches running daemon turns before cleaning stranded progress messages (no 404 race)", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-warmup-"));
+    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    try {
+      const cliPath = writeMockAcpScript(tmpDir);
+      const { client, sent, edited, deleted } = createFakeDiscordClient();
+      const activeProgressFilePath = path.join(tmpDir, "active-progress.json");
+
+      const makeConfig = (): CopilotBridgeConfig => ({
+        enabled: true,
+        mode: "acp",
+        acpDaemonUrl: daemon.url,
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        activeProgressFilePath,
+        cliPath,
+        cwd: tmpDir,
+        model: "gemini-4-neon",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 50,
+        progressIntroDurationMs: 0,
+        maxQueueSize: 10,
+      });
+
+      const bridge1 = new CopilotBridge({ config: makeConfig(), client });
+      await bridge1.warmUp();
+
+      bridge1.handleEvent(
+        makeEvent("820000000000000001", `<@${BOT_ID}> DELAY_450MS warmup race check`, CHANNEL_ID),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+
+      const activeProgress = sent.find(
+        (m) => m.channelId === CHANNEL_ID && m.replyToMessageId === "820000000000000001" && m.silent,
+      );
+      assert.ok(activeProgress, "Expected silent progress message for in-flight turn");
+
+      // Detach mid-turn (simulating restart-http.ps1)
+      await bridge1.gracefulStop({ drainTimeoutMs: 0 });
+      assert.equal(daemon.getHealth().running_turns, 1);
+
+      // Inject an unrelated truly stranded progress message alongside the active one
+      const strandedMsgId = "980000000000000999";
+      writeFileSync(
+        activeProgressFilePath,
+        JSON.stringify({
+          entries: [
+            {
+              channel_id: CHANNEL_ID,
+              message_id: activeProgress.id,
+              user_id: ALLOWED_USER,
+              started_at: new Date().toISOString(),
+            },
+            {
+              channel_id: CHANNEL_ID,
+              message_id: strandedMsgId,
+              user_id: ALLOWED_USER,
+              started_at: new Date().toISOString(),
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      // Restarted bridge calls warmUp() BEFORE gateway READY calls reattachPendingTurns()
+      const bridge2 = new CopilotBridge({ config: makeConfig(), client });
+      await bridge2.warmUp();
+
+      // Active turn's progress message MUST NOT be deleted by warmUp(), while the stranded one IS cleaned up!
+      assert.equal(
+        deleted.some((d) => d.messageId === activeProgress.id),
+        false,
+        "warmUp() must not delete progress message of a still-running daemon turn",
+      );
+      assert.equal(
+        deleted.some((d) => d.messageId === strandedMsgId),
+        true,
+        "warmUp() should still clean up genuinely stranded progress messages",
+      );
+
+      // Subsequent idempotent reattach (as gateway.onReady does) should not duplicate delivery
+      const dupReattached = await bridge2.reattachPendingTurns();
+      assert.equal(dupReattached, 0);
+
+      await bridge2.waitForIdle();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const replies = sent.filter(
+        (m) => m.replyToMessageId === "820000000000000001" && !m.silent,
+      );
+      assert.equal(replies.length, 1, "Expected exactly one final reply after warmUp reattach");
+      assert.ok(
+        deleted.some((d) => d.messageId === activeProgress.id),
+        "Active progress message should be cleaned up when final reply is posted",
+      );
+      assert.equal(
+        edited.some((e) => e.messageId === activeProgress.id && e.content.includes("Interrupted")),
+        false,
+        "Active progress message must never be marked interrupted",
+      );
+
+      bridge2.stop();
+    } finally {
+      await daemon.close();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });

@@ -29,8 +29,6 @@ import {
   formatFairNukeTranscript,
   spawnCopilotCli,
   stripThreadPinPrefix,
-  THREAD_PIN_EMOJI,
-  withThreadPinPrefix,
   type ActivePromptTurn,
   type BridgeThreadGateway,
   type BridgeVoiceController,
@@ -77,6 +75,7 @@ import {
   type RenderedTableFile,
   type TablePngRenderer,
 } from "./bridge-tables.js";
+import { ThreadController } from "./bridge-threads.js";
 import type { VoiceTranscriptEvent } from "../voice/bridge-voice.js";
 import {
   redactToken,
@@ -85,7 +84,6 @@ import {
 } from "../config.js";
 import { CopilotAcpClient } from "../acp/copilot-acp.js";
 import {
-  DiscordApiError,
   isThreadChannelType,
   MAX_MESSAGE_LENGTH,
 } from "../discord/discord.js";
@@ -150,29 +148,25 @@ export class CopilotBridge {
   ) => AcpClientLike;
   private readonly acpDaemonClient: AcpDaemonClient | null;
   private readonly reattachedTurnIds = new Set<string>();
+  private reattachInFlight: Promise<number> | null = null;
+  private daemonReattachSynced = false;
   private readonly typingIntervalMs: number;
   private readonly clearNoticeAutoDeleteMs: number;
-  private readonly threadAcpIdleTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly fetchFn: typeof fetch;
   private readonly tablePngRenderer?: TablePngRenderer;
-  private threadGateway?: BridgeThreadGateway;
   private readonly onLog?: (message: string) => void;
 
   private readonly channelIds: Set<string>;
   private readonly store: BridgeStore;
-  private readonly threadSessions = new Map<string, PersistedThreadSession>();
-  private readonly threadRuntimes = new Map<string, ThreadRuntime>();
-  private readonly nonThreadChannelIds = new Set<string>();
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
   private progressIntroBag: string[] = [];
   private lastProgressIntroText: string | null = null;
-  private readonly unarchivingThreads = new Set<string>();
-  private readonly renamingThreads = new Set<string>();
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly lastTextChannelByGuild = new Map<string, string>();
   private readonly userRuntimes = new Map<string, UserRuntime>();
   private readonly primaryUserId: string | null;
+  private readonly threads: ThreadController;
   private readonly modelController: ModelController;
   private readonly voiceCoordinator: VoiceCoordinator;
   private readonly nukeController: NukeController;
@@ -195,7 +189,7 @@ export class CopilotBridge {
       0,
       options.threadBannerOpeningWaitMs ?? DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
     );
-    this.threadAcpIdleTimeoutMs = Math.max(
+    const threadAcpIdleTimeoutMs = Math.max(
       0,
       options.threadAcpIdleTimeoutMs ?? DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
     );
@@ -216,7 +210,6 @@ export class CopilotBridge {
         ? new AcpDaemonClient(options.config.acpDaemonUrl.trim(), this.fetchFn)
         : null;
     this.tablePngRenderer = options.tablePngRenderer;
-    this.threadGateway = options.threadGateway;
     this.onLog = options.onLog;
 
     this.channelIds = new Set(options.config.channelIds);
@@ -244,6 +237,24 @@ export class CopilotBridge {
     const firstAdmin = userEntries.find(([, role]) => role === "admin")?.[0] ?? null;
     this.primaryUserId = firstAdmin ?? userEntries[0]?.[0] ?? null;
 
+    this.threads = new ThreadController({
+      config: this.config,
+      client: this.client,
+      store: this.store,
+      channelIds: this.channelIds,
+      userRuntimes: this.userRuntimes,
+      threadAcpIdleTimeoutMs,
+      initialThreadGateway: options.threadGateway,
+      isDisposed: () => this.disposed,
+      isCarryingOverParent: (parentId) => this.nukeController.isCarryingOverParent(parentId),
+      maybeStartThreadBannerInit: (entry) => this.nukeController.maybeStartThreadBannerInit(entry),
+      createAcpClientForThread: (rt, threadId) => this.createAcpClientForThread(rt, threadId),
+      interruptActiveTurn: (lane) => this.interruptActiveTurn(lane),
+      safeSendReply: (channelId, content, replyToMessageId) =>
+        this.safeSendReply(channelId, content, replyToMessageId),
+      log: (m) => this.log(m),
+    });
+
     this.modelController = new ModelController({
       config: this.config,
       cliRunner: this.cliRunner,
@@ -254,12 +265,12 @@ export class CopilotBridge {
       modelRestartAttempts,
       modelRestartDelayMs,
       userRuntimes: this.userRuntimes,
-      threadSessions: this.threadSessions,
-      threadRuntimes: this.threadRuntimes,
+      threadSessions: this.threads.sessions,
+      threadRuntimes: this.threads.runtimes,
       isDisposed: () => this.disposed,
       persistAllSessions: () => this.persistAllSessions(),
       persistAllSettings: () => this.persistAllSettings(),
-      persistThreadSessions: () => this.persistThreadSessions(),
+      persistThreadSessions: () => this.threads.persistSessions(),
       enqueueUser: (rt, item) => this.enqueue(rt, item),
       enqueueThread: (rt, tr, item) => this.enqueueThread(rt, tr, item),
       postFinalChunks: (channelId, triggerMessageId, progressMessageId, chunks) =>
@@ -302,17 +313,17 @@ export class CopilotBridge {
       threadBannerOpeningWaitMs,
       channelIds: this.channelIds,
       userRuntimes: this.userRuntimes,
-      threadSessions: this.threadSessions,
-      threadRuntimes: this.threadRuntimes,
+      threadSessions: this.threads.sessions,
+      threadRuntimes: this.threads.runtimes,
       activeProgressEntries: this.activeProgressEntries,
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
       isChildThreadOf: (channelId, parentChannelId) =>
-        this.isChildThreadOf(channelId, parentChannelId),
+        this.threads.isChildThreadOf(channelId, parentChannelId),
       interruptActiveTurn: (lane) => this.interruptActiveTurn(lane),
       dropQueuedPrompts: (lane) => this.dropQueuedPrompts(lane),
-      disposeThreadRuntime: (threadId, reason) => this.disposeThreadRuntime(threadId, reason),
-      persistThreadSessions: () => this.persistThreadSessions(),
+      disposeThreadRuntime: (threadId, reason) => this.threads.disposeThreadRuntime(threadId, reason),
+      persistThreadSessions: () => this.threads.persistSessions(),
       persistActiveProgressEntries: () => this.persistActiveProgressEntries(),
       scheduleNoticeAutoDelete: (channelId, messageId) =>
         this.scheduleNoticeAutoDelete(channelId, messageId),
@@ -353,13 +364,10 @@ export class CopilotBridge {
     if (this.config.enabled) {
       const persistedSettings = this.store.loadSettingsMap();
       const persistedSessions = this.store.loadSessionsMap();
-      const persistedThreads = this.store.loadThreadSessionsMap();
       const legacySessionId = this.store.loadLegacySessionId();
       let sessionsDirty = false;
 
-      for (const [tid, entry] of Object.entries(persistedThreads)) {
-        this.threadSessions.set(tid, entry);
-      }
+      this.threads.loadPersistedSessions();
 
       for (const [userId, role] of userEntries) {
         const permissions = resolveRolePermissions(role, this.config, userId);
@@ -454,7 +462,7 @@ export class CopilotBridge {
     const users: CopilotBridgeUserStatus[] = Array.from(this.userRuntimes.values()).map((u) => {
       let threadBusy = false;
       let threadQueue = 0;
-      for (const tr of this.threadRuntimes.values()) {
+      for (const tr of this.threads.runtimes.values()) {
         if (tr.userId === u.userId) {
           if (tr.busy) threadBusy = true;
           threadQueue += tr.queue.length;
@@ -604,11 +612,24 @@ export class CopilotBridge {
       );
     });
 
-    await this.cleanupStrandedProgressMessages().catch((err) => {
-      this.log(
-        `Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+    // When backed by the persistent ACP daemon, reattach active/pending turns BEFORE
+    // sweeping stranded progress messages so running daemon turns never have their
+    // active progress message deleted (avoiding 404 Unknown Message on restart).
+    if (this.acpDaemonClient) {
+      await this.reattachPendingTurns().catch((err) => {
+        this.log(
+          `ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+
+    if (!this.acpDaemonClient || this.daemonReattachSynced) {
+      await this.cleanupStrandedProgressMessages().catch((err) => {
+        this.log(
+          `Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
 
     if (this.userRuntimes.size === 0 || this.config.mode !== "acp") {
       return;
@@ -622,6 +643,9 @@ export class CopilotBridge {
 
     for (const runtime of targets) {
       if (!runtime.acpClient || this.disposed) {
+        continue;
+      }
+      if (runtime.busy && runtime.acpClient.connected) {
         continue;
       }
       try {
@@ -652,369 +676,27 @@ export class CopilotBridge {
   }
 
   attachThreads(threadGateway: BridgeThreadGateway): void {
-    this.threadGateway = threadGateway;
+    this.threads.attachGateway(threadGateway);
   }
 
   getThreadSessions(): PersistedThreadSession[] {
-    return Array.from(this.threadSessions.values());
-  }
-
-  private persistThreadSessions(): void {
-    const payload: Record<string, PersistedThreadSession> = {};
-    for (const [tid, entry] of this.threadSessions.entries()) {
-      payload[tid] = entry;
-    }
-    this.store.persistThreadSessions(payload);
-  }
-
-  private isAllowedParentOrChannel(channelId: string, parentId?: string | null): boolean {
-    if (this.channelIds.size === 0) {
-      return true;
-    }
-    if (this.channelIds.has(channelId)) {
-      return true;
-    }
-    return Boolean(parentId && this.channelIds.has(parentId));
+    return this.threads.getThreadSessions();
   }
 
   handleThreadCreate(thread: GatewayThreadInfo): void {
-    if (!this.config.enabled || this.disposed || !thread.parentId) {
-      return;
-    }
-    if (this.nukeController.isCarryingOverParent(thread.parentId)) {
-      return;
-    }
-    if (!this.isAllowedParentOrChannel(thread.id, thread.parentId)) {
-      return;
-    }
-
-    const existing = this.threadSessions.get(thread.id);
-    if (existing) {
-      existing.name = thread.name || existing.name;
-      existing.archived = thread.archived;
-      existing.parent_channel_id = thread.parentId;
-      if (thread.autoArchiveDuration) {
-        existing.auto_archive_duration = thread.autoArchiveDuration;
-      }
-      this.persistThreadSessions();
-      return;
-    }
-
-    if (!thread.ownerId || !this.userRuntimes.has(thread.ownerId)) {
-      return;
-    }
-
-    const ownerRt = this.userRuntimes.get(thread.ownerId);
-    const nowIso = new Date().toISOString();
-    const entry: PersistedThreadSession = {
-      thread_id: thread.id,
-      guild_id: thread.guildId,
-      parent_channel_id: thread.parentId,
-      owner_user_id: thread.ownerId,
-      session_id: this.config.mode === "cli" ? randomUUID() : null,
-      name: thread.name || "(unnamed thread)",
-      type: thread.type === 12 ? 12 : 11,
-      ...(thread.autoArchiveDuration ? { auto_archive_duration: thread.autoArchiveDuration } : {}),
-      archived: thread.archived,
-      ...(ownerRt
-        ? {
-            model: ownerRt.activeModel,
-            reasoning_effort: ownerRt.activeReasoningEffort,
-            context_tier: ownerRt.activeContextTier,
-          }
-        : {}),
-      created_at: nowIso,
-      last_used_at: nowIso,
-    };
-    this.threadSessions.set(thread.id, entry);
-    this.persistThreadSessions();
-    this.log(
-      `[user:${thread.ownerId}] Registered Copilot thread session for "${entry.name}" (${thread.id}, parent=${thread.parentId})`,
-    );
-
-    if (thread.newlyCreated === true) {
-      this.nukeController.maybeStartThreadBannerInit(entry);
-    }
+    this.threads.handleThreadCreate(thread);
   }
 
   handleThreadUpdate(thread: GatewayThreadInfo): void {
-    if (!this.config.enabled || this.disposed) {
-      return;
-    }
-    const existing = this.threadSessions.get(thread.id);
-    if (!existing) {
-      if (
-        thread.parentId &&
-        thread.ownerId &&
-        this.userRuntimes.has(thread.ownerId) &&
-        this.isAllowedParentOrChannel(thread.id, thread.parentId)
-      ) {
-        this.handleThreadCreate(thread);
-      }
-      return;
-    }
-    let changed = false;
-    if (thread.name && thread.name !== existing.name) {
-      existing.name = thread.name;
-      changed = true;
-    }
-    if (thread.archived !== existing.archived) {
-      existing.archived = thread.archived;
-      changed = true;
-    }
-    if (thread.parentId && thread.parentId !== existing.parent_channel_id) {
-      existing.parent_channel_id = thread.parentId;
-      changed = true;
-    }
-    if (thread.autoArchiveDuration && thread.autoArchiveDuration !== existing.auto_archive_duration) {
-      existing.auto_archive_duration = thread.autoArchiveDuration;
-      changed = true;
-    }
-    if (changed) {
-      this.persistThreadSessions();
-    }
-    if (existing.pinned) {
-      if (thread.archived) {
-        void this.keepPinnedThreadActive(existing, "THREAD_UPDATE");
-      } else if (thread.name) {
-        const desiredName = withThreadPinPrefix(thread.name);
-        if (thread.name.trim() !== desiredName) {
-          void this.ensurePinnedThreadPrefix(existing, desiredName, "THREAD_UPDATE");
-        }
-      }
-    } else if (thread.archived) {
-      const tr = this.threadRuntimes.get(thread.id);
-      if (tr && !tr.busy && !tr.draining && tr.queue.length === 0 && !tr.activeTurn) {
-        this.disposeThreadRuntime(thread.id, "thread archived");
-      }
-    }
-  }
-
-  private async ensurePinnedThreadPrefix(
-    entry: PersistedThreadSession,
-    desiredName: string,
-    reason: string,
-  ): Promise<boolean> {
-    if (!entry.pinned || this.disposed || !this.client.updateThread) {
-      return false;
-    }
-    if (this.renamingThreads.has(entry.thread_id)) {
-      return false;
-    }
-    this.renamingThreads.add(entry.thread_id);
-    try {
-      await this.client.updateThread(entry.thread_id, { name: desiredName });
-      entry.name = desiredName;
-      this.persistThreadSessions();
-      this.log(
-        `[user:${entry.owner_user_id}] Re-applied ${THREAD_PIN_EMOJI} prefix to pinned thread "${desiredName}" (${entry.thread_id}) via ${reason}`,
-      );
-      return true;
-    } catch (err) {
-      this.log(
-        `Failed to re-apply ${THREAD_PIN_EMOJI} prefix to pinned thread ${entry.thread_id}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      return false;
-    } finally {
-      this.renamingThreads.delete(entry.thread_id);
-    }
-  }
-
-  private async keepPinnedThreadActive(
-    entry: PersistedThreadSession,
-    reason: string,
-  ): Promise<boolean> {
-    if (!entry.pinned || this.disposed || !this.client.updateThread) {
-      return false;
-    }
-    if (this.unarchivingThreads.has(entry.thread_id)) {
-      return false;
-    }
-    this.unarchivingThreads.add(entry.thread_id);
-    try {
-      try {
-        await this.client.updateThread(entry.thread_id, {
-          archived: false,
-          autoArchiveDuration: 10080,
-        });
-        entry.auto_archive_duration = 10080;
-      } catch (err) {
-        const isBadRequest =
-          (err instanceof DiscordApiError && err.status === 400) ||
-          (typeof (err as { status?: unknown })?.status === "number" &&
-            (err as { status: number }).status === 400);
-        if (!isBadRequest) {
-          throw err;
-        }
-        await this.client.updateThread(entry.thread_id, { archived: false });
-      }
-      entry.archived = false;
-      this.persistThreadSessions();
-      this.log(
-        `[user:${entry.owner_user_id}] Auto-unarchived pinned thread "${entry.name}" (${entry.thread_id}) via ${reason}`,
-      );
-      return true;
-    } catch (err) {
-      const isNotFound =
-        (err instanceof DiscordApiError && err.status === 404) ||
-        (typeof (err as { status?: unknown })?.status === "number" &&
-          (err as { status: number }).status === 404);
-      if (isNotFound) {
-        this.threadSessions.delete(entry.thread_id);
-        this.persistThreadSessions();
-        this.log(
-          `Pruned deleted pinned thread "${entry.name}" (${entry.thread_id}) during ${reason}`,
-        );
-        return false;
-      }
-      this.log(
-        `Failed to auto-unarchive pinned thread "${entry.name}" (${entry.thread_id}): ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      return false;
-    } finally {
-      this.unarchivingThreads.delete(entry.thread_id);
-    }
+    this.threads.handleThreadUpdate(thread);
   }
 
   async reconcilePinnedThreads(): Promise<void> {
-    if (!this.config.enabled || this.disposed) {
-      return;
-    }
-    const pinnedEntries = Array.from(this.threadSessions.values()).filter((t) => t.pinned);
-    for (const entry of pinnedEntries) {
-      if (this.disposed) return;
-      if (this.client.getChannel) {
-        try {
-          const ch = await this.client.getChannel(entry.thread_id);
-          const isArchived = Boolean(ch.thread_metadata?.archived);
-          const currentName = ch.name?.trim() || entry.name;
-          const desiredName = withThreadPinPrefix(currentName);
-          if (isArchived) {
-            await this.keepPinnedThreadActive(entry, "startup reconciliation");
-          } else if (entry.archived) {
-            entry.archived = false;
-            this.persistThreadSessions();
-          }
-          if (this.client.updateThread && currentName !== desiredName) {
-            try {
-              await this.client.updateThread(entry.thread_id, { name: desiredName });
-              entry.name = desiredName;
-              this.persistThreadSessions();
-            } catch (renameErr) {
-              this.log(
-                `Failed to prefix pinned thread "${currentName}" (${entry.thread_id}): ${
-                  renameErr instanceof Error ? renameErr.message : String(renameErr)
-                }`,
-              );
-            }
-          }
-        } catch (err) {
-          const isNotFound =
-            (err instanceof DiscordApiError && err.status === 404) ||
-            (typeof (err as { status?: unknown })?.status === "number" &&
-              (err as { status: number }).status === 404);
-          if (isNotFound) {
-            this.threadSessions.delete(entry.thread_id);
-            this.persistThreadSessions();
-            this.log(
-              `Pruned deleted pinned thread "${entry.name}" (${entry.thread_id}) on startup reconciliation`,
-            );
-          } else {
-            this.log(
-              `Failed to check pinned thread "${entry.name}" (${entry.thread_id}) on startup: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-            );
-          }
-        }
-      } else if (entry.archived) {
-        await this.keepPinnedThreadActive(entry, "startup reconciliation");
-      }
-    }
-  }
-
-  private async handlePinThreadCommand(
-    event: DiscordEventRecord,
-    threadEntry: PersistedThreadSession | null,
-    pin: boolean,
-  ): Promise<void> {
-    if (!threadEntry) {
-      await this.safeSendReply(
-        event.channel_id,
-        "Run `!pin` or `!unpin` inside a Discord thread to pin or unpin that thread's Copilot session.",
-        event.id,
-      );
-      return;
-    }
-
-    if (pin) {
-      threadEntry.pinned = true;
-      threadEntry.archived = false;
-      const desiredName = withThreadPinPrefix(threadEntry.name);
-      let timerNote = "";
-      if (this.client.updateThread) {
-        try {
-          await this.client.updateThread(threadEntry.thread_id, {
-            archived: false,
-            autoArchiveDuration: 10080,
-            ...(threadEntry.name !== desiredName ? { name: desiredName } : {}),
-          });
-          threadEntry.auto_archive_duration = 10080;
-          threadEntry.name = desiredName;
-          timerNote = " (7-day timer + silent auto-unarchive)";
-        } catch (err) {
-          this.log(
-            `Failed to bump auto_archive_duration while pinning thread ${threadEntry.thread_id}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-          timerNote = " (silent auto-unarchive active)";
-        }
-      }
-      this.persistThreadSessions();
-      await this.safeSendReply(
-        event.channel_id,
-        `📌 Pinned **${stripThreadPinPrefix(threadEntry.name)}** — Teto will keep it unarchived${timerNote} and always carry it over across \`!nuke\`.`,
-        event.id,
-      );
-      return;
-    }
-
-    const wasPinned = Boolean(threadEntry.pinned);
-    delete threadEntry.pinned;
-    const unpinnedName = stripThreadPinPrefix(threadEntry.name);
-    if (this.client.updateThread && unpinnedName !== threadEntry.name) {
-      try {
-        await this.client.updateThread(threadEntry.thread_id, { name: unpinnedName });
-        threadEntry.name = unpinnedName;
-      } catch (err) {
-        this.log(
-          `Failed to strip pin prefix on thread ${threadEntry.thread_id}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
-    this.persistThreadSessions();
-    await this.safeSendReply(
-      event.channel_id,
-      wasPinned
-        ? `Unpinned thread **${threadEntry.name}** — it will archive normally when inactive.`
-        : `Thread **${threadEntry.name}** is not pinned.`,
-      event.id,
-    );
+    return this.threads.reconcilePinnedThreads();
   }
 
   handleThreadDelete(thread: { id: string; guildId: string; parentId: string | null }): void {
-    this.disposeThreadRuntime(thread.id, "thread deleted");
-    if (this.threadSessions.delete(thread.id)) {
-      this.persistThreadSessions();
-      this.log(`Removed deleted thread session mapping for ${thread.id}`);
-    }
+    this.threads.handleThreadDelete(thread);
   }
 
   getThreadRuntimeStatus(threadId: string): {
@@ -1023,82 +705,7 @@ export class CopilotBridge {
     busy: boolean;
     queue_length: number;
   } | null {
-    const tr = this.threadRuntimes.get(threadId);
-    if (!tr) return null;
-    return {
-      connected: tr.acpClient ? tr.acpClient.connected : false,
-      pid: tr.acpClient ? tr.acpClient.pid : null,
-      busy: tr.busy,
-      queue_length: tr.queue.length,
-    };
-  }
-
-  private getKnownThreadInfoSync(channelId: string): {
-    isThread: boolean;
-    entry?: PersistedThreadSession;
-    gatewayInfo?: GatewayThreadInfo;
-  } {
-    const entry = this.threadSessions.get(channelId);
-    const gatewayInfo = this.threadGateway?.getThreadInfo(channelId) ?? undefined;
-    if (entry || gatewayInfo) {
-      return { isThread: true, entry, gatewayInfo };
-    }
-    return { isThread: false };
-  }
-
-  private ensureThreadSessionRecord(
-    threadId: string,
-    guildId: string,
-    parentChannelId: string,
-    ownerUserId: string,
-    meta: { name?: string; type?: number; autoArchiveDuration?: number | null; archived?: boolean },
-  ): PersistedThreadSession {
-    const existing = this.threadSessions.get(threadId);
-    if (existing) {
-      let dirty = false;
-      if (meta.name && meta.name !== existing.name) {
-        existing.name = meta.name;
-        dirty = true;
-      }
-      if (meta.archived !== undefined && meta.archived !== existing.archived) {
-        existing.archived = meta.archived;
-        dirty = true;
-      }
-      if (parentChannelId && parentChannelId !== existing.parent_channel_id) {
-        existing.parent_channel_id = parentChannelId;
-        dirty = true;
-      }
-      if (dirty) {
-        this.persistThreadSessions();
-      }
-      return existing;
-    }
-
-    const ownerRt = this.userRuntimes.get(ownerUserId);
-    const nowIso = new Date().toISOString();
-    const created: PersistedThreadSession = {
-      thread_id: threadId,
-      guild_id: guildId,
-      parent_channel_id: parentChannelId,
-      owner_user_id: ownerUserId,
-      session_id: this.config.mode === "cli" ? randomUUID() : null,
-      name: meta.name?.trim() || "(unnamed thread)",
-      type: meta.type === 12 ? 12 : 11,
-      ...(meta.autoArchiveDuration ? { auto_archive_duration: meta.autoArchiveDuration } : {}),
-      archived: Boolean(meta.archived),
-      ...(ownerRt
-        ? {
-            model: ownerRt.activeModel,
-            reasoning_effort: ownerRt.activeReasoningEffort,
-            context_tier: ownerRt.activeContextTier,
-          }
-        : {}),
-      created_at: nowIso,
-      last_used_at: nowIso,
-    };
-    this.threadSessions.set(threadId, created);
-    this.persistThreadSessions();
-    return created;
+    return this.threads.getThreadRuntimeStatus(threadId);
   }
 
   handleEvent(
@@ -1133,10 +740,10 @@ export class CopilotBridge {
       return;
     }
 
-    const known = this.getKnownThreadInfoSync(event.channel_id);
+    const known = this.threads.getKnownThreadInfoSync(event.channel_id);
     if (!known.isThread) {
       const shouldProbeChannel =
-        Boolean(this.client.getChannel) && !this.nonThreadChannelIds.has(event.channel_id);
+        Boolean(this.client.getChannel) && !this.threads.isKnownNonThreadChannel(event.channel_id);
       if (shouldProbeChannel) {
         void this.resolveChannelAndDispatch(event, runtime, botUserId, botRoleIds);
         return;
@@ -1151,7 +758,7 @@ export class CopilotBridge {
 
     // Known thread fast path
     const parentId = known.entry?.parent_channel_id ?? known.gatewayInfo?.parentId ?? null;
-    if (!this.isAllowedParentOrChannel(event.channel_id, parentId)) {
+    if (!this.threads.isAllowedParentOrChannel(event.channel_id, parentId)) {
       return;
     }
     const ownerId = known.entry?.owner_user_id ?? known.gatewayInfo?.ownerId ?? null;
@@ -1165,7 +772,7 @@ export class CopilotBridge {
     }
     const threadEntry =
       known.entry ??
-      this.ensureThreadSessionRecord(
+      this.threads.ensureThreadSession(
         event.channel_id,
         event.guild_id,
         parentId ?? event.channel_id,
@@ -1193,7 +800,7 @@ export class CopilotBridge {
         if (this.disposed || !this.acceptingNewEvents) return;
         if (isThreadChannelType(ch.type)) {
           const parentId = ch.parent_id ?? null;
-          if (!this.isAllowedParentOrChannel(event.channel_id, parentId)) {
+          if (!this.threads.isAllowedParentOrChannel(event.channel_id, parentId)) {
             return;
           }
           const ownerId = ch.owner_id ?? null;
@@ -1205,7 +812,7 @@ export class CopilotBridge {
             );
             return;
           }
-          threadEntry = this.ensureThreadSessionRecord(
+          threadEntry = this.threads.ensureThreadSession(
             event.channel_id,
             ch.guild_id ?? event.guild_id,
             parentId ?? event.channel_id,
@@ -1218,7 +825,7 @@ export class CopilotBridge {
             },
           );
         } else {
-          this.nonThreadChannelIds.add(event.channel_id);
+          this.threads.markNonThreadChannel(event.channel_id);
           if (this.channelIds.size > 0 && !this.channelIds.has(event.channel_id)) {
             return;
           }
@@ -1387,7 +994,7 @@ export class CopilotBridge {
 
     if (lowerCmd === "!reset" || lowerCmd.startsWith("!reset ")) {
       if (threadEntry) {
-        const tr = this.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
+        const tr = this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
         this.interruptActiveTurn(tr);
         this.dropQueuedPrompts(tr);
         this.enqueueThread(runtime, tr, {
@@ -1408,7 +1015,7 @@ export class CopilotBridge {
 
     if (lowerCmd === "!stop" || lowerCmd === "!cancel") {
       if (threadEntry) {
-        const tr = this.threadRuntimes.get(threadEntry.thread_id);
+        const tr = this.threads.runtimes.get(threadEntry.thread_id);
         const hadActive = tr ? this.interruptActiveTurn(tr) : false;
         const dropped = tr ? this.dropQueuedPrompts(tr) : 0;
         const replyText =
@@ -1443,7 +1050,7 @@ export class CopilotBridge {
     }
 
     if (lowerCmd === "!pin" || lowerCmd === "!unpin") {
-      void this.handlePinThreadCommand(effectiveEvent, threadEntry, lowerCmd === "!pin");
+      void this.threads.handlePinThreadCommand(effectiveEvent, threadEntry, lowerCmd === "!pin");
       return;
     }
 
@@ -1486,7 +1093,7 @@ export class CopilotBridge {
     const interruptByDefault = this.config.interruptOnNewMessage !== false;
 
     if (threadEntry) {
-      const tr = this.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
+      const tr = this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
       if (!forceQueue && interruptByDefault) {
         const hadActive = this.interruptActiveTurn(tr);
         const dropped = this.dropQueuedPrompts(tr);
@@ -1597,7 +1204,7 @@ export class CopilotBridge {
         }
       }
     }
-    for (const tr of this.threadRuntimes.values()) {
+    for (const tr of this.threads.runtimes.values()) {
       tr.queue.length = 0;
       if (tr.activeTurn) {
         this.interruptActiveTurn(tr);
@@ -1630,25 +1237,7 @@ export class CopilotBridge {
     }
     this.noticeTimers.clear();
     this.nukeController.dispose();
-    for (const tr of this.threadRuntimes.values()) {
-      if (tr.idleTimer) {
-        clearTimeout(tr.idleTimer);
-        tr.idleTimer = null;
-      }
-      tr.queue.length = 0;
-      // Call stop() BEFORE aborting activeTurn so RemoteAcpClient marks itself detached first!
-      tr.acpClient?.stop();
-      tr.acpClient = null;
-      if (tr.activeTurn) {
-        tr.activeTurn.progress.stopTimer();
-        if (!detachOnly) {
-          tr.activeTurn.interrupted = true;
-          tr.activeTurn.abortController.abort();
-        }
-        tr.activeTurn = null;
-      }
-    }
-    this.threadRuntimes.clear();
+    this.threads.stopAllRuntimes(detachOnly);
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
       runtime.acpClient?.stop();
@@ -1718,14 +1307,21 @@ export class CopilotBridge {
     this.unregisterActiveProgress(progressMessageId);
   }
 
-  private registerActiveProgress(channelId: string, messageId: string, userId: string): void {
+  private registerActiveProgress(
+    channelId: string,
+    messageId: string,
+    userId: string,
+    persist = true,
+  ): void {
     this.activeProgressEntries.set(messageId, {
       channel_id: channelId,
       message_id: messageId,
       user_id: userId,
       started_at: new Date().toISOString(),
     });
-    this.persistActiveProgressEntries();
+    if (persist) {
+      this.persistActiveProgressEntries();
+    }
   }
 
   private unregisterActiveProgress(messageId: string): void {
@@ -1893,7 +1489,7 @@ export class CopilotBridge {
       return this.acpClientFactory(runtime.userId, runtime.permissions);
     }
 
-    const threadEntry = this.threadSessions.get(threadId);
+    const threadEntry = this.threads.sessions.get(threadId);
     const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime, threadEntry);
     const logLabel = `user:${runtime.userId}/thread:${threadId}`;
     if (this.acpDaemonClient) {
@@ -1902,10 +1498,10 @@ export class CopilotBridge {
         workerKey: `thread:${threadId}`,
         spec: this.buildWorkerSpecForUser(runtime, logLabel, threadEntry),
         onSessionIdChanged: (newSessionId) => {
-          const entry = this.threadSessions.get(threadId);
+          const entry = this.threads.sessions.get(threadId);
           if (entry && entry.session_id !== newSessionId) {
             entry.session_id = newSessionId;
-            this.persistThreadSessions();
+            this.threads.persistSessions();
           }
         },
         onLog: (msg) => this.log(`[${logLabel}] ${msg}`),
@@ -1943,85 +1539,14 @@ export class CopilotBridge {
       initialContextTier: effectiveSettings.contextTier,
       tokenProvider: this.tokenProvider,
       onSessionIdChanged: (newSessionId) => {
-        const entry = this.threadSessions.get(threadId);
+        const entry = this.threads.sessions.get(threadId);
         if (entry && entry.session_id !== newSessionId) {
           entry.session_id = newSessionId;
-          this.persistThreadSessions();
+          this.threads.persistSessions();
         }
       },
       onLog: (msg) => this.log(`[${logLabel}] ${msg}`),
     });
-  }
-
-  private getOrCreateThreadRuntime(runtime: UserRuntime, threadId: string): ThreadRuntime {
-    let tr = this.threadRuntimes.get(threadId);
-    if (!tr) {
-      tr = {
-        threadId,
-        userId: runtime.userId,
-        acpClient: null,
-        queue: [],
-        busy: false,
-        draining: false,
-        activeTurn: null,
-        idleTimer: null,
-        lastError: null,
-      };
-      this.threadRuntimes.set(threadId, tr);
-    }
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    if (this.config.mode === "acp" && !tr.acpClient) {
-      tr.acpClient = this.createAcpClientForThread(runtime, threadId);
-    }
-    return tr;
-  }
-
-  private scheduleThreadIdleReap(tr: ThreadRuntime): void {
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    if (this.disposed || this.threadAcpIdleTimeoutMs <= 0) {
-      return;
-    }
-    tr.idleTimer = setTimeout(() => {
-      tr.idleTimer = null;
-      if (this.disposed || tr.busy || tr.draining || tr.queue.length > 0 || tr.activeTurn) {
-        return;
-      }
-      this.disposeThreadRuntime(tr.threadId, "idle timeout");
-    }, this.threadAcpIdleTimeoutMs);
-    tr.idleTimer.unref();
-  }
-
-  private disposeThreadRuntime(threadId: string, reason: string): void {
-    const tr = this.threadRuntimes.get(threadId);
-    if (!tr) {
-      return;
-    }
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    tr.queue.length = 0;
-    if (tr.activeTurn) {
-      this.interruptActiveTurn(tr);
-      tr.activeTurn = null;
-    }
-    const hadAcp = Boolean(tr.acpClient);
-    if (tr.acpClient?.destroy) {
-      tr.acpClient.destroy();
-    } else {
-      tr.acpClient?.stop();
-    }
-    tr.acpClient = null;
-    this.threadRuntimes.delete(threadId);
-    if (hadAcp) {
-      this.log(`[user:${tr.userId}/thread:${threadId}] Stopped thread ACP process (${reason})`);
-    }
   }
 
   private isAllIdle(): boolean {
@@ -2033,12 +1558,7 @@ export class CopilotBridge {
         return false;
       }
     }
-    for (const tr of this.threadRuntimes.values()) {
-      if (tr.draining || tr.busy || tr.queue.length > 0) {
-        return false;
-      }
-    }
-    return true;
+    return !this.threads.hasBusyRuntimes();
   }
 
   private log(message: string): void {
@@ -2148,7 +1668,7 @@ export class CopilotBridge {
             await this.modelController.executeApplySettings(
               runtime,
               tr.acpClient,
-              this.threadSessions.get(tr.threadId),
+              this.threads.sessions.get(tr.threadId),
             );
           } else if (item.kind === "prompt") {
             await this.executePrompt(
@@ -2174,8 +1694,8 @@ export class CopilotBridge {
     } finally {
       tr.draining = false;
       tr.busy = false;
-      if (this.threadRuntimes.get(tr.threadId) === tr && tr.queue.length === 0) {
-        this.scheduleThreadIdleReap(tr);
+      if (this.threads.runtimes.get(tr.threadId) === tr && tr.queue.length === 0) {
+        this.threads.scheduleThreadIdleReap(tr);
       }
       this.resolveIdleWaiters();
     }
@@ -2190,24 +1710,12 @@ export class CopilotBridge {
     }
   }
 
-  private isChildThreadOf(channelId: string, parentChannelId: string): boolean {
-    const mapped = this.threadSessions.get(channelId);
-    if (mapped) {
-      return mapped.parent_channel_id === parentChannelId;
-    }
-    const gw = this.threadGateway?.getThreadInfo(channelId);
-    if (gw) {
-      return gw.parentId === parentChannelId;
-    }
-    return false;
-  }
-
   private async replyStatus(
     event: DiscordEventRecord,
     runtime: UserRuntime,
     threadEntry?: PersistedThreadSession | null,
   ): Promise<void> {
-    const tr = threadEntry ? this.threadRuntimes.get(threadEntry.thread_id) : undefined;
+    const tr = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : undefined;
     const lane: ExecutionLane = threadEntry ? (tr ?? { acpClient: null, queue: [], busy: false, draining: false, activeTurn: null }) : runtime;
     const connected = lane.acpClient ? lane.acpClient.connected : false;
     const pid = lane.acpClient ? lane.acpClient.pid : null;
@@ -2222,13 +1730,13 @@ export class CopilotBridge {
           ? `docker sandbox (${runtime.permissions.sandbox.dockerBackend === "wsl" ? `wsl:${runtime.permissions.sandbox.wslDistro}` : "desktop"}, \`${runtime.permissions.sandbox.containerName}\`, network: \`${runtime.permissions.sandbox.network}\`, ${runtime.permissions.sandbox.cpus} CPU / ${runtime.permissions.sandbox.memory} RAM / ${runtime.permissions.sandbox.diskLimitMb} MB disk)`
           : "restricted (no local shell/files/host MCP)";
 
-    const userActiveThreads = Array.from(this.threadSessions.values()).filter(
+    const userActiveThreads = Array.from(this.threads.sessions.values()).filter(
       (t) => t.owner_user_id === runtime.userId && (!t.archived || t.pinned),
     ).length;
-    const userPinnedThreads = Array.from(this.threadSessions.values()).filter(
+    const userPinnedThreads = Array.from(this.threads.sessions.values()).filter(
       (t) => t.owner_user_id === runtime.userId && t.pinned,
     ).length;
-    const userWarmThreadWorkers = Array.from(this.threadRuntimes.values()).filter(
+    const userWarmThreadWorkers = Array.from(this.threads.runtimes.values()).filter(
       (t) => t.userId === runtime.userId && Boolean(t.acpClient?.connected),
     ).length;
 
@@ -2280,7 +1788,7 @@ export class CopilotBridge {
     event: DiscordEventRecord,
     threadRuntime?: ThreadRuntime,
   ): Promise<void> {
-    const threadEntry = threadRuntime ? this.threadSessions.get(threadRuntime.threadId) : undefined;
+    const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
 
     if (threadRuntime && threadEntry) {
       let newSessionId: string;
@@ -2291,7 +1799,7 @@ export class CopilotBridge {
       }
       threadEntry.session_id = newSessionId;
       threadEntry.last_used_at = new Date().toISOString();
-      this.persistThreadSessions();
+      this.threads.persistSessions();
       threadRuntime.lastError = null;
       this.log(
         `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Reset Copilot thread session for "${threadEntry.name}" -> ${newSessionId}`,
@@ -2377,7 +1885,7 @@ export class CopilotBridge {
     voiceContext?: PromptVoiceContext,
     threadRuntime?: ThreadRuntime,
   ): Promise<void> {
-    const threadEntry = threadRuntime ? this.threadSessions.get(threadRuntime.threadId) : undefined;
+    const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
     // Check model health BEFORE showing progress or sending any user chat to a broken model
     const gate = await this.modelController.guardModelHealthBeforeAction(
@@ -2398,7 +1906,7 @@ export class CopilotBridge {
       if (threadEntry) {
         if (!threadEntry.session_id) {
           threadEntry.session_id = randomUUID();
-          this.persistThreadSessions();
+          this.threads.persistSessions();
         }
       } else if (!runtime.sessionId) {
         runtime.sessionId = randomUUID();
@@ -2511,7 +2019,7 @@ export class CopilotBridge {
             threadEntry.session_id = lane.acpClient.currentSessionId;
           }
           threadEntry.last_used_at = new Date().toISOString();
-          this.persistThreadSessions();
+          this.threads.persistSessions();
         } else if (
           lane.acpClient.currentSessionId &&
           lane.acpClient.currentSessionId !== runtime.sessionId
@@ -2577,7 +2085,7 @@ export class CopilotBridge {
         }
         if (threadEntry) {
           threadEntry.last_used_at = new Date().toISOString();
-          this.persistThreadSessions();
+          this.threads.persistSessions();
         }
       }
 
@@ -2683,7 +2191,7 @@ export class CopilotBridge {
     runtime.processedCount += 1;
     if (threadEntry) {
       threadEntry.last_used_at = new Date().toISOString();
-      this.persistThreadSessions();
+      this.threads.persistSessions();
     } else if (runtime.sessionId) {
       this.persistAllSessions();
     }
@@ -2845,6 +2353,22 @@ export class CopilotBridge {
     if (!this.config.enabled || !this.acpDaemonClient || this.disposed) {
       return 0;
     }
+    if (this.reattachInFlight) {
+      return this.reattachInFlight;
+    }
+    const run = this.performReattachPendingTurns().finally(() => {
+      if (this.reattachInFlight === run) {
+        this.reattachInFlight = null;
+      }
+    });
+    this.reattachInFlight = run;
+    return run;
+  }
+
+  private async performReattachPendingTurns(): Promise<number> {
+    if (!this.config.enabled || !this.acpDaemonClient || this.disposed) {
+      return 0;
+    }
 
     try {
       const workers = await this.acpDaemonClient.listWorkers();
@@ -2857,15 +2381,15 @@ export class CopilotBridge {
           }
         } else if (w.workerKey.startsWith("thread:")) {
           const threadId = w.workerKey.slice("thread:".length);
-          const entry = this.threadSessions.get(threadId);
+          const entry = this.threads.sessions.get(threadId);
           const rt = entry ? this.userRuntimes.get(entry.owner_user_id) : undefined;
           if (rt && entry && w.connected) {
-            const tr = this.getOrCreateThreadRuntime(rt, threadId);
+            const tr = this.threads.getOrCreateThreadRuntime(rt, threadId);
             if (tr.acpClient instanceof RemoteAcpClient) {
               tr.acpClient.syncFromWorkerState(w);
             }
             if (!w.busy) {
-              this.scheduleThreadIdleReap(tr);
+              this.threads.scheduleThreadIdleReap(tr);
             }
           }
         } else if (w.workerKey.startsWith("voice:")) {
@@ -2920,12 +2444,15 @@ export class CopilotBridge {
 
       if (meta.progressMessageId) {
         // Protect this turn's progress message from cleanupStrandedProgressMessages()
-        this.registerActiveProgress(meta.channelId, meta.progressMessageId, meta.userId);
+        // without overwriting genuinely stranded entries still waiting in active-progress.json.
+        this.registerActiveProgress(meta.channelId, meta.progressMessageId, meta.userId, false);
       }
 
       const threadId = meta.threadId || null;
-      const threadEntry = threadId ? this.threadSessions.get(threadId) : undefined;
-      const threadRuntime = threadId ? this.getOrCreateThreadRuntime(runtime, threadId) : undefined;
+      const threadEntry = threadId ? this.threads.sessions.get(threadId) : undefined;
+      const threadRuntime = threadId
+        ? this.threads.getOrCreateThreadRuntime(runtime, threadId)
+        : undefined;
 
       this.log(
         `Reattaching ACP daemon turn ${turn.turnId.slice(0, 8)} (${turn.status}) for user=${meta.userId} channel=${meta.channelId}`,
@@ -2936,6 +2463,7 @@ export class CopilotBridge {
       });
     }
 
+    this.daemonReattachSynced = true;
     return reattached;
   }
 
@@ -3127,8 +2655,8 @@ export class CopilotBridge {
         lane.activeTurn = null;
       }
       lane.busy = false;
-      if (threadRuntime && this.threadRuntimes.get(threadRuntime.threadId) === threadRuntime) {
-        this.scheduleThreadIdleReap(threadRuntime);
+      if (threadRuntime && this.threads.runtimes.get(threadRuntime.threadId) === threadRuntime) {
+        this.threads.scheduleThreadIdleReap(threadRuntime);
       }
       this.resolveIdleWaiters();
     }

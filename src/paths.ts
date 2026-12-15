@@ -41,12 +41,7 @@ export function resolveAssetsPath(...segments: string[]): string {
 }
 
 export function resolvePythonHelperPath(filename: string): string {
-  const root = getProjectRoot();
-  const inPythonDir = path.join(root, "python", filename);
-  if (existsSync(inPythonDir)) {
-    return inPythonDir;
-  }
-  return path.join(root, "scripts", filename);
+  return path.join(getProjectRoot(), "python", filename);
 }
 
 export function resolvePythonExecutable(projectRoot: string = getProjectRoot()): string {

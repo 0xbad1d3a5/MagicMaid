@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { appendCopilotPolicyAndModelArgs } from "../bridge/bridge-roles.js";
 import { redactToken, type ContextTier, type ReasoningEffort } from "../config.js";
 import {
   pruneSessionEventsIfNeeded,
@@ -126,6 +125,80 @@ interface PromptAccumulator {
   segments: PromptSegment[];
   pendingSegmentBreak: boolean;
   onProgress?: (update: AcpProgressUpdate) => void;
+}
+
+export interface CopilotPolicyAndModelArgsOptions extends CopilotAcpRestrictionOptions {
+  allowAll?: boolean;
+  allowAllTools: boolean;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  contextTier?: ContextTier | null;
+}
+
+/**
+ * Shared policy, tool-restriction, and model flag builder used by both ACP and CLI modes
+ * so permission lockdown behavior cannot drift between execution backends.
+ */
+export function appendCopilotPolicyAndModelArgs(
+  args: string[],
+  options: CopilotPolicyAndModelArgsOptions,
+): string[] {
+  if (options.restricted) {
+    // Restricted roles never receive --allow-all, --allow-all-tools, or --allow-tool discord.
+  } else if (options.allowAll) {
+    args.push("--allow-all");
+  } else if (options.allowAllTools) {
+    args.push("--allow-all-tools");
+  } else {
+    args.push("--allow-tool", "discord");
+  }
+
+  if (options.disallowTempDir) {
+    args.push("--disallow-temp-dir");
+  }
+  if (options.noCustomInstructions) {
+    args.push("--no-custom-instructions");
+  }
+  if (options.disableBuiltinMcps) {
+    args.push("--disable-builtin-mcps");
+  }
+  if (options.disableMcpServers && options.disableMcpServers.length > 0) {
+    for (const serverName of options.disableMcpServers) {
+      if (serverName.trim()) {
+        args.push("--disable-mcp-server", serverName.trim());
+      }
+    }
+  }
+  if (options.availableTools && options.availableTools.length > 0) {
+    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
+    if (tools.length > 0) {
+      args.push("--available-tools", ...tools);
+    }
+  }
+  if (options.allowTools && options.allowTools.length > 0) {
+    const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);
+    if (allowed.length > 0) {
+      args.push("--allow-tool", ...allowed);
+    }
+  }
+  if (options.denyTools && options.denyTools.length > 0) {
+    const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
+    if (denied.length > 0) {
+      args.push("--deny-tool", ...denied);
+    }
+  }
+
+  if (options.model) {
+    args.push("--model", options.model);
+  }
+  if (options.reasoningEffort) {
+    args.push("--reasoning-effort", options.reasoningEffort);
+  }
+  if (options.contextTier) {
+    args.push("--context", options.contextTier);
+  }
+
+  return args;
 }
 
 export function buildCopilotAcpArgs(

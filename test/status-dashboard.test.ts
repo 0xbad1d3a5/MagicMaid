@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  resolveModelFromCatalog,
+  shortenModelName,
+} from "../dist/bridge/bridge-models.js";
+import {
   computeMonthlyProjection,
   renderCopilotUsageChart,
 } from "../dist/dashboard/copilot-usage.js";
@@ -11,8 +15,6 @@ import { DiscordApiError, type DiscordEmbed } from "../dist/discord/discord.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import {
   formatModelBadge,
-  resolveModelFromCatalog,
-  shortenModelName,
   syncModelApplicationEmojis,
 } from "../dist/dashboard/model-badges.js";
 import {

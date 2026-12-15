@@ -275,8 +275,10 @@ if __name__ == "__main__":
     import os
     import sys
 
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    map_p = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, ".data", "lol-ddragon", "map11.png")
-    out_p = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, ".data", "lol-tracker", "lol_minimap_zones.png")
+    data_dir = os.environ.get("LOL_TRACKER_DATA_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".data"
+    )
+    map_p = sys.argv[1] if len(sys.argv) > 1 else os.path.join(data_dir, "lol-ddragon", "map11.png")
+    out_p = sys.argv[2] if len(sys.argv) > 2 else os.path.join(data_dir, "lol-tracker", "lol_minimap_zones.png")
     render_zone_overlay(map_p, out_p)
     print("RENDERED", out_p)

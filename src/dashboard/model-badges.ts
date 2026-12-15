@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { atomicWriteFileSync } from "../bridge/bridge-store.js";
+import { shortenModelName } from "../bridge/bridge-models.js";
 import type { DiscordApplicationEmoji } from "../discord/discord.js";
+import { atomicWriteFileSync } from "../fs-utils.js";
 import { resolveAssetsPath } from "../paths.js";
 
 export interface ModelEmojiDiscordClient {
@@ -80,53 +81,6 @@ export function detectContextEmojiKey(contextTier: string | null | undefined): M
   if (c === "ultra" || c === "ultra_context") return "ctx_ultra";
   return "ctx_unknown";
 }
-
-function titleCaseToken(token: string): string {
-  if (!token) return "";
-  if (/^\d/.test(token)) return token;
-  return token[0].toUpperCase() + token.slice(1);
-}
-
-/**
- * Condenses a full Copilot model ID into a short display name suitable next to the company icon.
- * Examples:
- * - "gemini-4-neon" -> "Neon"
- * - "gemini-3.8-flash" -> "3.8 Flash"
- * - "claude-opus-5.5" -> "Opus 5.5"
- * - "gpt-6.3-astra" -> "6.3 Astra"
- * - "grok-4.7" -> "4.7"
- * - "mai-code-2-flash" -> "Code 2 Flash"
- * - "deepseek-r2" -> "Deepseek R2"
- */
-export function shortenModelName(model: string | null | undefined): string {
-  const raw = (model ?? "").trim();
-  if (!raw) return "Default";
-  const lower = raw.toLowerCase();
-
-  let stripped = lower;
-  if (/^gemini-4-[a-z]/.test(lower)) {
-    // gemini-4-neon -> Neon, gemini-4-argon -> Argon
-    stripped = lower.slice("gemini-4-".length);
-  } else if (lower.startsWith("gemini-")) {
-    stripped = lower.slice("gemini-".length);
-  } else if (lower.startsWith("claude-")) {
-    stripped = lower.slice("claude-".length);
-  } else if (lower.startsWith("gpt-")) {
-    stripped = lower.slice("gpt-".length);
-  } else if (lower.startsWith("grok-")) {
-    stripped = lower.slice("grok-".length);
-  } else if (lower.startsWith("mai-")) {
-    stripped = lower.slice("mai-".length);
-  }
-
-  return stripped
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map(titleCaseToken)
-    .join(" ");
-}
-
-export { resolveModelFromCatalog, type ResolveModelResult } from "../bridge/bridge-models.js";
 
 export function formatModelBadge(options: {
   model: string | null | undefined;

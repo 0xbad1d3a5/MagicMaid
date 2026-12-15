@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { AcpDaemonHealth } from "../acp/acp-daemon-protocol.js";
-import { atomicWriteFileSync, type PersistedThreadSession } from "../bridge/bridge-store.js";
+import type { PersistedThreadSession } from "../bridge/bridge-store.js";
+import { atomicWriteFileSync } from "../fs-utils.js";
 import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
 import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {

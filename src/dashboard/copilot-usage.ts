@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { resolvePythonHelperPath } from "../paths.js";
+import { resolvePythonExecutable, resolvePythonHelperPath } from "../paths.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -260,7 +260,7 @@ export async function fetchGitHubCopilotQuota(options: {
     return null;
   }
 
-  const pyCmd = options.pythonCommand ?? (process.platform === "win32" ? "python" : "python3");
+  const pyCmd = options.pythonCommand ?? resolvePythonExecutable();
   try {
     const { stdout } = await execFileAsync(pyCmd, [scriptPath], {
       timeout: options.timeoutMs ?? 8_000,
@@ -454,7 +454,7 @@ export async function renderCopilotUsageChart(
     return null;
   }
 
-  const pyCmd = options.pythonCommand ?? (process.platform === "win32" ? "python" : "python3");
+  const pyCmd = options.pythonCommand ?? resolvePythonExecutable();
   const timeoutMs = options.timeoutMs ?? 12_000;
   const payload = JSON.stringify(projection);
 

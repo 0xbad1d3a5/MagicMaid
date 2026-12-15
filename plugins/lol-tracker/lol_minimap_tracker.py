@@ -43,7 +43,7 @@ def _resolve_project_root(start_dir: str = SCRIPT_DIR) -> str:
 
 
 PROJECT_ROOT = _resolve_project_root()
-DATA_DIR = os.environ.get("MAGICMAID_DATA_DIR") or os.path.join(PROJECT_ROOT, ".data")
+DATA_DIR = os.environ.get("LOL_TRACKER_DATA_DIR") or os.path.join(SCRIPT_DIR, ".data")
 DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
 TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
 
@@ -973,7 +973,7 @@ def main() -> None:
     p.add_argument("--ally-side", choices=["blue", "red"], default="blue", help="Your team's spawn side (default: blue).")
     p.add_argument("--announce-voice", action="store_true", help="Speak zone transitions aloud in Discord VC.")
     p.add_argument("--announce-chat", action="store_true", help="Post silent zone transitions in Discord chat.")
-    p.add_argument("--data-dir", default=None, help="MagicMaid runtime .data directory (overrides default).")
+    p.add_argument("--data-dir", default=None, help="Plugin .data directory (default: plugins/lol-tracker/.data).")
     p.add_argument("--guild-id", default="100000000000000001", help="Discord guild ID for voice announcements.")
     p.add_argument("--channel-id", default="100000000000000002", help="Discord channel ID for chat announcements.")
     args = p.parse_args()

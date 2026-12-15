@@ -28,7 +28,51 @@ import {
 } from "../config.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
 import type { DiscordEventRecord } from "../discord/events.js";
-import { shortenModelName } from "../dashboard/model-badges.js";
+
+function titleCaseToken(token: string): string {
+  if (!token) return "";
+  if (/^\d/.test(token)) return token;
+  return token[0].toUpperCase() + token.slice(1);
+}
+
+/**
+ * Condenses a full Copilot model ID into a short display name suitable next to the company icon.
+ * Examples:
+ * - "gemini-4-neon" -> "Neon"
+ * - "gemini-3.8-flash" -> "3.8 Flash"
+ * - "claude-opus-5.5" -> "Opus 5.5"
+ * - "gpt-6.3-astra" -> "6.3 Astra"
+ * - "grok-4.7" -> "4.7"
+ * - "mai-code-2-flash" -> "Code 2 Flash"
+ * - "deepseek-r2" -> "Deepseek R2"
+ */
+export function shortenModelName(model: string | null | undefined): string {
+  const raw = (model ?? "").trim();
+  if (!raw) return "Default";
+  const lower = raw.toLowerCase();
+
+  let stripped = lower;
+  if (/^gemini-4-[a-z]/.test(lower)) {
+    // gemini-4-neon -> Neon, gemini-4-argon -> Argon
+    stripped = lower.slice("gemini-4-".length);
+  } else if (lower.startsWith("gemini-")) {
+    stripped = lower.slice("gemini-".length);
+  } else if (lower.startsWith("claude-")) {
+    stripped = lower.slice("claude-".length);
+  } else if (lower.startsWith("gpt-")) {
+    stripped = lower.slice("gpt-".length);
+  } else if (lower.startsWith("grok-")) {
+    stripped = lower.slice("grok-".length);
+  } else if (lower.startsWith("mai-")) {
+    stripped = lower.slice("mai-".length);
+  }
+
+  return stripped
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map(titleCaseToken)
+    .join(" ");
+}
 
 export type ResolveModelResult =
   | { status: "matched"; model: string }

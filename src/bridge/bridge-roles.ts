@@ -5,15 +5,20 @@ import {
   DEFAULT_USER_AVAILABLE_TOOLS,
   DEFAULT_USER_DENY_TOOLS,
   DEFAULT_USER_DISABLED_MCPS,
-  type ContextTier,
   type CopilotBridgeConfig,
-  type ReasoningEffort,
   type SandboxDockerBackend,
   type SandboxMode,
   type SandboxWorkspaceMode,
   type UserRole,
 } from "../config.js";
-import type { AcpMcpServerSpec, CopilotAcpRestrictionOptions } from "../acp/copilot-acp.js";
+import {
+  appendCopilotPolicyAndModelArgs,
+  type AcpMcpServerSpec,
+  type CopilotAcpRestrictionOptions,
+  type CopilotPolicyAndModelArgsOptions,
+} from "../acp/copilot-acp.js";
+
+export { appendCopilotPolicyAndModelArgs, type CopilotPolicyAndModelArgsOptions };
 import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_DISK_LIMIT_MB,
@@ -59,80 +64,6 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   canViewAllUsers: boolean;
   canNukeChannel: boolean;
   cwd: string;
-}
-
-export interface CopilotPolicyAndModelArgsOptions extends CopilotAcpRestrictionOptions {
-  allowAll?: boolean;
-  allowAllTools: boolean;
-  model?: string | null;
-  reasoningEffort?: ReasoningEffort | null;
-  contextTier?: ContextTier | null;
-}
-
-/**
- * Shared policy, tool-restriction, and model flag builder used by both ACP and CLI modes
- * so permission lockdown behavior cannot drift between execution backends.
- */
-export function appendCopilotPolicyAndModelArgs(
-  args: string[],
-  options: CopilotPolicyAndModelArgsOptions,
-): string[] {
-  if (options.restricted) {
-    // Restricted roles never receive --allow-all, --allow-all-tools, or --allow-tool discord.
-  } else if (options.allowAll) {
-    args.push("--allow-all");
-  } else if (options.allowAllTools) {
-    args.push("--allow-all-tools");
-  } else {
-    args.push("--allow-tool", "discord");
-  }
-
-  if (options.disallowTempDir) {
-    args.push("--disallow-temp-dir");
-  }
-  if (options.noCustomInstructions) {
-    args.push("--no-custom-instructions");
-  }
-  if (options.disableBuiltinMcps) {
-    args.push("--disable-builtin-mcps");
-  }
-  if (options.disableMcpServers && options.disableMcpServers.length > 0) {
-    for (const serverName of options.disableMcpServers) {
-      if (serverName.trim()) {
-        args.push("--disable-mcp-server", serverName.trim());
-      }
-    }
-  }
-  if (options.availableTools && options.availableTools.length > 0) {
-    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
-    if (tools.length > 0) {
-      args.push("--available-tools", ...tools);
-    }
-  }
-  if (options.allowTools && options.allowTools.length > 0) {
-    const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);
-    if (allowed.length > 0) {
-      args.push("--allow-tool", ...allowed);
-    }
-  }
-  if (options.denyTools && options.denyTools.length > 0) {
-    const denied = options.denyTools.map((t) => t.trim()).filter(Boolean);
-    if (denied.length > 0) {
-      args.push("--deny-tool", ...denied);
-    }
-  }
-
-  if (options.model) {
-    args.push("--model", options.model);
-  }
-  if (options.reasoningEffort) {
-    args.push("--reasoning-effort", options.reasoningEffort);
-  }
-  if (options.contextTier) {
-    args.push("--context", options.contextTier);
-  }
-
-  return args;
 }
 
 export function resolveSandboxMcpScriptPath(): string {
