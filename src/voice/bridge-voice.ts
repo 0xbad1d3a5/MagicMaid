@@ -521,20 +521,30 @@ export function splitSpeechChunks(cleanText: string): string[] {
 }
 
 /**
- * Parses an optional `[[DELEGATE: <task>]]` directive emitted by the fast voice model
- * to hand off heavier coding/tool/research work to the user's main Copilot session.
+ * Parses an optional `[[DELEGATE: <task>]]` or `[[DELEGATE_THREAD: <thread> | <task>]]`
+ * directive emitted by the fast voice model to hand off heavier work to either the user's
+ * main Copilot session or one of their active Discord threads.
  */
 export function parseVoiceDelegateDirective(rawText: string): {
   spokenReply: string;
   delegateTask: string | null;
+  delegateThread: string | null;
 } {
+  const threadMatch = /\[\[DELEGATE_THREAD:\s*([^|\]]+?)\s*\|\s*([\s\S]*?)\]\]/i.exec(rawText);
+  if (threadMatch) {
+    const delegateThread = (threadMatch[1] ?? "").trim() || null;
+    const delegateTask = (threadMatch[2] ?? "").trim() || null;
+    const spokenReply = rawText.replace(threadMatch[0], "").replace(/\n{3,}/g, "\n\n").trim();
+    return { spokenReply, delegateTask, delegateThread };
+  }
+
   const match = /\[\[DELEGATE:\s*([\s\S]*?)\]\]/i.exec(rawText);
   if (!match) {
-    return { spokenReply: rawText.trim(), delegateTask: null };
+    return { spokenReply: rawText.trim(), delegateTask: null, delegateThread: null };
   }
   const delegateTask = (match[1] ?? "").trim() || null;
   const spokenReply = rawText.replace(match[0], "").replace(/\n{3,}/g, "\n\n").trim();
-  return { spokenReply, delegateTask };
+  return { spokenReply, delegateTask, delegateThread: null };
 }
 
 /**

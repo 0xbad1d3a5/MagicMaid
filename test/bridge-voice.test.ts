@@ -19,6 +19,7 @@ import {
   wavToPcm48kStereo,
   type VoiceSessionStatus,
 } from "../dist/voice/bridge-voice.js";
+import { resolveUserThreadByName } from "../dist/voice/voice-coordinator.js";
 import type { CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
   CopilotBridge,
@@ -102,6 +103,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       {
         spokenReply: "On it, Master! Handing that over now.",
         delegateTask: "Restart the model server on the GPU host",
+        delegateThread: null,
       },
     );
   });
@@ -1016,6 +1018,240 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.equal(synthCalls, 2);
     } finally {
       vm.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes [[DELEGATE_THREAD: <name> | <task>]] straight to the user's matching thread without touching main", async () => {
+    assert.deepEqual(
+      parseVoiceDelegateDirective(
+        "Passing that to ElvenReader now.\n[[DELEGATE_THREAD: ElvenReader | Check streaming abort]]",
+      ),
+      {
+        spokenReply: "Passing that to ElvenReader now.",
+        delegateThread: "ElvenReader",
+        delegateTask: "Check streaming abort",
+      },
+    );
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-thread-delegate-"));
+    const THREAD_ID = "1581926000000000087";
+    const spokenReplies: string[] = [];
+    const sentByChannel: Record<string, Array<{ id: string; content: string; replyTo?: string }>> = {};
+    const receivedPrompts: Array<{ session: string; prompt: string }> = [];
+    const fastPrompts: string[] = [];
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content, opts) => {
+        const id = `m-${Math.random().toString(36).slice(2, 8)}`;
+        (sentByChannel[channelId] ??= []).push({
+          id,
+          content: content ?? "",
+          replyTo: opts?.replyToMessageId,
+        });
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: opts?.replyToMessageId ?? null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      deleteMessage: async (channelId, messageId) => ({
+        deleted: true,
+        channel_id: channelId,
+        message_id: messageId,
+      }),
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async (_guildId, rawText) => {
+        spokenReplies.push(rawText);
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 1,
+        utterances_transcribed: 1,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceAdapterCreator: () => (() => ({ sendPayload: () => true, destroy: () => {} })) as never,
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceChannelMembers: () => [USER_ID],
+    };
+
+    const fakeFastAcp = {
+      connected: true,
+      pid: 99999,
+      currentSessionId: "voice-fast-thread-test",
+      ensureReady: async () => "voice-fast-thread-test",
+      prompt: async (promptText: string) => {
+        fastPrompts.push(promptText);
+        return {
+          text: "On it, Goshujin-sama! Routing that to your ElvenReader thread.\n[[DELEGATE_THREAD: elven reader | Check why TTS streaming aborted]]",
+          sessionId: "voice-fast-thread-test",
+          timedOut: false,
+        };
+      },
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        allowAll: true,
+        allowAllTools: false,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        sessionsFilePath: path.join(tmpDir, "sessions.json"),
+        activeProgressFilePath: path.join(tmpDir, "progress.json"),
+        pendingNukesFilePath: path.join(tmpDir, "nukes.json"),
+        sandboxRootDir: path.join(tmpDir, "sandboxes"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        timeoutMs: 10_000,
+        progressIntervalMs: 10,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+        voiceModel: "claude-haiku-5.5",
+        voiceReasoningEffort: "low",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+      cliRunner: async (req) => {
+        const sidIdx = req.args.indexOf("--session-id");
+        receivedPrompts.push({
+          session: sidIdx >= 0 ? (req.args[sidIdx + 1] ?? "") : "",
+          prompt: req.args.join(" "),
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        return {
+          stdout: "Found it! ElvenReader aborted due to an overlapping stream.",
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    });
+
+    try {
+      bridge.handleThreadCreate({
+        id: THREAD_ID,
+        guildId: GUILD_ID,
+        parentId: TEXT_CHANNEL_ID,
+        ownerId: USER_ID,
+        name: "⚲ ElvenReader",
+        type: 11,
+        archived: false,
+        locked: false,
+        autoArchiveDuration: 10080,
+      });
+
+      assert.equal(
+        resolveUserThreadByName(bridge.getThreadSessions(), "elven reader")?.thread_id,
+        THREAD_ID,
+      );
+
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Tell my ElvenReader thread to check why TTS streaming aborted",
+        language: "English",
+        durationSeconds: 3.2,
+      });
+      await new Promise((r) => setTimeout(r, 140));
+
+      // Fast voice prompt included the user's active thread name
+      assert.match(fastPrompts[0] ?? "", /active threads: "ElvenReader"/);
+
+      // Executed on the thread's own session ID (NOT main session, NOT main text channel!)
+      const threadEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
+      assert.equal(receivedPrompts.length, 1);
+      assert.equal(receivedPrompts[0].session, threadEntry?.session_id);
+      assert.equal(sentByChannel[TEXT_CHANNEL_ID]?.length ?? 0, 0, "Main text channel must stay untouched");
+
+      // Thread received handoff message, working indicator, and final reply
+      const threadMsgs = sentByChannel[THREAD_ID] ?? [];
+      const handoff = threadMsgs.find((m) => /handed off from/i.test(m.content));
+      assert.ok(handoff, "Expected handoff message posted inside target thread");
+      assert.ok(
+        threadMsgs.some((m) => m.replyTo === handoff.id && /Working/i.test(m.content)),
+        "Expected working progress message inside target thread",
+      );
+      assert.ok(
+        threadMsgs.some((m) => m.replyTo === handoff.id && /overlapping stream/i.test(m.content)),
+        "Expected final result posted inside target thread",
+      );
+
+      // VC chat audit shows thread name & reply was spoken aloud in VC
+      const vcMsgs = sentByChannel[VOICE_CHANNEL_ID] ?? [];
+      assert.ok(vcMsgs.some((m) => m.content.includes(`<#${THREAD_ID}>`)));
+      assert.ok(vcMsgs.some((m) => m.content.includes("*(ElvenReader)*")));
+      assert.deepEqual(spokenReplies, [
+        "On it, Goshujin-sama! Routing that to your ElvenReader thread.",
+        "Found it! ElvenReader aborted due to an overlapping stream.",
+      ]);
+    } finally {
+      bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -272,8 +272,10 @@ export interface PromptVoiceContext {
   voiceChannelId: string;
   durationSeconds: number;
   language: string | null;
-  /** True when the fast voice session delegated/handed off this task to the main session. */
+  /** True when the fast voice session delegated/handed off this task to the receiving chat/thread. */
   delegatedToMain?: boolean;
+  /** Display label of the session answering (e.g. "main" or a thread name like "ElvenReader"). */
+  targetLabel?: string;
 }
 
 export type QueueItem =

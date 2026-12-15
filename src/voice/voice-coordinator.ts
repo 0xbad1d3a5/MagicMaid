@@ -8,6 +8,8 @@ import type {
   QueueItem,
   UserRuntime,
 } from "../bridge/bridge-helpers.js";
+import { stripThreadPinPrefix } from "../bridge/bridge-helpers.js";
+import type { PersistedThreadSession } from "../bridge/bridge-store.js";
 import {
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
@@ -53,8 +55,57 @@ export interface VoiceCoordinatorDeps {
   isAcceptingNewEvents(): boolean;
   ensureUserWorkingDir(permissions: RolePermissionProfile): string;
   enqueueUser(runtime: UserRuntime, item: QueueItem): void;
+  getUserActiveThreads?(userId: string): PersistedThreadSession[];
+  enqueueThreadPrompt?(runtime: UserRuntime, threadId: string, item: QueueItem): void;
+  getEffectiveModelName?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
+}
+
+function normalizeThreadLookup(raw: string): string {
+  return stripThreadPinPrefix(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff]+/g, "");
+}
+
+/**
+ * Resolves a spoken/delegated thread target against a user's own active threads.
+ * Tolerates ASR spacing/punctuation differences (e.g. "elven reader" -> "⚲ ElvenReader").
+ */
+export function resolveUserThreadByName(
+  threads: readonly PersistedThreadSession[],
+  query: string | null | undefined,
+): PersistedThreadSession | null {
+  const raw = (query ?? "").trim();
+  if (!raw || threads.length === 0) {
+    return null;
+  }
+  const byId = threads.find((t) => t.thread_id === raw);
+  if (byId) return byId;
+
+  const qLower = stripThreadPinPrefix(raw).toLowerCase();
+  const qNorm = normalizeThreadLookup(raw);
+  if (!qNorm) return null;
+
+  // 1. Exact stripped name match (case-insensitive or space/hyphen normalized)
+  const exact = threads.find((t) => {
+    const clean = stripThreadPinPrefix(t.name).toLowerCase();
+    return clean === qLower || normalizeThreadLookup(clean) === qNorm;
+  });
+  if (exact) return exact;
+
+  // 2. Prefix match
+  const prefixMatches = threads.filter((t) => normalizeThreadLookup(t.name).startsWith(qNorm));
+  if (prefixMatches.length === 1) return prefixMatches[0];
+
+  // 3. Unambiguous substring match (either direction for ASR phrasing like "elvenreader thread")
+  const subMatches = threads.filter((t) => {
+    const tn = normalizeThreadLookup(t.name);
+    return tn.length >= 2 && (tn.includes(qNorm) || qNorm.includes(tn));
+  });
+  if (subMatches.length === 1) return subMatches[0];
+
+  return null;
 }
 
 export class VoiceCoordinator {
@@ -91,7 +142,10 @@ export class VoiceCoordinator {
     if (!this.voiceManager) {
       return;
     }
-    this.postVoiceAudit(voiceContext.voiceChannelId, `🔊 **Teto** *(main)*: ${sanitizedOut}`);
+    this.postVoiceAudit(
+      voiceContext.voiceChannelId,
+      `🔊 **Teto** *(${voiceContext.targetLabel ?? "main"})*: ${sanitizedOut}`,
+    );
     void this.voiceManager
       .speak(voiceContext.guildId, sanitizedOut)
       .then(() => {
@@ -552,19 +606,22 @@ export class VoiceCoordinator {
     taskText: string,
     displayName: string,
     triggerMessageId: string,
-    options: { delegated?: boolean } = {},
+    options: { delegated?: boolean; targetThread?: PersistedThreadSession | null } = {},
   ): Promise<void> {
     const delegated = options.delegated === true;
+    const targetThread = options.targetThread ?? null;
+    const targetChannelId = targetThread ? targetThread.thread_id : transcript.textChannelId;
+    const targetLabel = targetThread ? stripThreadPinPrefix(targetThread.name) : "main";
     let effectiveTriggerId = triggerMessageId;
 
-    // When a voice session hands off a task to the receiving text session, print the incoming
-    // message in the receiving channel so live "working" progress and the final reply attach to it.
-    if (delegated && this.deps.config.voicePostToText !== true) {
+    // When a voice session hands off a task to a receiving session (main or a thread), print the
+    // incoming message in that channel so live "working" progress and the final reply attach to it.
+    if (delegated && (targetThread || this.deps.config.voicePostToText !== true)) {
       const quotedTask = taskText.replace(/\r?\n/g, "\n> ").slice(0, 1800);
       const handoffBody = `🎙️ **${displayName}** *(handed off from <#${transcript.voiceChannelId}>)*\n> ${quotedTask}`;
       try {
         const sent = await this.deps.client.sendMessage(
-          transcript.textChannelId,
+          targetChannelId,
           handoffBody.slice(0, MAX_MESSAGE_LENGTH),
           { silent: true, repliedUser: false },
         );
@@ -573,7 +630,7 @@ export class VoiceCoordinator {
         }
       } catch (err) {
         this.deps.log(
-          `[user:${runtime.userId}] Failed to post voice handoff message in <#${transcript.textChannelId}>: ${
+          `[user:${runtime.userId}] Failed to post voice handoff message in <#${targetChannelId}>: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
@@ -584,7 +641,7 @@ export class VoiceCoordinator {
     const syntheticEvent: DiscordEventRecord = {
       id: effectiveTriggerId,
       guild_id: transcript.guildId,
-      channel_id: transcript.textChannelId,
+      channel_id: targetChannelId,
       author: {
         id: transcript.userId,
         username: userLabel?.username ?? displayName,
@@ -600,27 +657,35 @@ export class VoiceCoordinator {
       embed_count: 0,
     };
 
-    // Never cancel an already-running main-session build/task when delegating from voice — queue cleanly behind it!
-    if (runtime.queue.length >= this.deps.config.maxQueueSize) {
-      return;
-    }
-
     const voiceNote = `[Spoken aloud in voice channel <#${transcript.voiceChannelId}> (${transcript.durationSeconds.toFixed(
       1,
     )}s${transcript.language ? `, ${transcript.language}` : ""}) — reply in voice as Teto, calling the user Goshujin-sama. Keep it natural and concise unless code/tables/links are needed.]\n${taskText}`;
 
-    this.deps.enqueueUser(runtime, {
+    const queueItem: QueueItem = {
       kind: "prompt",
       event: syntheticEvent,
       cleanedText: voiceNote,
+      ...(targetThread ? { threadId: targetThread.thread_id } : {}),
       voiceContext: {
         guildId: transcript.guildId,
         voiceChannelId: transcript.voiceChannelId,
         durationSeconds: transcript.durationSeconds,
         language: transcript.language,
         delegatedToMain: delegated,
+        targetLabel,
       },
-    });
+    };
+
+    if (targetThread && this.deps.enqueueThreadPrompt) {
+      this.deps.enqueueThreadPrompt(runtime, targetThread.thread_id, queueItem);
+      return;
+    }
+
+    // Never cancel an already-running main-session build/task when delegating from voice — queue cleanly behind it!
+    if (runtime.queue.length >= this.deps.config.maxQueueSize) {
+      return;
+    }
+    this.deps.enqueueUser(runtime, queueItem);
   }
 
   private async executeFastVoiceTurn(
@@ -636,13 +701,21 @@ export class VoiceCoordinator {
     runtime.voiceTurnAbort = abortController;
 
     const mainStatus = runtime.busy ? "currently working on a background task" : "idle";
+    const userThreads = this.deps.getUserActiveThreads?.(runtime.userId) ?? [];
+    const threadNames = userThreads.slice(0, 12).map((t) => stripThreadPinPrefix(t.name));
+    const threadsHeader =
+      threadNames.length > 0
+        ? `; active threads: ${threadNames.map((n) => `"${n}"`).join(", ")}`
+        : "";
     const preamble = !runtime.voicePromptSeeded
       ? [
           "[System instructions for live Discord voice chat — remember these for this voice session:]",
           "You are Teto, a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
           "- Always address the user as 'Goshujin-sama' (NEVER 'Master' or 'Goshujin-san').",
           "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
-          "- You have NO shell, file, web, or server tools in this fast voice layer. Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, give a brief 1-sentence spoken handoff AND append on a new line: [[DELEGATE: <clear self-contained task description>]].",
+          "- You have NO shell, file, web, or server tools in this fast voice layer. Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, give a brief 1-sentence spoken handoff AND append a directive on a new line:",
+          "  * If Goshujin-sama names one of their active threads or asks about a dedicated project thread listed in `active threads` (e.g. 'tell my ElvenReader thread...', 'in MagicMV...'), route directly to that thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]].",
+          "  * Otherwise (general tasks, or if they say 'main'), route to the main session: [[DELEGATE: <clear self-contained task description>]].",
           "- If the main session is currently working on a background task and Goshujin-sama just asks what's going on or chats casually, answer directly in voice WITHOUT delegating so you don't queue redundant work.",
           "",
         ].join("\n")
@@ -650,7 +723,7 @@ export class VoiceCoordinator {
 
     const voicePrompt = `${preamble}[Voice from ${displayName}; main session (${
       runtime.activeModel ?? "default"
-    }) is ${mainStatus}]\n${spokenText}`;
+    }) is ${mainStatus}${threadsHeader}]\n${spokenText}`;
 
     const startedAt = Date.now();
     try {
@@ -670,21 +743,40 @@ export class VoiceCoordinator {
         return;
       }
 
-      const { spokenReply, delegateTask } = parseVoiceDelegateDirective(rawReply);
+      const { spokenReply, delegateTask, delegateThread } = parseVoiceDelegateDirective(rawReply);
+      const matchedThread =
+        delegateTask && delegateThread ? resolveUserThreadByName(userThreads, delegateThread) : null;
+      if (delegateTask && delegateThread && !matchedThread) {
+        this.deps.log(
+          `[user:${runtime.userId}/voice-fast] Requested thread "${delegateThread}" not found among user's active threads; falling back to main session`,
+        );
+      }
+      const routeTargetLabel = matchedThread
+        ? `thread "${stripThreadPinPrefix(matchedThread.name)}"`
+        : "main";
+      const routeTargetModel =
+        this.deps.getEffectiveModelName?.(runtime, matchedThread ?? undefined) ??
+        runtime.activeModel ??
+        "default";
       const finalSpoken =
         spokenReply ||
-        (delegateTask ? "Right away, Goshujin-sama! Handing that to my main session now!" : "");
+        (delegateTask
+          ? matchedThread
+            ? `Right away, Goshujin-sama! Handing that to your ${stripThreadPinPrefix(matchedThread.name)} thread now!`
+            : "Right away, Goshujin-sama! Handing that to my main session now!"
+          : "");
 
       this.deps.log(
         `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms${
-          delegateTask ? ` (delegating to main: "${delegateTask.slice(0, 80)}")` : ""
+          delegateTask ? ` (delegating to ${routeTargetLabel}: "${delegateTask.slice(0, 80)}")` : ""
         }`,
       );
 
       // Audit Teto's voice output to the VC's built-in text chat
       if (finalSpoken || delegateTask) {
+        const routeMention = matchedThread ? `<#${matchedThread.thread_id}>` : "main";
         const auditMsg = delegateTask
-          ? `🔊 **Teto:** ${finalSpoken}\n-# ↗️ Routed to main (\`${runtime.activeModel ?? "default"}\`): ${delegateTask.slice(0, 220)}`
+          ? `🔊 **Teto:** ${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
           : `🔊 **Teto:** ${finalSpoken}`;
         this.postVoiceAudit(transcript.voiceChannelId, auditMsg);
       }
@@ -713,8 +805,9 @@ export class VoiceCoordinator {
 
       const echoId = await echoMessagePromise;
       if (this.deps.config.voicePostToText === true) {
+        const routeMention = matchedThread ? `<#${matchedThread.thread_id}>` : "main session";
         const chatText = delegateTask
-          ? `${finalSpoken}\n-# ↗️ Routed to main session (\`${runtime.activeModel ?? "default"}\`): ${delegateTask.slice(0, 220)}`
+          ? `${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
           : finalSpoken;
         if (chatText) {
           void this.deps.safeSendReply(
@@ -732,7 +825,7 @@ export class VoiceCoordinator {
           delegateTask,
           displayName,
           echoId ?? `vc-${Date.now()}`,
-          { delegated: true },
+          { delegated: true, targetThread: matchedThread },
         );
       }
     } catch (err) {

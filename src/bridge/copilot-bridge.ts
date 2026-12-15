@@ -297,6 +297,23 @@ export class CopilotBridge {
       isAcceptingNewEvents: () => this.acceptingNewEvents,
       ensureUserWorkingDir: (permissions) => this.ensureUserWorkingDir(permissions),
       enqueueUser: (rt, item) => this.enqueue(rt, item),
+      getUserActiveThreads: (userId) =>
+        this.threads
+          .getThreadSessions()
+          .filter((t) => t.owner_user_id === userId && (!t.archived || t.pinned))
+          .sort((a, b) => {
+            if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+            return b.last_used_at.localeCompare(a.last_used_at);
+          }),
+      enqueueThreadPrompt: (rt, threadId, item) => {
+        const tr = this.threads.getOrCreateThreadRuntime(rt, threadId);
+        if (tr.queue.length >= this.config.maxQueueSize) {
+          return;
+        }
+        this.enqueueThread(rt, tr, item);
+      },
+      getEffectiveModelName: (rt, threadEntry) =>
+        this.modelController.getEffectiveModelSettings(rt, threadEntry).model,
       safeSendReply: (channelId, content, replyToMessageId) =>
         this.safeSendReply(channelId, content, replyToMessageId),
       log: (m) => this.log(m),
