@@ -542,21 +542,28 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     const spokenReplies: string[] = [];
     const mainPrompts: string[] = [];
     const fastPrompts: string[] = [];
+    const sentToText: Array<{ id: string; content: string; replyTo?: string }> = [];
     let fastCalls = 0;
 
     const fakeClient: CopilotBridgeDiscordClient = {
-      sendMessage: async (channelId, content) => ({
-        id: `m-${Math.random().toString(36).slice(2, 8)}`,
-        channel_id: channelId,
-        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
-        content: content ?? "",
-        timestamp: new Date().toISOString(),
-        edited_timestamp: null,
-        reply_to_message_id: null,
-        attachments: [],
-        embed_count: 0,
-        reactions: [],
-      }),
+      sendMessage: async (channelId, content, opts) => {
+        const id = `m-${Math.random().toString(36).slice(2, 8)}`;
+        if (channelId === TEXT_CHANNEL_ID) {
+          sentToText.push({ id, content: content ?? "", replyTo: opts?.replyToMessageId });
+        }
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: opts?.replyToMessageId ?? null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
       editMessage: async (channelId, messageId, content) => ({
         id: messageId,
         channel_id: channelId,
@@ -648,12 +655,12 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         allowAll: true,
         allowAllTools: true,
         timeoutMs: 10_000,
-        progressIntervalMs: 0,
+        progressIntervalMs: 10,
         maxQueueSize: 5,
         voiceEnabled: true,
         voiceCoalesceMs: 0,
         voiceWakeWordEnabled: false,
-        voiceModel: "gemini-3.8-flash",
+        voiceModel: "claude-haiku-5.5",
         voiceReasoningEffort: "low",
       },
       client: fakeClient,
@@ -662,12 +669,13 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       voiceAcpClientFactory: () => fakeFastAcp,
       cliRunner: async (req) => {
         mainPrompts.push(req.args.join(" "));
+        await new Promise((r) => setTimeout(r, 25));
         return { stdout: "Done! Render pipeline refactored and all tests pass.", stderr: "", exitCode: 0, timedOut: false };
       },
     });
 
     try {
-      // 1. Casual utterance handled directly by fast voice ACP (main session untouched)
+      // 1. Casual utterance handled directly by fast voice ACP (main session & main text channel untouched)
       await bridge.handleVoiceTranscript({
         guildId: GUILD_ID,
         voiceChannelId: VOICE_CHANNEL_ID,
@@ -680,9 +688,10 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(fastPrompts.length, 1);
       assert.equal(mainPrompts.length, 0);
+      assert.equal(sentToText.length, 0);
       assert.deepEqual(spokenReplies, ["Loud and clear, Master!"]);
 
-      // 2. Heavy task triggers fast spoken handoff + automatic delegation to main session + final spoken result
+      // 2. Heavy task prints handoff message, shows "working" progress, and posts final result in receiving channel + speaks in VC
       await bridge.handleVoiceTranscript({
         guildId: GUILD_ID,
         voiceChannelId: VOICE_CHANNEL_ID,
@@ -692,10 +701,19 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         language: "English",
         durationSeconds: 3.0,
       });
-      await new Promise((r) => setTimeout(r, 90));
+      await new Promise((r) => setTimeout(r, 120));
       assert.equal(fastPrompts.length, 2);
       assert.equal(mainPrompts.length, 1);
       assert.match(mainPrompts[0], /Refactor the render pipeline and run tests/);
+      const handoff = sentToText.find((m) => /handed off from/i.test(m.content));
+      assert.ok(handoff, "Expected receiving session to print incoming delegated message");
+      assert.match(handoff.content, /Refactor the render pipeline and run tests/);
+      const working = sentToText.find((m) => m.replyTo === handoff.id && /Working/i.test(m.content));
+      assert.ok(working, "Expected receiving session to display working progress message");
+      const finalReply = sentToText.find(
+        (m) => m.replyTo === handoff.id && /Render pipeline refactored/i.test(m.content),
+      );
+      assert.ok(finalReply, "Expected receiving session to post final result");
       assert.deepEqual(spokenReplies, [
         "Loud and clear, Master!",
         "On it, Master! Passing that to my main session now.",

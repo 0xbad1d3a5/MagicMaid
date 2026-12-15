@@ -272,6 +272,8 @@ export interface PromptVoiceContext {
   voiceChannelId: string;
   durationSeconds: number;
   language: string | null;
+  /** True when the fast voice session delegated/handed off this task to the main session. */
+  delegatedToMain?: boolean;
 }
 
 export type QueueItem =

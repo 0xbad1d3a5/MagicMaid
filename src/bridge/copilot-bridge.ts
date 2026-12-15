@@ -1961,7 +1961,9 @@ export class CopilotBridge {
       cleanupPromise: null,
     };
     lane.activeTurn = activeTurn;
-    const voiceOnlyTurn = Boolean(voiceContext && this.config.voicePostToText !== true);
+    const voiceOnlyTurn = Boolean(
+      voiceContext && !voiceContext.delegatedToMain && this.config.voicePostToText !== true,
+    );
     if (!voiceOnlyTurn) {
       progress.start();
     }

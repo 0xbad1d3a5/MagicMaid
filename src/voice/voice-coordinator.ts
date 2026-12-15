@@ -537,7 +537,7 @@ export class VoiceCoordinator {
     }
 
     const triggerMessageId = (await batch.echoMessagePromise) ?? `vc-${Date.now()}`;
-    this.enqueueVoiceMainTurn(
+    await this.enqueueVoiceMainTurn(
       runtime,
       mergedTranscript,
       mergedText,
@@ -546,16 +546,43 @@ export class VoiceCoordinator {
     );
   }
 
-  private enqueueVoiceMainTurn(
+  private async enqueueVoiceMainTurn(
     runtime: UserRuntime,
     transcript: VoiceTranscriptEvent,
     taskText: string,
     displayName: string,
     triggerMessageId: string,
-  ): void {
+    options: { delegated?: boolean } = {},
+  ): Promise<void> {
+    const delegated = options.delegated === true;
+    let effectiveTriggerId = triggerMessageId;
+
+    // When a voice session hands off a task to the receiving text session, print the incoming
+    // message in the receiving channel so live "working" progress and the final reply attach to it.
+    if (delegated && this.deps.config.voicePostToText !== true) {
+      const quotedTask = taskText.replace(/\r?\n/g, "\n> ").slice(0, 1800);
+      const handoffBody = `🎙️ **${displayName}** *(handed off from <#${transcript.voiceChannelId}>)*\n> ${quotedTask}`;
+      try {
+        const sent = await this.deps.client.sendMessage(
+          transcript.textChannelId,
+          handoffBody.slice(0, MAX_MESSAGE_LENGTH),
+          { silent: true, repliedUser: false },
+        );
+        if (sent?.id) {
+          effectiveTriggerId = sent.id;
+        }
+      } catch (err) {
+        this.deps.log(
+          `[user:${runtime.userId}] Failed to post voice handoff message in <#${transcript.textChannelId}>: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
     const userLabel = this.voiceGateway?.getKnownUserLabel(transcript.userId);
     const syntheticEvent: DiscordEventRecord = {
-      id: triggerMessageId,
+      id: effectiveTriggerId,
       guild_id: transcript.guildId,
       channel_id: transcript.textChannelId,
       author: {
@@ -591,6 +618,7 @@ export class VoiceCoordinator {
         voiceChannelId: transcript.voiceChannelId,
         durationSeconds: transcript.durationSeconds,
         language: transcript.language,
+        delegatedToMain: delegated,
       },
     });
   }
@@ -698,12 +726,13 @@ export class VoiceCoordinator {
       }
 
       if (delegateTask) {
-        this.enqueueVoiceMainTurn(
+        await this.enqueueVoiceMainTurn(
           runtime,
           transcript,
           delegateTask,
           displayName,
           echoId ?? `vc-${Date.now()}`,
+          { delegated: true },
         );
       }
     } catch (err) {
@@ -718,12 +747,13 @@ export class VoiceCoordinator {
         `[user:${runtime.userId}/voice-fast] Fast voice turn failed (${msg}); falling back to main session`,
       );
       const echoId = await echoMessagePromise;
-      this.enqueueVoiceMainTurn(
+      await this.enqueueVoiceMainTurn(
         runtime,
         transcript,
         spokenText,
         displayName,
         echoId ?? `vc-${Date.now()}`,
+        { delegated: true },
       );
     } finally {
       if (runtime.voiceTurnAbort === abortController) {
