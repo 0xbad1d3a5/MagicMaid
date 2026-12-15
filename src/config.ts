@@ -876,7 +876,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       if (!raw) return path.join(getProjectRoot(), ".data", "tts-cache");
       return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
     })(),
-    voiceModel: readSetting("COPILOT_BRIDGE_VOICE_MODEL")?.trim() || "gemini-3.8-flash",
+    voiceModel: readSetting("COPILOT_BRIDGE_VOICE_MODEL")?.trim() || "claude-haiku-5.5",
     voiceReasoningEffort:
       parseReasoningEffort(readSetting("COPILOT_BRIDGE_VOICE_REASONING_EFFORT")) ?? "low",
     statusChannelId: readSetting("COPILOT_BRIDGE_STATUS_CHANNEL_ID")?.trim() || undefined,

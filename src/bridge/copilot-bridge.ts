@@ -414,7 +414,7 @@ export class CopilotBridge {
           acpClient: null,
           voiceAcpClient: null,
           voiceSessionId: null,
-          voiceModel: this.config.voiceModel ?? "gemini-3.8-flash",
+          voiceModel: this.config.voiceModel ?? "claude-haiku-5.5",
           voiceReasoningEffort: this.config.voiceReasoningEffort ?? "low",
           voicePromptSeeded: false,
           voiceTurnAbort: null,
