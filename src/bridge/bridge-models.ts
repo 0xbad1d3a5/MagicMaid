@@ -165,6 +165,58 @@ export interface ModelControllerDeps {
   log(message: string): void;
 }
 
+/**
+ * Groups an ACP available-models list cleanly by provider for Discord `!model` output.
+ */
+export function formatAvailableModelsList(
+  catalog: readonly string[],
+  activeModel?: string | null,
+): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of catalog) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(trimmed);
+  }
+  if (unique.length === 0) {
+    return [];
+  }
+
+  const activeLower = (activeModel ?? "").trim().toLowerCase();
+  const buckets = new Map<string, string[]>([
+    ["Gemini", []],
+    ["Claude", []],
+    ["OpenAI", []],
+    ["Microsoft", []],
+    ["xAI", []],
+    ["Other", []],
+  ]);
+
+  for (const m of unique) {
+    const ml = m.toLowerCase();
+    let group = "Other";
+    if (ml.startsWith("gemini")) group = "Gemini";
+    else if (ml.startsWith("claude")) group = "Claude";
+    else if (ml.startsWith("gpt") || ml.startsWith("o1") || ml.startsWith("o3") || ml.startsWith("o4") || ml.startsWith("codex")) {
+      group = "OpenAI";
+    } else if (ml.startsWith("mai")) group = "Microsoft";
+    else if (ml.startsWith("grok")) group = "xAI";
+    const formatted = ml === activeLower ? `**\`${m}\`**` : `\`${m}\``;
+    buckets.get(group)!.push(formatted);
+  }
+
+  const lines: string[] = [`**Available Models (${unique.length})**`];
+  for (const [group, items] of buckets.entries()) {
+    if (items.length === 0) continue;
+    lines.push(`- **${group}:** ${items.join(" · ")}`);
+  }
+  return lines;
+}
+
 export class ModelController {
   private readonly deps: ModelControllerDeps;
 
@@ -253,10 +305,15 @@ export class ModelController {
         `- Reasoning effort: \`${current.reasoningEffort ?? "CLI default"}\``,
         `- Context tier: \`${current.contextTier ?? "CLI default"}\``,
       ];
-      if (runtime.permissions.canManageModel) {
-        lines.push(`Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
+      const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+      const modelLines = formatAvailableModelsList(catalog, current.model);
+      if (modelLines.length > 0) {
+        lines.push("", ...modelLines);
       }
-      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      if (runtime.permissions.canManageModel) {
+        lines.push("", `Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
+      }
+      void this.deps.safeSendReply(event.channel_id, lines.join("\n").slice(0, 2000), event.id);
       return;
     }
 

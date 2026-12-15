@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  formatAvailableModelsList,
   resolveModelFromCatalog,
   shortenModelName,
 } from "../dist/bridge/bridge-models.js";
@@ -870,5 +871,14 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       candidates: ["claude-sonnet-5", "claude-sonnet-5.5"],
     });
     assert.equal(resolveModelFromCatalog("nonexistent-model", catalog).status, "not_found");
+
+    const grouped = formatAvailableModelsList(
+      ["auto", "auto", "gemini-4-neon", "claude-opus-5.5", "gpt-6.3-astra"],
+      "gemini-4-neon",
+    );
+    assert.equal(grouped[0], "**Available Models (4)**");
+    assert.ok(grouped.some((l) => l.includes("**Gemini:**") && l.includes("**`gemini-4-neon`**")));
+    assert.ok(grouped.some((l) => l.includes("**Claude:**") && l.includes("`claude-opus-5.5`")));
+    assert.ok(grouped.some((l) => l.includes("**OpenAI:**") && l.includes("`gpt-6.3-astra`")));
   });
 });
