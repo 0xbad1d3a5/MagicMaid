@@ -414,7 +414,7 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("supports !status and !reset control commands and persists rotated session_id", async () => {
+  it("supports !help and !reset control commands and persists rotated session_id", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-cmds-"));
     try {
       const { client, calls } = createFakeDiscordClient();
@@ -431,16 +431,6 @@ describe("CopilotBridge behavior", () => {
 
       const originalId = bridge.getStatus().session_id!;
 
-      // !status replies immediately without running CLI
-      bridge.handleEvent(
-        makeEvent({ id: "600000000000000020", content: `<@${BOT_ID}> !status` }),
-        BOT_ID,
-      );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(cliRuns, 0);
-      assert.equal(calls.sent.length, 1);
-      assert.ok(calls.sent[0].content.includes(originalId));
-
       // !reset rotates and persists a fresh UUID
       bridge.handleEvent(
         makeEvent({ id: "600000000000000021", content: `<@${BOT_ID}> !reset` }),
@@ -451,8 +441,8 @@ describe("CopilotBridge behavior", () => {
       const rotatedId = bridge.getStatus().session_id!;
       assert.notEqual(rotatedId, originalId);
       assert.equal(readFileSync(config.sessionIdFilePath, "utf8").trim(), rotatedId);
-      assert.equal(calls.sent.length, 2);
-      assert.ok(calls.sent[1].content.includes(rotatedId));
+      assert.equal(calls.sent.length, 1);
+      assert.ok(calls.sent[0].content.includes(rotatedId));
       assert.equal(cliRuns, 0);
 
       // !help replies immediately with the full command list & examples without running CLI
@@ -470,6 +460,7 @@ describe("CopilotBridge behavior", () => {
       assert.match(helpMsg.content, /!mute/);
       assert.match(helpMsg.content, /!unmute/);
       assert.match(helpMsg.content, /!say/);
+      assert.doesNotMatch(helpMsg.content, /!status/);
       assert.equal(cliRuns, 0);
 
       bridge.stop();
@@ -505,23 +496,14 @@ describe("CopilotBridge behavior", () => {
       assert.equal(bridge1.getStatus().context_tier, "default");
       assert.equal(bridge1.getStatus().allow_all, true);
 
-      // !status reply includes active model/effort/context/allow_all
-      bridge1.handleEvent(
-        makeEvent({ id: "600000000000000050", content: `<@${BOT_ID}> !status` }),
-        BOT_ID,
-      );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(calls.sent[0].content.includes("gpt-5"));
-      assert.ok(calls.sent[0].content.includes("medium"));
-      assert.ok(calls.sent[0].content.includes("Allow all: `true`"));
-
       // !model (no args) shows current settings
       bridge1.handleEvent(
         makeEvent({ id: "600000000000000051", content: `<@${BOT_ID}> !model` }),
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 20));
-      assert.ok(calls.sent[1].content.includes("gpt-5"));
+      assert.ok(calls.sent[0].content.includes("gpt-5"));
+      assert.ok(calls.sent[0].content.includes("medium"));
 
       // Invalid reasoning_effort is rejected without modifying settings
       bridge1.handleEvent(
@@ -532,7 +514,7 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await new Promise((r) => setTimeout(r, 20));
-      assert.match(calls.sent[2].content, /Invalid `reasoning_effort`/i);
+      assert.match(calls.sent[1].content, /Invalid `reasoning_effort`/i);
       assert.equal(bridge1.getStatus().model, "gpt-5");
 
       // Valid !model <model> <reasoning_effort> <context_tier> updates & persists
@@ -590,7 +572,7 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("handles bot-managed role mentions (<@&roleId>) for prompts, !status, and !reset", async () => {
+  it("handles bot-managed role mentions (<@&roleId>) for prompts, !help, and !reset", async () => {
     const BOT_ROLE_ID = "555555555555555501";
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-role-mention-"));
     try {
@@ -607,11 +589,11 @@ describe("CopilotBridge behavior", () => {
 
       const originalId = bridge.getStatus().session_id!;
 
-      // !status via managed role mention
+      // !help via managed role mention
       bridge.handleEvent(
         makeEvent({
           id: "600000000000000040",
-          content: `<@&${BOT_ROLE_ID}> !status`,
+          content: `<@&${BOT_ROLE_ID}> !help`,
           mentions_bot: true,
         }),
         BOT_ID,
@@ -619,7 +601,7 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(calls.sent.length, 1);
-      assert.ok(calls.sent[0].content.includes(originalId));
+      assert.ok(calls.sent[0].content.includes("MagicMaid Commands"));
 
       // Normal prompt via managed role mention (stripped cleanly)
       bridge.handleEvent(
@@ -1081,7 +1063,7 @@ describe("CopilotBridge behavior", () => {
       assert.ok(userRun.args.includes("write"));
       assert.ok(userRun.args.includes("read"));
 
-      // Non-admin user can change their OWN !model independently without changing admin's model, and !status only shows their own session
+      // Non-admin user can change their OWN !model independently without changing admin's model
       bridge1.handleEvent(
         makeEvent({
           id: "600000000000000072",
@@ -1094,7 +1076,7 @@ describe("CopilotBridge behavior", () => {
         makeEvent({
           id: "600000000000000073",
           author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
-          content: `<@${BOT_ID}> !status`,
+          content: `<@${BOT_ID}> !model`,
         }),
         BOT_ID,
       );
@@ -1102,10 +1084,9 @@ describe("CopilotBridge behavior", () => {
       const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
       assert.match(modelUpdatedMsg?.content ?? "", /Updated \*\*main chat\*\*/i);
       assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
-      const userStatusMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
-      assert.ok(userStatusMsg?.content.includes(userStatus.session_id!));
-      assert.ok(userStatusMsg?.content.includes("gpt-5"));
-      assert.equal(userStatusMsg?.content.includes(legacySessionId), false);
+      const userModelMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
+      assert.ok(userModelMsg?.content.includes("gpt-5"));
+      assert.equal(userModelMsg?.content.includes(legacySessionId), false);
       // Admin's model remains unaffected
       const stAfterUserModel = bridge1.getStatus();
       assert.equal(stAfterUserModel.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
@@ -2160,7 +2141,7 @@ describe("CopilotBridge behavior", () => {
       assert.match(prompts[2], /Error 503 from upstream/);
       assert.match(prompts[2], /explain this/);
 
-      // 4. Bare @Bot reply quoting a control command (!status) executes it directly
+      // 4. Bare @Bot reply quoting a control command (!help) executes it directly
       bridge.handleEvent(
         makeEvent({
           id: "600000000000000813",
@@ -2169,7 +2150,7 @@ describe("CopilotBridge behavior", () => {
           referenced_message: {
             id: "600000000000000804",
             author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
-            content: "!status",
+            content: "!help",
             attachments: [],
           },
         }),
@@ -2180,7 +2161,7 @@ describe("CopilotBridge behavior", () => {
         calls.sent.some(
           (m) =>
             m.replyToMessageId === "600000000000000813" &&
-            m.content.includes("Copilot Bridge Status"),
+            m.content.includes("MagicMaid Commands"),
         ),
       );
 
@@ -2683,15 +2664,6 @@ describe("CopilotBridge behavior", () => {
             u.name === "⚲ long-project",
         ),
       );
-
-      // !status inside pinned thread shows 📌 pinned (while sidebar title uses ⚲)
-      bridge.handleEvent(
-        makeEvent({ id: "600000000000001005", channel_id: PINNED_THREAD, content: `<@${BOT_ID}> !status` }),
-        BOT_ID,
-      );
-      await new Promise((r) => setTimeout(r, 20));
-      const statusReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001005");
-      assert.match(statusReply?.content ?? "", /📌 pinned/);
 
       // 3. Gateway THREAD_UPDATE archiving a pinned thread triggers silent auto-unarchive
       const updateCountBefore = updatedThreads.length;

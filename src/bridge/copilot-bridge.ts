@@ -28,7 +28,6 @@ import {
   downloadDiscordImagesForAcp,
   formatFairNukeTranscript,
   spawnCopilotCli,
-  stripThreadPinPrefix,
   type ActivePromptTurn,
   type BridgeThreadGateway,
   type BridgeVoiceController,
@@ -897,7 +896,6 @@ export class CopilotBridge {
     const isExplicitControlCmd =
       initialLowerCmd === "!help" ||
       initialLowerCmd === "!commands" ||
-      initialLowerCmd === "!status" ||
       initialLowerCmd === "!model" ||
       initialLowerCmd.startsWith("!model ") ||
       initialLowerCmd === "!reset" ||
@@ -1013,11 +1011,6 @@ export class CopilotBridge {
 
     if (lowerCmd === "!help" || lowerCmd === "!commands") {
       void this.safeSendReply(effectiveEvent.channel_id, this.buildHelpMessage(), effectiveEvent.id);
-      return;
-    }
-
-    if (lowerCmd === "!status") {
-      void this.replyStatus(effectiveEvent, runtime, threadEntry);
       return;
     }
 
@@ -1628,7 +1621,6 @@ export class CopilotBridge {
       "",
       "**Chat & Sessions**",
       "• `!help` — Show this command list",
-      "• `!status` — Show current session, model, queue & ACP status",
       "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
       "  *Examples:* `!model neon high default` · `!model opus` · `!model reset`",
       "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
@@ -1767,79 +1759,6 @@ export class CopilotBridge {
         resolve();
       }
     }
-  }
-
-  private async replyStatus(
-    event: DiscordEventRecord,
-    runtime: UserRuntime,
-    threadEntry?: PersistedThreadSession | null,
-  ): Promise<void> {
-    const tr = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : undefined;
-    const lane: ExecutionLane = threadEntry ? (tr ?? { acpClient: null, queue: [], busy: false, draining: false, activeTurn: null }) : runtime;
-    const connected = lane.acpClient ? lane.acpClient.connected : false;
-    const pid = lane.acpClient ? lane.acpClient.pid : null;
-    const accessSummary =
-      runtime.role === "admin"
-        ? runtime.permissions.allowAll
-          ? "full PC access (`--allow-all`)"
-          : runtime.permissions.allowAllTools
-            ? "admin (`--allow-all-tools`)"
-            : "admin"
-        : runtime.permissions.sandboxMode === "docker" && runtime.permissions.sandbox
-          ? `docker sandbox (${runtime.permissions.sandbox.dockerBackend === "wsl" ? `wsl:${runtime.permissions.sandbox.wslDistro}` : "desktop"}, \`${runtime.permissions.sandbox.containerName}\`, network: \`${runtime.permissions.sandbox.network}\`, ${runtime.permissions.sandbox.cpus} CPU / ${runtime.permissions.sandbox.memory} RAM / ${runtime.permissions.sandbox.diskLimitMb} MB disk)`
-          : "restricted (no local shell/files/host MCP)";
-
-    const userActiveThreads = Array.from(this.threads.sessions.values()).filter(
-      (t) => t.owner_user_id === runtime.userId && (!t.archived || t.pinned),
-    ).length;
-    const userPinnedThreads = Array.from(this.threads.sessions.values()).filter(
-      (t) => t.owner_user_id === runtime.userId && t.pinned,
-    ).length;
-    const userWarmThreadWorkers = Array.from(this.threads.runtimes.values()).filter(
-      (t) => t.userId === runtime.userId && Boolean(t.acpClient?.connected),
-    ).length;
-
-    const sessionLine = threadEntry
-      ? `- Thread session: **${stripThreadPinPrefix(threadEntry.name)}**${threadEntry.pinned ? " (📌 pinned)" : ""} (\`${threadEntry.session_id ?? "new on first message"}\`) · owner: <@${threadEntry.owner_user_id}>`
-      : `- Main session ID: \`${runtime.sessionId ?? "none"}\` · active threads: \`${userActiveThreads}\`${userPinnedThreads > 0 ? ` (📌 \`${userPinnedThreads}\` pinned)` : ""}${userWarmThreadWorkers > 0 ? ` · warm thread ACPs: \`${userWarmThreadWorkers}\`` : ""}`;
-
-    const modeSuffix =
-      this.config.mode === "acp"
-        ? threadEntry && !tr?.acpClient
-          ? " (dedicated thread ACP: `idle/lazy`)"
-          : ` (connected: \`${connected}\`, pid: \`${pid ?? "none"}\`)`
-        : "";
-
-    const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime, threadEntry);
-    const lines = [
-      `**Copilot Bridge Status**`,
-      `- Role: \`${runtime.role}\` — ${accessSummary}`,
-      `- Mode: \`${this.config.mode}\`${modeSuffix}`,
-      sessionLine,
-      `- Model: \`${effectiveSettings.model ?? "CLI default"}\``,
-      `- Reasoning effort: \`${effectiveSettings.reasoningEffort ?? "CLI default"}\``,
-      `- Context tier: \`${effectiveSettings.contextTier ?? "CLI default"}\``,
-      `- Allow all: \`${runtime.permissions.allowAll}\``,
-      `- Busy: \`${lane.busy}\``,
-      `- Queue length: \`${lane.queue.length}\``,
-      `- Processed turns: \`${runtime.processedCount}\``,
-    ];
-    if (runtime.modelOutage) {
-      lines.push(
-        `- ⚠️ Model outage (paused): \`${runtime.modelOutage.favoredModel}\` unavailable — ${runtime.modelOutage.reason.slice(0, 140)}`,
-      );
-    }
-    const lastError = (threadEntry ? tr?.lastError : null) ?? runtime.lastError;
-    if (lastError) {
-      lines.push(`- Last error: ${lastError.slice(0, 200)}`);
-    }
-    if (runtime.permissions.canViewAllUsers && this.userRuntimes.size > 1) {
-      const userList = Array.from(this.userRuntimes.values())
-        .map((u) => `\`${u.userId}\` (${u.role}, session: \`${u.sessionId ?? "pending"}\`)`)
-        .join(", ");
-      lines.push(`- Users (${this.userRuntimes.size}): ${userList}`);
-    }
-    await this.safeSendReply(event.channel_id, lines.join("\n"), event.id);
   }
 
   private async executeReset(
