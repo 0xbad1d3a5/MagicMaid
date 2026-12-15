@@ -167,7 +167,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     assert.equal(ttsOut.subarray(0, 4).toString("ascii"), "RIFF");
   });
 
-  it("supports auto-join, !voice mute/unmute, VC-chat-only !say, and routes VC transcripts through Copilot + TTS reply", async () => {
+  it("supports auto-join, !mute/!unmute, VC-chat-only !say, and routes VC transcripts through Copilot + TTS reply", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-test-"));
     const sentMessages: Array<{ channelId: string; content: string }> = [];
     const spokenReplies: Array<{ guildId: string; text: string; force?: boolean }> = [];
@@ -373,10 +373,17 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.equal(spokenReplies[1].text, "Testing one two");
       assert.equal(spokenReplies[1].force, true);
 
-      // 4. !voice mute works (both in main and VC chat)
-      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !voice mute`, "1581432000000000003"), BOT_ID);
+      // 4. !mute & !unmute work cleanly
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !mute`, "1581432000000000003"), BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, false);
+
+      bridge.handleEvent(
+        makeMessageEvent(`<@${BOT_ID}> !unmute`, "1581432000000000006", VOICE_CHANNEL_ID),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, true);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

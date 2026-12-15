@@ -467,7 +467,8 @@ describe("CopilotBridge behavior", () => {
       assert.match(helpMsg.content, /!model/);
       assert.match(helpMsg.content, /!nuke/);
       assert.match(helpMsg.content, /!pin/);
-      assert.match(helpMsg.content, /!voice/);
+      assert.match(helpMsg.content, /!mute/);
+      assert.match(helpMsg.content, /!unmute/);
       assert.match(helpMsg.content, /!say/);
       assert.equal(cliRuns, 0);
 

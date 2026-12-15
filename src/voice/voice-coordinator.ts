@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
 import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type {
   BridgeVoiceController,
@@ -23,7 +22,6 @@ import {
   type VoiceTranscriptEvent,
 } from "./bridge-voice.js";
 import {
-  parseReasoningEffort,
   redactToken,
   type CopilotBridgeConfig,
   type ReasoningEffort,
@@ -867,7 +865,6 @@ export class VoiceCoordinator {
 
   async handleVoiceCommand(
     event: DiscordEventRecord,
-    runtime: UserRuntime,
     cleanedText: string,
   ): Promise<void> {
     if (!this.voiceManager || !this.voiceGateway) {
@@ -890,6 +887,30 @@ export class VoiceCoordinator {
     const parts = cleanedText.trim().split(/\s+/);
     const cmd = (parts[0] ?? "").toLowerCase();
     const argText = cleanedText.trim().slice(cmd.length).trim();
+
+    if (cmd === "!mute") {
+      const ok = this.voiceManager.setSpeakReplies(event.guild_id, false);
+      await this.deps.safeSendReply(
+        event.channel_id,
+        ok
+          ? "🔇 Voice replies muted — I'll keep listening in VC without speaking aloud."
+          : "Not currently in a voice channel.",
+        event.id,
+      );
+      return;
+    }
+
+    if (cmd === "!unmute") {
+      const ok = this.voiceManager.setSpeakReplies(event.guild_id, true);
+      await this.deps.safeSendReply(
+        event.channel_id,
+        ok
+          ? "🔊 Voice replies unmuted — I'll speak my replies aloud in VC."
+          : "Not currently in a voice channel.",
+        event.id,
+      );
+      return;
+    }
 
     if (cmd === "!say") {
       const session = this.voiceManager.getSessionStatus(event.guild_id);
@@ -917,227 +938,6 @@ export class VoiceCoordinator {
       await this.deps.safeSendReply(
         event.channel_id,
         spoke ? `🔊 Spoke in <#${session.voice_channel_id}>.` : "⚠️ Nothing speakable to say.",
-        event.id,
-      );
-      return;
-    }
-
-    if (cmd === "!voice" || cmd === "!vc") {
-      const sub = argText.toLowerCase();
-      if (sub === "mute" || sub === "silent" || sub === "off") {
-        const ok = this.voiceManager.setSpeakReplies(event.guild_id, false);
-        await this.deps.safeSendReply(
-          event.channel_id,
-          ok
-            ? "🔇 Voice replies muted — I'll keep listening in VC and reply in text."
-            : "Not currently in a voice channel.",
-          event.id,
-        );
-        return;
-      }
-      if (sub === "unmute" || sub === "speak" || sub === "on") {
-        const ok = this.voiceManager.setSpeakReplies(event.guild_id, true);
-        await this.deps.safeSendReply(
-          event.channel_id,
-          ok
-            ? "🔊 Voice replies enabled — I'll speak my replies aloud in VC."
-            : "Not currently in a voice channel.",
-          event.id,
-        );
-        return;
-      }
-      if (sub === "record" || sub.startsWith("record ")) {
-        const flag = sub.slice("record".length).trim();
-        if (flag === "off" || flag === "false" || flag === "0") {
-          this.voiceManager.setDebugRecording?.(false);
-          await this.deps.safeSendReply(
-            event.channel_id,
-            "⏹ Voice debug recording paused.",
-            event.id,
-          );
-          return;
-        }
-        this.voiceManager.setDebugRecording?.(true);
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `🔴 Voice debug recording enabled — saving TTS & mic clips to \`${this.deps.config.voiceDebugRecordDir ?? ".data\\voice-debug"}\`. Run \`!voice dump\` anytime to upload the latest clips here.`,
-          event.id,
-        );
-        return;
-      }
-      if (sub === "dump" || sub.startsWith("dump ")) {
-        const rawCount = Number(sub.slice("dump".length).trim());
-        const count =
-          Number.isFinite(rawCount) && rawCount >= 1 ? Math.min(8, Math.floor(rawCount)) : 4;
-        const recs = this.voiceManager.getRecentRecordings?.(count) ?? [];
-        if (recs.length === 0) {
-          await this.deps.safeSendReply(
-            event.channel_id,
-            "No recorded voice debug clips yet — speak in VC first, then run `!voice dump`.",
-            event.id,
-          );
-          return;
-        }
-        const files = recs
-          .filter((r) => existsSync(r.filePath))
-          .map((r) => ({
-            filename: r.filename,
-            data: new Uint8Array(readFileSync(r.filePath)),
-            contentType: "audio/wav",
-          }));
-        const summary = recs
-          .map(
-            (r) =>
-              `• \`${r.filename}\` (${Math.round(r.bytes / 1024)} KB)${r.text ? ` — "${r.text.slice(0, 80)}"` : ""}`,
-          )
-          .join("\n");
-        await this.deps.client.sendMessage(
-          event.channel_id,
-          `🎙️ Latest ${files.length} voice debug clip(s):\n${summary}`.slice(0, MAX_MESSAGE_LENGTH),
-          { replyToMessageId: event.id, files },
-        );
-        return;
-      }
-      if (sub.startsWith("model")) {
-        if (!runtime.permissions.canManageModel) {
-          await this.deps.safeSendReply(
-            event.channel_id,
-            "⛔ Your role does not have permission to change voice model settings.",
-            event.id,
-          );
-          return;
-        }
-        const modelArgs = argText.slice("model".length).trim().split(/\s+/).filter(Boolean);
-        if (modelArgs.length === 0) {
-          await this.deps.safeSendReply(
-            event.channel_id,
-            `🎙️ **Fast voice model:** \`${runtime.voiceModel}\` (reasoning: \`${runtime.voiceReasoningEffort}\`)\nUsage: \`!voice model <model> [low|minimal|none|medium]\``,
-            event.id,
-          );
-          return;
-        }
-        const nextModel = modelArgs[0].trim();
-        const nextEffort = modelArgs[1]
-          ? parseReasoningEffort(modelArgs[1])
-          : runtime.voiceReasoningEffort;
-        if (modelArgs[1] && !nextEffort) {
-          await this.deps.safeSendReply(
-            event.channel_id,
-            `Invalid reasoning effort \`${modelArgs[1]}\`. Use \`none\`, \`minimal\`, \`low\`, \`medium\`, or \`high\`.`,
-            event.id,
-          );
-          return;
-        }
-        runtime.voiceModel = nextModel;
-        runtime.voiceReasoningEffort = nextEffort ?? "low";
-        if (runtime.voiceAcpClient) {
-          await runtime.voiceAcpClient
-            .applyModelSettings({
-              model: runtime.voiceModel,
-              reasoningEffort: runtime.voiceReasoningEffort,
-              contextTier: "default",
-            })
-            .catch(() => {});
-        }
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `✅ Fast voice model updated to \`${runtime.voiceModel}\` (reasoning: \`${runtime.voiceReasoningEffort}\`).`,
-          event.id,
-        );
-        return;
-      }
-      if (sub === "id" || sub.startsWith("id ") || sub.startsWith("set ")) {
-        const nextId = argText.replace(/^(?:id|set)\s*/i, "").trim();
-        if (!nextId) {
-          await this.deps.safeSendReply(
-            event.channel_id,
-            `🎙️ Current TTS voice ID: \`${this.deps.config.elvenreaderVoice ?? "your-voice-id"}\`\nUsage: \`!voice id <elvenreader_voice_id>\``,
-            event.id,
-          );
-          return;
-        }
-        const applied = this.voiceManager.setVoiceId?.(nextId) ?? nextId;
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `✅ Switched live TTS voice to \`${applied}\` (no restart needed).`,
-          event.id,
-        );
-        return;
-      }
-      if (sub === "wake" || sub.startsWith("wake ")) {
-        const mode = sub.slice("wake".length).trim();
-        if (mode === "off" || mode === "false" || mode === "0") {
-          this.voiceWakeWordEnabled = false;
-          await this.deps.safeSendReply(
-            event.channel_id,
-            "🎙️ Wake-word filter **disabled** — Teto will respond to all speech in VC.",
-            event.id,
-          );
-          return;
-        }
-        if (mode === "strict") {
-          this.voiceWakeWordEnabled = true;
-          this.voiceFollowupWindowMs = 0;
-          await this.deps.safeSendReply(
-            event.channel_id,
-            "🎙️ Wake-word filter set to **strict** — every utterance must include `Teto` (follow-up window disabled).",
-            event.id,
-          );
-          return;
-        }
-        if (mode === "on" || mode === "true" || mode === "1") {
-          this.voiceWakeWordEnabled = true;
-          this.voiceFollowupWindowMs = Math.max(
-            0,
-            this.deps.config.voiceFollowupWindowMs ?? 12_000,
-          );
-          await this.deps.safeSendReply(
-            event.channel_id,
-            `🎙️ Wake-word filter **enabled** (\`Teto\`, ${Math.round(
-              this.voiceFollowupWindowMs / 1000,
-            )}s follow-up window).`,
-            event.id,
-          );
-          return;
-        }
-        const wakeDesc = !this.voiceWakeWordEnabled
-          ? "off (responds to everything)"
-          : this.voiceFollowupWindowMs > 0
-            ? `on (\`Teto\` + ${Math.round(this.voiceFollowupWindowMs / 1000)}s follow-up window)`
-            : "strict (`Teto` required on every utterance)";
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `🎙️ **Wake-word mode:** ${wakeDesc}\nUsage: \`!voice wake on\`, \`!voice wake strict\`, or \`!voice wake off\``,
-          event.id,
-        );
-        return;
-      }
-      const session = this.voiceManager.getSessionStatus(event.guild_id);
-      if (!session) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `🎙️ **Voice:** not connected. Join a voice channel and I'll auto-join.\nFast LLM: \`${runtime.voiceModel}\` (\`${runtime.voiceReasoningEffort}\`) · ASR: \`${this.deps.config.asrModel ?? "qwen3-asr"}\` · TTS: \`${this.deps.config.ttsModel ?? "omnivoice"}\``,
-          event.id,
-        );
-        return;
-      }
-      await this.deps.safeSendReply(
-        event.channel_id,
-        [
-          `🎙️ **Voice:** connected to <#${session.voice_channel_id}> (\`${session.state}\`)`,
-          `• Bound text channel: <#${session.text_channel_id}>`,
-          `• Spoken replies: ${session.speak_replies ? "🔊 on (`!voice mute` to silence)" : "🔇 muted (`!voice unmute` to enable)"}`,
-          `• Fast LLM: \`${runtime.voiceModel}\` (\`${runtime.voiceReasoningEffort}\`) → escalates big tasks to \`${runtime.activeModel ?? "default"}\``,
-          `• Wake phrase: ${
-            !this.voiceWakeWordEnabled
-              ? "off"
-              : this.voiceFollowupWindowMs > 0
-                ? `\`Teto\` (+${Math.round(this.voiceFollowupWindowMs / 1000)}s follow-up)`
-                : "`Teto` (strict)"
-          } · Audit chat: ${this.deps.config.voiceAuditToVcChat !== false ? "on (in VC text)" : "off"}`,
-          `• Audio: ASR \`${this.deps.config.asrModel ?? "qwen3-asr"}\` · TTS \`${this.deps.config.ttsModel ?? "omnivoice"}\``,
-          `• Utterances heard: ${session.utterances_transcribed}`,
-        ].join("\n"),
         event.id,
       );
       return;

@@ -757,7 +757,7 @@ export class CopilotBridge {
       return;
     }
 
-    // Allow !help / !say / !voice inside the active voice channel's built-in text chat (even if not in channelIds)
+    // Allow !help / !mute / !unmute / !say inside the active voice channel's built-in text chat
     if (this.voiceCoordinator.isActiveVoiceTextChannel(event.guild_id, event.channel_id)) {
       const vcCleaned = stripBotMention(event.content, botUserId, botRoleIds);
       const vcLower = vcCleaned.toLowerCase();
@@ -766,14 +766,12 @@ export class CopilotBridge {
         return;
       }
       if (
+        vcLower === "!mute" ||
+        vcLower === "!unmute" ||
         vcLower === "!say" ||
-        vcLower.startsWith("!say ") ||
-        vcLower === "!voice" ||
-        vcLower.startsWith("!voice ") ||
-        vcLower === "!vc" ||
-        vcLower.startsWith("!vc ")
+        vcLower.startsWith("!say ")
       ) {
-        void this.voiceCoordinator.handleVoiceCommand(event, runtime, vcCleaned);
+        void this.voiceCoordinator.handleVoiceCommand(event, vcCleaned);
         return;
       }
       if (this.channelIds.size > 0 && !this.channelIds.has(event.channel_id)) {
@@ -906,10 +904,8 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!reset ") ||
       initialLowerCmd === "!stop" ||
       initialLowerCmd === "!cancel" ||
-      initialLowerCmd === "!voice" ||
-      initialLowerCmd.startsWith("!voice ") ||
-      initialLowerCmd === "!vc" ||
-      initialLowerCmd.startsWith("!vc ") ||
+      initialLowerCmd === "!mute" ||
+      initialLowerCmd === "!unmute" ||
       initialLowerCmd === "!say" ||
       initialLowerCmd.startsWith("!say ") ||
       initialLowerCmd === "!nuke" ||
@@ -1076,14 +1072,12 @@ export class CopilotBridge {
     }
 
     if (
-      lowerCmd === "!voice" ||
-      lowerCmd.startsWith("!voice ") ||
-      lowerCmd === "!vc" ||
-      lowerCmd.startsWith("!vc ") ||
+      lowerCmd === "!mute" ||
+      lowerCmd === "!unmute" ||
       lowerCmd === "!say" ||
       lowerCmd.startsWith("!say ")
     ) {
-      void this.voiceCoordinator.handleVoiceCommand(effectiveEvent, runtime, cleanedText);
+      void this.voiceCoordinator.handleVoiceCommand(effectiveEvent, cleanedText);
       return;
     }
 
@@ -1649,9 +1643,7 @@ export class CopilotBridge {
       "  *Example:* `!nuke keep the final config screenshot`",
       "",
       "**Voice** *(auto-joins & auto-leaves VC)*",
-      "• `!voice` *(or `!vc`)* — Show live VC status",
-      "  *Subcommands:* `mute` · `unmute` · `model [name] [effort]` · `wake [on|off|window <s>]` · `record [on|off]` · `dump [n]` · `id <voice>`",
-      "  *Examples:* `!voice mute` · `!voice model claude-haiku-5.5 low`",
+      "• `!mute` / `!unmute` — Silence or re-enable spoken TTS replies in VC (still listens)",
       "• `!say <text>` *(VC chat only)* — Speak text verbatim in VC without calling the LLM",
       "  *Example:* `!say Testing one two`",
     ].join("\n");
