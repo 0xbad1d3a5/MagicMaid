@@ -28,8 +28,22 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-DATA_DIR = os.path.join(PROJECT_ROOT, ".data")
+
+
+def _resolve_project_root(start_dir: str = SCRIPT_DIR) -> str:
+    cur = start_dir
+    for _ in range(6):
+        if os.path.exists(os.path.join(cur, "package.json")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.dirname(start_dir)
+
+
+PROJECT_ROOT = _resolve_project_root()
+DATA_DIR = os.environ.get("MAGICMAID_DATA_DIR") or os.path.join(PROJECT_ROOT, ".data")
 DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
 TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
 
@@ -959,9 +973,15 @@ def main() -> None:
     p.add_argument("--ally-side", choices=["blue", "red"], default="blue", help="Your team's spawn side (default: blue).")
     p.add_argument("--announce-voice", action="store_true", help="Speak zone transitions aloud in Discord VC.")
     p.add_argument("--announce-chat", action="store_true", help="Post silent zone transitions in Discord chat.")
+    p.add_argument("--data-dir", default=None, help="MagicMaid runtime .data directory (overrides default).")
     p.add_argument("--guild-id", default="100000000000000001", help="Discord guild ID for voice announcements.")
     p.add_argument("--channel-id", default="100000000000000002", help="Discord channel ID for chat announcements.")
     args = p.parse_args()
+    if args.data_dir:
+        global DATA_DIR, DDRAGON_DIR, TRACKER_DIR
+        DATA_DIR = os.path.abspath(args.data_dir)
+        DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
+        TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
     try:
         run_tracker(args)
     except Exception:

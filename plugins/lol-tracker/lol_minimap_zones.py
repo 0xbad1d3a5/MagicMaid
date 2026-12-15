@@ -272,7 +272,11 @@ def render_zone_overlay(
 
 
 if __name__ == "__main__":
-    map_p = r"C:\MagicMaid\.data\lol-ddragon\map11.png"
-    out_p = r"C:\Users\you\.copilot\session-state\aaaaaaaa-0000-4000-8000-000000000001\files\lol_minimap_zones.png"
+    import os
+    import sys
+
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    map_p = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, ".data", "lol-ddragon", "map11.png")
+    out_p = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, ".data", "lol-tracker", "lol_minimap_zones.png")
     render_zone_overlay(map_p, out_p)
     print("RENDERED", out_p)
