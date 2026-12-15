@@ -2,8 +2,8 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { resolvePythonHelperPath } from "./paths.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -247,8 +247,7 @@ export async function readLocalCopilotUsage(options: {
 }
 
 export function resolveQuotaScriptPath(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "..", "scripts", "fetch-copilot-quota.py");
+  return resolvePythonHelperPath("fetch-copilot-quota.py");
 }
 
 export async function fetchGitHubCopilotQuota(options: {
@@ -439,8 +438,7 @@ export function computeMonthlyProjection(
 }
 
 export function resolveUsageChartScriptPath(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "..", "scripts", "render-usage-chart.py");
+  return resolvePythonHelperPath("render-usage-chart.py");
 }
 
 export async function renderCopilotUsageChart(

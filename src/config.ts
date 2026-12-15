@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { getProjectRoot } from "./paths.js";
+
+export { getProjectRoot };
 
 export const DEFAULT_DISCORD_API_BASE_URL = "https://discord.com/api/v10";
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
@@ -187,11 +189,6 @@ export interface DiscordMcpConfig {
 export interface LoadConfigOptions {
   env?: NodeJS.ProcessEnv;
   envFilePath?: string;
-}
-
-export function getProjectRoot(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "..");
 }
 
 export function parseEnvFile(content: string): Record<string, string> {

@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "./bridge-store.js";
 import type { DiscordApplicationEmoji } from "./discord.js";
+import { resolveAssetsPath } from "./paths.js";
 
 export interface ModelEmojiDiscordClient {
   listApplicationEmojis?: (applicationId: string) => Promise<DiscordApplicationEmoji[]>;
@@ -39,8 +39,7 @@ export const MODEL_EMOJI_KEYS = [
 export type ModelEmojiKey = (typeof MODEL_EMOJI_KEYS)[number];
 
 export function resolveModelEmojiDir(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "..", "assets", "emojis");
+  return resolveAssetsPath("emojis");
 }
 
 export function detectCompanyEmojiKey(model: string | null | undefined): ModelEmojiKey {

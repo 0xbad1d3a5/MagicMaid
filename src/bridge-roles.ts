@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolveDistEntrypoint } from "./paths.js";
 import {
   DEFAULT_USER_AVAILABLE_TOOLS,
   DEFAULT_USER_DENY_TOOLS,
@@ -136,8 +136,7 @@ export function appendCopilotPolicyAndModelArgs(
 }
 
 export function resolveSandboxMcpScriptPath(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "sandbox-mcp.js");
+  return resolveDistEntrypoint("sandbox-mcp.js");
 }
 
 export function resolveRolePermissions(

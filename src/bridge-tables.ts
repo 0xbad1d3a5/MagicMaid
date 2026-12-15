@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { getProjectRoot, resolvePythonExecutable, resolvePythonHelperPath } from "./paths.js";
 
 export type TableAlignment = "left" | "center" | "right";
 
@@ -231,31 +230,14 @@ export function renderFallbackBulletCards(table: ParsedMarkdownTable): string {
   return lines.join("\n");
 }
 
-function resolveProjectRoot(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, "..");
-}
-
-function resolvePythonExecutable(projectRoot: string): string {
-  const venvWin = path.join(projectRoot, ".data", ".venv", "Scripts", "python.exe");
-  if (existsSync(venvWin)) {
-    return venvWin;
-  }
-  const venvUnix = path.join(projectRoot, ".data", ".venv", "bin", "python");
-  if (existsSync(venvUnix)) {
-    return venvUnix;
-  }
-  return process.platform === "win32" ? "python" : "python3";
-}
-
 export async function renderTablesToPngs(
   tables: ParsedMarkdownTable[],
 ): Promise<Uint8Array[]> {
   if (tables.length === 0) {
     return [];
   }
-  const projectRoot = resolveProjectRoot();
-  const scriptPath = path.join(projectRoot, "scripts", "render-table.py");
+  const projectRoot = getProjectRoot();
+  const scriptPath = resolvePythonHelperPath("render-table.py");
   if (!existsSync(scriptPath)) {
     throw new Error(`Table renderer script not found: ${scriptPath}`);
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -13,6 +13,12 @@ import {
   parseEnvFile,
   redactToken,
 } from "../dist/config.js";
+import {
+  getProjectRoot,
+  resolveAssetsPath,
+  resolveDistEntrypoint,
+  resolvePythonHelperPath,
+} from "../dist/paths.js";
 
 describe("parseEnvFile", () => {
   it("parses comments, quotes, export prefix, inline comments, and CRLF", () => {
@@ -216,5 +222,15 @@ describe("redactToken", () => {
     assert.equal(sanitized.includes(fakePat), false);
     assert.match(sanitized, /\[REDACTED\]/);
     assert.match(sanitized, /\[REDACTED_GITHUB_PAT\]/);
+  });
+});
+
+describe("paths", () => {
+  it("resolves repository root, dist entrypoints, assets, and python helpers independent of folder depth", () => {
+    const root = getProjectRoot();
+    assert.equal(existsSync(path.join(root, "package.json")), true);
+    assert.equal(existsSync(resolveDistEntrypoint("sandbox-mcp.js")), true);
+    assert.equal(existsSync(resolveAssetsPath("emojis")), true);
+    assert.equal(existsSync(resolvePythonHelperPath("render-table.py")), true);
   });
 });
