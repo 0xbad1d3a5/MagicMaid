@@ -395,7 +395,13 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.match(embeds[0].description ?? "", /All Systems Operational/);
       assert.match(embeds[0].fields?.[0]?.value ?? "", /up `1m 35s`/);
       assert.doesNotMatch(embeds[0].fields?.[0]?.value ?? "", /PID /);
-      assert.equal(embeds[0].fields?.[1]?.name, "Voice & GPU Services");
+      assert.equal(embeds[0].fields?.[1]?.name, "Voice Services");
+      assert.match(embeds[0].fields?.[1]?.value ?? "", /Voice Channel:/);
+      assert.match(embeds[0].fields?.[1]?.value ?? "", /Local ASR:/);
+      assert.match(embeds[0].fields?.[1]?.value ?? "", /Local TTS:/);
+      assert.doesNotMatch(embeds[0].fields?.[1]?.value ?? "", /GPU server:/);
+      assert.equal(embeds[0].fields?.[2]?.name, "GPU Services");
+      assert.match(embeds[0].fields?.[2]?.value ?? "", /GPU server:/);
       assert.equal(embeds[1].title, "Users & Threads");
       assert.match(embeds[1].description ?? "", /82\.0k AIC/);
       assert.match(embeds[1].description ?? "", /<#1581926000000000087>/);

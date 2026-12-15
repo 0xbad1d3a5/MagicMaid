@@ -764,7 +764,7 @@ export class StatusDashboard {
       coreLines.push(`🟡 **ACP Mode:** in-process (\`${bridge.mode}\`)`);
     }
 
-    // 2. Voice & Local/Remote GPU Stack
+    // 2. Voice Services & 3. GPU Services
     const vcLine =
       voice.sessions.length > 0
         ? `🔊 **Voice Channel:** <#${voice.sessions[0].voice_channel_id}> (\`${voice.sessions[0].speaking ? "speaking" : voice.sessions[0].state}\`, \`${voice.sessions[0].utterances_transcribed}\` heard)`
@@ -779,6 +779,8 @@ export class StatusDashboard {
         ? `🟢 **Local TTS:** ElvenReader VoxCPM2${probes.tts.version ? ` \`v${probes.tts.version}\`` : ""} · \`48 kHz streaming\``
         : `🔴 **Local TTS:** ElvenReader offline`
       : null;
+    const voiceLines = [vcLine, asrLine, ttsLine].filter((x): x is string => Boolean(x));
+
     const gpuLine = this.gpuQueueStatusUrl
       ? probes.gpuServer.ok
         ? probes.gpuServer.runningModels.length > 0
@@ -786,7 +788,7 @@ export class StatusDashboard {
           : `🟢 **GPU server:** idle · queued \`${probes.gpuServer.queued}\``
         : `🔴 **GPU server:** unreachable`
       : null;
-    const mediaLines = [vcLine, asrLine, ttsLine, gpuLine].filter((x): x is string => Boolean(x));
+    const gpuLines = [gpuLine].filter((x): x is string => Boolean(x));
 
     // 3 & 4. Users & Active Threads (nested per user)
     const byUserMonth = usage.local?.byUserMonth ?? {};
@@ -944,23 +946,34 @@ export class StatusDashboard {
     const quotaColor =
       quotaPctUsed >= 85 ? COLOR_DEGRADED : quotaPctUsed >= 60 ? COLOR_WARN : COLOR_OK;
 
+    const statusFields = [
+      {
+        name: "Core Services",
+        value: coreLines.join("\n").slice(0, 1024),
+        inline: false,
+      },
+      {
+        name: "Voice Services",
+        value: voiceLines.join("\n").slice(0, 1024),
+        inline: false,
+      },
+      ...(gpuLines.length > 0
+        ? [
+            {
+              name: "GPU Services",
+              value: gpuLines.join("\n").slice(0, 1024),
+              inline: false,
+            },
+          ]
+        : []),
+    ];
+
     const embeds: DiscordEmbed[] = [
       {
         title: "✦ MagicMaid Status",
         description: `${headline} · Updated <t:${nowSec}:R>`,
         color,
-        fields: [
-          {
-            name: "Core Services",
-            value: coreLines.join("\n").slice(0, 1024),
-            inline: false,
-          },
-          {
-            name: "Voice & GPU Services",
-            value: mediaLines.join("\n").slice(0, 1024),
-            inline: false,
-          },
-        ],
+        fields: statusFields,
       },
       {
         title: "Users & Threads",
