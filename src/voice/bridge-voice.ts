@@ -19,7 +19,7 @@ import {
 import OpusScript from "opusscript";
 
 export const DEFAULT_ASR_URL = "http://127.0.0.1:8765/v1/audio/transcriptions";
-export const DEFAULT_ASR_FALLBACK_URL = "http://10.0.1.4:7777/v1/audio/transcriptions";
+export const DEFAULT_ASR_FALLBACK_URL = "";
 export const DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B";
 export const DEFAULT_ASR_HOTWORDS =
   "Teto, Kasane Teto, Goshujin-sama, Magic Maid, ElvenReader, VoxCPM, OmniVoice";
@@ -27,7 +27,7 @@ export const DEFAULT_ASR_TIMEOUT_MS = 30_000;
 export const DEFAULT_TTS_PROVIDER = "elvenreader" as const;
 export const DEFAULT_ELVENREADER_TTS_URL = "http://127.0.0.1:3950/api/tts";
 export const DEFAULT_ELVENREADER_VOICE_ID = "your-voice-id"; // Teto Cozy 3C (Breezy Cheerful VoxCPM2)
-export const DEFAULT_TTS_URL = "http://10.0.1.4:7777/v1/audio/speech";
+export const DEFAULT_TTS_URL = "";
 export const DEFAULT_TTS_MODEL = "voxcpm";
 export const DEFAULT_TTS_VOICE = "alloy";
 export const DEFAULT_TTS_INSTRUCTIONS = "female, teenager, moderate pitch, japanese accent";
@@ -659,6 +659,9 @@ export async function synthesizeSpeechWav(
   } = {},
 ): Promise<Buffer> {
   const ttsUrl = (options.ttsUrl ?? DEFAULT_TTS_URL).trim();
+  if (!ttsUrl) {
+    throw new Error("No OpenAI-compatible TTS URL configured");
+  }
   const ttsModel = (options.ttsModel ?? DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL;
   const ttsVoice = (options.ttsVoice ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE;
   const ttsInstructions = (options.ttsInstructions ?? DEFAULT_TTS_INSTRUCTIONS).trim();
@@ -1034,6 +1037,10 @@ export class DiscordVoiceManager {
       return pcm16MonoTo48kStereo(mono.subarray(0, evenLen), sr);
     }
 
+    if (!this.ttsUrl) {
+      return null;
+    }
+
     const wav = await synthesizeSpeechWav(cleanText, {
       ttsUrl: this.ttsUrl,
       ttsModel: this.ttsModel,
@@ -1333,6 +1340,9 @@ export class DiscordVoiceManager {
           session.speechQueue.push({ text: cleanText, resolve, reject });
         }),
       );
+    } else if (!this.ttsUrl) {
+      this.log(`TTS skipped in guild ${guildId}: no TTS backend configured`);
+      return false;
     } else {
       const chunks = splitSpeechChunks(cleanText);
       for (const chunkText of chunks) {
@@ -1555,12 +1565,14 @@ export class DiscordVoiceManager {
                 next.resolve();
                 break;
               }
+              const elvenMsg = elvenErr instanceof Error ? elvenErr.message : String(elvenErr);
+              if (!this.ttsUrl) {
+                throw new Error(`ElvenReader TTS failed (${elvenMsg}); no fallback TTS configured`);
+              }
               this.log(
-                `ElvenReader TTS failed (${
-                  elvenErr instanceof Error ? elvenErr.message : String(elvenErr)
-                }); falling back to OpenAI TTS`,
+                `ElvenReader TTS failed (${elvenMsg}); falling back to OpenAI TTS (${this.ttsUrl})`,
               );
-              // Fall through to OpenAI TTS fallback
+              // Fall through to configured OpenAI TTS fallback
             }
           }
 

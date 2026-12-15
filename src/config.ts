@@ -777,9 +777,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     asrUrl:
       readSetting("COPILOT_BRIDGE_ASR_URL")?.trim() ||
       "http://127.0.0.1:8765/v1/audio/transcriptions",
-    asrFallbackUrl:
-      readSetting("COPILOT_BRIDGE_ASR_FALLBACK_URL")?.trim() ||
-      "http://10.0.1.4:7777/v1/audio/transcriptions",
+    asrFallbackUrl: readSetting("COPILOT_BRIDGE_ASR_FALLBACK_URL")?.trim() || undefined,
     asrModel: readSetting("COPILOT_BRIDGE_ASR_MODEL")?.trim() || "Qwen/Qwen3-ASR-0.6B",
     asrHotwords:
       readSetting("COPILOT_BRIDGE_ASR_HOTWORDS")?.trim() ||
@@ -797,9 +795,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     elvenreaderToken: readSetting("COPILOT_BRIDGE_ELVENREADER_TOKEN")?.trim() || undefined,
     elvenreaderVoice: readSetting("COPILOT_BRIDGE_ELVENREADER_VOICE")?.trim() || "your-voice-id",
     elvenreaderDelivery: readSetting("COPILOT_BRIDGE_ELVENREADER_DELIVERY")?.trim() || undefined,
-    ttsUrl:
-      readSetting("COPILOT_BRIDGE_TTS_URL")?.trim() ||
-      "http://10.0.1.4:7777/v1/audio/speech",
+    ttsUrl: readSetting("COPILOT_BRIDGE_TTS_URL")?.trim() || undefined,
     ttsModel:
       readSetting("COPILOT_BRIDGE_TTS_MODEL")?.trim() ||
       (readSetting("COPILOT_BRIDGE_ELVENREADER_TOKEN")?.trim() ? "voxcpm" : "omnivoice"),

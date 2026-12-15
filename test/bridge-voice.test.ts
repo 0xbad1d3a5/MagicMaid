@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_ASR_FALLBACK_URL,
+  DEFAULT_TTS_URL,
   DiscordVoiceManager,
   computePcm16Rms,
   downsampleStereo48kToMono16k,
@@ -160,11 +162,69 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     });
     assert.deepEqual(asr, { language: "English", text: "Hey Teto, check the server." });
 
+    assert.equal(DEFAULT_ASR_FALLBACK_URL, "");
+    assert.equal(DEFAULT_TTS_URL, "");
+
     const ttsOut = await synthesizeSpeechWav("Server looks great!", {
+      ttsUrl: "http://127.0.0.1:9999/v1/audio/speech",
       ttsModel: "omnivoice",
       fetchFn: mockFetch,
     });
     assert.equal(ttsOut.subarray(0, 4).toString("ascii"), "RIFF");
+
+    await assert.rejects(
+      () => synthesizeSpeechWav("Server looks great!", { ttsModel: "omnivoice", fetchFn: mockFetch }),
+      /No OpenAI-compatible TTS URL configured/i,
+    );
+  });
+
+  it("does not fall back to 192.0.2.4 when ElvenReader TTS fails and no fallback URL is set", async () => {
+    const requestedUrls: string[] = [];
+    const logs: string[] = [];
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      return new Response("upstream unavailable", { status: 503 });
+    }) as typeof fetch;
+
+    const vm = new DiscordVoiceManager({
+      enabled: true,
+      allowedUserIds: [USER_ID],
+      ttsProvider: "elvenreader",
+      elvenreaderUrl: "http://127.0.0.1:3950/api/tts",
+      elvenreaderToken: "tok",
+      elvenreaderVoice: "your-voice-id",
+      fetchFn: mockFetch,
+      onLog: (msg) => logs.push(msg),
+    });
+
+    try {
+      const fakeSession = {
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        connection: { state: { status: "ready" }, destroy() {} },
+        player: { state: { status: "idle" }, play() {}, stop() {} },
+        speakReplies: true,
+        activeStreams: new Set<string>(),
+        speechQueue: [],
+        activeTtsAbort: null,
+        speakingNow: false,
+        utterancesTranscribed: 0,
+        lastTranscriptAt: null,
+        lastError: null as string | null,
+        destroyed: false,
+      };
+      (vm as unknown as { sessions: Map<string, unknown> }).sessions.set(GUILD_ID, fakeSession);
+
+      const spoke = await vm.speak(GUILD_ID, "Testing ElvenReader outage.", { force: true });
+      assert.equal(spoke, true);
+      assert.deepEqual(requestedUrls, ["http://127.0.0.1:3950/api/tts"]);
+      assert.match(fakeSession.lastError ?? "", /no fallback TTS configured/i);
+      assert.ok(logs.some((l) => /no fallback TTS configured/i.test(l)));
+    } finally {
+      vm.dispose();
+    }
   });
 
   it("supports auto-join, !mute/!unmute, VC-chat-only !say, and routes VC transcripts through Copilot + TTS reply", async () => {
