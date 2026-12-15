@@ -455,6 +455,22 @@ describe("CopilotBridge behavior", () => {
       assert.ok(calls.sent[1].content.includes(rotatedId));
       assert.equal(cliRuns, 0);
 
+      // !help replies immediately with the full command list & examples without running CLI
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000022", content: `<@${BOT_ID}> !help` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const helpMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000022");
+      assert.ok(helpMsg, "Expected !help reply");
+      assert.ok(helpMsg.content.length <= 2000, "!help must fit in a single Discord message");
+      assert.match(helpMsg.content, /!model/);
+      assert.match(helpMsg.content, /!nuke/);
+      assert.match(helpMsg.content, /!pin/);
+      assert.match(helpMsg.content, /!voice/);
+      assert.match(helpMsg.content, /!say/);
+      assert.equal(cliRuns, 0);
+
       bridge.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });

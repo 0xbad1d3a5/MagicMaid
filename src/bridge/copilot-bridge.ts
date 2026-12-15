@@ -757,10 +757,14 @@ export class CopilotBridge {
       return;
     }
 
-    // Allow !say / !voice inside the active voice channel's built-in text chat (even if not in channelIds)
+    // Allow !help / !say / !voice inside the active voice channel's built-in text chat (even if not in channelIds)
     if (this.voiceCoordinator.isActiveVoiceTextChannel(event.guild_id, event.channel_id)) {
       const vcCleaned = stripBotMention(event.content, botUserId, botRoleIds);
       const vcLower = vcCleaned.toLowerCase();
+      if (vcLower === "!help" || vcLower === "!commands") {
+        void this.safeSendReply(event.channel_id, this.buildHelpMessage(), event.id);
+        return;
+      }
       if (
         vcLower === "!say" ||
         vcLower.startsWith("!say ") ||
@@ -893,6 +897,8 @@ export class CopilotBridge {
     const initialCleanedText = stripBotMention(event.content, botUserId, botRoleIds);
     const initialLowerCmd = initialCleanedText.toLowerCase();
     const isExplicitControlCmd =
+      initialLowerCmd === "!help" ||
+      initialLowerCmd === "!commands" ||
       initialLowerCmd === "!status" ||
       initialLowerCmd === "!model" ||
       initialLowerCmd.startsWith("!model ") ||
@@ -1009,6 +1015,11 @@ export class CopilotBridge {
 
     const lowerCmd = cleanedText.toLowerCase();
 
+    if (lowerCmd === "!help" || lowerCmd === "!commands") {
+      void this.safeSendReply(effectiveEvent.channel_id, this.buildHelpMessage(), effectiveEvent.id);
+      return;
+    }
+
     if (lowerCmd === "!status") {
       void this.replyStatus(effectiveEvent, runtime, threadEntry);
       return;
@@ -1111,7 +1122,7 @@ export class CopilotBridge {
     if (!promptText && effectiveEvent.attachments.length === 0) {
       void this.safeSendReply(
         effectiveEvent.channel_id,
-        "Mention me with a message (or create a Discord thread for a separate session), or use `!status`, `!pin`, `!unpin`, `!voice`, `!model`, `!stop`, `!queue <msg>`, `!nuke`, or `!reset`.",
+        "Mention me with a message (or create a Discord thread for a separate session), or run `!help` for the full command list.",
         effectiveEvent.id,
       );
       return;
@@ -1615,6 +1626,35 @@ export class CopilotBridge {
       }
     }
     this.store.persistSettings(usersPayload);
+  }
+
+  private buildHelpMessage(): string {
+    return [
+      "**✦ MagicMaid Commands** *(mention me with any command or message)*",
+      "",
+      "**Chat & Sessions**",
+      "• `!help` — Show this command list",
+      "• `!status` — Show current session, model, queue & ACP status",
+      "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
+      "  *Examples:* `!model neon high default` · `!model opus` · `!model reset`",
+      "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
+      "• `!queue <msg>` — Queue a message behind the active turn without interrupting",
+      "• `!reset` — Start a fresh Copilot session in this chat",
+      "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",
+      "",
+      "**Threads & Cleanup**",
+      "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
+      "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`)",
+      "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
+      "  *Example:* `!nuke keep the final config screenshot`",
+      "",
+      "**Voice** *(auto-joins & auto-leaves VC)*",
+      "• `!voice` *(or `!vc`)* — Show live VC status",
+      "  *Subcommands:* `mute` · `unmute` · `model [name] [effort]` · `wake [on|off|window <s>]` · `record [on|off]` · `dump [n]` · `id <voice>`",
+      "  *Examples:* `!voice mute` · `!voice model claude-haiku-5.5 low`",
+      "• `!say <text>` *(VC chat only)* — Speak text verbatim in VC without calling the LLM",
+      "  *Example:* `!say Testing one two`",
+    ].join("\n");
   }
 
   private enqueue(runtime: UserRuntime, item: QueueItem): void {
