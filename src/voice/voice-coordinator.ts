@@ -134,6 +134,11 @@ export class VoiceCoordinator {
     this.voiceManager?.stopSpeaking(guildId);
   }
 
+  isActiveVoiceTextChannel(guildId: string, channelId: string): boolean {
+    const session = this.voiceManager?.getSessionStatus(guildId);
+    return Boolean(session && session.voice_channel_id === channelId);
+  }
+
   speakMainReply(
     voiceContext: PromptVoiceContext,
     runtime: UserRuntime,
@@ -886,28 +891,26 @@ export class VoiceCoordinator {
     const cmd = (parts[0] ?? "").toLowerCase();
     const argText = cleanedText.trim().slice(cmd.length).trim();
 
-    if (cmd === "!leave" || cmd === "!dc" || cmd === "!disconnect") {
-      const left = this.voiceManager.leave(event.guild_id);
-      await this.deps.safeSendReply(
-        event.channel_id,
-        left ? "👋 Disconnected from the voice channel." : "Not currently in a voice channel.",
-        event.id,
-      );
-      return;
-    }
-
     if (cmd === "!say") {
-      if (!argText) {
-        await this.deps.safeSendReply(event.channel_id, "Usage: `!say <text>`", event.id);
-        return;
-      }
       const session = this.voiceManager.getSessionStatus(event.guild_id);
       if (!session) {
         await this.deps.safeSendReply(
           event.channel_id,
-          "Not in a voice channel yet — run `!join` first.",
+          "Not currently in a voice channel — join a VC and I'll auto-join.",
           event.id,
         );
+        return;
+      }
+      if (event.channel_id !== session.voice_channel_id) {
+        await this.deps.safeSendReply(
+          event.channel_id,
+          `\`!say\` only works in the active voice channel's chat (<#${session.voice_channel_id}>).`,
+          event.id,
+        );
+        return;
+      }
+      if (!argText) {
+        await this.deps.safeSendReply(event.channel_id, "Usage: `!say <text>`", event.id);
         return;
       }
       const spoke = await this.voiceManager.speak(event.guild_id, argText, { force: true });
@@ -1113,7 +1116,7 @@ export class VoiceCoordinator {
       if (!session) {
         await this.deps.safeSendReply(
           event.channel_id,
-          `🎙️ **Voice:** not connected. Join a voice channel and I'll auto-join (or run \`!join\`).\nFast LLM: \`${runtime.voiceModel}\` (\`${runtime.voiceReasoningEffort}\`) · ASR: \`${this.deps.config.asrModel ?? "qwen3-asr"}\` · TTS: \`${this.deps.config.ttsModel ?? "omnivoice"}\``,
+          `🎙️ **Voice:** not connected. Join a voice channel and I'll auto-join.\nFast LLM: \`${runtime.voiceModel}\` (\`${runtime.voiceReasoningEffort}\`) · ASR: \`${this.deps.config.asrModel ?? "qwen3-asr"}\` · TTS: \`${this.deps.config.ttsModel ?? "omnivoice"}\``,
           event.id,
         );
         return;
@@ -1138,98 +1141,6 @@ export class VoiceCoordinator {
         event.id,
       );
       return;
-    }
-
-    // !join [channel_id | channel_name]
-    let targetChannelId: string | null = null;
-    if (argText) {
-      const mentionMatch = /^<#(\d{17,22})>$/.exec(argText);
-      if (mentionMatch) {
-        targetChannelId = mentionMatch[1];
-      } else if (/^\d{17,22}$/.test(argText)) {
-        targetChannelId = argText;
-      } else if (this.deps.client.listChannels) {
-        try {
-          const allChannels = await this.deps.client.listChannels(event.guild_id);
-          const voiceChannels = allChannels.filter((c) => c.type === 2 || c.type_name === "voice");
-          const needle = argText.toLowerCase();
-          const exact = voiceChannels.find((c) => c.name.toLowerCase() === needle);
-          const partial = voiceChannels.find((c) => c.name.toLowerCase().includes(needle));
-          targetChannelId = (exact ?? partial)?.id ?? null;
-        } catch (err) {
-          this.deps.log(
-            `[user:${runtime.userId}] Failed to list voice channels: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        }
-      }
-      if (!targetChannelId) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `⚠️ Couldn't find a voice channel matching \`${argText}\`.`,
-          event.id,
-        );
-        return;
-      }
-    } else {
-      targetChannelId = this.voiceGateway.getUserVoiceChannelId(event.guild_id, event.author.id);
-      if (!targetChannelId && this.deps.client.listChannels) {
-        try {
-          const allChannels = await this.deps.client.listChannels(event.guild_id);
-          const voiceChannels = allChannels.filter((c) => c.type === 2 || c.type_name === "voice");
-          if (voiceChannels.length === 1) {
-            targetChannelId = voiceChannels[0].id;
-          } else if (voiceChannels.length === 0) {
-            await this.deps.safeSendReply(
-              event.channel_id,
-              "⚠️ I don't see any voice channels in this server yet — create a voice channel (and make sure I have View/Connect/Speak access) and run `!join` again!",
-              event.id,
-            );
-            return;
-          } else {
-            const listStr = voiceChannels.map((c) => `• <#${c.id}> (\`${c.name}\`)`).join("\n");
-            await this.deps.safeSendReply(
-              event.channel_id,
-              `Join a voice channel first or specify one with \`!join <name>\`:\n${listStr}`,
-              event.id,
-            );
-            return;
-          }
-        } catch {
-          // Fall through to generic message
-        }
-      }
-      if (!targetChannelId) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          "Join a voice channel first, or run `!join <channel_name>`.",
-          event.id,
-        );
-        return;
-      }
-    }
-
-    try {
-      const adapterCreator = this.voiceGateway.getVoiceAdapterCreator(event.guild_id);
-      const status = await this.voiceManager.join({
-        guildId: event.guild_id,
-        channelId: targetChannelId,
-        textChannelId: event.channel_id,
-        adapterCreator,
-      });
-      this.warmUpVoiceAgentsForGuild(event.guild_id, status.voice_channel_id);
-      await this.deps.safeSendReply(
-        event.channel_id,
-        `🎙️ Joined <#${status.voice_channel_id}> and listening! Fast replies use \`${runtime.voiceModel}\` (\`${runtime.voiceReasoningEffort}\`) and bigger tasks route automatically to \`${runtime.activeModel ?? "default"}\`.`,
-        event.id,
-      );
-    } catch (err) {
-      const msg = redactToken(
-        err instanceof Error ? err.message : String(err),
-        this.deps.tokenProvider?.(),
-      ).slice(0, 300);
-      await this.deps.safeSendReply(event.channel_id, `⚠️ ${msg}`, event.id);
     }
   }
 

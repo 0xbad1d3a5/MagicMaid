@@ -757,6 +757,26 @@ export class CopilotBridge {
       return;
     }
 
+    // Allow !say / !voice inside the active voice channel's built-in text chat (even if not in channelIds)
+    if (this.voiceCoordinator.isActiveVoiceTextChannel(event.guild_id, event.channel_id)) {
+      const vcCleaned = stripBotMention(event.content, botUserId, botRoleIds);
+      const vcLower = vcCleaned.toLowerCase();
+      if (
+        vcLower === "!say" ||
+        vcLower.startsWith("!say ") ||
+        vcLower === "!voice" ||
+        vcLower.startsWith("!voice ") ||
+        vcLower === "!vc" ||
+        vcLower.startsWith("!vc ")
+      ) {
+        void this.voiceCoordinator.handleVoiceCommand(event, runtime, vcCleaned);
+        return;
+      }
+      if (this.channelIds.size > 0 && !this.channelIds.has(event.channel_id)) {
+        return;
+      }
+    }
+
     const known = this.threads.getKnownThreadInfoSync(event.channel_id);
     if (!known.isThread) {
       const shouldProbeChannel =
@@ -880,11 +900,6 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!reset ") ||
       initialLowerCmd === "!stop" ||
       initialLowerCmd === "!cancel" ||
-      initialLowerCmd === "!join" ||
-      initialLowerCmd.startsWith("!join ") ||
-      initialLowerCmd === "!leave" ||
-      initialLowerCmd === "!dc" ||
-      initialLowerCmd === "!disconnect" ||
       initialLowerCmd === "!voice" ||
       initialLowerCmd.startsWith("!voice ") ||
       initialLowerCmd === "!vc" ||
@@ -1050,11 +1065,6 @@ export class CopilotBridge {
     }
 
     if (
-      lowerCmd === "!join" ||
-      lowerCmd.startsWith("!join ") ||
-      lowerCmd === "!leave" ||
-      lowerCmd === "!dc" ||
-      lowerCmd === "!disconnect" ||
       lowerCmd === "!voice" ||
       lowerCmd.startsWith("!voice ") ||
       lowerCmd === "!vc" ||
@@ -1101,7 +1111,7 @@ export class CopilotBridge {
     if (!promptText && effectiveEvent.attachments.length === 0) {
       void this.safeSendReply(
         effectiveEvent.channel_id,
-        "Mention me with a message (or create a Discord thread for a separate session), or use `!status`, `!pin`, `!unpin`, `!join`, `!leave`, `!voice`, `!say <text>`, `!model`, `!stop`, `!queue <msg>`, `!nuke`, or `!reset`.",
+        "Mention me with a message (or create a Discord thread for a separate session), or use `!status`, `!pin`, `!unpin`, `!voice`, `!model`, `!stop`, `!queue <msg>`, `!nuke`, or `!reset`.",
         effectiveEvent.id,
       );
       return;

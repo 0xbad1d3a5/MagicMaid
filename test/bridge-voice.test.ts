@@ -35,11 +35,15 @@ const VOICE_CHANNEL_ID = "1581432000000000001";
 const USER_ID = "200000000000000001";
 const BOT_ID = "1580397000000000002";
 
-function makeMessageEvent(content: string, id = "1581432000000000000"): DiscordEventRecord {
+function makeMessageEvent(
+  content: string,
+  id = "1581432000000000000",
+  channelId = TEXT_CHANNEL_ID,
+): DiscordEventRecord {
   return {
     id,
     guild_id: GUILD_ID,
-    channel_id: TEXT_CHANNEL_ID,
+    channel_id: channelId,
     author: { id: USER_ID, username: "owner_user", global_name: "Owner", bot: false },
     content,
     timestamp: new Date().toISOString(),
@@ -163,7 +167,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     assert.equal(ttsOut.subarray(0, 4).toString("ascii"), "RIFF");
   });
 
-  it("supports !join, !voice mute/unmute, !say, !leave, and routes VC transcripts through Copilot + TTS reply", async () => {
+  it("supports auto-join, !voice mute/unmute, VC-chat-only !say, and routes VC transcripts through Copilot + TTS reply", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-test-"));
     const sentMessages: Array<{ channelId: string; content: string }> = [];
     const spokenReplies: Array<{ guildId: string; text: string; force?: boolean }> = [];
@@ -312,12 +316,17 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     });
 
     try {
-      // 1. !join connects to user's current voice channel
-      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !join`, "1581432000000000001"), BOT_ID);
+      // 1. Auto-join connects to user's voice channel when they enter VC
+      bridge.handleVoiceStateChange({
+        guildId: GUILD_ID,
+        userId: USER_ID,
+        oldChannelId: null,
+        newChannelId: VOICE_CHANNEL_ID,
+        isBot: false,
+      });
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(joinedCalls.length, 1);
       assert.equal(joinedCalls[0].channelId, VOICE_CHANNEL_ID);
-      assert.match(sentMessages.at(-1)?.content ?? "", /Joined <#1581432000000000001>/);
 
       // 2. Spoken utterance routes to Copilot, audits to VC text chat (not main text), and speaks back via TTS
       const beforeMainTextCount = sentMessages.filter((m) => m.channelId === TEXT_CHANNEL_ID).length;
@@ -349,21 +358,25 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.equal(spokenReplies.length, 1);
       assert.equal(spokenReplies[0].text, "All GPUs are cool and ready!");
 
-      // 3. !say speaks directly in VC
-      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !say Testing one two`, "1581432000000000002"), BOT_ID);
+      // 3. !say is rejected in main text chat, and speaks directly when posted inside VC's built-in chat
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !say Blocked outside VC`, "1581432000000000002"), BOT_ID);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(spokenReplies.length, 1);
+      assert.match(sentMessages.at(-1)?.content ?? "", /only works in the active voice channel's chat/i);
+
+      bridge.handleEvent(
+        makeMessageEvent(`<@${BOT_ID}> !say Testing one two`, "1581432000000000005", VOICE_CHANNEL_ID),
+        BOT_ID,
+      );
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(spokenReplies.length, 2);
       assert.equal(spokenReplies[1].text, "Testing one two");
       assert.equal(spokenReplies[1].force, true);
 
-      // 4. !voice mute & !leave
+      // 4. !voice mute works (both in main and VC chat)
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !voice mute`, "1581432000000000003"), BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, false);
-
-      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !leave`, "1581432000000000004"), BOT_ID);
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(activeSession, null);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
