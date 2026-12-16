@@ -41,6 +41,9 @@ TTS_CACHE_DIR = WORK_DIR / "tts_cache"
 VAL_FEATURES_PATH = WORK_DIR / "data" / "validation_set_features.npy"
 ASSETS_DIR = REPO_ROOT / "assets" / "wakeword"
 VOICE_DEBUG_DIR = REPO_ROOT / ".data" / "voice-debug"
+WAKE_CAPTURE_DIR = REPO_ROOT / ".data" / "wake-capture"
+REAL_CAPTURE_POS_DIR = WAKE_CAPTURE_DIR / "split_013120"
+REAL_CAPTURE_NEG_DIR = WAKE_CAPTURE_DIR / "split_013249"
 
 MEL_ONNX_PATH = ASSETS_DIR / "melspectrogram.onnx"
 EMB_ONNX_PATH = ASSETS_DIR / "embedding_model.onnx"
@@ -435,7 +438,20 @@ def build_feature_sets(
             if w is not None:
                 pos_train_wins.append(w)
 
-    print(f"[features] pos_train={len(pos_train_wins)} (pure multi-speaker, zero speaker overfitting)", flush=True)
+    # Add balanced real user positive captures (hold out last 4 clips as 100% unseen real-voice test!)
+    real_cap_pos_all = sorted(REAL_CAPTURE_POS_DIR.glob("seg_*.wav")) if REAL_CAPTURE_POS_DIR.exists() else []
+    real_cap_pos_train = real_cap_pos_all[:-4] if len(real_cap_pos_all) > 4 else real_cap_pos_all
+    real_pos_added = 0
+    for p in real_cap_pos_train:
+        raw = trim_silence(load_wav_int16_f32(p))
+        for _ in range(65):
+            aug = augment_clip(raw, is_positive=True, rng=rng)
+            w = fe.extract_last_window(aug)
+            if w is not None:
+                pos_train_wins.append(w)
+                real_pos_added += 1
+
+    print(f"[features] pos_train={len(pos_train_wins)} (incl. {real_pos_added} balanced real-user windows from {len(real_cap_pos_train)} clips)", flush=True)
 
     pos_val_wins: list[np.ndarray] = []
     for p in pos_va_files:
@@ -455,9 +471,22 @@ def build_feature_sets(
             if w is not None:
                 neg_train_wins.append(w)
 
+    # Add 1:1 balanced real user hard negatives (hold out last 4 clips as 100% unseen real-voice test!)
+    real_cap_neg_all = sorted(REAL_CAPTURE_NEG_DIR.glob("seg_*.wav")) if REAL_CAPTURE_NEG_DIR.exists() else []
+    real_cap_neg_train = real_cap_neg_all[:-4] if len(real_cap_neg_all) > 4 else real_cap_neg_all
+    real_neg_added = 0
+    for p in real_cap_neg_train:
+        raw = trim_silence(load_wav_int16_f32(p))
+        # Use BOTH positive-style tail alignment AND random alignment so real negatives reject at every offset!
+        for k in range(65):
+            aug = augment_clip(raw, is_positive=(k % 2 == 0), rng=rng)
+            w = fe.extract_last_window(aug)
+            if w is not None:
+                neg_train_wins.append(w)
+                real_neg_added += 1
+
     # Also add the user's non-wake voice-debug clips as real training negatives!
     pos_set = set(REAL_POS_TEST)
-    real_neg_added = 0
     for p in sorted(VOICE_DEBUG_DIR.glob("*_asr_in_*.wav")):
         if p.name in pos_set:
             continue
@@ -637,23 +666,23 @@ def train_and_export(
             flush=True,
         )
 
-    # Test ALL 6 untouched real user clips (100% unseen during training!)
-    print("\n=== ALL 6 REAL USER CLIPS (100% UNSEEN IN TRAINING!) ===", flush=True)
-    for name in REAL_POS_TEST:
-        rp = VOICE_DEBUG_DIR / name
-        if not rp.exists():
-            continue
-        raw = load_wav_int16_f32(rp)
-        padded = np.concatenate([np.zeros(int(1.3 * SR), dtype=np.float32), raw, np.zeros(int(0.4 * SR), dtype=np.float32)])
-        emb = fe.extract_embeddings(padded)
-        if emb.shape[0] >= WINDOW_FRAMES:
-            wins = np.stack([emb[i : i + WINDOW_FRAMES] for i in range(emb.shape[0] - WINDOW_FRAMES + 1)])
-            with torch.no_grad():
-                scs = model(torch.from_numpy(wins).to(device)).squeeze(-1).cpu().numpy()
-            peak_idx = int(np.argmax(scs))
-            peak_t = peak_idx * 0.08
-            consec75 = int(np.sum((scs[:-1] >= 0.75) & (scs[1:] >= 0.75)))
-            print(f"  [UNSEEN USER] {name} -> peak={float(scs[peak_idx]):.4f} at t+{peak_t:.2f}s (consec>=0.75: {consec75})", flush=True)
+    # Test held-out unseen real user POSITIVES & NEGATIVES from voice memos!
+    print("\n=== HELD-OUT UNSEEN REAL USER VOICE MEMO CLIPS ===", flush=True)
+    for label, folder in [
+        ("UNSEEN_REAL_POS", REAL_CAPTURE_POS_DIR),
+        ("UNSEEN_REAL_NEG", REAL_CAPTURE_NEG_DIR),
+    ]:
+        clips = sorted(folder.glob("seg_*.wav"))[-4:] if folder.exists() else []
+        for rp in clips:
+            raw = load_wav_int16_f32(rp)
+            padded = np.concatenate([np.zeros(int(1.6 * SR), dtype=np.float32), raw, np.zeros(int(0.4 * SR), dtype=np.float32)])
+            emb = fe.extract_embeddings(padded)
+            if emb.shape[0] >= WINDOW_FRAMES:
+                wins = np.stack([emb[i : i + WINDOW_FRAMES] for i in range(emb.shape[0] - WINDOW_FRAMES + 1)])
+                with torch.no_grad():
+                    scs = model(torch.from_numpy(wins).to(device)).squeeze(-1).cpu().numpy()
+                peak_idx = int(np.argmax(scs))
+                print(f"  [{label}] {rp.name} -> peak={float(scs[peak_idx]):.4f}", flush=True)
 
     # Export to ONNX (single self-contained file, opset 17, verified with onnxruntime)
     model_cpu = model.cpu().eval()
