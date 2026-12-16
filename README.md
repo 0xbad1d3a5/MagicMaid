@@ -63,6 +63,7 @@ MagicMaid/
 | --- | --- |
 | `get_recent_events` | Read buffered real-time guild `MESSAGE_CREATE` events captured by the shared Gateway listener (supports `mentions_only`, `channel_id`, `guild_id`, `after_message_id`, `limit` 1–100, `include_bot`). |
 | `get_gateway_status` | Return live Gateway connection state, bot identity, uptime, buffered event/mention counts, `last_event_at`, `reconnect_count`, and `last_error`. |
+| `schedule_create` / `schedule_list` / `schedule_delete` / `schedule_run_now` | Create, list, delete, or trigger one-shot, interval, or cron scheduled tasks (static Discord messages or non-interrupting Copilot prompts; sandboxed users get user-scoped `sandbox-schedule_*` equivalents). |
 
 ---
 
@@ -196,6 +197,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
+- `@Bot !schedule [list|delete <id>|run <id>]` — Lists, deletes, or triggers active scheduled tasks (create tasks via natural language; scheduled threads auto-pin until all their schedules finish or are deleted).
 - `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.

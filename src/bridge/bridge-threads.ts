@@ -24,6 +24,8 @@ export interface ThreadControllerDeps {
   readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
   readonly threadAcpIdleTimeoutMs: number;
   readonly initialThreadGateway?: BridgeThreadGateway;
+  hasActiveScheduleForThread?: (threadId: string) => boolean;
+  onThreadDeleted?: (threadId: string) => void;
   isDisposed(): boolean;
   isCarryingOverParent(parentChannelId: string): boolean;
   maybeStartThreadBannerInit(entry: PersistedThreadSession): void;
@@ -64,6 +66,69 @@ export class ThreadController {
       payload[tid] = entry;
     }
     this.deps.store.persistThreadSessions(payload);
+  }
+
+  isEffectivelyPinned(entry: PersistedThreadSession): boolean {
+    return Boolean(entry.pinned) || Boolean(this.deps.hasActiveScheduleForThread?.(entry.thread_id));
+  }
+
+  async syncThreadPinState(threadId: string): Promise<void> {
+    if (this.deps.isDisposed()) {
+      return;
+    }
+    const entry = this.sessions.get(threadId);
+    if (!entry) {
+      return;
+    }
+    const effectivelyPinned = this.isEffectivelyPinned(entry);
+    if (effectivelyPinned) {
+      const desiredName = withThreadPinPrefix(entry.name);
+      if (this.deps.client.updateThread) {
+        try {
+          await this.deps.client.updateThread(entry.thread_id, {
+            archived: false,
+            autoArchiveDuration: 10080,
+            ...(entry.name !== desiredName ? { name: desiredName } : {}),
+          });
+          entry.auto_archive_duration = 10080;
+          entry.name = desiredName;
+          entry.archived = false;
+        } catch (err) {
+          this.deps.log(
+            `Failed to auto-pin scheduled thread ${entry.thread_id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      } else {
+        entry.name = desiredName;
+        entry.archived = false;
+      }
+      this.persistSessions();
+      return;
+    }
+
+    const unpinnedName = stripThreadPinPrefix(entry.name);
+    if (unpinnedName !== entry.name) {
+      if (this.deps.client.updateThread) {
+        try {
+          await this.deps.client.updateThread(entry.thread_id, { name: unpinnedName });
+          entry.name = unpinnedName;
+        } catch (err) {
+          this.deps.log(
+            `Failed to auto-unpin thread ${entry.thread_id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      } else {
+        entry.name = unpinnedName;
+      }
+      this.persistSessions();
+      this.deps.log(
+        `[user:${entry.owner_user_id}] Auto-unpinned thread "${entry.name}" (${entry.thread_id}) after all schedules completed`,
+      );
+    }
   }
 
   getThreadSessions(): PersistedThreadSession[] {
@@ -225,7 +290,7 @@ export class ThreadController {
     if (changed) {
       this.persistSessions();
     }
-    if (existing.pinned) {
+    if (this.isEffectivelyPinned(existing)) {
       if (thread.archived) {
         void this.keepPinnedThreadActive(existing, "THREAD_UPDATE");
       } else if (thread.name) {
@@ -248,6 +313,7 @@ export class ThreadController {
       this.persistSessions();
       this.deps.log(`Removed deleted thread session mapping for ${thread.id}`);
     }
+    this.deps.onThreadDeleted?.(thread.id);
   }
 
   private async ensurePinnedThreadPrefix(
@@ -255,7 +321,7 @@ export class ThreadController {
     desiredName: string,
     reason: string,
   ): Promise<boolean> {
-    if (!entry.pinned || this.deps.isDisposed() || !this.deps.client.updateThread) {
+    if (!this.isEffectivelyPinned(entry) || this.deps.isDisposed() || !this.deps.client.updateThread) {
       return false;
     }
     if (this.renamingThreads.has(entry.thread_id)) {
@@ -286,7 +352,7 @@ export class ThreadController {
     entry: PersistedThreadSession,
     reason: string,
   ): Promise<boolean> {
-    if (!entry.pinned || this.deps.isDisposed() || !this.deps.client.updateThread) {
+    if (!this.isEffectivelyPinned(entry) || this.deps.isDisposed() || !this.deps.client.updateThread) {
       return false;
     }
     if (this.unarchivingThreads.has(entry.thread_id)) {
@@ -344,7 +410,9 @@ export class ThreadController {
     if (!this.deps.config.enabled || this.deps.isDisposed()) {
       return;
     }
-    const pinnedEntries = Array.from(this.sessions.values()).filter((t) => t.pinned);
+    const pinnedEntries = Array.from(this.sessions.values()).filter((t) =>
+      this.isEffectivelyPinned(t),
+    );
     for (const entry of pinnedEntries) {
       if (this.deps.isDisposed()) return;
       if (this.deps.client.getChannel) {
@@ -444,8 +512,22 @@ export class ThreadController {
       return;
     }
 
-    const wasPinned = Boolean(threadEntry.pinned);
+    const wasManuallyPinned = Boolean(threadEntry.pinned);
+    const hasSchedulePin = Boolean(this.deps.hasActiveScheduleForThread?.(threadEntry.thread_id));
     delete threadEntry.pinned;
+
+    if (hasSchedulePin) {
+      this.persistSessions();
+      await this.deps.safeSendReply(
+        event.channel_id,
+        wasManuallyPinned
+          ? `Removed manual pin from **${stripThreadPinPrefix(threadEntry.name)}**, but it will stay pinned until its active scheduled task(s) finish or are deleted (\`!schedule list\`).`
+          : `Thread **${stripThreadPinPrefix(threadEntry.name)}** is auto-pinned by active scheduled task(s) — delete or let them finish (\`!schedule list\`) to auto-unpin it.`,
+        event.id,
+      );
+      return;
+    }
+
     const unpinnedName = stripThreadPinPrefix(threadEntry.name);
     if (this.deps.client.updateThread && unpinnedName !== threadEntry.name) {
       try {
@@ -462,7 +544,7 @@ export class ThreadController {
     this.persistSessions();
     await this.deps.safeSendReply(
       event.channel_id,
-      wasPinned
+      wasManuallyPinned
         ? `Unpinned thread **${threadEntry.name}** — it will archive normally when inactive.`
         : `Thread **${threadEntry.name}** is not pinned.`,
       event.id,

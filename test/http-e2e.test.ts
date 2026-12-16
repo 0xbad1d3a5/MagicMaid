@@ -361,6 +361,10 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         "leave_voice_channel",
         "list_channels",
         "list_guilds",
+        "schedule_create",
+        "schedule_delete",
+        "schedule_list",
+        "schedule_run_now",
         "send_message",
         "speak_in_voice",
       ];

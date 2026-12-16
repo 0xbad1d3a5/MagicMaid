@@ -101,6 +101,12 @@ import {
   RemoteAcpClient,
 } from "../acp/remote-acp-client.js";
 import { VoiceCoordinator } from "../voice/voice-coordinator.js";
+import {
+  formatSchedulesListForDiscord,
+  Scheduler,
+  type ScheduleChannelResolution,
+  type ScheduledTask,
+} from "../scheduler/scheduler.js";
 
 export {
   buildCopilotCliArgs,
@@ -172,6 +178,7 @@ export class CopilotBridge {
   private readonly modelController: ModelController;
   private readonly voiceCoordinator: VoiceCoordinator;
   private readonly nukeController: NukeController;
+  private scheduler: Scheduler | null = null;
 
   private acceptingNewEvents = true;
   private disposed = false;
@@ -247,6 +254,10 @@ export class CopilotBridge {
       userRuntimes: this.userRuntimes,
       threadAcpIdleTimeoutMs,
       initialThreadGateway: options.threadGateway,
+      hasActiveScheduleForThread: (tid) => this.scheduler?.hasActiveScheduleForThread(tid) ?? false,
+      onThreadDeleted: (tid) => {
+        this.scheduler?.handleThreadDeleted(tid);
+      },
       isDisposed: () => this.disposed,
       isCarryingOverParent: (parentId) => this.nukeController.isCarryingOverParent(parentId),
       maybeStartThreadBannerInit: (entry) => this.nukeController.maybeStartThreadBannerInit(entry),
@@ -302,9 +313,11 @@ export class CopilotBridge {
       getUserActiveThreads: (userId) =>
         this.threads
           .getThreadSessions()
-          .filter((t) => t.owner_user_id === userId && (!t.archived || t.pinned))
+          .filter((t) => t.owner_user_id === userId && (!t.archived || this.threads.isEffectivelyPinned(t)))
           .sort((a, b) => {
-            if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+            const aPinned = this.threads.isEffectivelyPinned(a);
+            const bPinned = this.threads.isEffectivelyPinned(b);
+            if (aPinned !== bPinned) return aPinned ? -1 : 1;
             return b.last_used_at.localeCompare(a.last_used_at);
           }),
       enqueueThreadPrompt: (rt, threadId, item) => {
@@ -335,6 +348,13 @@ export class CopilotBridge {
       threadSessions: this.threads.sessions,
       threadRuntimes: this.threads.runtimes,
       activeProgressEntries: this.activeProgressEntries,
+      hasActiveScheduleForThread: (tid) => this.scheduler?.hasActiveScheduleForThread(tid) ?? false,
+      onChannelNuked: (oldChannelId, newChannelId) => {
+        this.scheduler?.remapChannel(oldChannelId, newChannelId);
+      },
+      onThreadRemapped: (oldThreadId, newThreadId, newParentChannelId) => {
+        this.scheduler?.remapThread(oldThreadId, newThreadId, newParentChannelId);
+      },
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
       isChildThreadOf: (channelId, parentChannelId) =>
@@ -911,6 +931,10 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!say ") ||
       initialLowerCmd === "!nuke" ||
       initialLowerCmd.startsWith("!nuke ") ||
+      initialLowerCmd === "!schedule" ||
+      initialLowerCmd.startsWith("!schedule ") ||
+      initialLowerCmd === "!schedules" ||
+      initialLowerCmd.startsWith("!schedules ") ||
       initialLowerCmd === "!sandbox reset" ||
       initialLowerCmd === "!reset sandbox";
 
@@ -1082,6 +1106,17 @@ export class CopilotBridge {
       return;
     }
 
+    if (
+      lowerCmd === "!schedule" ||
+      lowerCmd.startsWith("!schedule ") ||
+      lowerCmd === "!schedules" ||
+      lowerCmd.startsWith("!schedules ")
+    ) {
+      const rest = cleanedText.replace(/^!schedules?\b/i, "").trim();
+      void this.handleScheduleCommand(effectiveEvent, runtime, rest);
+      return;
+    }
+
     if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
       const keepInstructions = cleanedText.slice("!nuke".length).trim();
       void this.nukeController.handleNukeCommand(
@@ -1178,6 +1213,320 @@ export class CopilotBridge {
 
   attachVoice(voiceManager: BridgeVoiceController, voiceGateway: BridgeVoiceGateway): void {
     this.voiceCoordinator.attachVoice(voiceManager, voiceGateway);
+  }
+
+  attachScheduler(scheduler: Scheduler): void {
+    this.scheduler = scheduler;
+  }
+
+  getUserRole(userId: string): UserRole | null {
+    return this.userRuntimes.get(userId)?.role ?? null;
+  }
+
+  getPrimaryAdminUserId(): string | null {
+    return this.primaryUserId;
+  }
+
+  isChannelAllowed(channelId: string, parentChannelId?: string | null): boolean {
+    return this.threads.isAllowedParentOrChannel(channelId, parentChannelId);
+  }
+
+  async resolveScheduleChannelInfo(channelId: string): Promise<ScheduleChannelResolution | null> {
+    const known = this.threads.getKnownThreadInfoSync(channelId);
+    if (known.isThread) {
+      const parentId = known.entry?.parent_channel_id ?? known.gatewayInfo?.parentId ?? null;
+      const guildId = known.entry?.guild_id ?? known.gatewayInfo?.guildId ?? null;
+      const ownerId = known.entry?.owner_user_id ?? known.gatewayInfo?.ownerId ?? null;
+      if (!known.entry && guildId && parentId && ownerId && this.userRuntimes.has(ownerId)) {
+        this.threads.ensureThreadSession(channelId, guildId, parentId, ownerId, {
+          name: known.gatewayInfo?.name,
+          type: known.gatewayInfo?.type,
+          autoArchiveDuration: known.gatewayInfo?.autoArchiveDuration,
+          archived: known.gatewayInfo?.archived,
+        });
+      }
+      return {
+        guildId,
+        isThread: true,
+        parentChannelId: parentId,
+        ownerUserId: ownerId,
+      };
+    }
+
+    if (this.client.getChannel) {
+      try {
+        const ch = await this.client.getChannel(channelId);
+        const isThread = isThreadChannelType(ch.type);
+        if (isThread) {
+          const parentId = ch.parent_id ?? null;
+          const guildId = ch.guild_id ?? null;
+          const ownerId = ch.owner_id ?? null;
+          if (guildId && parentId && ownerId && this.userRuntimes.has(ownerId)) {
+            this.threads.ensureThreadSession(channelId, guildId, parentId, ownerId, {
+              name: ch.name ?? undefined,
+              type: ch.type,
+              autoArchiveDuration: ch.thread_metadata?.auto_archive_duration,
+              archived: ch.thread_metadata?.archived,
+            });
+          }
+          return {
+            guildId,
+            isThread: true,
+            parentChannelId: parentId,
+            ownerUserId: ownerId,
+          };
+        }
+        return {
+          guildId: ch.guild_id ?? null,
+          isThread: false,
+          parentChannelId: null,
+          ownerUserId: null,
+        };
+      } catch (err) {
+        this.log(
+          `Schedule channel resolution for ${channelId} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  async syncThreadPinState(threadId: string): Promise<void> {
+    await this.threads.syncThreadPinState(threadId);
+  }
+
+  async executeScheduledMessage(task: ScheduledTask): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    if (task.thread_id && this.client.updateThread) {
+      const entry = this.threads.sessions.get(task.thread_id);
+      if (entry?.archived) {
+        await this.client.updateThread(task.thread_id, { archived: false }).catch(() => {});
+        entry.archived = false;
+        this.threads.persistSessions();
+      }
+    }
+    await this.client.sendMessage(task.channel_id, task.payload);
+  }
+
+  async executeScheduledPrompt(task: ScheduledTask): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const runtime = this.userRuntimes.get(task.owner_user_id);
+    if (!runtime) {
+      throw new Error(`Owner ${task.owner_user_id} is not configured in CopilotBridge.`);
+    }
+
+    let targetChannelId = task.channel_id;
+    let targetThreadId: string | null = task.thread_id;
+
+    if (task.session_mode === "fresh_thread" && this.client.createThread) {
+      const parentForThread = task.parent_channel_id ?? task.channel_id;
+      const threadName = `⏰ ${task.name}`.slice(0, 100);
+      const created = await this.client.createThread(parentForThread, {
+        name: threadName,
+        type: 11,
+        autoArchiveDuration: 1440,
+      });
+      targetChannelId = created.id;
+      targetThreadId = created.id;
+      this.threads.ensureThreadSession(
+        created.id,
+        task.guild_id ?? "",
+        parentForThread,
+        task.owner_user_id,
+        {
+          name: created.name || threadName,
+          type: 11,
+          autoArchiveDuration: 1440,
+          archived: false,
+        },
+      );
+      if (this.client.addThreadMember) {
+        await this.client.addThreadMember(created.id, task.owner_user_id).catch(() => {});
+      }
+    } else if (targetThreadId) {
+      const entry = this.threads.sessions.get(targetThreadId);
+      if (entry?.archived && this.client.updateThread) {
+        await this.client.updateThread(targetThreadId, { archived: false }).catch(() => {});
+        entry.archived = false;
+        this.threads.persistSessions();
+      } else if (!entry) {
+        this.threads.ensureThreadSession(
+          targetThreadId,
+          task.guild_id ?? "",
+          task.parent_channel_id ?? targetThreadId,
+          task.owner_user_id,
+          { name: task.name, type: 11, archived: false },
+        );
+      }
+    }
+
+    // Post a real silent Discord anchor message so TurnProgressTracker, replies, and daemon reattach use a valid snowflake
+    const anchor = await this.client.sendMessage(
+      targetChannelId,
+      `⏰ *Scheduled task* **${task.name}** (\`${task.id}\`) triggered for <@${task.owner_user_id}>`,
+      { silent: true },
+    );
+
+    const syntheticEvent: DiscordEventRecord = {
+      id: anchor.id,
+      guild_id: task.guild_id ?? "",
+      channel_id: targetChannelId,
+      author: {
+        id: task.owner_user_id,
+        username: `user_${task.owner_user_id}`,
+        global_name: null,
+        bot: false,
+      },
+      content: task.payload,
+      timestamp: new Date().toISOString(),
+      reply_to_message_id: null,
+      mentions_bot: true,
+      attachments: [],
+      embed_count: 0,
+    };
+
+    const scheduledPromptText = `[Scheduled task "${task.name}" (${task.id})]\n${task.payload}`;
+
+    if (targetThreadId) {
+      const tr = this.threads.getOrCreateThreadRuntime(runtime, targetThreadId);
+      if (tr.queue.length >= this.config.maxQueueSize) {
+        throw new Error(`Thread queue is full (${this.config.maxQueueSize} pending).`);
+      }
+      // Queue without interrupting any active user turn
+      this.enqueueThread(runtime, tr, {
+        kind: "prompt",
+        event: syntheticEvent,
+        cleanedText: scheduledPromptText,
+        threadId: targetThreadId,
+      });
+      return;
+    }
+
+    if (runtime.queue.length >= this.config.maxQueueSize) {
+      throw new Error(`User queue is full (${this.config.maxQueueSize} pending).`);
+    }
+    // Queue without interrupting any active user turn
+    this.enqueue(runtime, {
+      kind: "prompt",
+      event: syntheticEvent,
+      cleanedText: scheduledPromptText,
+    });
+  }
+
+  private async handleScheduleCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    argsText: string,
+  ): Promise<void> {
+    if (!this.scheduler) {
+      await this.safeSendReply(
+        event.channel_id,
+        "⚠️ Scheduler is not enabled on this MagicMaid instance.",
+        event.id,
+      );
+      return;
+    }
+
+    const actor = { userId: runtime.userId, role: runtime.role };
+    const tokens = argsText.trim().split(/\s+/).filter(Boolean);
+    const sub = (tokens[0] ?? "list").toLowerCase();
+
+    try {
+      if (sub === "help") {
+        await this.safeSendReply(
+          event.channel_id,
+          [
+            "**⏰ Schedule Commands**",
+            "• `!schedule` *(or `!schedule list`)* — List your active schedules (`!schedule list here` for this channel/thread, `!schedule list all` for admins)",
+            "• `!schedule delete <id>` *(aliases: `cancel`, `rm`)* — Delete a schedule (auto-unpins thread when last schedule is removed)",
+            "• `!schedule run <id>` — Trigger a schedule immediately",
+            "• **Creating schedules:** Just mention me in natural language (e.g. *\"remind me tomorrow at 9am to…\"* or *\"every weekday at 8am check…\"*)!",
+          ].join("\n"),
+          event.id,
+        );
+        return;
+      }
+
+      if (sub === "list") {
+        const scope = (tokens[1] ?? "").toLowerCase();
+        const showAll = scope === "all" && runtime.role === "admin";
+        const hereOnly = scope === "here";
+        const tasks = this.scheduler.listTasks(actor, {
+          owner_user_id: showAll ? undefined : runtime.userId,
+          channel_id: hereOnly ? event.channel_id : undefined,
+        });
+        const heading = showAll
+          ? "**⏰ All Active Schedules**"
+          : hereOnly
+            ? `**⏰ Active Schedules in <#${event.channel_id}>**`
+            : "**⏰ Your Active Schedules**";
+        const formatted = formatSchedulesListForDiscord(tasks, {
+          heading,
+          includeOwner: showAll,
+        });
+        for (const chunk of splitDiscordMessage(formatted, MAX_MESSAGE_LENGTH)) {
+          await this.safeSendReply(event.channel_id, chunk, event.id);
+        }
+        return;
+      }
+
+      if (sub === "delete" || sub === "cancel" || sub === "remove" || sub === "rm") {
+        const id = tokens[1];
+        if (!id) {
+          await this.safeSendReply(
+            event.channel_id,
+            "Usage: `!schedule delete <schedule_id>` (run `!schedule list` to see IDs).",
+            event.id,
+          );
+          return;
+        }
+        const removed = this.scheduler.deleteTask(id, actor);
+        await this.safeSendReply(
+          event.channel_id,
+          `🗑️ Deleted schedule **${removed.name}** (\`${removed.id}\`).`,
+          event.id,
+        );
+        return;
+      }
+
+      if (sub === "run") {
+        const id = tokens[1];
+        if (!id) {
+          await this.safeSendReply(
+            event.channel_id,
+            "Usage: `!schedule run <schedule_id>` (run `!schedule list` to see IDs).",
+            event.id,
+          );
+          return;
+        }
+        const task = await this.scheduler.runTaskNow(id, actor);
+        await this.safeSendReply(
+          event.channel_id,
+          `▶️ Triggered schedule **${task.name}** (\`${task.id}\`).`,
+          event.id,
+        );
+        return;
+      }
+
+      await this.safeSendReply(
+        event.channel_id,
+        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule list\`, \`!schedule delete <id>\`, \`!schedule run <id>\`, or \`!schedule help\`.`,
+        event.id,
+      );
+    } catch (err) {
+      await this.safeSendReply(
+        event.channel_id,
+        `⚠️ ${err instanceof Error ? err.message : String(err)}`,
+        event.id,
+      );
+    }
   }
 
   handleGuildVoiceStatesLoaded(
@@ -1636,7 +1985,8 @@ export class CopilotBridge {
       "",
       "**Threads & Cleanup**",
       "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
-      "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`)",
+      "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`; scheduled threads auto-pin until done)",
+      "• `!schedule [list|delete <id>|run <id>]` — View, delete, or trigger scheduled tasks *(create via natural language!)*",
       "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
       "  *Example:* `!nuke keep the final config screenshot`",
       "",

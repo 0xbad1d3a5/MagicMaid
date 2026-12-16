@@ -60,6 +60,9 @@ export interface NukeControllerDeps {
   readonly threadSessions: Map<string, PersistedThreadSession>;
   readonly threadRuntimes: ReadonlyMap<string, ThreadRuntime>;
   readonly activeProgressEntries: Map<string, PersistedProgressEntry>;
+  hasActiveScheduleForThread?: (threadId: string) => boolean;
+  onChannelNuked?: (oldChannelId: string, newChannelId: string) => void;
+  onThreadRemapped?: (oldThreadId: string, newThreadId: string, newParentChannelId?: string) => void;
   isDisposed(): boolean;
   isAcceptingNewEvents(): boolean;
   isChildThreadOf(channelId: string, parentChannelId: string): boolean;
@@ -314,6 +317,7 @@ export class NukeController {
               this.deps.channelIds.delete(entry.old_channel_id);
               this.deps.channelIds.add(newChannelId);
             }
+            this.deps.onChannelNuked?.(entry.old_channel_id, newChannelId);
             this.deps.log(
               `Recovered interrupted !nuke (phase=revealed) for #${entry.name}: deleted duplicate old channel ${entry.old_channel_id}, kept ${newChannelId}`,
             );
@@ -336,6 +340,7 @@ export class NukeController {
             this.deps.channelIds.delete(entry.old_channel_id);
             this.deps.channelIds.add(newChannelId);
           }
+          this.deps.onChannelNuked?.(entry.old_channel_id, newChannelId);
           this.deps.log(
             `Finalized completed !nuke journal for #${entry.name} (${entry.old_channel_id} -> ${newChannelId})`,
           );
@@ -491,7 +496,7 @@ export class NukeController {
       const bannerFilePaths = bannerAssets.filePaths;
       const bannerText = bannerAssets.text;
 
-      // Discover active/pinned (to carry over) and archived (to summarize & drop) threads BEFORE deleting the old channel
+      // Discover active/pinned/scheduled (to carry over) and archived (to summarize & drop) threads BEFORE deleting the old channel
       interface ActiveThreadCarryOver {
         oldThreadId: string;
         name: string;
@@ -499,7 +504,8 @@ export class NukeController {
         autoArchiveDuration?: number;
         ownerUserId: string | null;
         sessionId: string | null;
-        pinned?: boolean;
+        manuallyPinned?: boolean;
+        effectivelyPinned?: boolean;
       }
       interface ArchivedThreadToSummarize {
         threadId: string;
@@ -507,6 +513,9 @@ export class NukeController {
         ownerUserId: string | null;
         sessionId: string | null;
       }
+
+      const isThreadScheduled = (tid: string): boolean =>
+        Boolean(this.deps.hasActiveScheduleForThread?.(tid));
 
       const activeThreadsMap = new Map<string, ActiveThreadCarryOver>();
       const archivedThreadsMap = new Map<string, ArchivedThreadToSummarize>();
@@ -517,8 +526,9 @@ export class NukeController {
           for (const t of activeList) {
             if (t.parent_id !== event.channel_id) continue;
             const mapped = this.deps.threadSessions.get(t.id);
-            const isPinned = Boolean(mapped?.pinned);
-            if (t.archived && !isPinned) {
+            const manuallyPinned = Boolean(mapped?.pinned);
+            const effectivelyPinned = manuallyPinned || isThreadScheduled(t.id);
+            if (t.archived && !effectivelyPinned) {
               archivedThreadsMap.set(t.id, {
                 threadId: t.id,
                 name: t.name || mapped?.name || "(unnamed thread)",
@@ -530,12 +540,13 @@ export class NukeController {
                 oldThreadId: t.id,
                 name: t.name || mapped?.name || "(unnamed thread)",
                 type: t.type === 12 ? 12 : 11,
-                autoArchiveDuration: isPinned
+                autoArchiveDuration: effectivelyPinned
                   ? 10080
                   : (t.auto_archive_duration ?? mapped?.auto_archive_duration),
                 ownerUserId: mapped?.owner_user_id ?? t.owner_id ?? null,
                 sessionId: mapped?.session_id ?? null,
-                ...(isPinned ? { pinned: true } : {}),
+                ...(manuallyPinned ? { manuallyPinned: true } : {}),
+                ...(effectivelyPinned ? { effectivelyPinned: true } : {}),
               });
             }
           }
@@ -552,16 +563,19 @@ export class NukeController {
           for (const t of archivedList) {
             if (activeThreadsMap.has(t.id)) continue;
             const mapped = this.deps.threadSessions.get(t.id);
-            if (mapped?.pinned) {
-              // Pinned threads always survive !nuke even if they auto-archived while Teto was offline
+            const manuallyPinned = Boolean(mapped?.pinned);
+            const effectivelyPinned = manuallyPinned || isThreadScheduled(t.id);
+            if (effectivelyPinned) {
+              // Manually pinned or scheduled threads always survive !nuke even if auto-archived while Teto was offline
               activeThreadsMap.set(t.id, {
                 oldThreadId: t.id,
-                name: t.name || mapped.name || "(unnamed thread)",
+                name: t.name || mapped?.name || "(unnamed thread)",
                 type: t.type === 12 ? 12 : 11,
                 autoArchiveDuration: 10080,
-                ownerUserId: mapped.owner_user_id ?? t.owner_id ?? null,
-                sessionId: mapped.session_id ?? null,
-                pinned: true,
+                ownerUserId: mapped?.owner_user_id ?? t.owner_id ?? null,
+                sessionId: mapped?.session_id ?? null,
+                ...(manuallyPinned ? { manuallyPinned: true } : {}),
+                effectivelyPinned: true,
               });
               continue;
             }
@@ -585,8 +599,10 @@ export class NukeController {
         if (activeThreadsMap.has(mapped.thread_id) || archivedThreadsMap.has(mapped.thread_id)) {
           continue;
         }
+        const manuallyPinned = Boolean(mapped.pinned);
+        const effectivelyPinned = manuallyPinned || isThreadScheduled(mapped.thread_id);
         if (
-          mapped.pinned &&
+          effectivelyPinned &&
           (!this.deps.client.listActiveThreads || !this.deps.client.listArchivedThreads)
         ) {
           activeThreadsMap.set(mapped.thread_id, {
@@ -596,9 +612,10 @@ export class NukeController {
             autoArchiveDuration: 10080,
             ownerUserId: mapped.owner_user_id,
             sessionId: mapped.session_id,
-            pinned: true,
+            ...(manuallyPinned ? { manuallyPinned: true } : {}),
+            effectivelyPinned: true,
           });
-        } else if (mapped.archived && !mapped.pinned) {
+        } else if (mapped.archived && !effectivelyPinned) {
           archivedThreadsMap.set(mapped.thread_id, {
             threadId: mapped.thread_id,
             name: mapped.name,
@@ -611,10 +628,11 @@ export class NukeController {
             oldThreadId: mapped.thread_id,
             name: mapped.name,
             type: mapped.type === 12 ? 12 : 11,
-            autoArchiveDuration: mapped.pinned ? 10080 : mapped.auto_archive_duration,
+            autoArchiveDuration: effectivelyPinned ? 10080 : mapped.auto_archive_duration,
             ownerUserId: mapped.owner_user_id,
             sessionId: mapped.session_id,
-            ...(mapped.pinned ? { pinned: true } : {}),
+            ...(manuallyPinned ? { manuallyPinned: true } : {}),
+            ...(effectivelyPinned ? { effectivelyPinned: true } : {}),
           });
         }
       }
@@ -829,6 +847,7 @@ export class NukeController {
         this.deps.channelIds.delete(result.old_channel_id);
         this.deps.channelIds.add(result.new_channel_id);
       }
+      this.deps.onChannelNuked?.(result.old_channel_id, result.new_channel_id);
 
       // Carry over active (unarchived) threads into the new channel with their Copilot sessions preserved,
       // and clear archived/old thread mappings from the deleted channel.
@@ -858,11 +877,15 @@ export class NukeController {
         try {
           for (const active of activeThreadsToCarry) {
             try {
-              const targetName = active.pinned ? withThreadPinPrefix(active.name) : active.name;
+              const targetName = active.effectivelyPinned
+                ? withThreadPinPrefix(active.name)
+                : active.name;
               const created = await this.deps.client.createThread(result.new_channel_id, {
                 name: targetName,
                 type: active.type,
-                autoArchiveDuration: active.pinned ? 10080 : (active.autoArchiveDuration ?? 1440),
+                autoArchiveDuration: active.effectivelyPinned
+                  ? 10080
+                  : (active.autoArchiveDuration ?? 1440),
               });
               const ownerId = active.ownerUserId;
               const prev = oldEntriesSnapshot.get(active.oldThreadId);
@@ -876,13 +899,13 @@ export class NukeController {
                   session_id: active.sessionId,
                   name: created.name || targetName,
                   type: active.type,
-                  ...(active.pinned
+                  ...(active.effectivelyPinned
                     ? { auto_archive_duration: 10080 }
                     : active.autoArchiveDuration
                       ? { auto_archive_duration: active.autoArchiveDuration }
                       : {}),
                   archived: false,
-                  ...(active.pinned ? { pinned: true } : {}),
+                  ...(active.manuallyPinned ? { pinned: true } : {}),
                   ...(prev?.model !== undefined ? { model: prev.model } : {}),
                   ...(prev?.reasoning_effort !== undefined
                     ? { reasoning_effort: prev.reasoning_effort }
@@ -901,6 +924,7 @@ export class NukeController {
                   });
                 }
               }
+              this.deps.onThreadRemapped?.(active.oldThreadId, created.id, result.new_channel_id);
               carriedOverCount += 1;
               if (bannerFilePaths.length > 0 || bannerText.length > 0) {
                 await this.postBannerToChannel(created.id, {
@@ -1161,11 +1185,14 @@ export class NukeController {
       }
 
       // Create replacement thread in the same parent channel with matching title, type, timer & pin state
-      const targetName = threadEntry.pinned
+      const effectivelyPinned =
+        Boolean(threadEntry.pinned) ||
+        Boolean(this.deps.hasActiveScheduleForThread?.(threadEntry.thread_id));
+      const targetName = effectivelyPinned
         ? withThreadPinPrefix(threadEntry.name)
         : threadEntry.name;
       const threadType: 11 | 12 = threadEntry.type === 12 ? 12 : 11;
-      const autoArchiveDuration = threadEntry.pinned
+      const autoArchiveDuration = effectivelyPinned
         ? 10080
         : (threadEntry.auto_archive_duration ?? 1440);
 
@@ -1283,6 +1310,7 @@ export class NukeController {
         createdThreadId = null;
         throw delErr;
       }
+      this.deps.onThreadRemapped?.(threadEntry.thread_id, created.id, threadEntry.parent_channel_id);
       this.deps.disposeThreadRuntime(threadEntry.thread_id, "thread nuked");
 
       // Clean up any tracked progress entries from the deleted thread

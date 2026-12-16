@@ -9,6 +9,7 @@ import type { BridgeVoiceGateway, CopilotBridgeStatus } from "../bridge/copilot-
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "../discord/discord.js";
 import type { EventRingBuffer } from "../discord/events.js";
 import type { GatewayStatus } from "../discord/gateway.js";
+import type { Scheduler } from "../scheduler/scheduler.js";
 
 const MAX_MCP_UPLOAD_FILES = 10;
 const MAX_MCP_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -44,6 +45,8 @@ export interface DiscordMcpServerOptions {
   };
   voiceManager?: DiscordVoiceManager;
   voiceGateway?: BridgeVoiceGateway;
+  scheduler?: Scheduler;
+  getPrimaryAdminUserId?: () => string | null;
 }
 
 const snowflakeSchema = z
@@ -456,6 +459,7 @@ export function createDiscordMcpServer(
           ...gateway.getStatus(),
           ...(copilotBridge ? { copilot_bridge: copilotBridge.getStatus() } : {}),
           ...(options.voiceManager ? { voice: options.voiceManager.getStatus() } : {}),
+          ...(options.scheduler ? { scheduler: options.scheduler.getStatus() } : {}),
         })),
     );
   }
@@ -553,6 +557,199 @@ export function createDiscordMcpServer(
         },
       },
       async () => runTool(async () => voiceManager.getStatus()),
+    );
+  }
+
+  if (options.scheduler) {
+    const scheduler = options.scheduler;
+    const resolveAdminActor = (requestedOwner?: string) => {
+      const userId = options.getPrimaryAdminUserId?.() ?? requestedOwner?.trim() ?? "";
+      if (!userId) {
+        throw new Error(
+          "No configured bridge admin user ID found. Pass `owner_user_id` or configure COPILOT_BRIDGE_USER_ROLES.",
+        );
+      }
+      return { userId, role: "admin" as const };
+    };
+
+    server.registerTool(
+      "schedule_create",
+      {
+        title: "Create Scheduled Task",
+        description:
+          "Create a one-shot, interval, or cron scheduled task (either a static Discord message or a Copilot prompt turn). Enabled immediately upon creation; threads with active schedules are auto-pinned until all their schedules complete or are deleted.",
+        inputSchema: {
+          name: z.string().trim().min(1).max(100).describe("Short human-readable name for the task."),
+          channel_id: snowflakeSchema.describe(
+            "Target Discord channel or thread ID where the task will run and post.",
+          ),
+          action_kind: z
+            .enum(["message", "prompt"])
+            .describe(
+              "'message' sends payload text directly to Discord (zero LLM cost); 'prompt' triggers a non-interrupting Copilot turn under the owner's session/permissions.",
+            ),
+          payload: z
+            .string()
+            .trim()
+            .min(1)
+            .max(4000)
+            .describe("Message text (up to 2000 chars) or Copilot prompt (up to 4000 chars)."),
+          schedule_kind: z
+            .enum(["once", "interval", "cron"])
+            .describe("Schedule recurrence type: 'once', 'interval', or 'cron'."),
+          run_at: z
+            .string()
+            .optional()
+            .describe("ISO 8601 UTC timestamp for 'once' schedules (e.g. '2026-12-16T17:00:00Z')."),
+          every_minutes: z
+            .number()
+            .int()
+            .min(1)
+            .optional()
+            .describe("Interval in whole minutes (>= 1) for 'interval' schedules."),
+          every_ms: z
+            .number()
+            .int()
+            .min(1000)
+            .optional()
+            .describe("Optional interval in milliseconds for 'interval' schedules (takes precedence if provided)."),
+          cron: z
+            .string()
+            .optional()
+            .describe("Standard 5-field cron expression (minute hour dom month dow) for 'cron' schedules."),
+          timezone: z
+            .string()
+            .optional()
+            .describe("IANA timezone for 'cron' schedules (e.g. 'America/Los_Angeles')."),
+          session_mode: z
+            .enum(["current", "fresh_thread"])
+            .optional()
+            .describe(
+              "For 'prompt' tasks: 'current' uses the target channel/thread session (default); 'fresh_thread' spins up a fresh thread per run.",
+            ),
+          misfire_policy: z
+            .enum(["skip", "run_once"])
+            .optional()
+            .describe(
+              "How missed runs after downtime/sleep are handled (default: 'run_once' for once, 'skip' for recurring).",
+            ),
+          owner_user_id: snowflakeSchema
+            .optional()
+            .describe("Optional Discord user ID who owns the schedule (defaults to the primary admin)."),
+          guild_id: snowflakeSchema.optional().describe("Optional Discord guild ID."),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      async ({
+        name,
+        channel_id,
+        action_kind,
+        payload,
+        schedule_kind,
+        run_at,
+        every_minutes,
+        every_ms,
+        cron,
+        timezone,
+        session_mode,
+        misfire_policy,
+        owner_user_id,
+        guild_id,
+      }) =>
+        runTool(() =>
+          scheduler.createTask(
+            {
+              name,
+              channel_id,
+              action_kind,
+              payload,
+              schedule_kind,
+              run_at,
+              every_ms:
+                every_ms !== undefined
+                  ? every_ms
+                  : every_minutes !== undefined
+                    ? every_minutes * 60_000
+                    : undefined,
+              cron,
+              timezone,
+              session_mode,
+              misfire_policy,
+              owner_user_id,
+              guild_id,
+            },
+            resolveAdminActor(owner_user_id),
+          ),
+        ),
+    );
+
+    server.registerTool(
+      "schedule_list",
+      {
+        title: "List Scheduled Tasks",
+        description:
+          "List active scheduled tasks (optionally filtered by owner_user_id or channel_id).",
+        inputSchema: {
+          owner_user_id: snowflakeSchema.optional().describe("Optional owner Discord user ID filter."),
+          channel_id: snowflakeSchema.optional().describe("Optional target channel or thread ID filter."),
+        },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async ({ owner_user_id, channel_id }) =>
+        runTool(async () => {
+          const tasks = scheduler.listTasks(resolveAdminActor(owner_user_id), {
+            owner_user_id,
+            channel_id,
+          });
+          return { count: tasks.length, tasks };
+        }),
+    );
+
+    server.registerTool(
+      "schedule_delete",
+      {
+        title: "Delete Scheduled Task",
+        description:
+          "Delete an active scheduled task by ID. Auto-unpins its thread if no other schedules remain and the thread is not manually pinned.",
+        inputSchema: {
+          id: z.string().trim().min(1).describe("Schedule ID (e.g. 'sch_a1b2c3d4')."),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+      },
+      async ({ id }) => runTool(async () => scheduler.deleteTask(id, resolveAdminActor())),
+    );
+
+    server.registerTool(
+      "schedule_run_now",
+      {
+        title: "Run Scheduled Task Immediately",
+        description: "Trigger an existing active scheduled task immediately.",
+        inputSchema: {
+          id: z.string().trim().min(1).describe("Schedule ID (e.g. 'sch_a1b2c3d4')."),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      async ({ id }) => runTool(() => scheduler.runTaskNow(id, resolveAdminActor())),
     );
   }
 

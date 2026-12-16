@@ -142,6 +142,9 @@ export function resolveRolePermissions(
       { name: "SANDBOX_DOCKER_BACKEND", value: dockerBackend },
       { name: "SANDBOX_WSL_DISTRO", value: wslDistro },
     ];
+    if (config.httpBaseUrl?.trim()) {
+      mcpEnv.push({ name: "MAGIC_MAID_API_URL", value: config.httpBaseUrl.trim() });
+    }
     if (dockerHost) {
       mcpEnv.push({ name: "SANDBOX_DOCKER_HOST", value: dockerHost });
     }

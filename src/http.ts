@@ -15,6 +15,13 @@ import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
 import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/server.js";
 import { StatusDashboard } from "./dashboard/status-dashboard.js";
+import {
+  Scheduler,
+  SchedulerNotFoundError,
+  SchedulerPermissionError,
+  SchedulerValidationError,
+  type CreateScheduleInput,
+} from "./scheduler/scheduler.js";
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -25,6 +32,7 @@ export interface StartHttpServerOptions {
   eventStore?: EventRingBuffer;
   gateway?: DiscordGateway;
   copilotBridge?: CopilotBridge;
+  scheduler?: Scheduler;
   cliRunner?: CopilotCliRunner;
   webSocketFactory?: WebSocketFactory;
   onLog?: (message: string) => void;
@@ -40,6 +48,7 @@ export interface RunningDiscordHttpServer {
   gateway: DiscordGateway;
   eventStore: EventRingBuffer;
   copilotBridge: CopilotBridge;
+  scheduler: Scheduler;
   getActiveSessionCount: () => number;
   close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
 }
@@ -142,6 +151,28 @@ export async function startDiscordHttpServer(
       onLog: log,
     });
 
+  const schedulesFilePath =
+    config.copilotBridge.schedulesFilePath ??
+    path.join(
+      path.dirname(config.copilotBridge.sessionsFilePath ?? config.copilotBridge.sessionIdFilePath),
+      "schedules.json",
+    );
+
+  const scheduler =
+    options.scheduler ??
+    new Scheduler({
+      storeFilePath: schedulesFilePath,
+      getUserRole: (userId) => copilotBridge.getUserRole(userId),
+      isChannelAllowed: (channelId, parentChannelId) =>
+        copilotBridge.isChannelAllowed(channelId, parentChannelId),
+      resolveChannelInfo: (channelId) => copilotBridge.resolveScheduleChannelInfo(channelId),
+      executeMessage: (task) => copilotBridge.executeScheduledMessage(task),
+      executePrompt: (task) => copilotBridge.executeScheduledPrompt(task),
+      onThreadScheduleCountChanged: (threadId) => copilotBridge.syncThreadPinState(threadId),
+      onLog: log,
+    });
+  copilotBridge.attachScheduler(scheduler);
+
   let statusDashboard: StatusDashboard | null = null;
 
   const gateway =
@@ -197,6 +228,7 @@ export async function startDiscordHttpServer(
         void copilotBridge.recoverPendingNukes().catch((err) => {
           log(`Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`);
         });
+        scheduler.start();
         void copilotBridge.reconcilePinnedThreads().catch((err) => {
           log(`Pinned thread reconciliation error: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -355,6 +387,8 @@ export async function startDiscordHttpServer(
         copilotBridge,
         voiceManager,
         voiceGateway: gateway,
+        scheduler,
+        getPrimaryAdminUserId: () => copilotBridge.getPrimaryAdminUserId(),
       });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -402,6 +436,7 @@ export async function startDiscordHttpServer(
         gateway: gateway.getStatus(),
         copilot_bridge: copilotBridge.getStatus(),
         voice: voiceManager.getStatus(),
+        scheduler: scheduler.getStatus(),
       });
       return;
     }
@@ -497,6 +532,105 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname === "/schedules" || pathname.startsWith("/schedules/")) {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      const reqUrl = new URL(req.url ?? "/schedules", "http://127.0.0.1");
+      const method = (req.method ?? "GET").toUpperCase();
+      const rawActorHeader = req.headers["x-magic-maid-actor-user-id"];
+      const headerActor = Array.isArray(rawActorHeader) ? rawActorHeader[0] : rawActorHeader;
+      const actorUserId = headerActor?.trim() || copilotBridge.getPrimaryAdminUserId() || "";
+      const actorRole = actorUserId ? copilotBridge.getUserRole(actorUserId) : null;
+      if (!actorUserId || !actorRole) {
+        sendJson(res, 403, { error: "Actor user is not allowlisted for scheduling." });
+        return;
+      }
+      const actor = { userId: actorUserId, role: actorRole };
+
+      const handleScheduleError = (err: unknown): void => {
+        const msg = redactToken(err instanceof Error ? err.message : String(err));
+        if (err instanceof SchedulerValidationError) {
+          sendJson(res, 400, { error: msg });
+        } else if (err instanceof SchedulerPermissionError) {
+          sendJson(res, 403, { error: msg });
+        } else if (err instanceof SchedulerNotFoundError) {
+          sendJson(res, 404, { error: msg });
+        } else {
+          sendJson(res, 500, { error: msg });
+        }
+      };
+
+      if (pathname === "/schedules" && method === "GET") {
+        try {
+          const ownerParam = reqUrl.searchParams.get("owner_user_id") ?? undefined;
+          const channelParam = reqUrl.searchParams.get("channel_id") ?? undefined;
+          const tasks = scheduler.listTasks(actor, {
+            owner_user_id: ownerParam,
+            channel_id: channelParam,
+          });
+          sendJson(res, 200, { count: tasks.length, tasks });
+        } catch (err) {
+          handleScheduleError(err);
+        }
+        return;
+      }
+
+      if (pathname === "/schedules" && method === "POST") {
+        (async () => {
+          const bodyResult = await readJsonBody(req);
+          if (!bodyResult.ok) {
+            sendJson(res, bodyResult.status, { error: bodyResult.message });
+            return;
+          }
+          const body = (bodyResult.value ?? {}) as Record<string, unknown>;
+          const input: CreateScheduleInput = {
+            name: typeof body.name === "string" ? body.name : "",
+            owner_user_id: typeof body.owner_user_id === "string" ? body.owner_user_id : undefined,
+            guild_id: typeof body.guild_id === "string" ? body.guild_id : undefined,
+            channel_id: typeof body.channel_id === "string" ? body.channel_id : "",
+            action_kind: body.action_kind as CreateScheduleInput["action_kind"],
+            session_mode: body.session_mode as CreateScheduleInput["session_mode"],
+            payload: typeof body.payload === "string" ? body.payload : "",
+            schedule_kind: body.schedule_kind as CreateScheduleInput["schedule_kind"],
+            run_at: typeof body.run_at === "string" ? body.run_at : undefined,
+            every_ms: typeof body.every_ms === "number" ? body.every_ms : undefined,
+            cron: typeof body.cron === "string" ? body.cron : undefined,
+            timezone: typeof body.timezone === "string" ? body.timezone : undefined,
+            misfire_policy: body.misfire_policy as CreateScheduleInput["misfire_policy"],
+          };
+          const created = await scheduler.createTask(input, actor);
+          sendJson(res, 201, created);
+        })().catch(handleScheduleError);
+        return;
+      }
+
+      const subPath = pathname.slice("/schedules/".length);
+      const parts = subPath.split("/").filter(Boolean);
+      if (parts.length === 1 && method === "DELETE") {
+        try {
+          const deleted = scheduler.deleteTask(decodeURIComponent(parts[0]), actor);
+          sendJson(res, 200, { deleted });
+        } catch (err) {
+          handleScheduleError(err);
+        }
+        return;
+      }
+
+      if (parts.length === 2 && parts[1] === "run" && method === "POST") {
+        void scheduler
+          .runTaskNow(decodeURIComponent(parts[0]), actor)
+          .then((task) => sendJson(res, 200, { ran: task }))
+          .catch(handleScheduleError);
+        return;
+      }
+
+      res.setHeader("Allow", "GET, POST, DELETE");
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
     if (pathname === "/status/refresh") {
       if (!isAllowedOrigin(req.headers.origin)) {
         sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
@@ -557,6 +691,7 @@ export async function startDiscordHttpServer(
       endpoints: [
         "/mcp",
         "/health",
+        "/schedules",
         "/voice/status",
         "/voice/join",
         "/voice/leave",
@@ -583,6 +718,9 @@ export async function startDiscordHttpServer(
   void gateway.start().catch((err) => {
     log(`Gateway startup error: ${err instanceof Error ? err.message : String(err)}`);
   });
+  if (!config.gatewayEnabled) {
+    scheduler.start();
+  }
 
   // When WSL2 Docker backend is enabled, hold a lightweight WSL keep-alive so systemd and
   // discord-sandbox-dockerd stay warm across headless pre-logon boot without auto-suspending.
@@ -655,7 +793,8 @@ export async function startDiscordHttpServer(
       wslKeepAlive = null;
     }
 
-    // Stop Status Dashboard, Voice & Gateway first so no new messages/edits fire while shutting down
+    // Stop Scheduler, Status Dashboard, Voice & Gateway first so no new messages/edits fire while shutting down
+    scheduler.stop();
     statusDashboard?.stop();
     voiceManager.dispose();
     gateway.stop();
@@ -697,6 +836,7 @@ export async function startDiscordHttpServer(
     gateway,
     eventStore,
     copilotBridge,
+    scheduler,
     getActiveSessionCount: () => sessions.size,
     close,
   };

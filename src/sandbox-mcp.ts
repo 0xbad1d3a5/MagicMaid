@@ -28,7 +28,21 @@ export const SANDBOX_MCP_TOOL_NAMES = [
   "sandbox-write_file",
   "sandbox-list_files",
   "sandbox-sandbox_info",
+  "sandbox-schedule_create",
+  "sandbox-schedule_list",
+  "sandbox-schedule_delete",
 ] as const;
+
+export interface SandboxMcpScheduleOptions {
+  userId?: string;
+  magicMaidApiUrl?: string;
+  fetchFn?: typeof fetch;
+}
+
+const snowflakeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{17,22}$/, "Must be a valid Discord snowflake ID (17-22 digits).");
 
 function ok(data: unknown): CallToolResult {
   return {
@@ -51,7 +65,10 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   }
 }
 
-export function createSandboxMcpServer(sandbox: DockerSandbox): McpServer {
+export function createSandboxMcpServer(
+  sandbox: DockerSandbox,
+  options: SandboxMcpScheduleOptions = {},
+): McpServer {
   const server = new McpServer({
     name: SANDBOX_MCP_SERVER_NAME,
     version: "1.0.0",
@@ -140,6 +157,141 @@ export function createSandboxMcpServer(sandbox: DockerSandbox): McpServer {
       }),
   );
 
+  const apiBase = options.magicMaidApiUrl?.trim().replace(/\/+$/, "");
+  const boundUserId = options.userId?.trim();
+  const fetchFn = options.fetchFn ?? fetch;
+
+  const callSchedulerApi = async (
+    method: "GET" | "POST" | "DELETE",
+    urlPath: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown> => {
+    if (!apiBase || !boundUserId) {
+      throw new Error("Scheduling API is not configured for this sandbox session.");
+    }
+    const headers: Record<string, string> = {
+      "x-magic-maid-actor-user-id": boundUserId,
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+    }
+    const res = await fetchFn(`${apiBase}${urlPath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = { raw: text };
+    }
+    if (!res.ok) {
+      const errMsg =
+        parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : `Scheduler API returned HTTP ${res.status}`;
+      throw new Error(errMsg);
+    }
+    return parsed;
+  };
+
+  server.registerTool(
+    "schedule_create",
+    {
+      title: "Create Scheduled Task",
+      description:
+        "Create a one-shot, interval, or cron scheduled task scoped strictly to your own Discord session, sandbox, and permissions. Threads with active schedules are automatically pinned until their tasks finish or are deleted.",
+      inputSchema: {
+        name: z.string().trim().min(1).max(100).describe("Short human-readable task name."),
+        channel_id: snowflakeSchema.describe("Target Discord channel or thread ID (must be an allowed channel or your own thread)."),
+        action_kind: z
+          .enum(["message", "prompt"])
+          .describe("'message' posts text directly to Discord (no LLM); 'prompt' triggers a Copilot turn in your sandboxed session."),
+        payload: z.string().trim().min(1).max(4000).describe("Message text or Copilot prompt to run when triggered."),
+        schedule_kind: z.enum(["once", "interval", "cron"]).describe("Schedule type."),
+        run_at: z
+          .string()
+          .optional()
+          .describe("ISO 8601 UTC timestamp for 'once' schedules (e.g. '2026-12-16T17:00:00Z')."),
+        every_minutes: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Interval in whole minutes (>= 1) for 'interval' schedules."),
+        cron: z
+          .string()
+          .optional()
+          .describe("Standard 5-field cron expression (minute hour dom month dow) for 'cron' schedules."),
+        timezone: z
+          .string()
+          .optional()
+          .describe("IANA timezone for 'cron' schedules (e.g. 'America/Los_Angeles')."),
+        session_mode: z
+          .enum(["current", "fresh_thread"])
+          .optional()
+          .describe("For 'prompt' tasks: 'current' runs in the target channel/thread session (default); 'fresh_thread' creates a new thread per run."),
+      },
+    },
+    async ({
+      name,
+      channel_id,
+      action_kind,
+      payload,
+      schedule_kind,
+      run_at,
+      every_minutes,
+      cron,
+      timezone,
+      session_mode,
+    }) =>
+      runTool(() =>
+        callSchedulerApi("POST", "/schedules", {
+          name,
+          channel_id,
+          action_kind,
+          payload,
+          schedule_kind,
+          run_at,
+          every_ms: every_minutes !== undefined ? every_minutes * 60_000 : undefined,
+          cron,
+          timezone,
+          session_mode,
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "schedule_list",
+    {
+      title: "List Your Scheduled Tasks",
+      description: "List your own active scheduled tasks (optionally filtered by channel_id).",
+      inputSchema: {
+        channel_id: snowflakeSchema.optional().describe("Optional Discord channel or thread ID filter."),
+      },
+    },
+    async ({ channel_id }) =>
+      runTool(() => {
+        const qs = channel_id ? `?channel_id=${encodeURIComponent(channel_id)}` : "";
+        return callSchedulerApi("GET", `/schedules${qs}`);
+      }),
+  );
+
+  server.registerTool(
+    "schedule_delete",
+    {
+      title: "Delete Scheduled Task",
+      description: "Delete one of your active scheduled tasks by ID. Auto-unpins its thread if no other schedules remain and it was not manually pinned.",
+      inputSchema: {
+        id: z.string().trim().min(1).describe("Schedule ID (e.g. 'sch_a1b2c3d4')."),
+      },
+    },
+    async ({ id }) =>
+      runTool(() => callSchedulerApi("DELETE", `/schedules/${encodeURIComponent(id)}`)),
+  );
+
   return server;
 }
 
@@ -198,7 +350,10 @@ async function main(): Promise<void> {
     dockerHost: process.env.SANDBOX_DOCKER_HOST?.trim() || undefined,
   });
 
-  const server = createSandboxMcpServer(sandbox);
+  const server = createSandboxMcpServer(sandbox, {
+    userId,
+    magicMaidApiUrl: process.env.MAGIC_MAID_API_URL?.trim() || undefined,
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
