@@ -271,6 +271,18 @@ export async function startDiscordHttpServer(
     onTranscribeState: (stateEvent) => {
       copilotBridge.handleVoiceTranscribeState(stateEvent);
     },
+    onNoWakeAudio: (ev) => {
+      if (config.copilotBridge.voiceAuditToVcChat === false) return;
+      const label = gateway.getKnownUserLabel(ev.userId);
+      const displayName = label?.global_name ?? label?.username ?? `<@${ev.userId}>`;
+      void client
+        .sendMessage(
+          ev.voiceChannelId,
+          `-# 🔇 **${displayName}** *(audio detected, no wake word — ${ev.durationSeconds.toFixed(1)}s, score ${ev.peakScore.toFixed(2)})*`,
+          { silent: true, repliedUser: false },
+        )
+        .catch(() => {});
+    },
     onTranscript: (transcript) => {
       void copilotBridge.handleVoiceTranscript(transcript).catch((err) => {
         log(`Voice transcript routing error: ${err instanceof Error ? err.message : String(err)}`);

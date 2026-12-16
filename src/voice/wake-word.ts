@@ -11,7 +11,8 @@ const MEL_WINDOW_FRAMES = 76;
 const EMB_DIM = 96;
 const CLASSIFIER_WINDOW_FRAMES = 16;
 
-export const DEFAULT_WAKEWORD_THRESHOLD = 0.6;
+export const DEFAULT_WAKEWORD_THRESHOLD = 0.75;
+export const DEFAULT_WAKEWORD_PATIENCE = 2;
 export const DEFAULT_WAKEWORD_COOLDOWN_MS = 1_200;
 
 export interface WakeWordEnginePaths {
@@ -49,13 +50,14 @@ export class OpenWakeWordEngine {
   private readonly embInputName: string;
   private readonly clsInputName: string;
   readonly threshold: number;
+  readonly patience: number;
   readonly cooldownMs: number;
 
   private constructor(
     melSession: ort.InferenceSession,
     embSession: ort.InferenceSession,
     clsSession: ort.InferenceSession,
-    options: { threshold?: number; cooldownMs?: number } = {},
+    options: { threshold?: number; patience?: number; cooldownMs?: number } = {},
   ) {
     this.melSession = melSession;
     this.embSession = embSession;
@@ -64,11 +66,16 @@ export class OpenWakeWordEngine {
     this.embInputName = embSession.inputNames[0];
     this.clsInputName = clsSession.inputNames[0];
     this.threshold = options.threshold ?? DEFAULT_WAKEWORD_THRESHOLD;
+    this.patience = Math.max(1, Math.floor(options.patience ?? DEFAULT_WAKEWORD_PATIENCE));
     this.cooldownMs = options.cooldownMs ?? DEFAULT_WAKEWORD_COOLDOWN_MS;
   }
 
   static async create(
-    options: Partial<WakeWordEnginePaths> & { threshold?: number; cooldownMs?: number } = {},
+    options: Partial<WakeWordEnginePaths> & {
+      threshold?: number;
+      patience?: number;
+      cooldownMs?: number;
+    } = {},
   ): Promise<OpenWakeWordEngine> {
     const defaults = resolveDefaultWakeWordPaths();
     const melModelPath = options.melModelPath ?? defaults.melModelPath;
@@ -89,6 +96,7 @@ export class OpenWakeWordEngine {
 
     return new OpenWakeWordEngine(melSession, embSession, clsSession, {
       threshold: options.threshold,
+      patience: options.patience,
       cooldownMs: options.cooldownMs,
     });
   }
@@ -143,6 +151,7 @@ export class OpenWakeWordStream {
   private pendingSamples: number[] = [];
   private melFrames: Float32Array[] = [];
   private embFrames: Float32Array[] = [];
+  private consecutiveHits = 0;
   private lastTriggerAtMs = 0;
   private serialChain: Promise<WakeWordFrameResult> = Promise.resolve({
     triggered: false,
@@ -159,6 +168,7 @@ export class OpenWakeWordStream {
     this.pendingSamples.length = 0;
     this.melFrames.length = 0;
     this.embFrames.length = 0;
+    this.consecutiveHits = 0;
   }
 
   /** Pre-fills the streaming mel/embedding rings with silence so the first wake call triggers immediately. */
@@ -232,9 +242,18 @@ export class OpenWakeWordStream {
           if (score > maxScore) maxScore = score;
 
           const now = Date.now();
-          if (score >= this.engine.threshold && now - this.lastTriggerAtMs >= this.engine.cooldownMs) {
-            this.lastTriggerAtMs = now;
-            triggered = true;
+          if (score >= this.engine.threshold) {
+            this.consecutiveHits += 1;
+            if (
+              this.consecutiveHits >= this.engine.patience &&
+              now - this.lastTriggerAtMs >= this.engine.cooldownMs
+            ) {
+              this.lastTriggerAtMs = now;
+              this.consecutiveHits = 0;
+              triggered = true;
+            }
+          } else {
+            this.consecutiveHits = 0;
           }
         }
       }

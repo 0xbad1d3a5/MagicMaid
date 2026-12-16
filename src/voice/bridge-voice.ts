@@ -231,6 +231,15 @@ export interface VoiceTranscribeStateEvent {
   durationSeconds: number;
 }
 
+export interface VoiceNoWakeAudioEvent {
+  guildId: string;
+  voiceChannelId: string;
+  textChannelId: string;
+  userId: string;
+  durationSeconds: number;
+  peakScore: number;
+}
+
 export interface VoiceSessionStatus {
   guild_id: string;
   voice_channel_id: string;
@@ -296,6 +305,7 @@ export interface DiscordVoiceManagerOptions {
   debugRecordDir?: string;
   fetchFn?: typeof fetch;
   onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
+  onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
   onTranscript?: (event: VoiceTranscriptEvent) => void;
   onLog?: (message: string) => void;
 }
@@ -997,6 +1007,7 @@ export class DiscordVoiceManager {
   private readonly recentRecordings: VoiceDebugRecording[] = [];
   private readonly fetchFn: typeof fetch;
   private readonly onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
+  private readonly onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
   private readonly onTranscript?: (event: VoiceTranscriptEvent) => void;
   private readonly onLog?: (message: string) => void;
 
@@ -1059,6 +1070,7 @@ export class DiscordVoiceManager {
     this.debugRecordDir = options.debugRecordDir?.trim() || null;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onTranscribeState = options.onTranscribeState;
+    this.onNoWakeAudio = options.onNoWakeAudio;
     this.onTranscript = options.onTranscript;
     this.onLog = options.onLog;
 
@@ -2017,6 +2029,8 @@ export class DiscordVoiceManager {
       let wwMode: "idle" | "wake_armed" | "capturing_command" = "idle";
       let postWakeTail: Buffer[] = [];
       let postWakeTailBytes = 0;
+      let idleVoicedMs = 0;
+      let idlePeakScore = 0;
       let wwAwaitCommandTimer: ReturnType<typeof setTimeout> | null = null;
       let wwGapFlushTimer: ReturnType<typeof setTimeout> | null = null;
       let wwIdleResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2130,6 +2144,8 @@ export class DiscordVoiceManager {
           this.stopSpeakingSession(session);
         }
         wwMode = "wake_armed";
+        idleVoicedMs = 0;
+        idlePeakScore = 0;
         pcmChunks = postWakeTail;
         totalPcmBytes = postWakeTailBytes;
         postWakeTail = [];
@@ -2240,11 +2256,17 @@ export class DiscordVoiceManager {
                 postWakeTailBytes -= dropped.length;
               }
 
+              if (frameRms >= MIN_SPEECH_RMS) {
+                idleVoicedMs += (decoded.length / bytesPerSecond) * 1000;
+              }
               const pcm16k = downsampleStereo48kToMono16k(decoded);
               const activeStream = wwStream;
               void activeStream
                 .feedPcm16k(pcm16k)
                 .then((res) => {
+                  if (res.maxScore > idlePeakScore) {
+                    idlePeakScore = res.maxScore;
+                  }
                   if (res.triggered && wwMode === "idle") {
                     triggerAcousticWake(res.maxScore);
                   }
@@ -2260,8 +2282,33 @@ export class DiscordVoiceManager {
                 void wwStream
                   .feedPcm16k(silenceFlush320ms)
                   .then((res) => {
+                    if (res.maxScore > idlePeakScore) {
+                      idlePeakScore = res.maxScore;
+                    }
                     if (res.triggered && wwMode === "idle") {
                       triggerAcousticWake(res.maxScore);
+                      return;
+                    }
+                    if (wwMode === "idle" && idleVoicedMs >= MIN_UTTERANCE_MS) {
+                      const dur = idleVoicedMs / 1000;
+                      const peak = idlePeakScore;
+                      idleVoicedMs = 0;
+                      idlePeakScore = 0;
+                      try {
+                        this.onNoWakeAudio?.({
+                          guildId: session.guildId,
+                          voiceChannelId: session.voiceChannelId,
+                          textChannelId: session.textChannelId,
+                          userId,
+                          durationSeconds: dur,
+                          peakScore: peak,
+                        });
+                      } catch {
+                        // Ignore callback errors
+                      }
+                    } else if (wwMode === "idle") {
+                      idleVoicedMs = 0;
+                      idlePeakScore = 0;
                     }
                   })
                   .catch(() => {});
