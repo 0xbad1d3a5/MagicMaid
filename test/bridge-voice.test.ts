@@ -1545,7 +1545,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       const thinkingMsg = vcEvents.find((e) => e.op === "send" && /Thinking…/i.test(e.content ?? ""));
       assert.ok(thinkingMsg, "Expected VC Thinking indicator while fast model is running");
       assert.match(thinkingMsg.content ?? "", /claude-haiku-5\.5/);
-      assert.match(thinkingMsg.content ?? "", /What is two plus two\?/);
+      assert.doesNotMatch(thinkingMsg.content ?? "", /What is two plus two\?/);
 
       // Finish LLM thinking -> transitions same indicator message to Generating voice
       releasePrompt!();

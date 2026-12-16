@@ -898,12 +898,9 @@ export class VoiceCoordinator {
     const voiceModel = this.deps.config.voiceModel?.trim() || "claude-haiku-5.5";
     const emoji = this.getWorkingEmoji();
     const ttsLabel = this.getTtsLabel();
-    const cmdExcerpt = formatVcExcerpt(spokenText);
     const indicator = this.createVcWorkingIndicator(transcript.voiceChannelId);
     let indicatorHandedOff = false;
-    indicator.set(
-      `${emoji} **Thinking…** (\`${voiceModel}\`)${cmdExcerpt ? `\n-# 🎙️ ${cmdExcerpt}` : ""}`,
-    );
+    indicator.set(`${emoji} **Thinking…** (\`${voiceModel}\`)`);
 
     try {
       const result = await voiceClient.prompt(voicePrompt, {
@@ -971,11 +968,7 @@ export class VoiceCoordinator {
 
       if (willSpeak && this.voiceManager) {
         indicatorHandedOff = true;
-        indicator.set(
-          `${emoji} **Generating voice…** (\`${ttsLabel}\`)${
-            cmdExcerpt ? `\n-# 🎙️ ${cmdExcerpt}` : ""
-          }`,
-        );
+        indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
         let finalized = false;
         const finalize = () => {
           if (finalized) return;
