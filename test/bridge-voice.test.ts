@@ -1335,4 +1335,236 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("displays VC working indicator for model thinking and voice generation, then clears cleanly on playback/completion", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-indicator-"));
+    const vcEvents: Array<{ op: "send" | "edit" | "delete"; id: string; content?: string }> = [];
+    let nextId = 1;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => {
+        const id = `vc-msg-${nextId++}`;
+        if (channelId === VOICE_CHANNEL_ID) {
+          vcEvents.push({ op: "send", id, content: content ?? "" });
+        }
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      editMessage: async (channelId, messageId, content) => {
+        if (channelId === VOICE_CHANNEL_ID) {
+          vcEvents.push({ op: "edit", id: messageId, content: content ?? "" });
+        }
+        return {
+          id: messageId,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: new Date().toISOString(),
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      deleteMessage: async (channelId, messageId) => {
+        if (channelId === VOICE_CHANNEL_ID) {
+          vcEvents.push({ op: "delete", id: messageId });
+        }
+        return { deleted: true, channel_id: channelId, message_id: messageId };
+      },
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
+      triggerTyping: async () => {},
+    };
+
+    let releasePrompt: (() => void) | null = null;
+    let releaseTts: (() => void) | null = null;
+    let triggerSpeaking: (() => void) | null = null;
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async (_guildId, _rawText, opts) => {
+        opts?.onStage?.("generating");
+        await new Promise<void>((resolve) => {
+          triggerSpeaking = () => {
+            opts?.onStage?.("speaking");
+          };
+          releaseTts = () => {
+            opts?.onStage?.("done");
+            resolve();
+          };
+        });
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+
+    const fakeFastAcp = {
+      connected: true,
+      pid: 7777,
+      currentSessionId: "voice-sess-ind",
+      ensureReady: async () => "voice-sess-ind",
+      prompt: async () => {
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+        return { text: "Four, Goshujin-sama!", stopReason: "end_turn", timedOut: false };
+      },
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+        voiceAuditToVcChat: true,
+        voiceModel: "claude-haiku-5.5",
+        voiceReasoningEffort: "low",
+        ttsProvider: "elvenreader",
+        ttsModel: "voxcpm",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+    });
+
+    try {
+      // 1. Spoken voice command: Thinking -> Generating voice -> clears indicator & posts final reply on speaking
+      const turnPromise = bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "What is two plus two?",
+        language: "English",
+        durationSeconds: 1.5,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const thinkingMsg = vcEvents.find((e) => e.op === "send" && /Thinking…/i.test(e.content ?? ""));
+      assert.ok(thinkingMsg, "Expected VC Thinking indicator while fast model is running");
+      assert.match(thinkingMsg.content ?? "", /claude-haiku-5\.5/);
+      assert.match(thinkingMsg.content ?? "", /What is two plus two\?/);
+
+      // Finish LLM thinking -> transitions same indicator message to Generating voice
+      releasePrompt!();
+      await turnPromise;
+      await new Promise((r) => setTimeout(r, 20));
+
+      const genEdit = vcEvents.find(
+        (e) => e.op === "edit" && e.id === thinkingMsg.id && /Generating voice…/i.test(e.content ?? ""),
+      );
+      assert.ok(genEdit, "Expected VC indicator to transition to Generating voice");
+      assert.match(genEdit.content ?? "", /VoxCPM2/);
+
+      // Start speaking -> deletes working indicator and posts final reply
+      triggerSpeaking!();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === thinkingMsg.id));
+      assert.ok(
+        vcEvents.some((e) => e.op === "send" && /🔊 \*\*Teto:\*\* Four, Goshujin-sama!/.test(e.content ?? "")),
+      );
+      releaseTts!();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 2. !say command in VC chat: Generating voice -> Speaking -> deletes indicator & replies Spoke
+      vcEvents.length = 0;
+      const sayEvent: DiscordEventRecord = {
+        guild_id: GUILD_ID,
+        channel_id: VOICE_CHANNEL_ID,
+        id: "1582599000000000001",
+        author: { id: USER_ID, username: "owner_user", global_name: "Owner", bot: false },
+        content: `<@${BOT_ID}> !say Hello VC!`,
+        timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        mentions_bot: true,
+        attachments: [],
+        embed_count: 0,
+      };
+      bridge.handleEvent(sayEvent, BOT_ID);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const sayGen = vcEvents.find((e) => e.op === "send" && /Generating voice…/i.test(e.content ?? ""));
+      assert.ok(sayGen, "Expected !say to show Generating voice indicator");
+      assert.match(sayGen.content ?? "", /Hello VC!/);
+
+      triggerSpeaking!();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(
+        vcEvents.some((e) => e.op === "edit" && e.id === sayGen.id && /Speaking…/i.test(e.content ?? "")),
+      );
+
+      releaseTts!();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === sayGen.id));
+      assert.ok(vcEvents.some((e) => e.op === "send" && /Spoke in <#/.test(e.content ?? "")));
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

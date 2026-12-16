@@ -228,7 +228,11 @@ export interface BridgeVoiceController {
     adapterCreator: DiscordGatewayAdapterCreator;
   }): Promise<VoiceSessionStatus>;
   leave(guildId: string): boolean;
-  speak(guildId: string, rawText: string, options?: { force?: boolean }): Promise<boolean>;
+  speak(
+    guildId: string,
+    rawText: string,
+    options?: { force?: boolean; interrupt?: boolean; onStage?: (stage: "generating" | "speaking" | "done") => void },
+  ): Promise<boolean>;
   stopSpeaking(guildId?: string): void;
   setSpeakReplies(guildId: string, enabled: boolean): boolean;
   setVoiceId?(voiceId: string): string;

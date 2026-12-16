@@ -60,6 +60,17 @@ export interface VoiceCoordinatorDeps {
   log(message: string): void;
 }
 
+function formatVcExcerpt(text: string, maxChars = 90): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (!oneLine) return "";
+  return oneLine.length > maxChars ? `${oneLine.slice(0, maxChars - 1)}…` : oneLine;
+}
+
+interface VcWorkingIndicator {
+  set(content: string): void;
+  clear(): Promise<void>;
+}
+
 function normalizeThreadLookup(raw: string): string {
   return stripThreadPinPrefix(raw)
     .toLowerCase()
@@ -137,6 +148,72 @@ export class VoiceCoordinator {
     return Boolean(session && session.voice_channel_id === channelId);
   }
 
+  private getWorkingEmoji(): string {
+    return this.deps.config.progressEmoji?.trim() || "⏳";
+  }
+
+  private getTtsLabel(): string {
+    if (this.deps.config.ttsProvider === "openai") {
+      return this.deps.config.ttsModel?.trim() || "TTS";
+    }
+    const model = this.deps.config.ttsModel?.trim().toLowerCase();
+    return !model || model === "voxcpm" ? "VoxCPM2" : this.deps.config.ttsModel!.trim();
+  }
+
+  private createVcWorkingIndicator(
+    voiceChannelId: string,
+    options: { replyToMessageId?: string; alwaysShow?: boolean } = {},
+  ): VcWorkingIndicator {
+    if ((!options.alwaysShow && this.deps.config.voiceAuditToVcChat === false) || this.deps.isDisposed()) {
+      return { set: () => {}, clear: async () => {} };
+    }
+    let messageId: string | null = null;
+    let lastContent = "";
+    let cleared = false;
+    let chain: Promise<void> = Promise.resolve();
+
+    const enqueue = (task: () => Promise<void>): Promise<void> => {
+      chain = chain.then(task).catch(() => {});
+      return chain;
+    };
+
+    return {
+      set: (content: string) => {
+        const trimmed = content.trim().slice(0, MAX_MESSAGE_LENGTH);
+        if (!trimmed || cleared || trimmed === lastContent || this.deps.isDisposed()) {
+          return;
+        }
+        lastContent = trimmed;
+        void enqueue(async () => {
+          if (cleared || this.deps.isDisposed()) return;
+          if (!messageId) {
+            const sent = await this.deps.client.sendMessage(voiceChannelId, trimmed, {
+              replyToMessageId: options.replyToMessageId,
+              silent: true,
+              repliedUser: false,
+            });
+            if (sent?.id) {
+              messageId = sent.id;
+            }
+          } else {
+            await this.deps.client.editMessage(voiceChannelId, messageId, trimmed);
+          }
+        });
+      },
+      clear: () => {
+        if (cleared) return chain;
+        cleared = true;
+        return enqueue(async () => {
+          const idToDelete = messageId;
+          messageId = null;
+          if (idToDelete && this.deps.client.deleteMessage) {
+            await this.deps.client.deleteMessage(voiceChannelId, idToDelete);
+          }
+        });
+      },
+    };
+  }
+
   speakMainReply(
     voiceContext: PromptVoiceContext,
     runtime: UserRuntime,
@@ -145,12 +222,43 @@ export class VoiceCoordinator {
     if (!this.voiceManager) {
       return;
     }
-    this.postVoiceAudit(
-      voiceContext.voiceChannelId,
-      `🔊 **Teto** *(${voiceContext.targetLabel ?? "main"})*: ${sanitizedOut}`,
-    );
+    const targetLabel = voiceContext.targetLabel ?? "main";
+    const auditLine = `🔊 **Teto** *(${targetLabel})*: ${sanitizedOut}`;
+    const vcSession = this.voiceManager.getSessionStatus(voiceContext.guildId);
+    const showIndicator = Boolean(vcSession && vcSession.speak_replies !== false);
+
+    let indicator: VcWorkingIndicator | null = null;
+    if (showIndicator) {
+      indicator = this.createVcWorkingIndicator(voiceContext.voiceChannelId);
+      const excerpt = formatVcExcerpt(sanitizedOut);
+      const emoji = this.getWorkingEmoji();
+      const ttsLabel = this.getTtsLabel();
+      indicator.set(
+        `${emoji} **Generating voice…** *(${targetLabel} · \`${ttsLabel}\`)*${
+          excerpt ? `\n-# 🔊 ${excerpt}` : ""
+        }`,
+      );
+    } else {
+      this.postVoiceAudit(voiceContext.voiceChannelId, auditLine);
+    }
+
+    let finalized = !showIndicator;
+    const finalize = () => {
+      if (finalized) return;
+      finalized = true;
+      void (indicator ? indicator.clear() : Promise.resolve()).finally(() => {
+        this.postVoiceAudit(voiceContext.voiceChannelId, auditLine);
+      });
+    };
+
     void this.voiceManager
-      .speak(voiceContext.guildId, sanitizedOut)
+      .speak(voiceContext.guildId, sanitizedOut, {
+        onStage: (stage) => {
+          if (stage === "speaking" || stage === "done") {
+            finalize();
+          }
+        },
+      })
       .then(() => {
         if (this.voiceFollowupWindowMs > 0) {
           runtime.voiceActiveUntilMs = Math.max(
@@ -165,6 +273,9 @@ export class VoiceCoordinator {
             err instanceof Error ? err.message : String(err)
           }`,
         );
+      })
+      .finally(() => {
+        finalize();
       });
   }
 
@@ -729,6 +840,16 @@ export class VoiceCoordinator {
     }) is ${mainStatus}${threadsHeader}]\n${spokenText}`;
 
     const startedAt = Date.now();
+    const voiceModel = this.deps.config.voiceModel?.trim() || "claude-haiku-5.5";
+    const emoji = this.getWorkingEmoji();
+    const ttsLabel = this.getTtsLabel();
+    const cmdExcerpt = formatVcExcerpt(spokenText);
+    const indicator = this.createVcWorkingIndicator(transcript.voiceChannelId);
+    let indicatorHandedOff = false;
+    indicator.set(
+      `${emoji} **Thinking…** (\`${voiceModel}\`)${cmdExcerpt ? `\n-# 🎙️ ${cmdExcerpt}` : ""}`,
+    );
+
     try {
       const result = await voiceClient.prompt(voicePrompt, {
         preferredSessionId: runtime.voiceSessionId,
@@ -775,20 +896,50 @@ export class VoiceCoordinator {
         }`,
       );
 
-      // Audit Teto's voice output to the VC's built-in text chat
-      if (finalSpoken || delegateTask) {
-        const routeMention = matchedThread ? `<#${matchedThread.thread_id}>` : "main";
-        const auditMsg = delegateTask
-          ? `🔊 **Teto:** ${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
-          : `🔊 **Teto:** ${finalSpoken}`;
-        this.postVoiceAudit(transcript.voiceChannelId, auditMsg);
-      }
+      const routeMention = matchedThread ? `<#${matchedThread.thread_id}>` : "main";
+      const auditMsg =
+        finalSpoken || delegateTask
+          ? delegateTask
+            ? `🔊 **Teto:** ${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
+            : `🔊 **Teto:** ${finalSpoken}`
+          : "";
 
       // Skip speaking a stale fast reply if Goshujin-sama already queued a newer utterance mid-turn
       const hasNewerPending = Boolean(runtime.voicePendingBatch);
-      if (finalSpoken && this.voiceManager && !hasNewerPending) {
+      const vcSession = this.voiceManager?.getSessionStatus(transcript.guildId);
+      const willSpeak = Boolean(
+        finalSpoken &&
+          this.voiceManager &&
+          !hasNewerPending &&
+          (!vcSession || vcSession.speak_replies !== false),
+      );
+
+      if (willSpeak && this.voiceManager) {
+        indicatorHandedOff = true;
+        indicator.set(
+          `${emoji} **Generating voice…** (\`${ttsLabel}\`)${
+            cmdExcerpt ? `\n-# 🎙️ ${cmdExcerpt}` : ""
+          }`,
+        );
+        let finalized = false;
+        const finalize = () => {
+          if (finalized) return;
+          finalized = true;
+          void indicator.clear().finally(() => {
+            if (auditMsg) {
+              this.postVoiceAudit(transcript.voiceChannelId, auditMsg);
+            }
+          });
+        };
+
         void this.voiceManager
-          .speak(transcript.guildId, finalSpoken)
+          .speak(transcript.guildId, finalSpoken, {
+            onStage: (stage) => {
+              if (stage === "speaking" || stage === "done") {
+                finalize();
+              }
+            },
+          })
           .then(() => {
             if (this.voiceFollowupWindowMs > 0) {
               runtime.voiceActiveUntilMs = Math.max(
@@ -803,7 +954,15 @@ export class VoiceCoordinator {
                 err instanceof Error ? err.message : String(err)
               }`,
             );
+          })
+          .finally(() => {
+            finalize();
           });
+      } else {
+        await indicator.clear();
+        if (auditMsg) {
+          this.postVoiceAudit(transcript.voiceChannelId, auditMsg);
+        }
       }
 
       const echoId = await echoMessagePromise;
@@ -852,6 +1011,9 @@ export class VoiceCoordinator {
         { delegated: true },
       );
     } finally {
+      if (!indicatorHandedOff) {
+        void indicator.clear();
+      }
       if (runtime.voiceTurnAbort === abortController) {
         runtime.voiceTurnAbort = null;
       }
@@ -934,7 +1096,29 @@ export class VoiceCoordinator {
         await this.deps.safeSendReply(event.channel_id, "Usage: `!say <text>`", event.id);
         return;
       }
-      const spoke = await this.voiceManager.speak(event.guild_id, argText, { force: true });
+      const emoji = this.getWorkingEmoji();
+      const ttsLabel = this.getTtsLabel();
+      const sayExcerpt = formatVcExcerpt(argText);
+      const indicator = this.createVcWorkingIndicator(event.channel_id, {
+        replyToMessageId: event.id,
+        alwaysShow: true,
+      });
+      indicator.set(
+        `${emoji} **Generating voice…** (\`${ttsLabel}\`)${sayExcerpt ? `\n-# 🗣️ ${sayExcerpt}` : ""}`,
+      );
+      let spoke = false;
+      try {
+        spoke = await this.voiceManager.speak(event.guild_id, argText, {
+          force: true,
+          onStage: (stage) => {
+            if (stage === "speaking") {
+              indicator.set(`🔊 **Speaking…**${sayExcerpt ? `\n-# 🗣️ ${sayExcerpt}` : ""}`);
+            }
+          },
+        });
+      } finally {
+        await indicator.clear();
+      }
       await this.deps.safeSendReply(
         event.channel_id,
         spoke ? `🔊 Spoke in <#${session.voice_channel_id}>.` : "⚠️ Nothing speakable to say.",

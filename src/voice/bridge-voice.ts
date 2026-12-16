@@ -36,6 +36,7 @@ export const DEFAULT_TTS_TIMEOUT_MS = 30_000;
 export const DEFAULT_VOICE_SILENCE_MS = 500;
 
 export type TtsProvider = "elvenreader" | "openai";
+export type VoiceSpeakStage = "generating" | "speaking" | "done";
 
 export function parseAsrTranscript(rawText: string): { text: string; language: string | null } {
   const trimmed = rawText.trim();
@@ -267,6 +268,7 @@ export interface DiscordVoiceManagerOptions {
 interface SpeechQueueItem {
   text: string;
   wavPromise?: Promise<Buffer>;
+  onStage?: (stage: VoiceSpeakStage) => void;
   resolve: () => void;
   reject: (err: unknown) => void;
 }
@@ -1297,6 +1299,11 @@ export class DiscordVoiceManager {
   private stopSpeakingSession(session: GuildVoiceSession): void {
     const queued = session.speechQueue.splice(0, session.speechQueue.length);
     for (const item of queued) {
+      try {
+        item.onStage?.("done");
+      } catch {
+        // Ignore callback errors
+      }
       item.resolve();
     }
     if (session.activeTtsAbort) {
@@ -1314,7 +1321,7 @@ export class DiscordVoiceManager {
   async speak(
     guildId: string,
     rawText: string,
-    options: { force?: boolean; interrupt?: boolean } = {},
+    options: { force?: boolean; interrupt?: boolean; onStage?: (stage: VoiceSpeakStage) => void } = {},
   ): Promise<boolean> {
     const session = this.sessions.get(guildId);
     if (!session || session.destroyed) {
@@ -1332,12 +1339,22 @@ export class DiscordVoiceManager {
       this.stopSpeakingSession(session);
     }
 
+    const emitStage = options.onStage
+      ? (stage: VoiceSpeakStage) => {
+          try {
+            options.onStage?.(stage);
+          } catch {
+            // Ignore stage listener errors
+          }
+        }
+      : undefined;
+
     const promises: Promise<void>[] = [];
     if (this.ttsProvider === "elvenreader") {
       // ElvenReader streams chunked 48kHz PCM natively per full reply (and hits local PCM cache in <2ms!)
       promises.push(
         new Promise<void>((resolve, reject) => {
-          session.speechQueue.push({ text: cleanText, resolve, reject });
+          session.speechQueue.push({ text: cleanText, onStage: emitStage, resolve, reject });
         }),
       );
     } else if (!this.ttsUrl) {
@@ -1345,8 +1362,14 @@ export class DiscordVoiceManager {
       return false;
     } else {
       const chunks = splitSpeechChunks(cleanText);
-      for (const chunkText of chunks) {
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunkText = chunks[i];
+        const isFirst = i === 0;
+        const isLast = i === chunks.length - 1;
         const cached = this.getCachedPcm48k(chunkText);
+        if (isFirst && !cached) {
+          emitStage?.("generating");
+        }
         const wavPromise = cached
           ? undefined
           : synthesizeSpeechWav(chunkText, {
@@ -1361,9 +1384,22 @@ export class DiscordVoiceManager {
               fetchFn: this.fetchFn,
             });
         wavPromise?.catch(() => {});
+        const chunkStage = emitStage
+          ? (stage: VoiceSpeakStage) => {
+              if (stage === "generating" && isFirst) emitStage("generating");
+              if (stage === "speaking" && isFirst) emitStage("speaking");
+              if (stage === "done" && isLast) emitStage("done");
+            }
+          : undefined;
         promises.push(
           new Promise<void>((resolve, reject) => {
-            session.speechQueue.push({ text: chunkText, wavPromise, resolve, reject });
+            session.speechQueue.push({
+              text: chunkText,
+              wavPromise,
+              onStage: chunkStage,
+              resolve,
+              reject,
+            });
           }),
         );
       }
@@ -1379,12 +1415,14 @@ export class DiscordVoiceManager {
   private async playElvenReaderStream(
     session: GuildVoiceSession,
     text: string,
+    onStage?: (stage: VoiceSpeakStage) => void,
   ): Promise<void> {
     const startedAt = Date.now();
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), this.ttsTimeoutMs);
     timer.unref();
     session.activeTtsAbort = abortController;
+    onStage?.("generating");
 
     const payload: Record<string, unknown> = {
       text,
@@ -1439,6 +1477,7 @@ export class DiscordVoiceManager {
         }
         prebufferChunks.length = 0;
         const resource = createAudioResource(pcmOut, { inputType: StreamType.Raw });
+        onStage?.("speaking");
         session.player.play(resource);
         this.log(
           `TTS streaming (${engine}@${sr}Hz, TTFA=${ttfaMs}ms, voice=${this.elvenreaderVoice}) for guild ${session.guildId}`,
@@ -1541,6 +1580,7 @@ export class DiscordVoiceManager {
             this.log(
               `TTS cache HIT (${Math.round(cachedPcm.byteLength / 1024)}KB, 0ms synth) for guild ${session.guildId}`,
             );
+            next.onStage?.("speaking");
             const resource = createAudioResource(Readable.from([cachedPcm]), {
               inputType: StreamType.Raw,
             });
@@ -1551,17 +1591,20 @@ export class DiscordVoiceManager {
             } catch {
               // Player interrupted by barge-in or !stop
             }
+            next.onStage?.("done");
             next.resolve();
             continue;
           }
 
           if (this.ttsProvider === "elvenreader" && !next.wavPromise) {
             try {
-              await this.playElvenReaderStream(session, next.text);
+              await this.playElvenReaderStream(session, next.text, next.onStage);
+              next.onStage?.("done");
               next.resolve();
               continue;
             } catch (elvenErr) {
               if (session.destroyed) {
+                next.onStage?.("done");
                 next.resolve();
                 break;
               }
@@ -1577,6 +1620,9 @@ export class DiscordVoiceManager {
           }
 
           const startedAt = Date.now();
+          if (!next.wavPromise) {
+            next.onStage?.("generating");
+          }
           const wav = next.wavPromise
             ? await next.wavPromise
             : await synthesizeSpeechWav(next.text, {
@@ -1591,6 +1637,7 @@ export class DiscordVoiceManager {
                 fetchFn: this.fetchFn,
               });
           if (session.destroyed) {
+            next.onStage?.("done");
             next.resolve();
             break;
           }
@@ -1612,6 +1659,7 @@ export class DiscordVoiceManager {
               pcm48k ? "raw-pcm" : "ffmpeg"
             }) for guild ${session.guildId}`,
           );
+          next.onStage?.("speaking");
           session.player.play(resource);
           try {
             await entersState(session.player, AudioPlayerStatus.Playing, 5_000);
@@ -1619,11 +1667,13 @@ export class DiscordVoiceManager {
           } catch {
             // Player stopped (e.g. barge-in or !stop) or timed out
           }
+          next.onStage?.("done");
           next.resolve();
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           session.lastError = msg;
           this.log(`TTS playback failed in guild ${session.guildId}: ${msg}`);
+          next.onStage?.("done");
           next.resolve(); // Never crash turn delivery on TTS failure
         }
       }
