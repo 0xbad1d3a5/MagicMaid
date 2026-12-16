@@ -380,18 +380,31 @@ export class VoiceCoordinator {
     }
 
     let finalized = !showIndicator;
+    let sawStageCallback = false;
+    let spokeStarted = false;
     const finalize = () => {
       if (finalized) return;
       finalized = true;
+      const didSpeak = !sawStageCallback || spokeStarted;
+      const lastErr = this.voiceManager?.getSessionStatus(voiceContext.guildId)?.last_error ?? null;
+      const lineToPost = didSpeak
+        ? auditLine
+        : lastErr
+          ? `⚠️ **Teto** *(${targetLabel} — TTS failed)*: ${sanitizedOut}`
+          : `⏹️ **Teto** *(${targetLabel} — stopped before speaking)*: ${sanitizedOut}`;
       void (indicator ? indicator.clear() : Promise.resolve()).finally(() => {
-        this.postVoiceAudit(voiceContext.voiceChannelId, auditLine);
+        this.postVoiceAudit(voiceContext.voiceChannelId, lineToPost);
       });
     };
 
     void this.voiceManager
       .speak(voiceContext.guildId, sanitizedOut, {
         onStage: (stage) => {
-          if (stage === "speaking" || stage === "done") {
+          sawStageCallback = true;
+          if (stage === "speaking") {
+            spokeStarted = true;
+            finalize();
+          } else if (stage === "done") {
             finalize();
           }
         },
@@ -708,6 +721,7 @@ export class VoiceCoordinator {
       runtime.voiceFastBusy ||
       Boolean(runtime.voicePendingBatch) ||
       Boolean(vcSession?.speaking) ||
+      transcript.interruptedSpeaking === true ||
       now <= runtime.voiceActiveUntilMs;
 
     // 1. Explicit cancel/hush phrases ("stop", "nevermind", "wait", "shut up") immediately
@@ -752,6 +766,11 @@ export class VoiceCoordinator {
         `-# 🔇 **${displayName}** *(ignored — no wake word)*: ${spokenText}`,
       );
       return;
+    }
+
+    // Interrupt active TTS when addressed with "Hey Teto" in fallback ASR mode (acoustic mode already stopped it)
+    if (vcSession?.speaking && (acousticallyWoken || wakeMatch.matched)) {
+      this.voiceManager?.stopSpeaking(transcript.guildId);
     }
 
     // Refresh follow-up window on accepted speech

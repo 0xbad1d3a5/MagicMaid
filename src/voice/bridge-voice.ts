@@ -68,7 +68,9 @@ const MAX_UTTERANCE_MS = 30_000;
 const PRE_ROLL_MS = 300; // Keep 300ms of pre-onset PCM so soft first syllables ("Hey...") are never clipped
 const ONSET_SPEECH_RMS = 120; // Sensitive onset gate to capture breathy "H-" starts before full speech RMS
 const MIN_SPEECH_RMS = 380; // Out of 32768 int16 full-scale; filters mic clicks, breaths & speaker bleed
-const BARGE_IN_VOICED_MS = 240; // Require ~240ms of real speech before cutting off Teto's TTS
+const MIN_STOP_CHECK_MS = 200; // Minimum voiced audio while Teto is speaking before checking ASR for "stop"
+const MAX_STOP_CHECK_MS = 2_500; // Upper bound for quick bare-"stop" check while Teto is speaking
+const STOP_ABORT_REASON = Symbol("voice-stop");
 const VOICE_JOIN_TIMEOUT_MS = 15_000;
 const VOICE_RECONNECT_GRACE_MS = 5_000;
 const MAX_DEBUG_RECORDING_FILES = 24;
@@ -210,6 +212,21 @@ export function isVoiceCancelCommand(
   );
 }
 
+/**
+ * Strict bare-utterance check used while Teto is actively speaking in openWakeWord mode:
+ * only explicit "stop" phrases interrupt playback without saying "Hey Teto".
+ */
+export function isVoiceStopInterrupt(text: string): boolean {
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.,!?;:…"'~-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+  return /^stop(?:\s+(?:talking|it))?(?:\s+please)?$/i.test(normalized);
+}
+
 export interface VoiceTranscriptEvent {
   guildId: string;
   voiceChannelId: string;
@@ -220,6 +237,8 @@ export interface VoiceTranscriptEvent {
   durationSeconds: number;
   /** True when acoustically verified by the local openWakeWord ONNX detector ("Hey Teto"). */
   wakeWordDetected?: boolean;
+  /** True when this utterance already interrupted active TTS (e.g. "Hey Teto" or bare "stop"). */
+  interruptedSpeaking?: boolean;
 }
 
 export interface VoiceTranscribeStateEvent {
@@ -1662,7 +1681,7 @@ export class DiscordVoiceManager {
       item.resolve();
     }
     if (session.activeTtsAbort) {
-      session.activeTtsAbort.abort();
+      session.activeTtsAbort.abort(STOP_ABORT_REASON);
       session.activeTtsAbort = null;
     }
     session.speakingNow = false;
@@ -1812,15 +1831,23 @@ export class DiscordVoiceManager {
     }
 
     try {
-      const res = await this.fetchFn(this.elvenreaderUrl, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${this.elvenreaderToken}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(payload),
-        signal: abortController.signal,
-      });
+      let res: Response;
+      try {
+        res = await this.fetchFn(this.elvenreaderUrl, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${this.elvenreaderToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: abortController.signal,
+        });
+      } catch (err) {
+        if (abortController.signal.aborted && abortController.signal.reason === STOP_ABORT_REASON) {
+          return;
+        }
+        throw err;
+      }
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");
@@ -1949,6 +1976,7 @@ export class DiscordVoiceManager {
     try {
       while (!session.destroyed && session.speechQueue.length > 0) {
         const next = session.speechQueue.shift()!;
+        session.lastError = null;
         try {
           // Instant (<2ms) cached 48kHz stereo PCM playback path!
           const cachedPcm = this.getCachedPcm48k(next.text);
@@ -2093,10 +2121,14 @@ export class DiscordVoiceManager {
       // Acoustic wake-word streaming state (active whenever openWakeWord models are loaded)
       let wwStream: OpenWakeWordStream | null = null;
       let wwMode: "idle" | "wake_armed" | "capturing_command" = "idle";
+      let wakeInterruptedSpeaking = false;
       let postWakeTail: Buffer[] = [];
       let postWakeTailBytes = 0;
       let wwDebugRing: Buffer[] = [];
       let wwDebugRingBytes = 0;
+      let speakingCheckChunks: Buffer[] = [];
+      let speakingCheckBytes = 0;
+      const maxStopCheckBytes = (ASR_SAMPLE_RATE * 2 * MAX_STOP_CHECK_MS) / 1000;
       let idleVoicedMs = 0;
       let idlePeakScore = 0;
       let wwAwaitCommandTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2109,8 +2141,6 @@ export class DiscordVoiceManager {
       let inUtterance = false;
       let pcmChunks: Buffer[] = [];
       let totalPcmBytes = 0;
-      let voicedMs = 0;
-      let bargedIn = false;
       let silenceTimer: ReturnType<typeof setTimeout> | null = null;
       let closed = false;
 
@@ -2166,13 +2196,13 @@ export class DiscordVoiceManager {
         }
         const capturedChunks = pcmChunks;
         const capturedBytes = totalPcmBytes;
+        const interruptedSpeaking = wakeInterruptedSpeaking;
         wwMode = "idle";
+        wakeInterruptedSpeaking = false;
         pcmChunks = [];
         totalPcmBytes = 0;
         postWakeTail = [];
         postWakeTailBytes = 0;
-        voicedMs = 0;
-        bargedIn = false;
         if (wwStream && !closed && !session.destroyed) {
           void wwStream.warmSilence().catch(() => {});
         }
@@ -2194,6 +2224,7 @@ export class DiscordVoiceManager {
         const wav = encodePcm16ToWav(pcm16kMono, ASR_SAMPLE_RATE, 1);
         void this.transcribeAndEmit(session, userId, wav, durationSeconds, {
           wakeWordDetected: true,
+          interruptedSpeaking,
         });
       };
 
@@ -2219,6 +2250,9 @@ export class DiscordVoiceManager {
           wwDebugRing = [];
           wwDebugRingBytes = 0;
         }
+        speakingCheckChunks = [];
+        speakingCheckBytes = 0;
+        wakeInterruptedSpeaking = session.speakingNow;
         if (session.speakingNow) {
           this.stopSpeakingSession(session);
         }
@@ -2258,8 +2292,6 @@ export class DiscordVoiceManager {
         totalPcmBytes = 0;
         preRollChunks = [];
         preRollBytes = 0;
-        voicedMs = 0;
-        bargedIn = false;
 
         if (session.destroyed || this.disposed || capturedBytes === 0) {
           return;
@@ -2315,17 +2347,8 @@ export class DiscordVoiceManager {
 
           const frameRms = computePcm16Rms(decoded);
 
-          // Speech-gated barge-in: require ~240ms of real speech (above noise floor)
-          // before interrupting Teto's TTS so mic clicks/breaths don't cut her off.
-          if (session.speakingNow && !bargedIn && frameRms >= MIN_SPEECH_RMS) {
-            voicedMs += (decoded.length / bytesPerSecond) * 1000;
-            if (voicedMs >= BARGE_IN_VOICED_MS) {
-              bargedIn = true;
-              this.stopSpeakingSession(session);
-            }
-          }
-
           // Path A: Streaming in-process openWakeWord acoustic detector ("Hey Teto")
+          // Only "Hey Teto" (above) or an explicit "stop" (checked below while speaking) interrupts TTS.
           if (wwStream) {
             if (wwMode === "idle") {
               postWakeTail.push(decoded);
@@ -2344,6 +2367,10 @@ export class DiscordVoiceManager {
               while (wwDebugRingBytes > wwDebugRingMaxBytes && wwDebugRing.length > 1) {
                 const dropped = wwDebugRing.shift()!;
                 wwDebugRingBytes -= dropped.length;
+              }
+              if (session.speakingNow && speakingCheckBytes < maxStopCheckBytes) {
+                speakingCheckChunks.push(pcm16k);
+                speakingCheckBytes += pcm16k.length;
               }
               const activeStream = wwStream;
               void activeStream
@@ -2374,11 +2401,34 @@ export class DiscordVoiceManager {
                       triggerAcousticWake(res.maxScore);
                       return;
                     }
-                    if (wwMode === "idle" && idleVoicedMs >= MIN_UTTERANCE_MS) {
-                      const dur = idleVoicedMs / 1000;
-                      const peak = idlePeakScore;
-                      idleVoicedMs = 0;
-                      idlePeakScore = 0;
+                    if (wwMode !== "idle") return;
+                    const durMs = idleVoicedMs;
+                    const dur = durMs / 1000;
+                    const peak = idlePeakScore;
+                    const stopChunks = speakingCheckChunks;
+                    const stopBytes = speakingCheckBytes;
+                    idleVoicedMs = 0;
+                    idlePeakScore = 0;
+                    speakingCheckChunks = [];
+                    speakingCheckBytes = 0;
+
+                    if (
+                      session.speakingNow &&
+                      stopBytes > 0 &&
+                      durMs >= MIN_STOP_CHECK_MS &&
+                      durMs <= MAX_STOP_CHECK_MS
+                    ) {
+                      void this.checkSpeakingStopCommand(
+                        session,
+                        userId,
+                        Buffer.concat(stopChunks, stopBytes),
+                        dur,
+                        peak,
+                      );
+                      return;
+                    }
+
+                    if (durMs >= MIN_UTTERANCE_MS) {
                       try {
                         this.onNoWakeAudio?.({
                           guildId: session.guildId,
@@ -2391,9 +2441,6 @@ export class DiscordVoiceManager {
                       } catch {
                         // Ignore callback errors
                       }
-                    } else if (wwMode === "idle") {
-                      idleVoicedMs = 0;
-                      idlePeakScore = 0;
                     }
                   })
                   .catch(() => {});
@@ -2507,12 +2554,75 @@ export class DiscordVoiceManager {
     });
   }
 
+  private async checkSpeakingStopCommand(
+    session: GuildVoiceSession,
+    userId: string,
+    pcm16k: Buffer,
+    durationSeconds: number,
+    peakScore: number,
+  ): Promise<void> {
+    if (session.destroyed || this.disposed) return;
+    const emitNoWake = () => {
+      if (durationSeconds * 1000 < MIN_UTTERANCE_MS) return;
+      try {
+        this.onNoWakeAudio?.({
+          guildId: session.guildId,
+          voiceChannelId: session.voiceChannelId,
+          textChannelId: session.textChannelId,
+          userId,
+          durationSeconds,
+          peakScore,
+        });
+      } catch {
+        // Ignore callback errors
+      }
+    };
+
+    const rms = computePcm16Rms(pcm16k);
+    if (rms < MIN_SPEECH_RMS) {
+      emitNoWake();
+      return;
+    }
+
+    const wav = encodePcm16ToWav(pcm16k, ASR_SAMPLE_RATE, 1);
+    try {
+      const parsed = await transcribeWavBuffer(wav, {
+        asrUrl: this.asrUrl,
+        asrModel: this.asrModel,
+        asrPrompt: "stop, stop talking, stop please",
+        timeoutMs: Math.min(this.asrTimeoutMs, 5_000),
+        fetchFn: this.fetchFn,
+      });
+      const text = parsed.text.trim();
+      if (text && isVoiceStopInterrupt(text)) {
+        if (session.speakingNow) {
+          this.stopSpeakingSession(session);
+        }
+        this.log(`VC stop interrupt from ${userId} (${durationSeconds.toFixed(1)}s): "${text}"`);
+        this.onTranscript?.({
+          guildId: session.guildId,
+          voiceChannelId: session.voiceChannelId,
+          textChannelId: session.textChannelId,
+          userId,
+          text,
+          language: parsed.language,
+          durationSeconds,
+          interruptedSpeaking: true,
+        });
+        return;
+      }
+    } catch {
+      // Ignore transient ASR error during background stop-word check; keep speaking
+    }
+    emitNoWake();
+  }
+
   private async transcribeAndEmit(
     session: GuildVoiceSession,
     userId: string,
     wav: Buffer,
     durationSeconds: number,
-    options: { wakeWordDetected?: boolean } = {},
+    options: { wakeWordDetected?: boolean; interruptedSpeaking?: boolean } = {},
   ): Promise<void> {
     const startedAt = Date.now();
     let transcribeEnded = false;
@@ -2592,6 +2702,7 @@ export class DiscordVoiceManager {
         language: parsed.language,
         durationSeconds,
         wakeWordDetected: options.wakeWordDetected,
+        interruptedSpeaking: options.interruptedSpeaking,
       });
     } catch (err) {
       emitTranscribeEnd();

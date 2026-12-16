@@ -12,6 +12,7 @@ import {
   downsampleStereo48kToMono16k,
   encodePcm16ToWav,
   isVoiceCancelCommand,
+  isVoiceStopInterrupt,
   matchWakeWord,
   parseVoiceDelegateDirective,
   pcm16MonoTo48kStereo,
@@ -2153,6 +2154,124 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("only interrupts TTS on Hey Teto or stop (ignoring background speech) and aborts cleanly without TTS error", async () => {
+    assert.equal(isVoiceStopInterrupt("stop"), true);
+    assert.equal(isVoiceStopInterrupt("Stop."), true);
+    assert.equal(isVoiceStopInterrupt("stop talking please"), true);
+    assert.equal(isVoiceStopInterrupt("wait"), false);
+    assert.equal(isVoiceStopInterrupt("hold on"), false);
+    assert.equal(isVoiceStopInterrupt("don't stop"), false);
+    assert.equal(isVoiceStopInterrupt("just talking in the background"), false);
+
+    let asrReply = "oh cool let me see";
+    const transcripts: Array<{ text: string; interruptedSpeaking?: boolean }> = [];
+    const noWakeEvents: number[] = [];
+    const logs: string[] = [];
+    let abortableFetchStarted = false;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/v1/audio/transcriptions")) {
+        return new Response(JSON.stringify({ text: asrReply }), { status: 200 });
+      }
+      if (url.endsWith("/api/tts")) {
+        abortableFetchStarted = true;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("This operation was aborted", "AbortError"));
+          });
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const vm = new DiscordVoiceManager({
+      enabled: true,
+      allowedUserIds: [USER_ID],
+      ttsProvider: "elvenreader",
+      elvenreaderUrl: "http://127.0.0.1:3950/api/tts",
+      elvenreaderToken: "tok",
+      elvenreaderVoice: "your-voice-id",
+      fetchFn: mockFetch,
+      onTranscript: (ev) => transcripts.push({ text: ev.text, interruptedSpeaking: ev.interruptedSpeaking }),
+      onNoWakeAudio: () => noWakeEvents.push(1),
+      onLog: (m) => logs.push(m),
+    });
+
+    try {
+      const fakeSession = {
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        connection: { state: { status: "ready" }, destroy() {} },
+        player: { state: { status: "idle" }, play() {}, stop() {} },
+        speakReplies: true,
+        activeStreams: new Set<string>(),
+        listenerCleanups: new Map<string, () => void>(),
+        speechQueue: [],
+        activeTtsAbort: null as AbortController | null,
+        speakingNow: false,
+        utterancesTranscribed: 0,
+        lastTranscriptAt: null,
+        lastError: null as string | null,
+        destroyed: false,
+      };
+      (vm as unknown as { sessions: Map<string, unknown> }).sessions.set(GUILD_ID, fakeSession);
+
+      // Start an ElvenReader TTS request that stays in-flight (simulating generation before first audio)
+      const speakPromise = vm.speak(GUILD_ID, "Here is a long summary of all projects.", { force: true });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(abortableFetchStarted, true);
+      assert.equal(fakeSession.speakingNow, true);
+
+      // Loud 16kHz mono PCM above MIN_SPEECH_RMS
+      const loudPcm = Buffer.alloc(16_000 * 2 * 0.6);
+      for (let i = 0; i < loudPcm.length / 2; i += 1) {
+        loudPcm.writeInt16LE(i % 2 === 0 ? 4000 : -4000, i * 2);
+      }
+
+      // 1. Non-stop chatter while Teto is speaking does NOT interrupt TTS
+      await (
+        vm as unknown as {
+          checkSpeakingStopCommand: (
+            s: typeof fakeSession,
+            u: string,
+            pcm: Buffer,
+            d: number,
+            p: number,
+          ) => Promise<void>;
+        }
+      ).checkSpeakingStopCommand(fakeSession, USER_ID, loudPcm, 0.6, 0.01);
+      assert.equal(fakeSession.speakingNow, true, "Casual speech must not interrupt active TTS");
+      assert.equal(transcripts.length, 0);
+      assert.equal(noWakeEvents.length, 1);
+
+      // 2. Explicit "Stop." while Teto is speaking DOES interrupt TTS cleanly with no error
+      asrReply = "Stop.";
+      await (
+        vm as unknown as {
+          checkSpeakingStopCommand: (
+            s: typeof fakeSession,
+            u: string,
+            pcm: Buffer,
+            d: number,
+            p: number,
+          ) => Promise<void>;
+        }
+      ).checkSpeakingStopCommand(fakeSession, USER_ID, loudPcm, 0.6, 0.01);
+      await speakPromise;
+      assert.equal(fakeSession.speakingNow, false);
+      assert.equal(fakeSession.lastError, null, "Intentional stop must not record a TTS failure");
+      assert.ok(
+        !logs.some((l) => /TTS playback failed/i.test(l)),
+        "Intentional stop must not log TTS playback failed",
+      );
+      assert.deepEqual(transcripts, [{ text: "Stop.", interruptedSpeaking: true }]);
+    } finally {
+      vm.dispose();
     }
   });
 });
