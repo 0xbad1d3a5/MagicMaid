@@ -695,6 +695,8 @@ export function prepareTextForSpeech(markdown: string, maxChars = 650): string {
   text = text.replace(/\.\s*\./g, ".");
   // Expand raw English numbers/units so bilingual TTS never slips into Chinese
   text = expandEnglishNumbersAndUnits(text);
+  // Pure English phonetic respelling so VoxCPM2 pronounces "Teto" as "Teh-to" instead of "Ti-to"
+  text = text.replace(/\bteto\b/gi, "Tetto");
   text = text.replace(/\s+/g, " ").trim();
 
   if (text.length <= maxChars) {

@@ -130,7 +130,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     assert.match(spoken, /posted the code block in chat/i);
     assert.equal(
       prepareTextForSpeech("Welcome back, Goshujin-sama! Kasane Teto and Teto's tea are ready."),
-      "Welcome back, Goshujin-sama! Kasane Teto and Teto's tea are ready.",
+      "Welcome back, Goshujin-sama! Kasane Tetto and Tetto's tea are ready.",
     );
     assert.equal(
       prepareTextForSpeech("Latency is 3.1 to 3.5 seconds (500 ms silence, Qwen3 ASR, claude-haiku-5.5)."),
