@@ -66,9 +66,9 @@ export interface VoiceCoordinatorDeps {
   log(message: string): void;
 }
 
-// Copilot CLI ignores an empty `--available-tools` list and falls back to all built-in tools;
-// a non-matching sentinel forces `availableToolCount: 0` and `toolTokenCount: 0` (~15k tokens saved/turn).
-const VOICE_NO_TOOLS_SENTINEL = ["__none__"] as const;
+// Passing `--available-tools=` as a single argv token explicitly sets an empty tool allowlist
+// (`availableToolCount: 0`, `toolTokenCount: 0`) without triggering an unknown-tool info banner.
+const VOICE_NO_TOOLS_ARG = "--available-tools=";
 
 function resolveVoiceDisabledMcpServers(config: CopilotBridgeConfig): string[] {
   const names = new Set<string>(["discord", ...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)]);
@@ -1257,6 +1257,7 @@ export class VoiceCoordinator {
 
     const disableMcpServers = resolveVoiceDisabledMcpServers(this.deps.config);
     const denyTools = [...(this.deps.config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)];
+    const voicePrefixArgs = [...invocation.prefixArgs, VOICE_NO_TOOLS_ARG];
 
     if (this.deps.acpDaemonClient) {
       const envRecord: Record<string, string> = {};
@@ -1270,7 +1271,7 @@ export class VoiceCoordinator {
         workerKey: `voice:${runtime.userId}`,
         spec: {
           command: invocation.command,
-          prefixArgs: invocation.prefixArgs,
+          prefixArgs: voicePrefixArgs,
           cwd,
           env: envRecord,
           allowAll: false,
@@ -1282,7 +1283,7 @@ export class VoiceCoordinator {
           noCustomInstructions: true,
           disableBuiltinMcps: true,
           disableMcpServers,
-          availableTools: [...VOICE_NO_TOOLS_SENTINEL],
+          availableTools: [],
           denyTools,
           initialModel: runtime.voiceModel,
           initialReasoningEffort: runtime.voiceReasoningEffort,
@@ -1301,7 +1302,7 @@ export class VoiceCoordinator {
     // Bigger tasks needing tools or deep reasoning are delegated to the user's main session ACP.
     runtime.voiceAcpClient = new CopilotAcpClient({
       command: invocation.command,
-      prefixArgs: invocation.prefixArgs,
+      prefixArgs: voicePrefixArgs,
       cwd,
       env: sanitizedEnv,
       allowAll: false,
@@ -1313,7 +1314,7 @@ export class VoiceCoordinator {
       noCustomInstructions: true,
       disableBuiltinMcps: true,
       disableMcpServers,
-      availableTools: [...VOICE_NO_TOOLS_SENTINEL],
+      availableTools: [],
       denyTools,
       initialModel: runtime.voiceModel,
       initialReasoningEffort: runtime.voiceReasoningEffort,
