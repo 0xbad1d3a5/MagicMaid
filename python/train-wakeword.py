@@ -85,16 +85,16 @@ VAL_VOICES = [
     "en-NZ-MollyNeural",
 ]
 
-# Positive phrases (short/isolated + phonetic variants so both "Teh-toh" and "Tee-toh" are covered)
+# Positive phrases: ONLY short-/ɛ/ "Teh-toh" spellings so English TTS never generates "Tee-toh" ("Tito")
 POSITIVE_PHRASES = [
     "Hey Tetto",
     "Hey, Tetto",
-    "Hey Teto",
-    "Hey, Teto",
-    "Hey Tet-o",
     "Hey Tetto!",
-    "Hey Teto!",
+    "Hey Tet-o",
+    "Hey, Tet-o",
     "Hey Teh-toh",
+    "Hey, Teh-toh",
+    "Hey Tett-o",
 ]
 
 # Adversarial hard negatives: bare "Teto", other "Hey <X>", and general speech
@@ -127,6 +127,9 @@ HARD_NEGATIVE_PHRASES = [
     "Hey everyone",
     "Hey Jordan",
     "Hey Yuki",
+    "Hey Tito",
+    "Hey, Tito",
+    "Hey Teeto",
     "Hey Toto",
     "Hey, Toto",
     "Hey Tuto",
@@ -265,7 +268,7 @@ async def generate_tts_corpus() -> tuple[list[Path], list[Path], list[Path], lis
             for rate in rates_pos:
                 pitch = pitches_pos[idx % len(pitches_pos)]
                 idx += 1
-                fn = TTS_CACHE_DIR / "pos_train" / f"{voice}_{idx:04d}.wav"
+                fn = TTS_CACHE_DIR / "pos_train_v22" / cache_key(voice, phrase, rate, pitch)
                 tasks_pos_tr.append(synth_one(sem, phrase, voice, rate, pitch, fn))
 
     idx = 0
@@ -273,7 +276,7 @@ async def generate_tts_corpus() -> tuple[list[Path], list[Path], list[Path], lis
         for phrase in POSITIVE_PHRASES[:6]:
             for rate in ["-10%", "+0%", "+10%"]:
                 idx += 1
-                fn = TTS_CACHE_DIR / "pos_val" / f"{voice}_{idx:04d}.wav"
+                fn = TTS_CACHE_DIR / "pos_val_v22" / cache_key(voice, phrase, rate, "+0Hz")
                 tasks_pos_va.append(synth_one(sem, phrase, voice, rate, "+0Hz", fn))
 
     idx = 0
