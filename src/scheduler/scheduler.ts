@@ -29,6 +29,7 @@ export interface ScheduledTask {
   parent_channel_id: string | null;
   action_kind: ScheduleActionKind;
   session_mode: ScheduleSessionMode;
+  dm_owner: boolean;
   payload: string;
   schedule_kind: ScheduleKind;
   run_at: string | null;
@@ -51,6 +52,7 @@ export interface CreateScheduleInput {
   channel_id: string;
   action_kind: ScheduleActionKind;
   session_mode?: ScheduleSessionMode;
+  dm_owner?: boolean;
   payload: string;
   schedule_kind: ScheduleKind;
   run_at?: string;
@@ -329,6 +331,7 @@ export class Scheduler {
           : null,
       action_kind: actionKind,
       session_mode: r.session_mode === "fresh_thread" ? "fresh_thread" : "current",
+      dm_owner: r.dm_owner !== false,
       payload,
       schedule_kind: scheduleKind,
       run_at: typeof r.run_at === "string" ? r.run_at : null,
@@ -689,6 +692,7 @@ export class Scheduler {
       parent_channel_id: parentChannelId,
       action_kind: actionKind,
       session_mode: sessionMode,
+      dm_owner: input.dm_owner !== false,
       payload,
       schedule_kind: input.schedule_kind,
       run_at: input.schedule_kind === "once" ? nextRunAt : null,
@@ -1044,10 +1048,11 @@ export function formatSchedulesListForDiscord(
     const kindIcon = task.action_kind === "prompt" ? "🤖" : "💬";
     const ownerPart = options.includeOwner ? ` · <@${task.owner_user_id}>` : "";
     const modePart = task.action_kind === "prompt" && task.session_mode === "fresh_thread" ? " · fresh thread" : "";
+    const dmPart = task.dm_owner === false ? " · no DM" : "";
     const preview = task.payload.replace(/\s+/g, " ").slice(0, 70);
     const ellipsis = task.payload.length > 70 ? "…" : "";
     lines.push(
-      `• \`${task.id}\` ${kindIcon} **${task.name}** — ${formatScheduleCadence(task)} · next ${timePart} · <#${task.channel_id}>${modePart}${ownerPart}`,
+      `• \`${task.id}\` ${kindIcon} **${task.name}** — ${formatScheduleCadence(task)} · next ${timePart} · <#${task.channel_id}>${modePart}${dmPart}${ownerPart}`,
     );
     lines.push(`  ↳ *${preview}${ellipsis}*`);
   }

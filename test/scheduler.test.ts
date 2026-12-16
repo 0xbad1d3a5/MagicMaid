@@ -210,6 +210,7 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         parent_channel_id: null,
         action_kind: "message",
         session_mode: "current",
+        dm_owner: true,
         payload: "Catch up!",
         schedule_kind: "once",
         run_at: new Date(nowMs - 5 * 60_000).toISOString(),
@@ -234,6 +235,7 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         parent_channel_id: null,
         action_kind: "message",
         session_mode: "current",
+        dm_owner: true,
         payload: "Too late!",
         schedule_kind: "once",
         run_at: new Date(nowMs - 48 * 60 * 60_000).toISOString(),
@@ -258,6 +260,7 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         parent_channel_id: null,
         action_kind: "message",
         session_mode: "current",
+        dm_owner: true,
         payload: "Periodic",
         schedule_kind: "interval",
         run_at: null,
@@ -874,6 +877,200 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       assert.equal(seenPrompts.length, 1);
       assert.match(seenPrompts[0], /Explicit !schedule create request/);
       assert.match(seenPrompts[0], /ping me in 1 minute/);
+    } finally {
+      scheduler.stop();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("DMs the task owner with a thread jump link for scheduled messages and prompts, supports dm_owner=false, and tolerates DM failures", async () => {
+    const tmpDir = makeTempDir("magic-maid-sched-dm-");
+    const DM_CHANNEL_ID = "666666666666666666";
+    const sent: Array<{ id: string; channelId: string; content: string }> = [];
+    const openedDms: string[] = [];
+    let failDm = false;
+    let msgSeq = 1;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      async openDm(userId) {
+        openedDms.push(userId);
+        if (failDm) {
+          throw new Error("Discord API error (HTTP 403): Cannot send messages to this user (Discord code 50007)");
+        }
+        return {
+          channel_id: DM_CHANNEL_ID,
+          type: 1,
+          type_name: "dm",
+          recipient: { id: userId, username: "admin", global_name: "Admin" },
+        };
+      },
+      async sendMessage(channelId, content) {
+        const id = `82000000000000000${msgSeq++}`;
+        sent.push({ id, channelId, content: content ?? "" });
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      async editMessage(channelId, messageId, content) {
+        return {
+          id: messageId,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: new Date().toISOString(),
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      async deleteMessage(channelId, messageId) {
+        return { deleted: true as const, channel_id: channelId, message_id: messageId };
+      },
+      async addReaction(channelId, messageId, emoji) {
+        return { added: true as const, channel_id: channelId, message_id: messageId, emoji };
+      },
+      async triggerTyping() {},
+      async getChannel(channelId) {
+        if (channelId === THREAD_ID) {
+          return {
+            id: THREAD_ID,
+            guild_id: GUILD_ID,
+            type: 11,
+            name: "Reminders",
+            parent_id: CHANNEL_ID,
+            owner_id: ADMIN_ID,
+            thread_metadata: { archived: false, auto_archive_duration: 1440 },
+          };
+        }
+        return { id: channelId, guild_id: GUILD_ID, type: 0, name: "general", parent_id: null };
+      },
+    };
+
+    const bridge = new CopilotBridge({
+      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false }),
+      client: fakeClient,
+      cliRunner: async () => ({
+        stdout: "All services are healthy!",
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+      }),
+    });
+
+    const scheduler = new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"),
+      getUserRole: (uid) => bridge.getUserRole(uid),
+      isChannelAllowed: (cid, parent) => bridge.isChannelAllowed(cid, parent),
+      resolveChannelInfo: (cid) => bridge.resolveScheduleChannelInfo(cid),
+      executeMessage: (t) => bridge.executeScheduledMessage(t),
+      executePrompt: (t) => bridge.executeScheduledPrompt(t),
+    });
+    bridge.attachScheduler(scheduler);
+
+    try {
+      const future = new Date(Date.now() + 3600_000).toISOString();
+
+      // 1. Static message schedule posts in thread AND DMs owner with jump link
+      const msgTask = await scheduler.createTask(
+        {
+          name: "Tea timer",
+          channel_id: THREAD_ID,
+          action_kind: "message",
+          payload: `<@${ADMIN_ID}> Tea is steeped!`,
+          schedule_kind: "once",
+          run_at: future,
+        },
+        { userId: ADMIN_ID, role: "admin" },
+      );
+      assert.equal(msgTask.dm_owner, true);
+      await scheduler.runTaskNow(msgTask.id, { userId: ADMIN_ID, role: "admin" });
+
+      const threadMsg = sent.find((m) => m.channelId === THREAD_ID && m.content.includes("Tea is steeped!"));
+      assert.ok(threadMsg, "expected scheduled message in thread");
+      const dmMsg = sent.find((m) => m.channelId === DM_CHANNEL_ID && m.content.includes("Tea timer"));
+      assert.ok(dmMsg, "expected DM notification for scheduled message");
+      assert.ok(
+        dmMsg.content.includes(
+          `https://discord.com/channels/${GUILD_ID}/${THREAD_ID}/${threadMsg.id} **Reminders**`,
+        ),
+        `expected message jump link followed by thread name in DM, got: ${dmMsg.content}`,
+      );
+
+      // 2. Scheduled prompt posts reply in thread AND DMs owner with reply preview + jump link
+      const promptTask = await scheduler.createTask(
+        {
+          name: "Health check",
+          channel_id: THREAD_ID,
+          action_kind: "prompt",
+          payload: "Check service health",
+          schedule_kind: "once",
+          run_at: future,
+        },
+        { userId: ADMIN_ID, role: "admin" },
+      );
+      await scheduler.runTaskNow(promptTask.id, { userId: ADMIN_ID, role: "admin" });
+      await bridge.waitForIdle();
+
+      const replyMsg = sent.find((m) => m.channelId === THREAD_ID && m.content.includes("All services are healthy!"));
+      assert.ok(replyMsg, "expected scheduled prompt reply in thread");
+      const promptDm = sent.find((m) => m.channelId === DM_CHANNEL_ID && m.content.includes("Health check"));
+      assert.ok(promptDm, "expected DM notification for scheduled prompt");
+      assert.ok(promptDm.content.includes("All services are healthy!"));
+      assert.ok(
+        promptDm.content.includes(
+          `https://discord.com/channels/${GUILD_ID}/${THREAD_ID}/${replyMsg.id} **Reminders**`,
+        ),
+        `expected message jump link followed by thread name in prompt DM, got: ${promptDm.content}`,
+      );
+
+      // 3. dm_owner: false skips DM while still posting in thread
+      const dmCountBefore = sent.filter((m) => m.channelId === DM_CHANNEL_ID).length;
+      const quietTask = await scheduler.createTask(
+        {
+          name: "Quiet ping",
+          channel_id: THREAD_ID,
+          action_kind: "message",
+          payload: "Thread only!",
+          schedule_kind: "once",
+          run_at: future,
+          dm_owner: false,
+        },
+        { userId: ADMIN_ID, role: "admin" },
+      );
+      assert.equal(quietTask.dm_owner, false);
+      await scheduler.runTaskNow(quietTask.id, { userId: ADMIN_ID, role: "admin" });
+      assert.ok(sent.some((m) => m.channelId === THREAD_ID && m.content === "Thread only!"));
+      assert.equal(sent.filter((m) => m.channelId === DM_CHANNEL_ID).length, dmCountBefore);
+
+      // 4. DM failure (e.g. Discord 50007) does NOT fail thread delivery
+      failDm = true;
+      const resilientTask = await scheduler.createTask(
+        {
+          name: "Blocked DM test",
+          channel_id: THREAD_ID,
+          action_kind: "message",
+          payload: "Still lands in thread!",
+          schedule_kind: "once",
+          run_at: future,
+        },
+        { userId: ADMIN_ID, role: "admin" },
+      );
+      const ran = await scheduler.runTaskNow(resilientTask.id, { userId: ADMIN_ID, role: "admin" });
+      assert.equal(ran.last_error, null);
+      assert.ok(sent.some((m) => m.channelId === THREAD_ID && m.content === "Still lands in thread!"));
+      assert.ok(openedDms.includes(ADMIN_ID));
     } finally {
       scheduler.stop();
       bridge.stop();

@@ -9,6 +9,14 @@ import type {
 } from "./copilot-acp.js";
 import type { ContextTier, ReasoningEffort } from "../config.js";
 
+export interface AcpScheduledContext {
+  taskId: string;
+  taskName: string;
+  ownerUserId: string;
+  guildId: string | null;
+  dmOwner: boolean;
+}
+
 export interface AcpTurnMetadata {
   userId: string;
   channelId: string;
@@ -22,6 +30,7 @@ export interface AcpTurnMetadata {
     durationSeconds: number;
     language: string | null;
   } | null;
+  scheduledContext?: AcpScheduledContext | null;
 }
 
 export interface AcpPromptOptions {

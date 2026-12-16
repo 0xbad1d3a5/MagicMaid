@@ -652,4 +652,42 @@ describe("DiscordClient", () => {
       },
     );
   });
+
+  it("opens outbound DM channels via POST /users/@me/channels and formats 50007 errors cleanly", async () => {
+    const USER_ID = "200000000000000001";
+    const DM_CHANNEL_ID = "555555555555555555";
+    let capturedEndpoint = "";
+    let capturedBody: Record<string, unknown> | undefined;
+
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      apiBaseUrl: "https://mock.discord.test/api/v10",
+      fetchFn: async (input, init) => {
+        capturedEndpoint = String(input);
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({
+          id: DM_CHANNEL_ID,
+          type: 1,
+          recipients: [{ id: USER_ID, username: "owner_user", global_name: "Owner" }],
+        });
+      },
+    });
+
+    const dm = await client.openDm(USER_ID);
+    assert.equal(capturedEndpoint, "https://mock.discord.test/api/v10/users/@me/channels");
+    assert.deepEqual(capturedBody, { recipient_id: USER_ID });
+    assert.equal(dm.channel_id, DM_CHANNEL_ID);
+    assert.equal(dm.type_name, "dm");
+    assert.equal(dm.recipient?.id, USER_ID);
+
+    const blockedClient = new DiscordClient({
+      botToken: TEST_TOKEN,
+      fetchFn: async () =>
+        jsonResponse({ message: "Cannot send messages to this user", code: 50007 }, 403),
+    });
+    await assert.rejects(
+      () => blockedClient.sendMessage(DM_CHANNEL_ID, "hi"),
+      /Cannot send Direct Messages to this user/i,
+    );
+  });
 });

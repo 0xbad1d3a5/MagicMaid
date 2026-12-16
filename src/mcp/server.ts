@@ -633,6 +633,12 @@ export function createDiscordMcpServer(
             .describe(
               "How missed runs after downtime/sleep are handled (default: 'run_once' for once, 'skip' for recurring).",
             ),
+          dm_owner: z
+            .boolean()
+            .optional()
+            .describe(
+              "Also send a Direct Message to the schedule owner with a link to the channel/thread when triggered (default: true).",
+            ),
           owner_user_id: snowflakeSchema
             .optional()
             .describe("Optional Discord user ID who owns the schedule (defaults to the primary admin)."),
@@ -658,6 +664,7 @@ export function createDiscordMcpServer(
         timezone,
         session_mode,
         misfire_policy,
+        dm_owner,
         owner_user_id,
         guild_id,
       }) =>
@@ -680,6 +687,7 @@ export function createDiscordMcpServer(
               timezone,
               session_mode,
               misfire_policy,
+              dm_owner,
               owner_user_id,
               guild_id,
             },

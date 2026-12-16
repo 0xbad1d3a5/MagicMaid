@@ -86,6 +86,18 @@ export interface DiscordChannel {
   default_auto_archive_duration?: number;
   permission_overwrites?: DiscordPermissionOverwrite[];
   thread_metadata?: DiscordThreadMetadata;
+  recipients?: DiscordUser[];
+}
+
+export interface DmChannelSummary {
+  channel_id: string;
+  type: number;
+  type_name: string;
+  recipient: {
+    id: string;
+    username: string;
+    global_name: string | null;
+  } | null;
 }
 
 export interface ThreadSummary {
@@ -590,6 +602,9 @@ export class DiscordClient {
       if (errInfo.code === 50005 || context === "edit_message") {
         hint =
           "Discord bots can only edit their own messages. Verify the message was authored by this bot and the bot still has access to the channel.";
+      } else if (errInfo.code === 50007) {
+        hint =
+          "Cannot send Direct Messages to this user. Ensure the user shares a mutual server with the bot and allows Direct Messages from server members.";
       } else if (errInfo.code === 50001) {
         hint =
           "Missing Access: ensure the bot is a member of this server and has View Channel permission on the target channel (including private channel overrides).";
@@ -932,6 +947,27 @@ export class DiscordClient {
       { body: payload },
     );
     return summarizeMessage(created);
+  }
+
+  async openDm(userId: string): Promise<DmChannelSummary> {
+    const safeUserId = assertSnowflake(userId, "user_id");
+    const channel = await this.request<DiscordChannel>("POST", "/users/@me/channels", {
+      body: { recipient_id: safeUserId },
+    });
+    const recipient =
+      channel.recipients?.find((u) => u.id === safeUserId) ?? channel.recipients?.[0];
+    return {
+      channel_id: channel.id,
+      type: channel.type,
+      type_name: getChannelTypeName(channel.type),
+      recipient: recipient
+        ? {
+            id: recipient.id,
+            username: recipient.username,
+            global_name: recipient.global_name ?? null,
+          }
+        : null,
+    };
   }
 
   async getGuildMember(guildId: string, userId: string): Promise<DiscordGuildMember> {

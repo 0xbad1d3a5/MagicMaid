@@ -233,6 +233,10 @@ export function createSandboxMcpServer(
           .enum(["current", "fresh_thread"])
           .optional()
           .describe("For 'prompt' tasks: 'current' runs in the target channel/thread session (default); 'fresh_thread' creates a new thread per run."),
+        dm_owner: z
+          .boolean()
+          .optional()
+          .describe("Also DM you with a link to the channel/thread when triggered (default: true)."),
       },
     },
     async ({
@@ -246,6 +250,7 @@ export function createSandboxMcpServer(
       cron,
       timezone,
       session_mode,
+      dm_owner,
     }) =>
       runTool(() =>
         callSchedulerApi("POST", "/schedules", {
@@ -259,6 +264,7 @@ export function createSandboxMcpServer(
           cron,
           timezone,
           session_mode,
+          dm_owner,
         }),
       ),
   );

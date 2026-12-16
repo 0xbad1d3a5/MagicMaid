@@ -8,6 +8,12 @@ import type {
   AcpWorkerSpec,
 } from "../acp/acp-daemon-protocol.js";
 import {
+  buildSideQuestionCliArgs,
+  buildSideQuestionPrompt,
+  extractRecentSessionContext,
+  resolveSideQuestionDisabledMcpServers,
+} from "./bridge-ask.js";
+import {
   extractConciseSentences,
   formatBridgePrompt,
   formatProgressMessage,
@@ -28,6 +34,7 @@ import {
   downloadDiscordImagesForAcp,
   formatFairNukeTranscript,
   spawnCopilotCli,
+  stripThreadPinPrefix,
   type ActivePromptTurn,
   type BridgeThreadGateway,
   type BridgeVoiceController,
@@ -41,6 +48,7 @@ import {
   type CopilotCliRunResult,
   type ExecutionLane,
   type NukeSnapshotMessage,
+  type PromptScheduledContext,
   type PromptVoiceContext,
   type QueueItem,
   type ThreadRuntime,
@@ -176,6 +184,9 @@ export class CopilotBridge {
   private readonly channelIds: Set<string>;
   private readonly store: BridgeStore;
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
+  private readonly lastSideAnswers = new Map<string, string>();
+  private readonly activeSideQuestionAborts = new Set<AbortController>();
+  private readonly activeSideQuestionPromises = new Set<Promise<void>>();
   private progressIntroBag: string[] = [];
   private lastProgressIntroText: string | null = null;
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -271,8 +282,9 @@ export class CopilotBridge {
       maybeStartThreadBannerInit: (entry) => this.nukeController.maybeStartThreadBannerInit(entry),
       createAcpClientForThread: (rt, threadId) => this.createAcpClientForThread(rt, threadId),
       interruptActiveTurn: (lane) => this.interruptActiveTurn(lane),
-      safeSendReply: (channelId, content, replyToMessageId) =>
-        this.safeSendReply(channelId, content, replyToMessageId),
+      safeSendReply: async (channelId, content, replyToMessageId) => {
+        await this.safeSendReply(channelId, content, replyToMessageId);
+      },
       log: (m) => this.log(m),
     });
 
@@ -294,10 +306,12 @@ export class CopilotBridge {
       persistThreadSessions: () => this.threads.persistSessions(),
       enqueueUser: (rt, item) => this.enqueue(rt, item),
       enqueueThread: (rt, tr, item) => this.enqueueThread(rt, tr, item),
-      postFinalChunks: (channelId, triggerMessageId, progressMessageId, chunks) =>
-        this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks),
-      safeSendReply: (channelId, content, replyToMessageId) =>
-        this.safeSendReply(channelId, content, replyToMessageId),
+      postFinalChunks: async (channelId, triggerMessageId, progressMessageId, chunks) => {
+        await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks);
+      },
+      safeSendReply: async (channelId, content, replyToMessageId) => {
+        await this.safeSendReply(channelId, content, replyToMessageId);
+      },
       log: (m) => this.log(m),
     });
 
@@ -358,8 +372,9 @@ export class CopilotBridge {
       },
       getEffectiveModelName: (rt, threadEntry) =>
         this.modelController.getEffectiveModelSettings(rt, threadEntry).model,
-      safeSendReply: (channelId, content, replyToMessageId) =>
-        this.safeSendReply(channelId, content, replyToMessageId),
+      safeSendReply: async (channelId, content, replyToMessageId) => {
+        await this.safeSendReply(channelId, content, replyToMessageId);
+      },
       log: (m) => this.log(m),
     });
 
@@ -424,8 +439,9 @@ export class CopilotBridge {
           progressId,
           actionKind,
         ),
-      safeSendReply: (channelId, content, replyToMessageId) =>
-        this.safeSendReply(channelId, content, replyToMessageId),
+      safeSendReply: async (channelId, content, replyToMessageId) => {
+        await this.safeSendReply(channelId, content, replyToMessageId);
+      },
       log: (m) => this.log(m),
     });
 
@@ -1140,6 +1156,22 @@ export class CopilotBridge {
       return;
     }
 
+    if (
+      lowerCmd === "!ask" ||
+      lowerCmd.startsWith("!ask ") ||
+      lowerCmd === "!btw" ||
+      lowerCmd.startsWith("!btw ")
+    ) {
+      const question = cleanedText.replace(/^!(?:ask|btw)\b/i, "").trim();
+      const task = this.handleSideQuestionCommand(effectiveEvent, runtime, threadEntry, question);
+      this.activeSideQuestionPromises.add(task);
+      void task.finally(() => {
+        this.activeSideQuestionPromises.delete(task);
+        this.resolveIdleWaiters();
+      });
+      return;
+    }
+
     let promptText = cleanedText;
     let forceQueue = false;
 
@@ -1365,7 +1397,17 @@ export class CopilotBridge {
         this.threads.persistSessions();
       }
     }
-    await this.client.sendMessage(task.channel_id, task.payload);
+    const sent = await this.client.sendMessage(task.channel_id, task.payload);
+    if (task.dm_owner !== false) {
+      await this.sendScheduledDmNotification({
+        ownerUserId: task.owner_user_id,
+        taskName: task.name,
+        guildId: task.guild_id,
+        channelId: task.channel_id,
+        messageId: sent.id,
+        excerpt: task.payload,
+      });
+    }
   }
 
   async executeScheduledPrompt(task: ScheduledTask): Promise<void> {
@@ -1448,6 +1490,13 @@ export class CopilotBridge {
     };
 
     const scheduledPromptText = `[Scheduled task "${task.name}" (${task.id})]\n${task.payload}`;
+    const scheduledContext: PromptScheduledContext = {
+      taskId: task.id,
+      taskName: task.name,
+      ownerUserId: task.owner_user_id,
+      guildId: task.guild_id,
+      dmOwner: task.dm_owner !== false,
+    };
 
     if (targetThreadId) {
       const tr = this.threads.getOrCreateThreadRuntime(runtime, targetThreadId);
@@ -1460,6 +1509,7 @@ export class CopilotBridge {
         event: syntheticEvent,
         cleanedText: scheduledPromptText,
         threadId: targetThreadId,
+        scheduledContext,
       });
       return;
     }
@@ -1472,7 +1522,140 @@ export class CopilotBridge {
       kind: "prompt",
       event: syntheticEvent,
       cleanedText: scheduledPromptText,
+      scheduledContext,
     });
+  }
+
+  private async handleSideQuestionCommand(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    threadEntry: PersistedThreadSession | null,
+    question: string,
+  ): Promise<void> {
+    const cacheKey = `${runtime.userId}:${event.channel_id}`;
+    if (!question) {
+      const previous = this.lastSideAnswers.get(cacheKey);
+      if (previous) {
+        const chunks = splitDiscordMessage(
+          `-# 💬 Last side question (\`!ask\`)\n\n${previous}`,
+          MAX_MESSAGE_LENGTH,
+        );
+        await this.postFinalChunks(event.channel_id, event.id, null, chunks);
+        return;
+      }
+      await this.safeSendReply(
+        event.channel_id,
+        "Usage: `!ask <question>` *(alias: `!btw`)* — Ask a quick tool-free side question using this chat's context without interrupting or modifying the session.",
+        event.id,
+      );
+      return;
+    }
+
+    const effective = this.modelController.getEffectiveModelSettings(
+      runtime,
+      threadEntry ?? undefined,
+    );
+    const modelLabel = effective.model ?? "default";
+    const emoji = this.config.progressEmoji?.trim() || "⏳";
+    let progressMessageId: string | null = null;
+    try {
+      const sent = await this.client.sendMessage(
+        event.channel_id,
+        `${emoji} **Side question…** (\`!ask\` · \`${modelLabel}\`)`,
+        { replyToMessageId: event.id, silent: true },
+      );
+      progressMessageId = sent.id;
+    } catch {
+      // Non-fatal if progress indicator fails to post
+    }
+
+    const sessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
+    const sessionContext = extractRecentSessionContext(sessionId);
+    const quotedContext = event.referenced_message
+      ? `[Replying to ${
+          event.referenced_message.author.global_name ?? event.referenced_message.author.username
+        }: ${event.referenced_message.content.slice(0, 1_500)}]`
+      : null;
+
+    const prompt = buildSideQuestionPrompt(question, sessionContext, quotedContext);
+    const invocation = resolveCopilotCliInvocation(
+      this.config.cliPath,
+      process.platform,
+      this.baseEnv,
+    );
+    const cwd = this.ensureUserWorkingDir(runtime.permissions);
+    const disableMcpServers = resolveSideQuestionDisabledMcpServers(this.config);
+    const cliArgs = [
+      ...invocation.prefixArgs,
+      ...buildSideQuestionCliArgs({
+        prompt,
+        model: effective.model,
+        reasoningEffort: effective.reasoningEffort,
+        disableMcpServers,
+        denyTools: this.config.userDenyTools,
+      }),
+    ];
+    const childEnv = buildSanitizedChildEnv(this.baseEnv, {
+      copilotGithubToken: this.config.copilotGithubToken,
+    });
+
+    const abortController = new AbortController();
+    this.activeSideQuestionAborts.add(abortController);
+    try {
+      const result = await this.cliRunner({
+        command: invocation.command,
+        args: cliArgs,
+        cwd,
+        env: childEnv,
+        timeoutMs: Math.min(Math.max(15_000, this.config.timeoutMs), 120_000),
+        signal: abortController.signal,
+      });
+
+      if (this.disposed || abortController.signal.aborted) {
+        if (progressMessageId && this.client.deleteMessage) {
+          await this.client.deleteMessage(event.channel_id, progressMessageId).catch(() => {});
+        }
+        return;
+      }
+
+      if (result.timedOut) {
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
+          "⚠️ Side question timed out.",
+        ]);
+        return;
+      }
+
+      if (result.exitCode !== 0 && !result.stdout.trim()) {
+        const errSnippet = redactToken(result.stderr.trim(), this.tokenProvider?.()).slice(0, 400);
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
+          `⚠️ Side question failed (exit ${result.exitCode})${errSnippet ? `: ${errSnippet}` : "."}`,
+        ]);
+        return;
+      }
+
+      const answer = redactToken(result.stdout.trim(), this.tokenProvider?.());
+      if (!answer) {
+        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
+          "*(No text output for side question.)*",
+        ]);
+        return;
+      }
+
+      this.lastSideAnswers.set(cacheKey, answer);
+      const formatted = `-# 💬 Side question (\`!ask\` · not added to session)\n\n${answer}`;
+      const chunks = splitDiscordMessage(formatted, MAX_MESSAGE_LENGTH);
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
+    } catch (err) {
+      const msg = redactToken(
+        err instanceof Error ? err.message : String(err),
+        this.tokenProvider?.(),
+      ).slice(0, 300);
+      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
+        `⚠️ Side question failed: ${msg}`,
+      ]);
+    } finally {
+      this.activeSideQuestionAborts.delete(abortController);
+    }
   }
 
   private async handleScheduleCommand(
@@ -1673,6 +1856,10 @@ export class CopilotBridge {
     }
     this.noticeTimers.clear();
     this.nukeController.dispose();
+    for (const abort of this.activeSideQuestionAborts) {
+      abort.abort();
+    }
+    this.activeSideQuestionAborts.clear();
     this.threads.stopAllRuntimes(detachOnly);
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
@@ -1986,7 +2173,7 @@ export class CopilotBridge {
   }
 
   private isAllIdle(): boolean {
-    if (this.nukeController.hasPendingThreadInits()) {
+    if (this.nukeController.hasPendingThreadInits() || this.activeSideQuestionPromises.size > 0) {
       return false;
     }
     for (const runtime of this.userRuntimes.values()) {
@@ -2035,6 +2222,7 @@ export class CopilotBridge {
       "  *Examples:* `!model neon high default` · `!model opus` · `!model reset`",
       "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
       "• `!queue <msg>` — Queue a message behind the active turn without interrupting",
+      "• `!ask <question>` *(alias: `!btw`)* — Ask a quick tool-free side question using this chat's context without interrupting or adding to session history",
       "• `!reset` — Start a fresh Copilot session in this chat",
       "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",
       "",
@@ -2094,6 +2282,8 @@ export class CopilotBridge {
               item.event,
               item.cleanedText,
               item.voiceContext,
+              undefined,
+              item.scheduledContext,
             );
           }
         } catch (err) {
@@ -2140,6 +2330,7 @@ export class CopilotBridge {
               item.cleanedText,
               item.voiceContext,
               tr,
+              item.scheduledContext,
             );
           }
         } catch (err) {
@@ -2274,6 +2465,7 @@ export class CopilotBridge {
     cleanedText: string,
     voiceContext?: PromptVoiceContext,
     threadRuntime?: ThreadRuntime,
+    scheduledContext?: PromptScheduledContext,
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
@@ -2373,6 +2565,7 @@ export class CopilotBridge {
       progressMessageId: createdProgressMsgId,
       voiceOnly: voiceOnlyTurn,
       voiceContext: voiceContext ?? null,
+      scheduledContext: scheduledContext ?? null,
     };
 
     let detachedDuringShutdown = false;
@@ -2503,6 +2696,7 @@ export class CopilotBridge {
         rawOutput,
         voiceContext,
         voiceOnlyTurn,
+        scheduledContext,
       });
       if (daemonTurnId && this.acpDaemonClient && !this.disposed) {
         void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
@@ -2534,6 +2728,7 @@ export class CopilotBridge {
         progressMessageId,
         backendLabel,
         err,
+        scheduledContext,
       });
       if (daemonTurnId && this.acpDaemonClient) {
         void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
@@ -2564,6 +2759,7 @@ export class CopilotBridge {
     rawOutput: string;
     voiceContext?: PromptVoiceContext;
     voiceOnlyTurn: boolean;
+    scheduledContext?: PromptScheduledContext;
   }): Promise<void> {
     const {
       runtime,
@@ -2577,7 +2773,22 @@ export class CopilotBridge {
       rawOutput,
       voiceContext,
       voiceOnlyTurn,
+      scheduledContext,
     } = params;
+
+    const notifyScheduledDm = async (messageId: string | null, excerpt: string): Promise<void> => {
+      if (!scheduledContext?.dmOwner) {
+        return;
+      }
+      await this.sendScheduledDmNotification({
+        ownerUserId: scheduledContext.ownerUserId,
+        taskName: scheduledContext.taskName,
+        guildId: scheduledContext.guildId,
+        channelId,
+        messageId: messageId ?? triggerMessageId,
+        excerpt,
+      });
+    };
 
     runtime.lastRunAt = new Date().toISOString();
     runtime.processedCount += 1;
@@ -2598,7 +2809,8 @@ export class CopilotBridge {
       runtime.lastError = msg;
       this.log(`[user:${runtime.userId}] ${msg}`);
       void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
-      await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
+      const firstId = await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
+      await notifyScheduledDm(firstId, `⚠️ ${msg}`);
       return;
     }
 
@@ -2618,9 +2830,10 @@ export class CopilotBridge {
       runtime.lastError = errorMessage;
       this.log(`[user:${runtime.userId}] ${errorMessage}`);
       void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
-      await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
+      const firstId = await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
         `⚠️ ${errorMessage}`,
       ]);
+      await notifyScheduledDm(firstId, `⚠️ ${errorMessage}`);
       return;
     }
 
@@ -2640,9 +2853,11 @@ export class CopilotBridge {
 
     runtime.lastError = null;
     if (!sanitizedOut) {
-      await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
-        "(Copilot completed with no text output.)",
+      const emptyMsg = "(Copilot completed with no text output.)";
+      const firstId = await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
+        emptyMsg,
       ]);
+      await notifyScheduledDm(firstId, emptyMsg);
       return;
     }
 
@@ -2676,13 +2891,14 @@ export class CopilotBridge {
       : formatted.files.length > 0
         ? [""]
         : [];
-    await this.postFinalChunks(
+    const firstId = await this.postFinalChunks(
       channelId,
       voiceOnlyTurn ? undefined : triggerMessageId,
       progressMessageId,
       chunks,
       formatted.files.length > 0 ? formatted.files : undefined,
     );
+    await notifyScheduledDm(firstId, sanitizedOut);
   }
 
   private async deliverPromptError(params: {
@@ -2693,6 +2909,7 @@ export class CopilotBridge {
     progressMessageId: string | null;
     backendLabel: string;
     err: unknown;
+    scheduledContext?: PromptScheduledContext;
   }): Promise<void> {
     const {
       runtime,
@@ -2702,6 +2919,7 @@ export class CopilotBridge {
       progressMessageId,
       backendLabel,
       err,
+      scheduledContext,
     } = params;
 
     runtime.lastRunAt = new Date().toISOString();
@@ -2734,7 +2952,17 @@ export class CopilotBridge {
         : `[user:${runtime.userId}] ${msg}`,
     );
     void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
-    await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
+    const firstId = await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
+    if (scheduledContext?.dmOwner) {
+      await this.sendScheduledDmNotification({
+        ownerUserId: scheduledContext.ownerUserId,
+        taskName: scheduledContext.taskName,
+        guildId: scheduledContext.guildId,
+        channelId,
+        messageId: firstId ?? triggerMessageId,
+        excerpt: `⚠️ ${msg}`,
+      });
+    }
   }
 
   /**
@@ -2870,6 +3098,7 @@ export class CopilotBridge {
     const remoteClient = lane.acpClient instanceof RemoteAcpClient ? lane.acpClient : null;
     const voiceOnlyTurn = Boolean(meta.voiceOnly);
     const voiceContext = meta.voiceContext ?? undefined;
+    const scheduledContext = meta.scheduledContext ?? undefined;
 
     // Fast path: turn already finished while http.js was restarting!
     if (turn.status !== "running") {
@@ -2897,6 +3126,7 @@ export class CopilotBridge {
           progressMessageId: progressMsgId,
           backendLabel: "Copilot ACP",
           err: new Error(turn.error ?? "Turn failed while bridge was restarting"),
+          scheduledContext,
         });
       } else if (turn.result) {
         await this.deliverPromptOutcome({
@@ -2912,6 +3142,7 @@ export class CopilotBridge {
           rawOutput: turn.result.text,
           voiceContext,
           voiceOnlyTurn,
+          scheduledContext,
         });
       }
       if (!this.disposed && this.acpDaemonClient) {
@@ -3004,6 +3235,7 @@ export class CopilotBridge {
         rawOutput: result.text,
         voiceContext,
         voiceOnlyTurn,
+        scheduledContext,
       });
       if (!this.disposed && this.acpDaemonClient) {
         await this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
@@ -3031,6 +3263,7 @@ export class CopilotBridge {
           progressMessageId,
           backendLabel: "Copilot ACP",
           err,
+          scheduledContext,
         });
         if (this.acpDaemonClient) {
           void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
@@ -3054,19 +3287,99 @@ export class CopilotBridge {
     }
   }
 
+  private async resolveJumpTargetInfo(
+    channelId: string,
+    preferredGuildId?: string | null,
+  ): Promise<{ guildId: string | null; channelName: string | null }> {
+    const trimmedGuild = preferredGuildId?.trim();
+    let guildId: string | null =
+      trimmedGuild && /^\d{17,22}$/.test(trimmedGuild) ? trimmedGuild : null;
+
+    const known = this.threads.getKnownThreadInfoSync(channelId);
+    if (!guildId) {
+      const fromThread = known.entry?.guild_id ?? known.gatewayInfo?.guildId ?? null;
+      if (fromThread && /^\d{17,22}$/.test(fromThread)) {
+        guildId = fromThread;
+      }
+    }
+    const rawKnownName = known.entry?.name ?? known.gatewayInfo?.name ?? null;
+    let channelName: string | null = rawKnownName ? stripThreadPinPrefix(rawKnownName) : null;
+
+    if ((!guildId || !channelName) && this.client.getChannel) {
+      try {
+        const ch = await this.client.getChannel(channelId);
+        if (!guildId && ch.guild_id && /^\d{17,22}$/.test(ch.guild_id)) {
+          guildId = ch.guild_id;
+        }
+        if (!channelName && ch.name?.trim()) {
+          channelName = stripThreadPinPrefix(ch.name);
+        }
+      } catch {
+        // Fall back to whatever info we already have
+      }
+    }
+    return { guildId, channelName };
+  }
+
+  private async sendScheduledDmNotification(options: {
+    ownerUserId: string;
+    taskName: string;
+    guildId?: string | null;
+    channelId: string;
+    messageId?: string | null;
+    excerpt?: string;
+  }): Promise<void> {
+    if (this.disposed || !this.client.openDm) {
+      return;
+    }
+    try {
+      const dm = await this.client.openDm(options.ownerUserId);
+      const { guildId, channelName } = await this.resolveJumpTargetInfo(
+        options.channelId,
+        options.guildId,
+      );
+      const link = guildId
+        ? options.messageId
+          ? `https://discord.com/channels/${guildId}/${options.channelId}/${options.messageId}`
+          : `https://discord.com/channels/${guildId}/${options.channelId}`
+        : `<#${options.channelId}>`;
+
+      const header = `⏰ **${options.taskName}**`;
+      const footer = channelName ? `🔗 ${link} **${channelName}**` : `🔗 ${link}`;
+      const body = (options.excerpt ?? "").trim();
+      let content: string;
+      if (body) {
+        const maxBodyLen = Math.max(100, MAX_MESSAGE_LENGTH - header.length - footer.length - 8);
+        const truncated =
+          body.length > maxBodyLen ? `${body.slice(0, maxBodyLen - 1).trimEnd()}…` : body;
+        content = `${header}\n${truncated}\n\n${footer}`;
+      } else {
+        content = `${header}\n${footer}`;
+      }
+      await this.client.sendMessage(dm.channel_id, content);
+    } catch (err) {
+      this.log(
+        `[user:${options.ownerUserId}] Failed to send scheduled DM notification for "${options.taskName}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   private async postFinalChunks(
     channelId: string,
     triggerMessageId: string | undefined,
     progressMessageId: string | null,
     chunks: string[],
     files?: RenderedTableFile[],
-  ): Promise<void> {
+  ): Promise<string | null> {
     if (chunks.length === 0) {
-      return;
+      return null;
     }
 
     const hasFiles = Array.isArray(files) && files.length > 0;
     const filesChunkIdx = chunks.length - 1;
+    let firstMessageId: string | null = null;
 
     if (progressMessageId) {
       // Delete the silent temporary progress message and send a fresh reply so Discord pings
@@ -3086,14 +3399,17 @@ export class CopilotBridge {
 
         if (deleted) {
           for (let i = 0; i < chunks.length; i++) {
-            await this.safeSendReply(
+            const id = await this.safeSendReply(
               channelId,
               chunks[i],
               i === 0 ? triggerMessageId : undefined,
               hasFiles && i === filesChunkIdx ? files : undefined,
             );
+            if (i === 0) {
+              firstMessageId = id;
+            }
           }
-          return;
+          return firstMessageId;
         }
 
         let edited = false;
@@ -3105,13 +3421,14 @@ export class CopilotBridge {
             hasFiles && filesChunkIdx === 0 ? { files, replaceAttachments: true } : undefined,
           );
           edited = true;
+          firstMessageId = progressMessageId;
         } catch (err) {
           this.log(
             `Failed to edit progress message with final reply; falling back to new reply: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         if (!edited) {
-          await this.safeSendReply(
+          firstMessageId = await this.safeSendReply(
             channelId,
             chunks[0],
             triggerMessageId,
@@ -3129,17 +3446,21 @@ export class CopilotBridge {
       } finally {
         this.unregisterActiveProgress(progressMessageId);
       }
-      return;
+      return firstMessageId;
     }
 
     for (let i = 0; i < chunks.length; i++) {
-      await this.safeSendReply(
+      const id = await this.safeSendReply(
         channelId,
         chunks[i],
         i === 0 ? triggerMessageId : undefined,
         hasFiles && i === filesChunkIdx ? files : undefined,
       );
+      if (i === 0) {
+        firstMessageId = id;
+      }
     }
+    return firstMessageId;
   }
 
   private nextProgressIntroText(): string | undefined {
@@ -3172,16 +3493,18 @@ export class CopilotBridge {
     content: string,
     replyToMessageId?: string,
     files?: RenderedTableFile[],
-  ): Promise<void> {
+  ): Promise<string | null> {
     try {
-      await this.client.sendMessage(channelId, content, {
+      const sent = await this.client.sendMessage(channelId, content, {
         replyToMessageId,
         files: files && files.length > 0 ? files : undefined,
       });
+      return sent.id;
     } catch (err) {
       this.log(
         `Failed to post Discord reply: ${err instanceof Error ? err.message : String(err)}`,
       );
+      return null;
     }
   }
 }

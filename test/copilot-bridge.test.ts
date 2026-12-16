@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig } from "../dist/config.js";
 import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
+import { extractRecentSessionContext } from "../dist/bridge/bridge-ask.js";
 import {
   buildCopilotCliArgs,
   buildSanitizedChildEnv,
@@ -3658,6 +3659,119 @@ describe("CopilotBridge behavior", () => {
         bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.model,
         "claude-opus-5.5",
       );
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports !ask and !btw tool-free side questions in parallel without interrupting active turns", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-ask-btw-"));
+    try {
+      // 1. Unit test extractRecentSessionContext strips bridge wrappers & picks final assistant replies
+      const fakeRoot = path.join(tmpDir, "session-state");
+      const fakeSid = "11111111-2222-3333-4444-555555555555";
+      mkdirSync(path.join(fakeRoot, fakeSid), { recursive: true });
+      writeFileSync(
+        path.join(fakeRoot, fakeSid, "events.jsonl"),
+        [
+          JSON.stringify({
+            type: "user.message",
+            data: {
+              content:
+                "[Discord message in channel 123 from Owner (@owner_user) (111, role=admin), message_id=1]\nWhat port does ElvenReader use?\n\n(Note: Your final text output will automatically be posted back as a Discord reply to this message; do not duplicate the same reply using send_message.)",
+            },
+          }),
+          JSON.stringify({
+            type: "assistant.message",
+            data: { content: "Checking config...", toolRequests: [{ name: "view" }] },
+          }),
+          JSON.stringify({
+            type: "assistant.message",
+            data: { content: "ElvenReader listens on port 3950.", toolRequests: [] },
+          }),
+        ].join("\n"),
+      );
+      const extracted = extractRecentSessionContext(fakeSid, { sessionStateRoot: fakeRoot });
+      assert.match(extracted, /User: What port does ElvenReader use\?/);
+      assert.match(extracted, /Assistant: ElvenReader listens on port 3950\./);
+      assert.doesNotMatch(extracted, /Discord message in channel/);
+
+      // 2. Integration test: !btw runs concurrently while a main turn is busy, never interrupts it,
+      //    passes --available-tools= + --disable-builtin-mcps + NO --resume, and bare !btw replays last answer.
+      const { client, calls } = createFakeDiscordClient();
+      let mainStarted!: () => void;
+      const mainStartedPromise = new Promise<void>((r) => {
+        mainStarted = r;
+      });
+      let releaseMain!: () => void;
+      const mainGate = new Promise<void>((r) => {
+        releaseMain = r;
+      });
+      let mainAborted = false;
+      const seenSideArgs: string[][] = [];
+
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir, {
+          interruptOnNewMessage: true,
+          model: "gemini-4-neon",
+        }),
+        client,
+        cliRunner: async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+          const isSide = req.args.includes("--available-tools=");
+          if (isSide) {
+            seenSideArgs.push([...req.args]);
+            return { stdout: "Port 3950 is ElvenReader's HTTP port.", stderr: "", exitCode: 0, timedOut: false };
+          }
+          req.signal?.addEventListener("abort", () => {
+            mainAborted = true;
+          });
+          mainStarted();
+          await mainGate;
+          return { stdout: "Main build finished!", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+
+      // Start a long-running main turn
+      bridge.handleEvent(makeEvent({ id: "700000000000000001", content: `<@${BOT_ID}> Run big build` }), BOT_ID);
+      await mainStartedPromise;
+
+      // Send !btw while main turn is actively running
+      bridge.handleEvent(
+        makeEvent({ id: "700000000000000002", content: `<@${BOT_ID}> !btw what port is ElvenReader on?` }),
+        BOT_ID,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Main turn must NOT be aborted, and !btw already answered in parallel!
+      assert.equal(mainAborted, false);
+      assert.equal(seenSideArgs.length, 1);
+      assert.ok(seenSideArgs[0].includes("--available-tools="));
+      assert.ok(seenSideArgs[0].includes("--disable-builtin-mcps"));
+      assert.equal(seenSideArgs[0].includes("--resume"), false);
+      assert.ok(
+        calls.sent.some(
+          (m) =>
+            m.replyToMessageId === "700000000000000002" &&
+            m.content.includes("Side question") &&
+            m.content.includes("Port 3950"),
+        ),
+      );
+
+      // Bare !ask replays the last side-question answer without calling CLI again
+      bridge.handleEvent(makeEvent({ id: "700000000000000003", content: `<@${BOT_ID}> !ask` }), BOT_ID);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(seenSideArgs.length, 1);
+      assert.ok(
+        calls.sent.some(
+          (m) => m.replyToMessageId === "700000000000000003" && m.content.includes("Last side question"),
+        ),
+      );
+
+      releaseMain();
+      await bridge.waitForIdle();
+      assert.ok(calls.sent.some((m) => m.content.includes("Main build finished!")));
 
       bridge.stop();
     } finally {

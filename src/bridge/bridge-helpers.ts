@@ -188,6 +188,7 @@ export type CopilotCliRunner = (req: CopilotCliRunRequest) => Promise<CopilotCli
 
 export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
+  openDm?: DiscordClient["openDm"];
   forwardMessage?: DiscordClient["forwardMessage"];
   editMessage: DiscordClient["editMessage"];
   deleteMessage?: DiscordClient["deleteMessage"];
@@ -282,6 +283,14 @@ export interface PromptVoiceContext {
   targetLabel?: string;
 }
 
+export interface PromptScheduledContext {
+  taskId: string;
+  taskName: string;
+  ownerUserId: string;
+  guildId: string | null;
+  dmOwner: boolean;
+}
+
 export type QueueItem =
   | {
       kind: "prompt";
@@ -289,6 +298,7 @@ export type QueueItem =
       cleanedText: string;
       threadId?: string;
       voiceContext?: PromptVoiceContext;
+      scheduledContext?: PromptScheduledContext;
     }
   | {
       kind: "reset";
