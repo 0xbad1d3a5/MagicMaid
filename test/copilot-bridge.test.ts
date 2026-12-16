@@ -3773,6 +3773,27 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
       assert.ok(calls.sent.some((m) => m.content.includes("Main build finished!")));
 
+      // 3. Verify spawnCopilotCli automatically pipes oversized prompts (>32KB Windows limit) over stdin
+      const oversizedPrompt = 'line with "quotes" and \\backslash\\\n'.repeat(1400);
+      assert.ok(oversizedPrompt.length > 40_000);
+      const stdinCheck = await spawnCopilotCli({
+        command: process.execPath,
+        args: [
+          "-e",
+          "let s=''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => console.log(JSON.stringify({ argvHasP: process.argv.includes('-p'), len: s.length })));",
+          "-p",
+          oversizedPrompt,
+        ],
+        cwd: tmpDir,
+        env: process.env,
+        timeoutMs: 10_000,
+        preferStdin: true,
+      });
+      assert.equal(stdinCheck.exitCode, 0);
+      const parsedStdin = JSON.parse(stdinCheck.stdout.trim()) as { argvHasP: boolean; len: number };
+      assert.equal(parsedStdin.argvHasP, false);
+      assert.equal(parsedStdin.len, oversizedPrompt.length);
+
       bridge.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });

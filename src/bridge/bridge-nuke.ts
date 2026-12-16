@@ -2109,12 +2109,14 @@ export class NukeController {
       process.platform,
       this.deps.baseEnv,
     );
-    const model = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
+    const model = this.deps.config.nukeSummaryModel || "auto";
     const cliArgs = [
       ...invocation.prefixArgs,
       "-p",
       fullPrompt,
       "--silent",
+      "--no-auto-update",
+      "--available-tools=",
       "--no-custom-instructions",
       "--disable-builtin-mcps",
       "--deny-tool",
@@ -2129,6 +2131,8 @@ export class NukeController {
       "memory",
       "--model",
       model,
+      "--context",
+      "default",
     ];
     const childEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
       copilotGithubToken: this.deps.config.copilotGithubToken,
@@ -2148,6 +2152,7 @@ export class NukeController {
       cwd: this.deps.config.cwd,
       env: childEnv,
       timeoutMs: NUKE_SUMMARY_TIMEOUT_MS,
+      preferStdin: true,
     });
 
     const rawOut = res.stdout.trim();
@@ -2309,12 +2314,14 @@ export class NukeController {
         process.platform,
         this.deps.baseEnv,
       );
-      const model = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
+      const model = this.deps.config.nukeSummaryModel || "auto";
       const cliArgs = [
         ...invocation.prefixArgs,
         "-p",
         fullPrompt,
         "--silent",
+        "--no-auto-update",
+        "--available-tools=",
         "--no-custom-instructions",
         "--disable-builtin-mcps",
         "--deny-tool",
@@ -2329,6 +2336,8 @@ export class NukeController {
         "memory",
         "--model",
         model,
+        "--context",
+        "default",
       ];
       const childEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
         copilotGithubToken: this.deps.config.copilotGithubToken,
@@ -2340,6 +2349,7 @@ export class NukeController {
         cwd: this.deps.config.cwd,
         env: childEnv,
         timeoutMs: NUKE_SUMMARY_TIMEOUT_MS,
+        preferStdin: true,
       });
 
       const rawSummary = redactToken(res.stdout.trim(), this.deps.tokenProvider?.());

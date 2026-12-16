@@ -775,7 +775,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
     })(),
     nukeSummaryEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_ENABLED"), false),
-    nukeSummaryModel: readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_MODEL")?.trim() || "claude-haiku-4.5",
+    nukeSummaryModel: readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_MODEL")?.trim() || "auto",
     nukeSummaryPromptFilePath: (() => {
       const raw = readSetting("COPILOT_BRIDGE_NUKE_SUMMARY_PROMPT_FILE")?.trim();
       if (!raw) return undefined;

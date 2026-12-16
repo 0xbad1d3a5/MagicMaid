@@ -1609,6 +1609,7 @@ export class CopilotBridge {
         env: childEnv,
         timeoutMs: Math.min(Math.max(15_000, this.config.timeoutMs), 120_000),
         signal: abortController.signal,
+        preferStdin: true,
       });
 
       if (this.disposed || abortController.signal.aborted) {

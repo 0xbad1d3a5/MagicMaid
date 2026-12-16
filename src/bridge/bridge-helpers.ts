@@ -175,6 +175,10 @@ export interface CopilotCliRunRequest {
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Optional text to pipe to child stdin (used to bypass Windows 32 KB command-line limits). */
+  stdinText?: string;
+  /** When true (or when a `-p <prompt>` arg is >= 4,000 chars), strips `-p <prompt>` and pipes it via stdin. */
+  preferStdin?: boolean;
 }
 
 export interface CopilotCliRunResult {
@@ -564,20 +568,42 @@ export function buildCopilotCliArgs(
   return args;
 }
 
+const STDIN_PROMPT_THRESHOLD_CHARS = 4_000;
+
 export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRunResult> {
   return new Promise((resolve, reject) => {
+    let spawnArgs = req.args;
+    let stdinPayload = req.stdinText;
+    if (stdinPayload === undefined) {
+      const pIdx = req.args.indexOf("-p");
+      if (pIdx >= 0 && pIdx + 1 < req.args.length) {
+        const promptArg = req.args[pIdx + 1];
+        if (req.preferStdin || promptArg.length >= STDIN_PROMPT_THRESHOLD_CHARS) {
+          stdinPayload = promptArg;
+          spawnArgs = [...req.args.slice(0, pIdx), ...req.args.slice(pIdx + 2)];
+        }
+      }
+    }
+
     let child: ChildProcess;
     try {
-      child = spawn(req.command, req.args, {
+      child = spawn(req.command, spawnArgs, {
         cwd: req.cwd,
         env: req.env,
         shell: false,
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [stdinPayload !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
       });
     } catch (err) {
       reject(err);
       return;
+    }
+
+    if (stdinPayload !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if the child exits early
+      });
+      child.stdin.end(stdinPayload, "utf8");
     }
 
     const stdoutChunks: Buffer[] = [];
