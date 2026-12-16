@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_ASR_FALLBACK_URL,
   DEFAULT_TTS_URL,
+  DEFAULT_VOICE_SILENCE_MS,
   DiscordVoiceManager,
   computePcm16Rms,
   downsampleStereo48kToMono16k,
@@ -1493,6 +1494,35 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     });
 
     try {
+      assert.equal(DEFAULT_VOICE_SILENCE_MS, 250);
+
+      // 0. Transcribing step: posts Transcribing indicator on ASR start and clears it on ASR end
+      bridge.handleVoiceTranscribeState({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        state: "start",
+        durationSeconds: 1.5,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const transcribeMsg = vcEvents.find(
+        (e) => e.op === "send" && /Transcribing…/i.test(e.content ?? ""),
+      );
+      assert.ok(transcribeMsg, "Expected VC Transcribing indicator while ASR runs");
+      assert.match(transcribeMsg.content ?? "", /Qwen3-ASR/);
+
+      bridge.handleVoiceTranscribeState({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        state: "end",
+        durationSeconds: 1.5,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === transcribeMsg.id));
+
       // 1. Spoken voice command: Thinking -> Generating voice -> clears indicator & posts final reply on speaking
       const turnPromise = bridge.handleVoiceTranscript({
         guildId: GUILD_ID,

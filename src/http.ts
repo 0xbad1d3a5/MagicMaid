@@ -235,6 +235,9 @@ export async function startDiscordHttpServer(
     ttsCacheDir: config.copilotBridge.voiceTtsCacheDir,
     debugRecordEnabled: config.copilotBridge.voiceDebugRecordEnabled ?? true,
     debugRecordDir: config.copilotBridge.voiceDebugRecordDir,
+    onTranscribeState: (stateEvent) => {
+      copilotBridge.handleVoiceTranscribeState(stateEvent);
+    },
     onTranscript: (transcript) => {
       void copilotBridge.handleVoiceTranscript(transcript).catch((err) => {
         log(`Voice transcript routing error: ${err instanceof Error ? err.message : String(err)}`);

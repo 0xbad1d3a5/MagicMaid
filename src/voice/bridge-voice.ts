@@ -33,7 +33,7 @@ export const DEFAULT_TTS_VOICE = "alloy";
 export const DEFAULT_TTS_INSTRUCTIONS = "female, teenager, moderate pitch, japanese accent";
 export const DEFAULT_TTS_SPEED = 1.05;
 export const DEFAULT_TTS_TIMEOUT_MS = 30_000;
-export const DEFAULT_VOICE_SILENCE_MS = 500;
+export const DEFAULT_VOICE_SILENCE_MS = 250;
 
 export type TtsProvider = "elvenreader" | "openai";
 export type VoiceSpeakStage = "generating" | "speaking" | "done";
@@ -200,6 +200,15 @@ export interface VoiceTranscriptEvent {
   durationSeconds: number;
 }
 
+export interface VoiceTranscribeStateEvent {
+  guildId: string;
+  voiceChannelId: string;
+  textChannelId: string;
+  userId: string;
+  state: "start" | "end";
+  durationSeconds: number;
+}
+
 export interface VoiceSessionStatus {
   guild_id: string;
   voice_channel_id: string;
@@ -261,6 +270,7 @@ export interface DiscordVoiceManagerOptions {
   debugRecordEnabled?: boolean;
   debugRecordDir?: string;
   fetchFn?: typeof fetch;
+  onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   onTranscript?: (event: VoiceTranscriptEvent) => void;
   onLog?: (message: string) => void;
 }
@@ -753,6 +763,7 @@ export class DiscordVoiceManager {
   private readonly debugRecordDir: string | null;
   private readonly recentRecordings: VoiceDebugRecording[] = [];
   private readonly fetchFn: typeof fetch;
+  private readonly onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   private readonly onTranscript?: (event: VoiceTranscriptEvent) => void;
   private readonly onLog?: (message: string) => void;
 
@@ -800,12 +811,13 @@ export class DiscordVoiceManager {
         ? options.ttsSpeed
         : DEFAULT_TTS_SPEED;
     this.ttsTimeoutMs = options.ttsTimeoutMs ?? DEFAULT_TTS_TIMEOUT_MS;
-    this.silenceMs = Math.max(300, options.silenceMs ?? DEFAULT_VOICE_SILENCE_MS);
+    this.silenceMs = Math.max(150, options.silenceMs ?? DEFAULT_VOICE_SILENCE_MS);
     this.speakRepliesDefault = options.speakRepliesDefault ?? true;
     this.ttsCacheDir = options.ttsCacheDir?.trim() || null;
     this.debugRecordEnabled = options.debugRecordEnabled ?? true;
     this.debugRecordDir = options.debugRecordDir?.trim() || null;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.onTranscribeState = options.onTranscribeState;
     this.onTranscript = options.onTranscript;
     this.onLog = options.onLog;
   }
@@ -1783,6 +1795,35 @@ export class DiscordVoiceManager {
     durationSeconds: number,
   ): Promise<void> {
     const startedAt = Date.now();
+    let transcribeEnded = false;
+    const emitTranscribeEnd = () => {
+      if (transcribeEnded) return;
+      transcribeEnded = true;
+      try {
+        this.onTranscribeState?.({
+          guildId: session.guildId,
+          voiceChannelId: session.voiceChannelId,
+          textChannelId: session.textChannelId,
+          userId,
+          state: "end",
+          durationSeconds,
+        });
+      } catch {
+        // Ignore callback errors
+      }
+    };
+    try {
+      this.onTranscribeState?.({
+        guildId: session.guildId,
+        voiceChannelId: session.voiceChannelId,
+        textChannelId: session.textChannelId,
+        userId,
+        state: "start",
+        durationSeconds,
+      });
+    } catch {
+      // Ignore callback errors
+    }
     try {
       let parsed: { text: string; language: string | null };
       try {
@@ -1810,6 +1851,7 @@ export class DiscordVoiceManager {
           throw primaryErr;
         }
       }
+      emitTranscribeEnd();
       const text = parsed.text.trim();
       if (!text || isLikelyNoiseHallucination(text, durationSeconds)) {
         return;
@@ -1831,9 +1873,12 @@ export class DiscordVoiceManager {
         durationSeconds,
       });
     } catch (err) {
+      emitTranscribeEnd();
       const msg = err instanceof Error ? err.message : String(err);
       session.lastError = msg;
       this.log(`VC ASR error (user ${userId}): ${msg}`);
+    } finally {
+      emitTranscribeEnd();
     }
   }
 

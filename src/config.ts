@@ -835,7 +835,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       return Number.isFinite(n) && n >= 0.5 && n <= 2.0 ? n : 1.05;
     })(),
     ttsTimeoutMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_TTS_TIMEOUT_MS"), 30_000),
-    voiceSilenceMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_VOICE_SILENCE_MS"), 500),
+    voiceSilenceMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_VOICE_SILENCE_MS"), 250),
     voiceSpeakReplies: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_SPEAK_REPLIES"), true),
     voicePostToText: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_POST_TO_TEXT"), false),
     voiceAuditToVcChat: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_AUDIT_TO_VC_CHAT"), true),

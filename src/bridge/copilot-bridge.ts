@@ -75,7 +75,10 @@ import {
   type TablePngRenderer,
 } from "./bridge-tables.js";
 import { ThreadController } from "./bridge-threads.js";
-import type { VoiceTranscriptEvent } from "../voice/bridge-voice.js";
+import type {
+  VoiceTranscribeStateEvent,
+  VoiceTranscriptEvent,
+} from "../voice/bridge-voice.js";
 import {
   redactToken,
   type CopilotBridgeConfig,
@@ -1186,6 +1189,10 @@ export class CopilotBridge {
 
   handleVoiceStateChange(change: GatewayVoiceStateChangeEvent): void {
     this.voiceCoordinator.handleVoiceStateChange(change);
+  }
+
+  handleVoiceTranscribeState(event: VoiceTranscribeStateEvent): void {
+    this.voiceCoordinator.handleVoiceTranscribeState(event);
   }
 
   async handleVoiceTranscript(transcript: VoiceTranscriptEvent): Promise<void> {

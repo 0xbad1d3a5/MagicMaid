@@ -19,6 +19,7 @@ import {
   isVoiceCancelCommand,
   matchWakeWord,
   parseVoiceDelegateDirective,
+  type VoiceTranscribeStateEvent,
   type VoiceTranscriptEvent,
 } from "./bridge-voice.js";
 import {
@@ -123,6 +124,10 @@ export class VoiceCoordinator {
   private voiceGateway?: BridgeVoiceGateway;
   private readonly voiceAutoLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly voiceAutoJoinInFlight = new Set<string>();
+  private readonly transcribeIndicators = new Map<
+    string,
+    { count: number; indicator: VcWorkingIndicator }
+  >();
   private voiceWakeWordEnabled: boolean;
   private voiceFollowupWindowMs: number;
 
@@ -158,6 +163,52 @@ export class VoiceCoordinator {
     }
     const model = this.deps.config.ttsModel?.trim().toLowerCase();
     return !model || model === "voxcpm" ? "VoxCPM2" : this.deps.config.ttsModel!.trim();
+  }
+
+  private getAsrLabel(): string {
+    const raw = this.deps.config.asrModel?.trim();
+    if (!raw) return "Qwen3-ASR";
+    const tail = raw.split("/").pop() ?? raw;
+    return tail.replace(/-0\.6B$/i, "") || raw;
+  }
+
+  handleVoiceTranscribeState(event: VoiceTranscribeStateEvent): void {
+    if (
+      !this.deps.config.enabled ||
+      !this.deps.isAcceptingNewEvents() ||
+      this.deps.isDisposed()
+    ) {
+      return;
+    }
+    if (!this.deps.userRuntimes.has(event.userId)) {
+      return;
+    }
+    const key = `${event.voiceChannelId}:${event.userId}`;
+    if (event.state === "start") {
+      const existing = this.transcribeIndicators.get(key);
+      if (existing) {
+        existing.count += 1;
+        return;
+      }
+      const userLabel = this.voiceGateway?.getKnownUserLabel(event.userId);
+      const displayName = userLabel?.global_name ?? userLabel?.username ?? `<@${event.userId}>`;
+      const emoji = this.getWorkingEmoji();
+      const asrLabel = this.getAsrLabel();
+      const indicator = this.createVcWorkingIndicator(event.voiceChannelId);
+      this.transcribeIndicators.set(key, { count: 1, indicator });
+      indicator.set(`${emoji} **Transcribing…** (\`${asrLabel}\`)\n-# 🎙️ ${displayName}`);
+      return;
+    }
+
+    const existing = this.transcribeIndicators.get(key);
+    if (!existing) {
+      return;
+    }
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      this.transcribeIndicators.delete(key);
+      void existing.indicator.clear();
+    }
   }
 
   private createVcWorkingIndicator(
@@ -284,6 +335,10 @@ export class VoiceCoordinator {
       clearTimeout(timer);
     }
     this.voiceAutoLeaveTimers.clear();
+    for (const entry of this.transcribeIndicators.values()) {
+      void entry.indicator.clear();
+    }
+    this.transcribeIndicators.clear();
     this.voiceManager?.dispose();
     for (const runtime of this.deps.userRuntimes.values()) {
       runtime.voiceAcpClient?.stop();
