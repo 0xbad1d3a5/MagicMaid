@@ -275,10 +275,11 @@ export async function startDiscordHttpServer(
       if (config.copilotBridge.voiceAuditToVcChat === false) return;
       const label = gateway.getKnownUserLabel(ev.userId);
       const displayName = label?.global_name ?? label?.username ?? `<@${ev.userId}>`;
+      const matchPct = Math.round(Math.max(0, Math.min(1, ev.peakScore)) * 100);
       void client
         .sendMessage(
           ev.voiceChannelId,
-          `-# 🔇 **${displayName}** *(audio detected, no wake word — ${ev.durationSeconds.toFixed(1)}s, score ${ev.peakScore.toFixed(2)})*`,
+          `-# 🔇 **${displayName}** *(${ev.durationSeconds.toFixed(1)}s audio, trigger match: ${matchPct}%)*`,
           { silent: true, repliedUser: false },
         )
         .catch(() => {});
