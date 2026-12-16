@@ -559,6 +559,112 @@ export function parseVoiceDelegateDirective(rawText: string): {
   return { spokenReply, delegateTask, delegateThread: null };
 }
 
+const SMALL_NUM_WORDS = [
+  "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+  "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+  "eighteen", "nineteen",
+];
+const TENS_NUM_WORDS = [
+  "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+function intToEnglishWords(n: number): string {
+  if (!Number.isFinite(n) || n < 0 || n >= 1_000_000) return String(n);
+  const v = Math.floor(n);
+  if (v < 20) return SMALL_NUM_WORDS[v];
+  if (v < 100) {
+    const tens = Math.floor(v / 10);
+    const rem = v % 10;
+    return rem === 0 ? TENS_NUM_WORDS[tens] : `${TENS_NUM_WORDS[tens]}-${SMALL_NUM_WORDS[rem]}`;
+  }
+  if (v < 1_000) {
+    const hundreds = Math.floor(v / 100);
+    const rem = v % 100;
+    return rem === 0
+      ? `${SMALL_NUM_WORDS[hundreds]} hundred`
+      : `${SMALL_NUM_WORDS[hundreds]} hundred ${intToEnglishWords(rem)}`;
+  }
+  const thousands = Math.floor(v / 1_000);
+  const rem = v % 1_000;
+  return rem === 0
+    ? `${intToEnglishWords(thousands)} thousand`
+    : `${intToEnglishWords(thousands)} thousand ${intToEnglishWords(rem)}`;
+}
+
+function numberStringToEnglish(rawNum: string): string {
+  const cleaned = rawNum.replace(/,/g, "");
+  if (cleaned.includes(".")) {
+    const parts = cleaned.split(".");
+    if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+      const whole = Number(parts[0]);
+      if (whole >= 1_000_000) return rawNum;
+      const fracWords = parts[1]
+        .split("")
+        .map((d) => SMALL_NUM_WORDS[Number(d)] ?? d)
+        .join(" ");
+      return `${intToEnglishWords(whole)} point ${fracWords}`;
+    }
+    return rawNum;
+  }
+  if (/^\d+$/.test(cleaned)) {
+    const whole = Number(cleaned);
+    if (whole < 1_000_000) {
+      return intToEnglishWords(whole);
+    }
+  }
+  return rawNum;
+}
+
+const SPEECH_UNIT_MAP: Record<string, [string, string]> = {
+  ms: ["millisecond", "milliseconds"],
+  s: ["second", "seconds"],
+  sec: ["second", "seconds"],
+  secs: ["second", "seconds"],
+  kb: ["kilobyte", "kilobytes"],
+  mb: ["megabyte", "megabytes"],
+  gb: ["gigabyte", "gigabytes"],
+  tb: ["terabyte", "terabytes"],
+  hz: ["hertz", "hertz"],
+  khz: ["kilohertz", "kilohertz"],
+  mhz: ["megahertz", "megahertz"],
+  ghz: ["gigahertz", "gigahertz"],
+  mbps: ["megabits per second", "megabits per second"],
+  gbps: ["gigabits per second", "gigabits per second"],
+};
+
+function expandEnglishNumbersAndUnits(text: string): string {
+  // Only verbalize into English if the text is predominantly Latin/English (skip pure Japanese/CJK replies)
+  const latinCount = (text.match(/[A-Za-z]/g) ?? []).length;
+  const cjkCount = (text.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) ?? []).length;
+  if (latinCount < cjkCount) {
+    return text;
+  }
+
+  let out = text;
+  // Separate hyphenated model version tokens like "claude-haiku-5.5" -> "claude haiku 5.5"
+  out = out.replace(/([A-Za-z])-(\d+(?:\.\d+)?)\b/g, "$1 $2");
+  // Separate trailing digits attached to words like "Qwen3" -> "Qwen 3", "VoxCPM2" -> "VoxCPM 2"
+  out = out.replace(/([A-Za-z]{2,})(\d+)\b/g, "$1 $2");
+  // Expand percentage: "15.6%" -> "fifteen point six percent"
+  out = out.replace(/\b(\d{1,6}(?:\.\d+)?)%/g, (_m, num: string) => `${numberStringToEnglish(num)} percent`);
+  // Expand numbers followed by technical units: "500 ms", "3.5s", "48 kHz", "1.5 GB"
+  out = out.replace(
+    /\b(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(ms|secs?|s|kb|mb|gb|tb|khz|mhz|ghz|hz|mbps|gbps)\b/gi,
+    (_m, num: string, unitRaw: string) => {
+      const entry = SPEECH_UNIT_MAP[unitRaw.toLowerCase()];
+      if (!entry) return `${numberStringToEnglish(num)} ${unitRaw}`;
+      const numeric = Number(num.replace(/,/g, ""));
+      const unitWord = numeric === 1 ? entry[0] : entry[1];
+      return `${numberStringToEnglish(num)} ${unitWord}`;
+    },
+  );
+  // Expand remaining standalone decimals & integers (< 1,000,000) so bilingual VoxCPM2 reads them in English
+  out = out.replace(/\b(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,6}(?:\.\d+)?)\b/g, (num) =>
+    numberStringToEnglish(num),
+  );
+  return out;
+}
+
 /**
  * Converts a Markdown Discord reply into clean, natural spoken text for TTS.
  * Strips code blocks, links, custom Discord emojis, and formatting symbols.
@@ -584,11 +690,13 @@ export function prepareTextForSpeech(markdown: string, maxChars = 650): string {
   text = text.replace(/^#{1,6}\s+/gm, "");
   text = text.replace(/^-#\s*/gm, "");
   text = text.replace(/^\s*[-*•]\s+/gm, "");
+  text = text.replace(/\s*[—–]\s*/g, ", ");
   text = text.replace(/\r?\n+/g, ". ");
   text = text.replace(/\.\s*\./g, ".");
-  // Use native Japanese orthography for authentic VoxCPM2 pronunciation
-  text = text.replace(/\bgoshujin[\s-]*sama\b/gi, "ご主人さま");
-  text = text.replace(/\bkasane[\s-]+teto\b/gi, "重音テト");
+  // Expand raw English numbers/units before kana name normalization so bilingual TTS never slips into Chinese
+  text = expandEnglishNumbersAndUnits(text);
+  // Use pure katakana (no Chinese-shared kanji) for authentic Teto pronunciation
+  text = text.replace(/\bkasane[\s-]+teto\b/gi, "カサネ テト");
   text = text.replace(/\bteto\b/gi, "テト");
   text = text.replace(/\s+/g, " ").trim();
 
