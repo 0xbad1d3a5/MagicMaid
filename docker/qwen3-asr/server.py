@@ -15,7 +15,7 @@ from qwen_asr import Qwen3ASRModel
 MODEL_ID = os.environ.get("QWEN_ASR_MODEL", "Qwen/Qwen3-ASR-0.6B")
 DEFAULT_HOTWORDS = os.environ.get(
     "QWEN_ASR_HOTWORDS",
-    "Teto, Kasane Teto, Goshujin-sama, Magic Maid, ElvenReader, VoxCPM, OmniVoice",
+    "Hey Teto",
 )
 
 _model: Qwen3ASRModel | None = None

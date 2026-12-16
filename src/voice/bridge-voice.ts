@@ -21,8 +21,7 @@ import OpusScript from "opusscript";
 export const DEFAULT_ASR_URL = "http://127.0.0.1:8765/v1/audio/transcriptions";
 export const DEFAULT_ASR_FALLBACK_URL = "";
 export const DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B";
-export const DEFAULT_ASR_HOTWORDS =
-  "Teto, Kasane Teto, Goshujin-sama, Magic Maid, ElvenReader, VoxCPM, OmniVoice";
+export const DEFAULT_ASR_HOTWORDS = "Hey Teto";
 export const DEFAULT_ASR_TIMEOUT_MS = 30_000;
 export const DEFAULT_TTS_PROVIDER = "elvenreader" as const;
 export const DEFAULT_ELVENREADER_TTS_URL = "http://127.0.0.1:3950/api/tts";
