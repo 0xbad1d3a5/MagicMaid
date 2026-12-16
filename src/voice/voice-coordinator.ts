@@ -210,6 +210,7 @@ export class VoiceCoordinator {
   private voiceGateway?: BridgeVoiceGateway;
   private readonly voiceAutoLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly voiceAutoJoinInFlight = new Set<string>();
+  private readonly voiceSeedAborts = new Map<string, AbortController>();
   private readonly transcribeIndicators = new Map<
     string,
     { count: number; indicator: VcWorkingIndicator }
@@ -360,6 +361,11 @@ export class VoiceCoordinator {
       return;
     }
     const targetLabel = voiceContext.targetLabel ?? "main";
+    runtime.lastMainVoiceReply = {
+      target: targetLabel,
+      text: sanitizedOut.slice(0, 600),
+      atMs: Date.now(),
+    };
     const auditLine = `🔊 **Teto** *(${targetLabel})*: ${sanitizedOut}`;
     const vcSession = this.voiceManager.getSessionStatus(voiceContext.guildId);
     const showIndicator = Boolean(vcSession && vcSession.speak_replies !== false);
@@ -430,6 +436,10 @@ export class VoiceCoordinator {
   }
 
   dispose(): void {
+    for (const abort of this.voiceSeedAborts.values()) {
+      abort.abort();
+    }
+    this.voiceSeedAborts.clear();
     for (const timer of this.voiceAutoLeaveTimers.values()) {
       clearTimeout(timer);
     }
@@ -514,13 +524,14 @@ export class VoiceCoordinator {
       if (!textChannelId || this.deps.isDisposed()) {
         return;
       }
+      // Overlap fast-voice ACP worker startup & silent prompt-cache seeding with Discord's VC handshake
+      this.warmUpVoiceAgentsForGuild(guildId, voiceChannelId, { seedPrompt: true });
       const status = await this.voiceManager.join({
         guildId,
         channelId: voiceChannelId,
         textChannelId,
         adapterCreator: this.voiceGateway.getVoiceAdapterCreator(guildId),
       });
-      this.warmUpVoiceAgentsForGuild(guildId, status.voice_channel_id);
       this.deps.log(`[voice] Auto-joined <#${status.voice_channel_id}> (${reason})`);
     } catch (err) {
       this.deps.log(
@@ -991,6 +1002,27 @@ export class VoiceCoordinator {
     this.deps.enqueueUser(runtime, queueItem);
   }
 
+  private buildVoiceSystemPreamble(): string {
+    return [
+      "[System instructions for live Discord voice chat — remember these for this voice session:]",
+      "You are Kasane Teto (usually referred to as Teto), a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
+      "- Always address the user as 'Goshujin-sama'.",
+      "- Stay completely in character at all times. NEVER mention 'main session', 'voice layer', 'no tools', 'threads', or 'delegating' in your spoken words.",
+      "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
+      "- Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, reply with a brief 1-sentence in-character acknowledgment—varying your wording each time so it feels fresh (e.g. 'Give me a moment while I check on the details for you, Goshujin-sama.', 'Right away, Goshujin-sama, let me take a quick look.', 'Just a second, Goshujin-sama, I'll pull that up for you.')—AND append a routing directive on a new line:",
+      "  * Normal (queues without cancelling running work):",
+      "    - Named active project/thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]]",
+      "    - General / main: [[DELEGATE: <clear self-contained task description>]]",
+      "  * Interrupt / stop (cancels running & queued work immediately):",
+      "    - Stop & replace the implied last task (or main) with a new task (e.g. 'stop that and do Y instead', 'nevermind, check Y instead'): [[INTERRUPT: <clear self-contained replacement task>]]",
+      "    - Stop & replace a specific named project/thread (e.g. 'stop ElvenReader and check logs instead'): [[INTERRUPT_THREAD: <exact thread name> | <clear self-contained replacement task>]]",
+      "    - Stop/cancel only with no replacement (e.g. 'cancel what you're doing', 'stop ElvenReader'): [[STOP]] (implied last task) or [[STOP: <exact thread name or main>]]",
+      "- When a '[Last reply spoken aloud from <target>: ...]' note is included in the turn header, that background task has ALREADY finished and spoken to Goshujin-sama. If Goshujin-sama responds affirmatively or follows up on a question or proposal from that reply (e.g. 'yes', 'oh yes', 'go ahead', 'do both', 'apply that'), immediately delegate their approval/follow-up to <target> with [[DELEGATE: ...]] or [[DELEGATE_THREAD: <target> | ...]] stating the concrete action being approved.",
+      "- If a background task is already running and Goshujin-sama just asks what's going on or chats casually (without asking to cancel/replace it), answer directly in voice WITHOUT delegating so you don't queue redundant work.",
+      "",
+    ].join("\n");
+  }
+
   private async executeFastVoiceTurn(
     runtime: UserRuntime,
     voiceClient: AcpClientLike,
@@ -999,6 +1031,13 @@ export class VoiceCoordinator {
     displayName: string,
     echoMessagePromise: Promise<string | null>,
   ): Promise<void> {
+    // Abort any in-flight silent warm-up seed so a real voice turn never waits on it
+    const activeSeed = this.voiceSeedAborts.get(runtime.userId);
+    if (activeSeed) {
+      activeSeed.abort();
+      this.voiceSeedAborts.delete(runtime.userId);
+    }
+
     runtime.voiceFastBusy = true;
     const abortController = new AbortController();
     runtime.voiceTurnAbort = abortController;
@@ -1020,27 +1059,16 @@ export class VoiceCoordinator {
       runtime.lastVoiceDelegatedThreadId !== undefined
         ? `; last task: ${lastDelegatedThread ? `"${stripThreadPinPrefix(lastDelegatedThread.name)}"` : "main"}`
         : "";
-    const preamble = !runtime.voicePromptSeeded
-      ? [
-          "[System instructions for live Discord voice chat — remember these for this voice session:]",
-          "You are Kasane Teto (usually referred to as Teto), a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
-          "- Always address the user as 'Goshujin-sama'.",
-          "- Stay completely in character at all times. NEVER mention 'main session', 'voice layer', 'no tools', 'threads', or 'delegating' in your spoken words.",
-          "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
-          "- Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, reply with a brief 1-sentence in-character acknowledgment—varying your wording each time so it feels fresh (e.g. 'Give me a moment while I check on the details for you, Goshujin-sama.', 'Right away, Goshujin-sama, let me take a quick look.', 'Just a second, Goshujin-sama, I'll pull that up for you.')—AND append a routing directive on a new line:",
-          "  * Normal (queues without cancelling running work):",
-          "    - Named active project/thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]]",
-          "    - General / main: [[DELEGATE: <clear self-contained task description>]]",
-          "  * Interrupt / stop (cancels running & queued work immediately):",
-          "    - Stop & replace the implied last task (or main) with a new task (e.g. 'stop that and do Y instead', 'nevermind, check Y instead'): [[INTERRUPT: <clear self-contained replacement task>]]",
-          "    - Stop & replace a specific named project/thread (e.g. 'stop ElvenReader and check logs instead'): [[INTERRUPT_THREAD: <exact thread name> | <clear self-contained replacement task>]]",
-          "    - Stop/cancel only with no replacement (e.g. 'cancel what you're doing', 'stop ElvenReader'): [[STOP]] (implied last task) or [[STOP: <exact thread name or main>]]",
-          "- If a background task is already running and Goshujin-sama just asks what's going on or chats casually (without asking to cancel/replace it), answer directly in voice WITHOUT delegating so you don't queue redundant work.",
-          "",
-        ].join("\n")
+    const recentMainReply =
+      runtime.lastMainVoiceReply && Date.now() - runtime.lastMainVoiceReply.atMs <= 10 * 60 * 1000
+        ? runtime.lastMainVoiceReply
+        : null;
+    const recentMainReplyLine = recentMainReply
+      ? `[Last reply spoken aloud from ${recentMainReply.target}: "${recentMainReply.text.replace(/\s+/g, " ").trim()}"]\n`
       : "";
+    const preamble = !runtime.voicePromptSeeded ? this.buildVoiceSystemPreamble() : "";
 
-    const voicePrompt = `${preamble}[Voice from ${displayName}; main session (${
+    const voicePrompt = `${preamble}${recentMainReplyLine}[Voice from ${displayName}; main session (${
       runtime.activeModel ?? "default"
     }) is ${mainStatus}${threadsHeader}${lastTaskHeader}]\n${spokenText}`;
 
@@ -1064,6 +1092,9 @@ export class VoiceCoordinator {
       }
 
       runtime.voicePromptSeeded = true;
+      if (recentMainReply && runtime.lastMainVoiceReply === recentMainReply) {
+        runtime.lastMainVoiceReply = null;
+      }
       const rawReply = redactToken(result.text.trim(), this.deps.tokenProvider?.());
       if (!rawReply) {
         this.deps.log(
@@ -1479,7 +1510,86 @@ export class VoiceCoordinator {
     return runtime.voiceAcpClient;
   }
 
-  private warmUpVoiceAgentsForGuild(guildId: string, voiceChannelId: string): void {
+  warmUpPrimaryVoiceAgent(): void {
+    if (this.deps.isDisposed() || this.deps.config.voiceEnabled === false) {
+      return;
+    }
+    const targetId = this.deps.primaryUserId;
+    if (!targetId) return;
+    const runtime = this.deps.userRuntimes.get(targetId);
+    if (!runtime) return;
+    this.warmUpVoiceRuntime(runtime, { seedPrompt: false });
+  }
+
+  private warmUpVoiceRuntime(
+    runtime: UserRuntime,
+    options: { seedPrompt?: boolean } = {},
+  ): void {
+    const client = this.ensureVoiceAcpClient(runtime);
+    if (!client) return;
+    const shouldSeed =
+      options.seedPrompt === true &&
+      !this.deps.voiceAcpClientFactory &&
+      !runtime.voicePromptSeeded &&
+      !runtime.voiceFastBusy &&
+      !this.voiceSeedAborts.has(runtime.userId);
+
+    void client
+      .ensureReady(runtime.voiceSessionId)
+      .then(async () => {
+        if (
+          !shouldSeed ||
+          this.deps.isDisposed() ||
+          runtime.voicePromptSeeded ||
+          runtime.voiceFastBusy ||
+          this.voiceSeedAborts.has(runtime.userId)
+        ) {
+          return;
+        }
+        const seedAbort = new AbortController();
+        this.voiceSeedAborts.set(runtime.userId, seedAbort);
+        const startedAt = Date.now();
+        try {
+          const seedPrompt = `${this.buildVoiceSystemPreamble()}[Silent voice session warm-up — acknowledge with "OK" only.]`;
+          const res = await client.prompt(seedPrompt, {
+            preferredSessionId: runtime.voiceSessionId,
+            timeoutMs: 15_000,
+            signal: seedAbort.signal,
+          });
+          if (!seedAbort.signal.aborted && !res.cancelled && !this.deps.isDisposed()) {
+            runtime.voicePromptSeeded = true;
+            this.deps.log(
+              `[user:${runtime.userId}/voice-fast] Prompt cache pre-seeded in ${Date.now() - startedAt}ms`,
+            );
+          }
+        } catch (err) {
+          if (!seedAbort.signal.aborted) {
+            this.deps.log(
+              `[user:${runtime.userId}/voice-fast] Prompt pre-seed skipped: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        } finally {
+          if (this.voiceSeedAborts.get(runtime.userId) === seedAbort) {
+            this.voiceSeedAborts.delete(runtime.userId);
+          }
+        }
+      })
+      .catch((err) => {
+        this.deps.log(
+          `[user:${runtime.userId}/voice-fast] Warm-up error: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      });
+  }
+
+  private warmUpVoiceAgentsForGuild(
+    guildId: string,
+    voiceChannelId: string,
+    options: { seedPrompt?: boolean } = {},
+  ): void {
     const members = this.voiceGateway?.getVoiceChannelMembers(guildId, voiceChannelId) ?? [];
     const targets = new Set<string>(members.filter((id) => this.deps.userRuntimes.has(id)));
     if (
@@ -1492,16 +1602,7 @@ export class VoiceCoordinator {
     for (const userId of targets) {
       const runtime = this.deps.userRuntimes.get(userId);
       if (!runtime) continue;
-      const client = this.ensureVoiceAcpClient(runtime);
-      if (client) {
-        void client.ensureReady(runtime.voiceSessionId).catch((err) => {
-          this.deps.log(
-            `[user:${runtime.userId}/voice-fast] Warm-up error: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        });
-      }
+      this.warmUpVoiceRuntime(runtime, options);
     }
   }
 }

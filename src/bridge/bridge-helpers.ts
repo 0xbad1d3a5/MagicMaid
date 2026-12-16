@@ -390,6 +390,7 @@ export interface UserRuntime extends ExecutionLane {
   voicePendingBatch: PendingVoiceBatch | null;
   voiceActiveUntilMs: number;
   lastVoiceDelegatedThreadId?: string | null;
+  lastMainVoiceReply?: { target: string; text: string; atMs: number } | null;
   processedCount: number;
   lastRunAt: string | null;
   lastError: string | null;

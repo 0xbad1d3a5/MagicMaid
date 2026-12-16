@@ -725,6 +725,9 @@ export class CopilotBridge {
       (u) => u.role === "admin" || this.userRuntimes.size === 1,
     );
 
+    // Also pre-warm the primary user's fast voice ACP worker in the background so the first VC turn has no cold spawn
+    this.voiceCoordinator.warmUpPrimaryVoiceAgent();
+
     for (const runtime of targets) {
       if (!runtime.acpClient || this.disposed) {
         continue;

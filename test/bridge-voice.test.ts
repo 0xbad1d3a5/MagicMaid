@@ -2151,6 +2151,101 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.equal(fastPrompts.length, 1);
       assert.ok(elapsed < 300, `Expected immediate 0ms coalesce dispatch, took ${elapsed}ms`);
       assert.ok(vcMsgs.some((m) => m.includes("Hey Teto, can you hear me?")));
+
+      // Verify a spoken reply from main is forwarded into Haiku's next voice turn context
+      // (so affirmative follow-ups like "Oh yes." know what main just asked!)
+      const followUpPrompts: string[] = [];
+      let mainCount = 0;
+      const bridge2 = new CopilotBridge({
+        config: {
+          enabled: true,
+          mode: "cli",
+          allowedUserIds: [USER_ID],
+          userRoles: { [USER_ID]: "admin" },
+          channelIds: [TEXT_CHANNEL_ID],
+          mentionsOnly: true,
+          sessionIdFilePath: path.join(tmpDir, "session-id-2"),
+          settingsFilePath: path.join(tmpDir, "settings-2.json"),
+          cwd: tmpDir,
+          allowAll: true,
+          allowAllTools: true,
+          timeoutMs: 10_000,
+          progressIntervalMs: 0,
+          maxQueueSize: 5,
+          voiceEnabled: true,
+          voiceCoalesceMs: 0,
+          voiceWakeWordEnabled: false,
+        },
+        client: fakeClient,
+        cliRunner: async () => {
+          mainCount += 1;
+          return {
+            stdout: "Want me to wire both cold-start speedups in?",
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+        voiceManager: fakeVoiceManager,
+        voiceGateway: fakeVoiceGateway,
+        voiceAcpClientFactory: () =>
+          ({
+            connected: true,
+            pid: 7781,
+            currentSessionId: "voice-ctx-sess",
+            ensureReady: async () => "voice-ctx-sess",
+            prompt: async (promptText: string) => {
+              followUpPrompts.push(promptText);
+              if (followUpPrompts.length === 1) {
+                return {
+                  text: "Let me look into that.\n[[DELEGATE: check cold start]]",
+                  stopReason: "end_turn",
+                  timedOut: false,
+                };
+              }
+              return {
+                text: "Right away!\n[[DELEGATE: wire both cold-start speedups in]]",
+                stopReason: "end_turn",
+                timedOut: false,
+              };
+            },
+            stop: () => {},
+          }) as unknown as CopilotAcpClient,
+      });
+      try {
+        await bridge2.handleVoiceTranscript({
+          guildId: GUILD_ID,
+          voiceChannelId: VOICE_CHANNEL_ID,
+          textChannelId: TEXT_CHANNEL_ID,
+          userId: USER_ID,
+          text: "How do we make cold start faster?",
+          language: "English",
+          durationSeconds: 1.8,
+          wakeWordDetected: true,
+        });
+        await bridge2.waitForIdle();
+        assert.equal(mainCount, 1);
+
+        await bridge2.handleVoiceTranscript({
+          guildId: GUILD_ID,
+          voiceChannelId: VOICE_CHANNEL_ID,
+          textChannelId: TEXT_CHANNEL_ID,
+          userId: USER_ID,
+          text: "Oh yes.",
+          language: "English",
+          durationSeconds: 0.4,
+          wakeWordDetected: true,
+        });
+        await bridge2.waitForIdle();
+        assert.equal(followUpPrompts.length, 2);
+        assert.match(
+          followUpPrompts[1],
+          /Last reply spoken aloud from main: "Want me to wire both cold-start speedups in\?"/,
+        );
+        assert.equal(mainCount, 2);
+      } finally {
+        bridge2.stop();
+      }
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

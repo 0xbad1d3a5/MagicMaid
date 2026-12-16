@@ -1550,6 +1550,9 @@ export class DiscordVoiceManager {
       }
     });
 
+    // Pre-warm TTS (unparks ElvenReader VoxCPM2 onto GPU if idle) in parallel with Discord's VC handshake
+    void this.warmUpTts();
+
     try {
       await entersState(connection, VoiceConnectionStatus.Ready, VOICE_JOIN_TIMEOUT_MS);
     } catch (err) {
@@ -1563,8 +1566,6 @@ export class DiscordVoiceManager {
 
     this.attachReceiver(session);
     this.log(`Connected and listening in voice channel ${options.channelId} (guild ${options.guildId}).`);
-    // Pre-warm TTS model in background so the very first spoken reply is ~250ms instead of a cold boot
-    void this.warmUpTts();
     return this.getSessionStatus(options.guildId)!;
   }
 
@@ -1604,9 +1605,50 @@ export class DiscordVoiceManager {
 
   private async warmUpTts(): Promise<void> {
     if (this.disposed) return;
-    // ElvenReader's VoxCPM2 worker stays persistently warm on the RTX 5080 — no warmup needed!
     if (this.ttsProvider === "elvenreader") {
-      this.log(`Using persistent ElvenReader VoxCPM2 streaming TTS (voice=${this.elvenreaderVoice})`);
+      if (!this.elvenreaderToken) {
+        this.log(`Using persistent ElvenReader VoxCPM2 streaming TTS (voice=${this.elvenreaderVoice})`);
+        return;
+      }
+      const t0 = Date.now();
+      const abortController = new AbortController();
+      const timer = setTimeout(() => abortController.abort(), 15_000);
+      timer.unref();
+      try {
+        const payload: Record<string, unknown> = {
+          text: "Ready.",
+          voice: this.elvenreaderVoice,
+          cache: false,
+          sentence_pause_ms: 0,
+          format: "pcm",
+        };
+        if (this.elvenreaderDelivery) {
+          payload.delivery = this.elvenreaderDelivery;
+        }
+        const res = await this.fetchFn(this.elvenreaderUrl, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${this.elvenreaderToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: abortController.signal,
+        });
+        if (res.ok) {
+          await res.arrayBuffer();
+          this.log(
+            `ElvenReader VoxCPM2 pre-warmed/unparked (voice=${this.elvenreaderVoice}, ${Date.now() - t0}ms)`,
+          );
+        } else {
+          this.log(`ElvenReader pre-warm HTTP ${res.status}`);
+        }
+      } catch (err) {
+        this.log(
+          `ElvenReader pre-warm skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
       return;
     }
     if (!this.ttsUrl) return;
