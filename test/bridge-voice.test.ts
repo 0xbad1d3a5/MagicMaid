@@ -109,6 +109,14 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     assert.ok(chunks.length >= 2);
     assert.equal(chunks[0], "First quick sentence!");
 
+    // Long single sentence with colons/commas (no internal period) still splits <= 200 chars
+    const longSingle = splitSpeechChunks(
+      "For your direct voice replies like Tell me about yourself and Tell me your story, end-to-end latency is down to two point two to two point three seconds: zero point two five seconds for silence detection, zero point two eight to zero point four five seconds for ASR, one point one seconds for Haiku, and zero point four seconds for streaming TTS.",
+      200,
+    );
+    assert.ok(longSingle.length >= 2);
+    assert.ok(longSingle.every((c) => c.length <= 200));
+
     assert.deepEqual(
       parseVoiceDelegateDirective("On it, Master! Handing that over now.\n[[DELEGATE: Restart the model server on the GPU host]]"),
       {

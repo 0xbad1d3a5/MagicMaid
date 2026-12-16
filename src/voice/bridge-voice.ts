@@ -535,30 +535,68 @@ export function wavToPcm48kStereo(wav: Buffer): Buffer | null {
   return out;
 }
 
+function splitOversizedSegment(segment: string, maxChars: number): string[] {
+  const trimmed = segment.trim();
+  if (trimmed.length <= maxChars) return trimmed ? [trimmed] : [];
+
+  // Prefer clause boundaries (: ; ,) near the allowed limit, falling back to word boundaries
+  const findSplit = (text: string): number => {
+    const searchSlice = text.slice(0, maxChars + 1);
+    const minIdx = Math.floor(maxChars * 0.4);
+    for (const re of [/[:;]\s+/g, /,\s+/g, /\s+/g]) {
+      let best = -1;
+      for (const m of searchSlice.matchAll(re)) {
+        const end = (m.index ?? 0) + m[0].length;
+        if (end >= minIdx && end <= maxChars + 1) {
+          best = end;
+        }
+      }
+      if (best > 0) return best;
+    }
+    return maxChars;
+  };
+
+  const parts: string[] = [];
+  let rest = trimmed;
+  while (rest.length > maxChars) {
+    const cut = findSplit(rest);
+    const head = rest.slice(0, cut).trim();
+    if (head) parts.push(head);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
 /**
- * Splits clean spoken text into 1-3 natural chunks so the first sentence starts playing
- * immediately while any remaining sentences synthesize in parallel.
+ * Splits clean spoken text into natural sentence/clause chunks (`<= maxChunkChars`) so TTS
+ * starts quickly and VoxCPM2 maintains a steady speaking pace even on long single sentences.
  */
-export function splitSpeechChunks(cleanText: string): string[] {
+export function splitSpeechChunks(cleanText: string, maxChunkChars = 200): string[] {
   const trimmed = cleanText.trim();
   if (!trimmed) return [];
   if (trimmed.length <= 160) return [trimmed];
 
-  const sentences = trimmed
+  const rawSentences = trimmed
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  if (sentences.length <= 1) return [trimmed];
+
+  const pieces: string[] = [];
+  for (const s of rawSentences) {
+    pieces.push(...splitOversizedSegment(s, maxChunkChars));
+  }
+  if (pieces.length <= 1) return pieces;
 
   const chunks: string[] = [];
   // Keep first chunk short so TTS returns fast and starts speaking immediately
-  chunks.push(sentences[0]);
+  chunks.push(pieces[0]);
   let buf = "";
-  for (let i = 1; i < sentences.length; i++) {
-    const next = sentences[i];
+  for (let i = 1; i < pieces.length; i++) {
+    const next = pieces[i];
     if (!buf) {
       buf = next;
-    } else if (buf.length + 1 + next.length <= 260) {
+    } else if (buf.length + 1 + next.length <= maxChunkChars) {
       buf += ` ${next}`;
     } else {
       chunks.push(buf);
@@ -1668,9 +1706,9 @@ export class DiscordVoiceManager {
 
     const promises: Promise<void>[] = [];
     if (this.ttsProvider === "elvenreader") {
-      // Short replies stream as one request; longer multi-sentence replies split at sentence
-      // boundaries (~160-260 chars) with a natural 200ms pause so VoxCPM2 never rushes its pace.
-      const chunks = cleanText.length > 240 ? splitSpeechChunks(cleanText) : [cleanText];
+      // Short replies stream as one request; longer replies split at sentence/clause boundaries
+      // (<= 200 chars) with a natural 180ms pause so VoxCPM2 never accelerates its cadence.
+      const chunks = cleanText.length > 200 ? splitSpeechChunks(cleanText, 200) : [cleanText];
       for (let i = 0; i < chunks.length; i += 1) {
         const chunkText = chunks[i];
         const isFirst = i === 0;
@@ -1686,7 +1724,7 @@ export class DiscordVoiceManager {
           new Promise<void>((resolve, reject) => {
             session.speechQueue.push({
               text: chunkText,
-              sentencePauseMs: isLast ? 0 : 200,
+              sentencePauseMs: isLast ? 0 : 180,
               onStage: chunkStage,
               resolve,
               reject,
