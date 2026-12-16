@@ -17,6 +17,12 @@ import {
   type VoiceConnection,
 } from "@discordjs/voice";
 import OpusScript from "opusscript";
+import {
+  DEFAULT_WAKEWORD_THRESHOLD,
+  OpenWakeWordEngine,
+  hasWakeWordModels,
+  type OpenWakeWordStream,
+} from "./wake-word.js";
 
 export const DEFAULT_ASR_URL = "http://127.0.0.1:8765/v1/audio/transcriptions";
 export const DEFAULT_ASR_FALLBACK_URL = "";
@@ -212,6 +218,8 @@ export interface VoiceTranscriptEvent {
   text: string;
   language: string | null;
   durationSeconds: number;
+  /** True when acoustically verified by the local openWakeWord ONNX detector ("Hey Teto"). */
+  wakeWordDetected?: boolean;
 }
 
 export interface VoiceTranscribeStateEvent {
@@ -280,6 +288,9 @@ export interface DiscordVoiceManagerOptions {
   ttsTimeoutMs?: number;
   silenceMs?: number;
   speakRepliesDefault?: boolean;
+  voiceAutoJoin?: boolean;
+  acousticWakeWordEnabled?: boolean;
+  acousticWakeWordThreshold?: number;
   ttsCacheDir?: string;
   debugRecordEnabled?: boolean;
   debugRecordDir?: string;
@@ -972,6 +983,10 @@ export class DiscordVoiceManager {
   private readonly ttsTimeoutMs: number;
   private readonly silenceMs: number;
   private readonly speakRepliesDefault: boolean;
+  private readonly acousticWakeWordEnabled: boolean;
+  private readonly acousticWakeWordThreshold: number;
+  private wakeWordEngine: OpenWakeWordEngine | null = null;
+  private wakeWordInitPromise: Promise<OpenWakeWordEngine | null> | null = null;
   private readonly ttsCacheDir: string | null;
   private readonly ttsMemCache = new Map<string, Buffer>();
   private readonly prewarmQueue: string[] = [];
@@ -1031,6 +1046,14 @@ export class DiscordVoiceManager {
     this.ttsTimeoutMs = options.ttsTimeoutMs ?? DEFAULT_TTS_TIMEOUT_MS;
     this.silenceMs = Math.max(150, options.silenceMs ?? DEFAULT_VOICE_SILENCE_MS);
     this.speakRepliesDefault = options.speakRepliesDefault ?? true;
+    this.acousticWakeWordEnabled = options.acousticWakeWordEnabled ?? false;
+    this.acousticWakeWordThreshold =
+      typeof options.acousticWakeWordThreshold === "number" &&
+      Number.isFinite(options.acousticWakeWordThreshold) &&
+      options.acousticWakeWordThreshold > 0 &&
+      options.acousticWakeWordThreshold < 1
+        ? options.acousticWakeWordThreshold
+        : DEFAULT_WAKEWORD_THRESHOLD;
     this.ttsCacheDir = options.ttsCacheDir?.trim() || null;
     this.debugRecordEnabled = options.debugRecordEnabled ?? true;
     this.debugRecordDir = options.debugRecordDir?.trim() || null;
@@ -1468,6 +1491,40 @@ export class DiscordVoiceManager {
     // Pre-warm TTS model in background so the very first spoken reply is ~250ms instead of a cold boot
     void this.warmUpTts();
     return this.getSessionStatus(options.guildId)!;
+  }
+
+  private ensureWakeWordEngine(): Promise<OpenWakeWordEngine | null> {
+    if (!this.acousticWakeWordEnabled) {
+      return Promise.resolve(null);
+    }
+    if (this.wakeWordEngine) {
+      return Promise.resolve(this.wakeWordEngine);
+    }
+    if (this.wakeWordInitPromise) {
+      return this.wakeWordInitPromise;
+    }
+    if (!hasWakeWordModels()) {
+      this.log("Acoustic wake-word ONNX models not found under assets/wakeword; using ASR wake-word fallback.");
+      return Promise.resolve(null);
+    }
+    this.wakeWordInitPromise = OpenWakeWordEngine.create({
+      threshold: this.acousticWakeWordThreshold,
+    })
+      .then((engine) => {
+        this.wakeWordEngine = engine;
+        this.log(
+          `Loaded local openWakeWord ONNX detector ("Hey Teto", threshold=${engine.threshold.toFixed(2)}, CPU ~1ms/frame).`,
+        );
+        return engine;
+      })
+      .catch((err) => {
+        this.log(
+          `Failed to load openWakeWord ONNX detector (${err instanceof Error ? err.message : String(err)}); using ASR fallback.`,
+        );
+        this.wakeWordInitPromise = null;
+        return null;
+      });
+    return this.wakeWordInitPromise;
   }
 
   private async warmUpTts(): Promise<void> {
@@ -1929,6 +1986,15 @@ export class DiscordVoiceManager {
     const bytesPerSecond = DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2;
     const maxPcmBytes = (bytesPerSecond * MAX_UTTERANCE_MS) / 1000;
     const preRollMaxBytes = (bytesPerSecond * PRE_ROLL_MS) / 1000;
+    const postWakeTailMaxBytes = (bytesPerSecond * 80) / 1000; // 80ms overlap after wake trigger
+    const AWAIT_COMMAND_MS = 1_500;
+    const WW_GAP_FLUSH_MS = 160;
+    const WW_IDLE_RESET_MS = 2_500;
+    const MIN_TRIMMED_COMMAND_MS = 220;
+    const silenceFlush320ms = Buffer.alloc(ASR_SAMPLE_RATE * 2 * 0.32);
+
+    // Kick off async openWakeWord initialization (cached after first VC join)
+    const wakeEnginePromise = this.ensureWakeWordEngine();
 
     const ensureUserStream = (userId: string) => {
       if (session.destroyed || this.disposed) return;
@@ -1941,6 +2007,16 @@ export class DiscordVoiceManager {
       const decoder = new OpusScript(DISCORD_SAMPLE_RATE, DISCORD_CHANNELS, OpusScript.Application.AUDIO);
       session.activeStreams.add(userId);
 
+      // Acoustic wake-word streaming state (active whenever openWakeWord models are loaded)
+      let wwStream: OpenWakeWordStream | null = null;
+      let wwMode: "idle" | "wake_armed" | "capturing_command" = "idle";
+      let postWakeTail: Buffer[] = [];
+      let postWakeTailBytes = 0;
+      let wwAwaitCommandTimer: ReturnType<typeof setTimeout> | null = null;
+      let wwGapFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let wwIdleResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+      // Fallback ASR-gated utterance state (used when acoustic wake word is disabled/unavailable)
       let preRollChunks: Buffer[] = [];
       let preRollBytes = 0;
       let inUtterance = false;
@@ -1951,6 +2027,25 @@ export class DiscordVoiceManager {
       let silenceTimer: ReturnType<typeof setTimeout> | null = null;
       let closed = false;
 
+      const clearAllTimers = () => {
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          silenceTimer = null;
+        }
+        if (wwAwaitCommandTimer) {
+          clearTimeout(wwAwaitCommandTimer);
+          wwAwaitCommandTimer = null;
+        }
+        if (wwGapFlushTimer) {
+          clearTimeout(wwGapFlushTimer);
+          wwGapFlushTimer = null;
+        }
+        if (wwIdleResetTimer) {
+          clearTimeout(wwIdleResetTimer);
+          wwIdleResetTimer = null;
+        }
+      };
+
       const clearSilenceTimer = () => {
         if (silenceTimer) {
           clearTimeout(silenceTimer);
@@ -1958,7 +2053,102 @@ export class DiscordVoiceManager {
         }
       };
 
-      const flushUtterance = () => {
+      const emitWakeOnlyEvent = () => {
+        if (session.destroyed || this.disposed) return;
+        session.utterancesTranscribed += 1;
+        session.lastTranscriptAt = new Date().toISOString();
+        session.lastError = null;
+        this.log(`VC wake-only call from ${userId} (acoustic openWakeWord, 0ms ASR)`);
+        this.onTranscript?.({
+          guildId: session.guildId,
+          voiceChannelId: session.voiceChannelId,
+          textChannelId: session.textChannelId,
+          userId,
+          text: "Hey Teto",
+          language: "English",
+          durationSeconds: 0.8,
+          wakeWordDetected: true,
+        });
+      };
+
+      const flushAcousticCommand = () => {
+        clearSilenceTimer();
+        if (wwAwaitCommandTimer) {
+          clearTimeout(wwAwaitCommandTimer);
+          wwAwaitCommandTimer = null;
+        }
+        const capturedChunks = pcmChunks;
+        const capturedBytes = totalPcmBytes;
+        wwMode = "idle";
+        pcmChunks = [];
+        totalPcmBytes = 0;
+        postWakeTail = [];
+        postWakeTailBytes = 0;
+        voicedMs = 0;
+        bargedIn = false;
+        if (wwStream && !closed && !session.destroyed) {
+          void wwStream.warmSilence().catch(() => {});
+        }
+        if (session.destroyed || this.disposed) {
+          return;
+        }
+        const durationSeconds = capturedBytes / bytesPerSecond;
+        if (capturedBytes === 0 || durationSeconds * 1000 < MIN_TRIMMED_COMMAND_MS) {
+          emitWakeOnlyEvent();
+          return;
+        }
+        const pcm48kStereo = Buffer.concat(capturedChunks, capturedBytes);
+        const pcm16kMono = downsampleStereo48kToMono16k(pcm48kStereo);
+        const rms = computePcm16Rms(pcm16kMono);
+        if (rms < MIN_SPEECH_RMS) {
+          emitWakeOnlyEvent();
+          return;
+        }
+        const wav = encodePcm16ToWav(pcm16kMono, ASR_SAMPLE_RATE, 1);
+        void this.transcribeAndEmit(session, userId, wav, durationSeconds, {
+          wakeWordDetected: true,
+        });
+      };
+
+      const triggerAcousticWake = (score: number) => {
+        if (closed || session.destroyed || wwMode !== "idle") return;
+        if (wwGapFlushTimer) {
+          clearTimeout(wwGapFlushTimer);
+          wwGapFlushTimer = null;
+        }
+        if (wwIdleResetTimer) {
+          clearTimeout(wwIdleResetTimer);
+          wwIdleResetTimer = null;
+        }
+        this.log(`Wake word "Hey Teto" detected for ${userId} (score=${score.toFixed(3)})`);
+        if (session.speakingNow) {
+          this.stopSpeakingSession(session);
+        }
+        wwMode = "wake_armed";
+        pcmChunks = postWakeTail;
+        totalPcmBytes = postWakeTailBytes;
+        postWakeTail = [];
+        postWakeTailBytes = 0;
+        wwAwaitCommandTimer = setTimeout(() => {
+          wwAwaitCommandTimer = null;
+          if (wwMode === "wake_armed") {
+            flushAcousticCommand();
+          }
+        }, AWAIT_COMMAND_MS);
+        wwAwaitCommandTimer.unref();
+      };
+
+      void wakeEnginePromise.then((engine) => {
+        if (!engine || closed || session.destroyed) return;
+        const stream = engine.createStream();
+        void stream.warmSilence().then(() => {
+          if (!closed && !session.destroyed) {
+            wwStream = stream;
+          }
+        });
+      });
+
+      const flushFallbackUtterance = () => {
         clearSilenceTimer();
         if (!inUtterance) return;
         const capturedChunks = pcmChunks;
@@ -1988,11 +2178,11 @@ export class DiscordVoiceManager {
         void this.transcribeAndEmit(session, userId, wav, durationSeconds);
       };
 
-      const armSilenceTimer = () => {
+      const armSilenceTimer = (onFire: () => void) => {
         clearSilenceTimer();
         silenceTimer = setTimeout(() => {
           silenceTimer = null;
-          flushUtterance();
+          onFire();
         }, this.silenceMs);
         silenceTimer.unref();
       };
@@ -2000,7 +2190,7 @@ export class DiscordVoiceManager {
       const teardown = () => {
         if (closed) return;
         closed = true;
-        clearSilenceTimer();
+        clearAllTimers();
         session.listenerCleanups.delete(userId);
         session.activeStreams.delete(userId);
         try {
@@ -2024,6 +2214,93 @@ export class DiscordVoiceManager {
           if (decoded.length === 0) return;
 
           const frameRms = computePcm16Rms(decoded);
+
+          // Speech-gated barge-in: require ~240ms of real speech (above noise floor)
+          // before interrupting Teto's TTS so mic clicks/breaths don't cut her off.
+          if (session.speakingNow && !bargedIn && frameRms >= MIN_SPEECH_RMS) {
+            voicedMs += (decoded.length / bytesPerSecond) * 1000;
+            if (voicedMs >= BARGE_IN_VOICED_MS) {
+              bargedIn = true;
+              this.stopSpeakingSession(session);
+            }
+          }
+
+          // Path A: Streaming in-process openWakeWord acoustic detector ("Hey Teto")
+          if (wwStream) {
+            if (wwMode === "idle") {
+              postWakeTail.push(decoded);
+              postWakeTailBytes += decoded.length;
+              while (postWakeTailBytes > postWakeTailMaxBytes && postWakeTail.length > 1) {
+                const dropped = postWakeTail.shift()!;
+                postWakeTailBytes -= dropped.length;
+              }
+
+              const pcm16k = downsampleStereo48kToMono16k(decoded);
+              const activeStream = wwStream;
+              void activeStream
+                .feedPcm16k(pcm16k)
+                .then((res) => {
+                  if (res.triggered && wwMode === "idle") {
+                    triggerAcousticWake(res.maxScore);
+                  }
+                })
+                .catch(() => {});
+
+              // Flush 320ms of trailing silence on Discord VAD packet gap so bare "Hey Teto"
+              // triggers immediately without waiting for more UDP packets
+              if (wwGapFlushTimer) clearTimeout(wwGapFlushTimer);
+              wwGapFlushTimer = setTimeout(() => {
+                wwGapFlushTimer = null;
+                if (closed || session.destroyed || wwMode !== "idle" || !wwStream) return;
+                void wwStream
+                  .feedPcm16k(silenceFlush320ms)
+                  .then((res) => {
+                    if (res.triggered && wwMode === "idle") {
+                      triggerAcousticWake(res.maxScore);
+                    }
+                  })
+                  .catch(() => {});
+              }, WW_GAP_FLUSH_MS);
+              wwGapFlushTimer.unref();
+
+              // Reset embedding ring cleanly after extended silence so old chatter never bleeds into new speech
+              if (wwIdleResetTimer) clearTimeout(wwIdleResetTimer);
+              wwIdleResetTimer = setTimeout(() => {
+                wwIdleResetTimer = null;
+                if (closed || session.destroyed || wwMode !== "idle" || !wwStream) return;
+                void wwStream.warmSilence().catch(() => {});
+              }, WW_IDLE_RESET_MS);
+              wwIdleResetTimer.unref();
+              return;
+            }
+
+            if (wwMode === "wake_armed") {
+              if (frameRms >= ONSET_SPEECH_RMS) {
+                wwMode = "capturing_command";
+                if (wwAwaitCommandTimer) {
+                  clearTimeout(wwAwaitCommandTimer);
+                  wwAwaitCommandTimer = null;
+                }
+                pcmChunks.push(decoded);
+                totalPcmBytes += decoded.length;
+                armSilenceTimer(flushAcousticCommand);
+              }
+              return;
+            }
+
+            // wwMode === "capturing_command"
+            pcmChunks.push(decoded);
+            totalPcmBytes += decoded.length;
+            if (frameRms >= ONSET_SPEECH_RMS) {
+              armSilenceTimer(flushAcousticCommand);
+            }
+            if (totalPcmBytes >= maxPcmBytes) {
+              flushAcousticCommand();
+            }
+            return;
+          }
+
+          // Path B: Fallback ASR-gated capture (300ms pre-roll + silence framing)
           if (!inUtterance) {
             if (frameRms >= ONSET_SPEECH_RMS) {
               inUtterance = true;
@@ -2033,7 +2310,7 @@ export class DiscordVoiceManager {
               preRollBytes = 0;
               pcmChunks.push(decoded);
               totalPcmBytes += decoded.length;
-              armSilenceTimer();
+              armSilenceTimer(flushFallbackUtterance);
             } else {
               preRollChunks.push(decoded);
               preRollBytes += decoded.length;
@@ -2046,22 +2323,12 @@ export class DiscordVoiceManager {
             pcmChunks.push(decoded);
             totalPcmBytes += decoded.length;
             if (frameRms >= ONSET_SPEECH_RMS) {
-              armSilenceTimer();
-            }
-          }
-
-          // Speech-gated barge-in: require ~240ms of real speech (above noise floor)
-          // before interrupting Teto's TTS so mic clicks/breaths don't cut her off.
-          if (session.speakingNow && !bargedIn && frameRms >= MIN_SPEECH_RMS) {
-            voicedMs += (decoded.length / bytesPerSecond) * 1000;
-            if (voicedMs >= BARGE_IN_VOICED_MS) {
-              bargedIn = true;
-              this.stopSpeakingSession(session);
+              armSilenceTimer(flushFallbackUtterance);
             }
           }
 
           if (inUtterance && totalPcmBytes >= maxPcmBytes) {
-            flushUtterance();
+            flushFallbackUtterance();
           }
         } catch {
           // Ignore transient undecodable packet (e.g. DAVE epoch transition)
@@ -2069,16 +2336,19 @@ export class DiscordVoiceManager {
       });
 
       opusStream.once("end", () => {
-        flushUtterance();
+        if (wwMode === "capturing_command") flushAcousticCommand();
+        else flushFallbackUtterance();
         teardown();
       });
       opusStream.once("close", () => {
-        flushUtterance();
+        if (wwMode === "capturing_command") flushAcousticCommand();
+        else flushFallbackUtterance();
         teardown();
       });
       opusStream.once("error", (err) => {
         this.log(`Audio receive stream error (user ${userId}): ${err.message}`);
-        flushUtterance();
+        if (wwMode === "capturing_command") flushAcousticCommand();
+        else flushFallbackUtterance();
         teardown();
       });
     };
@@ -2098,6 +2368,7 @@ export class DiscordVoiceManager {
     userId: string,
     wav: Buffer,
     durationSeconds: number,
+    options: { wakeWordDetected?: boolean } = {},
   ): Promise<void> {
     const startedAt = Date.now();
     let transcribeEnded = false;
@@ -2176,6 +2447,7 @@ export class DiscordVoiceManager {
         text,
         language: parsed.language,
         durationSeconds,
+        wakeWordDetected: options.wakeWordDetected,
       });
     } catch (err) {
       emitTranscribeEnd();

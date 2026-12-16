@@ -729,8 +729,9 @@ export class VoiceCoordinator {
       return;
     }
 
-    // 2. Wake-phrase gating ("Teto...", "Hey Teto...", etc.) — strict by default (0ms follow-up window),
-    //    so Teto ONLY responds when directly addressed (plus continuation fragments while coalescing a wake-only call).
+    // 2. Wake-phrase gating ("Hey Teto") — satisfied immediately when the local acoustic openWakeWord
+    //    ONNX detector already verified "Hey Teto", otherwise checked against the transcript text.
+    const acousticallyWoken = transcript.wakeWordDetected === true;
     const wakeMatch = matchWakeWord(spokenText, wakeWords);
     const inFollowupWindow =
       this.voiceFollowupWindowMs > 0 && now <= runtime.voiceActiveUntilMs;
@@ -738,6 +739,7 @@ export class VoiceCoordinator {
 
     if (
       this.voiceWakeWordEnabled &&
+      !acousticallyWoken &&
       !wakeMatch.matched &&
       !inFollowupWindow &&
       !isContinuingCoalesce
@@ -757,8 +759,11 @@ export class VoiceCoordinator {
       runtime.voiceActiveUntilMs = now + this.voiceFollowupWindowMs;
     }
 
+    const displaySpoken =
+      acousticallyWoken && !wakeMatch.matched ? `Hey Teto, ${spokenText}` : spokenText;
+
     // Audit accepted voice input to the VC's own built-in text chat
-    this.postVoiceAudit(transcript.voiceChannelId, `-# 🎙️ **${displayName}:** ${spokenText}`);
+    this.postVoiceAudit(transcript.voiceChannelId, `-# 🎙️ **${displayName}:** ${displaySpoken}`);
 
     // Optional echo to main text channel (off by default)
     const postToText = this.deps.config.voicePostToText === true;
@@ -766,7 +771,7 @@ export class VoiceCoordinator {
       ? this.deps.client
           .sendMessage(
             transcript.textChannelId,
-            `-# 🎙️ **${displayName}:** ${spokenText}`.slice(0, MAX_MESSAGE_LENGTH),
+            `-# 🎙️ **${displayName}:** ${displaySpoken}`.slice(0, MAX_MESSAGE_LENGTH),
             { silent: true },
           )
           .then((sent) => sent?.id ?? null)
@@ -774,7 +779,8 @@ export class VoiceCoordinator {
       : Promise.resolve(null);
 
     // 3. Coalesce rapid fragments into a single clean batch before dispatching:
-    //    - Full wake sentence ("Hey Teto, what's 2+2?") -> snappy 150ms coalesce
+    //    - Acoustically wake-triggered command (prefix already trimmed) -> 0ms immediate dispatch!
+    //    - Full ASR wake sentence -> snappy 150ms coalesce
     //    - Bare wake call ("Hey Teto...") -> wait up to 1200ms for the actual request
     if (runtime.voicePendingBatch) {
       runtime.voicePendingBatch.texts.push(spokenText);
@@ -796,8 +802,9 @@ export class VoiceCoordinator {
     }
 
     const baseCoalesceMs = Math.max(0, this.deps.config.voiceCoalesceMs ?? 150);
-    const effectiveCoalesceMs =
-      wakeMatch.wakeOnly && runtime.voicePendingBatch.texts.length === 1
+    const effectiveCoalesceMs = acousticallyWoken
+      ? 0
+      : wakeMatch.wakeOnly && runtime.voicePendingBatch.texts.length === 1
         ? Math.max(baseCoalesceMs, 1_200)
         : baseCoalesceMs;
     if (effectiveCoalesceMs === 0) {
