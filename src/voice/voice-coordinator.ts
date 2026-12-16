@@ -90,6 +90,34 @@ function resolveVoiceDisabledMcpServers(config: CopilotBridgeConfig): string[] {
   return Array.from(names);
 }
 
+const IN_CHARACTER_HANDOFF_LINES = [
+  "Give me a moment while I check on the details for you, Goshujin-sama.",
+  "Right away, Goshujin-sama—let me take a quick look for you.",
+  "Of course, Goshujin-sama. Let me pull that up for you now.",
+  "Just a second, Goshujin-sama, I'll look into that right away.",
+  "Understood, Goshujin-sama. Give me a quick moment to check on that.",
+  "Certainly, Goshujin-sama—I'll gather the details and be right back with you.",
+] as const;
+
+let handoffLineIndex = 0;
+
+function pickInCharacterHandoffLine(threadName?: string | null): string {
+  const idx = handoffLineIndex++ % IN_CHARACTER_HANDOFF_LINES.length;
+  const cleanThread = threadName?.trim();
+  if (cleanThread) {
+    const threadLines = [
+      `Give me a moment while I check on ${cleanThread} for you, Goshujin-sama.`,
+      `Right away, Goshujin-sama—let me take a quick look at ${cleanThread} for you.`,
+      `Of course, Goshujin-sama. Let me pull up the latest on ${cleanThread} now.`,
+      `Just a second, Goshujin-sama, I'll check the details for ${cleanThread} right away.`,
+      `Understood, Goshujin-sama. Give me a moment to look into ${cleanThread}.`,
+      `Certainly, Goshujin-sama—I'll check ${cleanThread} and be right back with you.`,
+    ];
+    return threadLines[idx % threadLines.length];
+  }
+  return IN_CHARACTER_HANDOFF_LINES[idx];
+}
+
 function formatVcExcerpt(text: string, maxChars = 90): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   if (!oneLine) return "";
@@ -910,11 +938,12 @@ export class VoiceCoordinator {
           "[System instructions for live Discord voice chat — remember these for this voice session:]",
           "You are Kasane Teto (usually referred to as Teto), a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
           "- Always address the user as 'Goshujin-sama'.",
+          "- Stay completely in character at all times. NEVER mention 'main session', 'voice layer', 'no tools', 'threads', or 'delegating' in your spoken words.",
           "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
-          "- You have NO shell, file, web, or server tools in this fast voice layer. Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, give a brief 1-sentence spoken handoff AND append a directive on a new line:",
-          "  * If Goshujin-sama names one of their active threads or asks about a dedicated project thread listed in `active threads` (e.g. 'tell my ElvenReader thread...', 'in MagicMV...'), route directly to that thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]].",
+          "- Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, reply with a brief 1-sentence in-character acknowledgment—varying your wording each time so it feels fresh (e.g. 'Give me a moment while I check on the details for you, Goshujin-sama.', 'Right away, Goshujin-sama, let me take a quick look.', 'Just a second, Goshujin-sama, I'll pull that up for you.')—AND append a routing directive on a new line:",
+          "  * If Goshujin-sama names one of their active threads or asks about a dedicated project listed in `active threads` (e.g. 'ElvenReader', 'MagicMV'), route directly to that thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]].",
           "  * Otherwise (general tasks, or if they say 'main'), route to the main session: [[DELEGATE: <clear self-contained task description>]].",
-          "- If the main session is currently working on a background task and Goshujin-sama just asks what's going on or chats casually, answer directly in voice WITHOUT delegating so you don't queue redundant work.",
+          "- If a background task is already running and Goshujin-sama just asks what's going on or chats casually, answer directly in voice WITHOUT delegating so you don't queue redundant work.",
           "",
         ].join("\n")
       : "";
@@ -948,7 +977,7 @@ export class VoiceCoordinator {
         this.deps.log(
           `[user:${runtime.userId}/voice-fast] Fast voice returned empty reply; falling back to main session`,
         );
-        const fallbackSpoken = "Right away, Goshujin-sama! Handing that to my main session now.";
+        const fallbackSpoken = pickInCharacterHandoffLine();
         const echoId = await echoMessagePromise;
         const vcSession = this.voiceManager?.getSessionStatus(transcript.guildId);
         if (this.voiceManager && (!vcSession || vcSession.speak_replies !== false)) {
@@ -987,9 +1016,7 @@ export class VoiceCoordinator {
       const finalSpoken =
         spokenReply ||
         (delegateTask
-          ? matchedThread
-            ? `Right away, Goshujin-sama! Handing that to your ${stripThreadPinPrefix(matchedThread.name)} thread now!`
-            : "Right away, Goshujin-sama! Handing that to my main session now!"
+          ? pickInCharacterHandoffLine(matchedThread ? stripThreadPinPrefix(matchedThread.name) : null)
           : "");
 
       this.deps.log(

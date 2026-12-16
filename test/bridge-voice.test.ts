@@ -1745,7 +1745,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
 
       assert.equal(mainPrompts.length, 1);
       assert.match(mainPrompts[0], /measure the latency/i);
-      assert.ok(spokenReplies.some((s) => /Handing that to my main session/i.test(s)));
+      assert.ok(spokenReplies.some((s) => /Goshujin-sama/i.test(s) && !/main session/i.test(s)));
       assert.ok(spokenReplies.some((s) => /Latency is 3 seconds/i.test(s)));
     } finally {
       bridge.stop();
