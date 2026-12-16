@@ -329,6 +329,7 @@ export async function startDiscordHttpServer(
         getBridgeStatus: () => copilotBridge.getStatus(),
         getThreadSessions: () => copilotBridge.getThreadSessions(),
         getThreadRuntimeStatus: (tid) => copilotBridge.getThreadRuntimeStatus(tid),
+        getThreadScheduleCount: (tid) => scheduler.countActiveSchedulesForThread(tid),
         getVoiceStatus: () => voiceManager.getStatus(),
         getBotRoleIds: (gid) => gateway.getBotRoleIds(gid),
       },

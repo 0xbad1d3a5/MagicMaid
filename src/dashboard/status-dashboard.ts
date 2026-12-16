@@ -86,6 +86,7 @@ export interface StatusDashboardProviders {
     busy: boolean;
     queue_length: number;
   } | null;
+  getThreadScheduleCount?: (threadId: string) => number;
   getVoiceStatus: () => VoiceManagerStatus;
   getBotRoleIds?: (guildId: string) => readonly string[];
 }
@@ -793,9 +794,11 @@ export class StatusDashboard {
     // 3 & 4. Users & Active Threads (nested per user)
     const byUserMonth = usage.local?.byUserMonth ?? {};
     const activeThreads = threads
-      .filter((t) => !t.archived || t.pinned)
+      .filter((t) => !t.archived || t.pinned || (this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0) > 0)
       .sort((a, b) => {
-        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        const aPinned = Boolean(a.pinned) || (this.providers.getThreadScheduleCount?.(a.thread_id) ?? 0) > 0;
+        const bPinned = Boolean(b.pinned) || (this.providers.getThreadScheduleCount?.(b.thread_id) ?? 0) > 0;
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
         return b.last_used_at.localeCompare(a.last_used_at);
       });
 
@@ -849,7 +852,10 @@ export class StatusDashboard {
               emojiMap: this.modelEmojiMap,
             })}`
           : "";
-        return `\u2003${icon} <#${t.thread_id}>${customModelTag} · \`${stateLabel}\``;
+        const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;
+        const schedTag =
+          schedCount > 0 ? ` · ${schedCount} scheduled task${schedCount === 1 ? "" : "s"}` : "";
+        return `\u2003${icon} <#${t.thread_id}>${customModelTag}${schedTag} · \`${stateLabel}\``;
       });
       if (ownedThreads.length > 8) {
         tLines.push(`\u2003…and ${ownedThreads.length - 8} more.`);
