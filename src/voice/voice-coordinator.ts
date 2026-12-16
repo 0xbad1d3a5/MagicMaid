@@ -759,8 +759,12 @@ export class VoiceCoordinator {
       runtime.voiceActiveUntilMs = now + this.voiceFollowupWindowMs;
     }
 
+    const trimmedAfterWake = acousticallyWoken
+      ? spokenText.replace(/^(?:(?:hey|hi)[,\s]+)?(?:teto|tetto|toto|tito|tato|tedo)[,\s.!?]+/i, "").trim()
+      : spokenText;
+    const effectiveCommand = trimmedAfterWake || spokenText;
     const displaySpoken =
-      acousticallyWoken && !wakeMatch.matched ? `Hey Teto, ${spokenText}` : spokenText;
+      acousticallyWoken && !wakeMatch.matched ? `Hey Teto, ${effectiveCommand}` : spokenText;
 
     // Audit accepted voice input to the VC's own built-in text chat
     this.postVoiceAudit(transcript.voiceChannelId, `-# 🎙️ **${displayName}:** ${displaySpoken}`);
@@ -783,14 +787,14 @@ export class VoiceCoordinator {
     //    - Full ASR wake sentence -> snappy 150ms coalesce
     //    - Bare wake call ("Hey Teto...") -> wait up to 1200ms for the actual request
     if (runtime.voicePendingBatch) {
-      runtime.voicePendingBatch.texts.push(spokenText);
+      runtime.voicePendingBatch.texts.push(effectiveCommand);
       runtime.voicePendingBatch.totalDurationSeconds += transcript.durationSeconds;
       runtime.voicePendingBatch.transcript = transcript;
     } else {
       runtime.voicePendingBatch = {
         transcript,
         displayName,
-        texts: [spokenText],
+        texts: [effectiveCommand],
         totalDurationSeconds: transcript.durationSeconds,
         echoMessagePromise,
       };

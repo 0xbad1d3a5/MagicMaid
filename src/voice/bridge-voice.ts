@@ -1061,6 +1061,11 @@ export class DiscordVoiceManager {
     this.onTranscribeState = options.onTranscribeState;
     this.onTranscript = options.onTranscript;
     this.onLog = options.onLog;
+
+    // Pre-load openWakeWord ONNX sessions at startup so first VC join has 0ms model-load lag.
+    if (this.enabled && this.acousticWakeWordEnabled) {
+      void this.ensureWakeWordEngine();
+    }
   }
 
   private saveDebugRecording(
@@ -1986,7 +1991,7 @@ export class DiscordVoiceManager {
     const bytesPerSecond = DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2;
     const maxPcmBytes = (bytesPerSecond * MAX_UTTERANCE_MS) / 1000;
     const preRollMaxBytes = (bytesPerSecond * PRE_ROLL_MS) / 1000;
-    const postWakeTailMaxBytes = (bytesPerSecond * 80) / 1000; // 80ms overlap after wake trigger
+    const postWakeTailMaxBytes = (bytesPerSecond * 220) / 1000; // 220ms overlap preserves the first word right after "Hey Teto"
     const AWAIT_COMMAND_MS = 1_500;
     const WW_GAP_FLUSH_MS = 160;
     const WW_IDLE_RESET_MS = 2_500;
@@ -2350,6 +2355,13 @@ export class DiscordVoiceManager {
         if (wwMode === "capturing_command") flushAcousticCommand();
         else flushFallbackUtterance();
         teardown();
+        // Auto-recover from transient DAVE E2EE handshake DecryptionFailed errors on initial VC join
+        if (!session.destroyed && !this.disposed && /decrypt/i.test(err.message)) {
+          const retryTimer = setTimeout(() => {
+            ensureUserStream(userId);
+          }, 150);
+          retryTimer.unref();
+        }
       });
     };
 
