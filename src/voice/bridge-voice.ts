@@ -93,69 +93,14 @@ const SHORT_NOISE_HALLUCINATIONS = new Set([
   "uh", "um", "hm", "hmm", "mm", "mhm", "ah", "oh", "eh",
 ]);
 
-export function buildUserAsrHotwords(
-  baseHotwords: string,
-  extraTitles?: readonly string[],
-  maxExtra = 12,
-): string {
-  const seen = new Set<string>();
-  const parts: string[] = [];
-  const add = (raw: string) => {
-    const cleaned = raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
-    if (!cleaned) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    parts.push(cleaned);
-  };
-  for (const item of baseHotwords.split(",")) {
-    add(item);
-  }
-  if (extraTitles) {
-    let added = 0;
-    for (const title of extraTitles) {
-      if (added >= maxExtra) break;
-      const before = parts.length;
-      add(title);
-      if (parts.length > before) added += 1;
-    }
-  }
-  return parts.join(", ");
-}
-
-function normalizeHallucinationComparable(text: string): string {
-  return text
+export function isLikelyNoiseHallucination(text: string, durationSeconds: number): boolean {
+  const cleaned = text
     .trim()
     .toLowerCase()
     .replace(/[\s.,!?;:…，。！？、~-]+/g, "");
-}
-
-export function isLikelyNoiseHallucination(
-  text: string,
-  durationSeconds: number,
-  asrPrompt?: string,
-): boolean {
-  const cleaned = normalizeHallucinationComparable(text);
   if (!cleaned) return true;
   if (durationSeconds < 2.0 && SHORT_NOISE_HALLUCINATIONS.has(cleaned)) {
     return true;
-  }
-  if (asrPrompt) {
-    const promptItems = asrPrompt
-      .split(",")
-      .map((s) => normalizeHallucinationComparable(s))
-      .filter(Boolean);
-    if (promptItems.length >= 2) {
-      // Drop verbatim echoes of 2+ consecutive hotwords from the ASR prompt (e.g. Qwen3-ASR echoing
-      // "Hey Teto, ElvenReader, MAA" on a short cough/click), while never dropping a single wake call.
-      let prefix = promptItems[0];
-      for (let i = 1; i < promptItems.length; i++) {
-        prefix += promptItems[i];
-        if (cleaned === prefix) {
-          return true;
-        }
-      }
-    }
   }
   return false;
 }
@@ -912,7 +857,6 @@ export class DiscordVoiceManager {
   private readonly asrFallbackUrl: string;
   private readonly asrModel: string;
   private readonly asrHotwords: string;
-  private asrExtraHotwordsProvider?: (userId: string) => readonly string[];
   private readonly asrTimeoutMs: number;
   private readonly ttsProvider: TtsProvider;
   private readonly elvenreaderUrl: string;
@@ -995,10 +939,6 @@ export class DiscordVoiceManager {
     this.onTranscribeState = options.onTranscribeState;
     this.onTranscript = options.onTranscript;
     this.onLog = options.onLog;
-  }
-
-  setAsrExtraHotwordsProvider(provider: (userId: string) => readonly string[]): void {
-    this.asrExtraHotwordsProvider = provider;
   }
 
   private saveDebugRecording(
@@ -2003,17 +1943,13 @@ export class DiscordVoiceManager {
     } catch {
       // Ignore callback errors
     }
-    const effectiveAsrPrompt = buildUserAsrHotwords(
-      this.asrHotwords,
-      this.asrExtraHotwordsProvider?.(userId),
-    );
     try {
       let parsed: { text: string; language: string | null };
       try {
         parsed = await transcribeWavBuffer(wav, {
           asrUrl: this.asrUrl,
           asrModel: this.asrModel,
-          asrPrompt: effectiveAsrPrompt || undefined,
+          asrPrompt: this.asrHotwords || undefined,
           timeoutMs: this.asrTimeoutMs,
           fetchFn: this.fetchFn,
         });
@@ -2036,7 +1972,7 @@ export class DiscordVoiceManager {
       }
       emitTranscribeEnd();
       const text = parsed.text.trim();
-      if (!text || isLikelyNoiseHallucination(text, durationSeconds, effectiveAsrPrompt)) {
+      if (!text || isLikelyNoiseHallucination(text, durationSeconds)) {
         return;
       }
       this.saveDebugRecording("asr_in", wav, text, userId.slice(-6));

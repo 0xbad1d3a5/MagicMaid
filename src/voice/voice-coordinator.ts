@@ -137,22 +137,11 @@ export class VoiceCoordinator {
     this.voiceGateway = deps.initialVoiceGateway;
     this.voiceWakeWordEnabled = deps.config.voiceWakeWordEnabled ?? true;
     this.voiceFollowupWindowMs = Math.max(0, deps.config.voiceFollowupWindowMs ?? 0);
-    this.bindAsrHotwordsProvider(this.voiceManager);
   }
 
   attachVoice(voiceManager: BridgeVoiceController, voiceGateway: BridgeVoiceGateway): void {
     this.voiceManager = voiceManager;
     this.voiceGateway = voiceGateway;
-    this.bindAsrHotwordsProvider(voiceManager);
-  }
-
-  private bindAsrHotwordsProvider(voiceManager?: BridgeVoiceController): void {
-    voiceManager?.setAsrExtraHotwordsProvider?.((userId) =>
-      (this.deps.getUserActiveThreads?.(userId) ?? [])
-        .slice(0, 12)
-        .map((t) => stripThreadPinPrefix(t.name))
-        .filter(Boolean),
-    );
   }
 
   stopSpeaking(guildId?: string): void {

@@ -8,11 +8,9 @@ import {
   DEFAULT_TTS_URL,
   DEFAULT_VOICE_SILENCE_MS,
   DiscordVoiceManager,
-  buildUserAsrHotwords,
   computePcm16Rms,
   downsampleStereo48kToMono16k,
   encodePcm16ToWav,
-  isLikelyNoiseHallucination,
   isVoiceCancelCommand,
   matchWakeWord,
   parseVoiceDelegateDirective,
@@ -1605,24 +1603,5 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
-
-  it("merges per-user active thread titles into ASR hotwords and drops verbatim prompt-echo hallucinations", () => {
-    const merged = buildUserAsrHotwords("Teto", ["ElvenReader", "MAA", "teto", "Inkstone"]);
-    assert.equal(merged, "Teto, ElvenReader, MAA, Inkstone");
-
-    // Verbatim multi-item prompt echoes (full or 2+ prefix) are dropped
-    assert.equal(
-      isLikelyNoiseHallucination("Teto, ElvenReader, MAA, Inkstone", 0.74, merged),
-      true,
-    );
-    assert.equal(isLikelyNoiseHallucination("Teto, ElvenReader", 0.8, merged), true);
-    // Genuine bare calls and real spoken commands are preserved
-    assert.equal(isLikelyNoiseHallucination("Hey Teto", 0.74, merged), false);
-    assert.equal(isLikelyNoiseHallucination("Teto", 0.74, merged), false);
-    assert.equal(
-      isLikelyNoiseHallucination("Hey Teto, check my ElvenReader thread", 2.1, merged),
-      false,
-    );
   });
 });
