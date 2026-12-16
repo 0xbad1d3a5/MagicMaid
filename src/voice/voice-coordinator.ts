@@ -137,11 +137,22 @@ export class VoiceCoordinator {
     this.voiceGateway = deps.initialVoiceGateway;
     this.voiceWakeWordEnabled = deps.config.voiceWakeWordEnabled ?? true;
     this.voiceFollowupWindowMs = Math.max(0, deps.config.voiceFollowupWindowMs ?? 0);
+    this.bindAsrHotwordsProvider(this.voiceManager);
   }
 
   attachVoice(voiceManager: BridgeVoiceController, voiceGateway: BridgeVoiceGateway): void {
     this.voiceManager = voiceManager;
     this.voiceGateway = voiceGateway;
+    this.bindAsrHotwordsProvider(voiceManager);
+  }
+
+  private bindAsrHotwordsProvider(voiceManager?: BridgeVoiceController): void {
+    voiceManager?.setAsrExtraHotwordsProvider?.((userId) =>
+      (this.deps.getUserActiveThreads?.(userId) ?? [])
+        .slice(0, 12)
+        .map((t) => stripThreadPinPrefix(t.name))
+        .filter(Boolean),
+    );
   }
 
   stopSpeaking(guildId?: string): void {
@@ -879,8 +890,8 @@ export class VoiceCoordinator {
     const preamble = !runtime.voicePromptSeeded
       ? [
           "[System instructions for live Discord voice chat — remember these for this voice session:]",
-          "You are Teto, a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
-          "- Always address the user as 'Goshujin-sama' (NEVER 'Master' or 'Goshujin-san').",
+          "You are Kasane Teto (usually referred to as Teto), a warm, friendly, composed Japanese magic maid talking live in Discord voice chat. Your reply is spoken aloud via TTS ONLY (not posted in text).",
+          "- Always address the user as 'Goshujin-sama'.",
           "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
           "- You have NO shell, file, web, or server tools in this fast voice layer. Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, give a brief 1-sentence spoken handoff AND append a directive on a new line:",
           "  * If Goshujin-sama names one of their active threads or asks about a dedicated project thread listed in `active threads` (e.g. 'tell my ElvenReader thread...', 'in MagicMV...'), route directly to that thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]].",

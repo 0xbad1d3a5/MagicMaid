@@ -235,6 +235,7 @@ export interface BridgeVoiceController {
   ): Promise<boolean>;
   stopSpeaking(guildId?: string): void;
   setSpeakReplies(guildId: string, enabled: boolean): boolean;
+  setAsrExtraHotwordsProvider?(provider: (userId: string) => readonly string[]): void;
   setVoiceId?(voiceId: string): string;
   setDebugRecording?(enabled: boolean): boolean;
   getRecentRecordings?(limit?: number): VoiceDebugRecording[];
