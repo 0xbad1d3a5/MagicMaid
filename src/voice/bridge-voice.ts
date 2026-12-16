@@ -547,31 +547,125 @@ export function splitSpeechChunks(cleanText: string): string[] {
   return chunks;
 }
 
-/**
- * Parses an optional `[[DELEGATE: <task>]]` or `[[DELEGATE_THREAD: <thread> | <task>]]`
- * directive emitted by the fast voice model to hand off heavier work to either the user's
- * main Copilot session or one of their active Discord threads.
- */
-export function parseVoiceDelegateDirective(rawText: string): {
+export interface VoiceDirectiveResult {
   spokenReply: string;
   delegateTask: string | null;
   delegateThread: string | null;
-} {
+  interrupt: boolean;
+  stopOnly: boolean;
+  stopTarget: string | null;
+}
+
+/**
+ * Parses an optional delegation or interrupt/stop directive emitted by the fast voice model:
+ * - `[[DELEGATE: <task>]]` / `[[DELEGATE_THREAD: <thread> | <task>]]` (queues behind active work)
+ * - `[[INTERRUPT: <new task>]]` / `[[INTERRUPT_THREAD: <thread> | <new task>]]` (cancels active/queued work and runs new task immediately)
+ * - `[[STOP]]` / `[[STOP: <optional target>]]` / `[[STOP: <optional target> | <new task>]]`
+ */
+export function parseVoiceDelegateDirective(rawText: string): VoiceDirectiveResult {
+  const stripTag = (tag: string) => rawText.replace(tag, "").replace(/\n{3,}/g, "\n\n").trim();
+
+  const interruptThreadMatch =
+    /\[\[INTERRUPT_THREAD:\s*([^|\]]+?)\s*\|\s*([\s\S]*?)\]\]/i.exec(rawText);
+  if (interruptThreadMatch) {
+    const target = (interruptThreadMatch[1] ?? "").trim() || null;
+    const delegateTask = (interruptThreadMatch[2] ?? "").trim() || null;
+    return {
+      spokenReply: stripTag(interruptThreadMatch[0]),
+      delegateTask,
+      delegateThread: target,
+      interrupt: true,
+      stopOnly: !delegateTask,
+      stopTarget: target,
+    };
+  }
+
+  const interruptMatch = /\[\[INTERRUPT:\s*([\s\S]*?)\]\]/i.exec(rawText);
+  if (interruptMatch) {
+    const inner = (interruptMatch[1] ?? "").trim();
+    const pipeIdx = inner.indexOf("|");
+    if (pipeIdx >= 0) {
+      const target = inner.slice(0, pipeIdx).trim() || null;
+      const delegateTask = inner.slice(pipeIdx + 1).trim() || null;
+      return {
+        spokenReply: stripTag(interruptMatch[0]),
+        delegateTask,
+        delegateThread: target,
+        interrupt: true,
+        stopOnly: !delegateTask,
+        stopTarget: target ?? "",
+      };
+    }
+    return {
+      spokenReply: stripTag(interruptMatch[0]),
+      delegateTask: inner || null,
+      delegateThread: null,
+      interrupt: true,
+      stopOnly: !inner,
+      stopTarget: "",
+    };
+  }
+
+  const stopMatch = /\[\[STOP(?::\s*([\s\S]*?))?\]\]/i.exec(rawText);
+  if (stopMatch) {
+    const inner = (stopMatch[1] ?? "").trim();
+    const pipeIdx = inner.indexOf("|");
+    if (pipeIdx >= 0) {
+      const target = inner.slice(0, pipeIdx).trim() || null;
+      const delegateTask = inner.slice(pipeIdx + 1).trim() || null;
+      return {
+        spokenReply: stripTag(stopMatch[0]),
+        delegateTask,
+        delegateThread: target,
+        interrupt: true,
+        stopOnly: !delegateTask,
+        stopTarget: target ?? "",
+      };
+    }
+    return {
+      spokenReply: stripTag(stopMatch[0]),
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: true,
+      stopOnly: true,
+      stopTarget: inner,
+    };
+  }
+
   const threadMatch = /\[\[DELEGATE_THREAD:\s*([^|\]]+?)\s*\|\s*([\s\S]*?)\]\]/i.exec(rawText);
   if (threadMatch) {
     const delegateThread = (threadMatch[1] ?? "").trim() || null;
     const delegateTask = (threadMatch[2] ?? "").trim() || null;
-    const spokenReply = rawText.replace(threadMatch[0], "").replace(/\n{3,}/g, "\n\n").trim();
-    return { spokenReply, delegateTask, delegateThread };
+    return {
+      spokenReply: stripTag(threadMatch[0]),
+      delegateTask,
+      delegateThread,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+    };
   }
 
   const match = /\[\[DELEGATE:\s*([\s\S]*?)\]\]/i.exec(rawText);
   if (!match) {
-    return { spokenReply: rawText.trim(), delegateTask: null, delegateThread: null };
+    return {
+      spokenReply: rawText.trim(),
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+    };
   }
   const delegateTask = (match[1] ?? "").trim() || null;
-  const spokenReply = rawText.replace(match[0], "").replace(/\n{3,}/g, "\n\n").trim();
-  return { spokenReply, delegateTask, delegateThread: null };
+  return {
+    spokenReply: stripTag(match[0]),
+    delegateTask,
+    delegateThread: null,
+    interrupt: false,
+    stopOnly: false,
+    stopTarget: null,
+  };
 }
 
 const SMALL_NUM_WORDS = [

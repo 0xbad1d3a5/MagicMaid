@@ -61,6 +61,11 @@ export interface VoiceCoordinatorDeps {
   enqueueUser(runtime: UserRuntime, item: QueueItem): void;
   getUserActiveThreads?(userId: string): PersistedThreadSession[];
   enqueueThreadPrompt?(runtime: UserRuntime, threadId: string, item: QueueItem): void;
+  interruptTarget?(
+    runtime: UserRuntime,
+    targetThreadId: string | null,
+  ): { hadActive: boolean; dropped: number };
+  getBusyThreadIds?(runtime: UserRuntime): string[];
   getEffectiveModelName?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
@@ -116,6 +121,30 @@ function pickInCharacterHandoffLine(threadName?: string | null): string {
     return threadLines[idx % threadLines.length];
   }
   return IN_CHARACTER_HANDOFF_LINES[idx];
+}
+
+const IN_CHARACTER_STOP_LINES = [
+  "Stopped that right away, Goshujin-sama.",
+  "All clear, Goshujin-sama—I've cancelled it for you.",
+  "Understood, Goshujin-sama. I've put a stop to that.",
+  "Done, Goshujin-sama—I've halted that task.",
+] as const;
+
+let stopLineIndex = 0;
+
+function pickInCharacterStopLine(threadName?: string | null): string {
+  const idx = stopLineIndex++ % IN_CHARACTER_STOP_LINES.length;
+  const cleanThread = threadName?.trim();
+  if (cleanThread) {
+    const threadLines = [
+      `Stopped ${cleanThread} right away, Goshujin-sama.`,
+      `All clear, Goshujin-sama—I've cancelled what I was doing on ${cleanThread}.`,
+      `Understood, Goshujin-sama. I've put a stop to ${cleanThread}.`,
+      `Done, Goshujin-sama—I've halted ${cleanThread} for you.`,
+    ];
+    return threadLines[idx % threadLines.length];
+  }
+  return IN_CHARACTER_STOP_LINES[idx];
 }
 
 function formatVcExcerpt(text: string, maxChars = 90): string {
@@ -832,19 +861,37 @@ export class VoiceCoordinator {
     taskText: string,
     displayName: string,
     triggerMessageId: string,
-    options: { delegated?: boolean; targetThread?: PersistedThreadSession | null } = {},
+    options: {
+      delegated?: boolean;
+      targetThread?: PersistedThreadSession | null;
+      interrupt?: boolean;
+    } = {},
   ): Promise<void> {
     const delegated = options.delegated === true;
     const targetThread = options.targetThread ?? null;
+    const shouldInterrupt = options.interrupt === true;
     const targetChannelId = targetThread ? targetThread.thread_id : transcript.textChannelId;
     const targetLabel = targetThread ? stripThreadPinPrefix(targetThread.name) : "main";
     let effectiveTriggerId = triggerMessageId;
+
+    runtime.lastVoiceDelegatedThreadId = targetThread ? targetThread.thread_id : null;
+
+    if (shouldInterrupt && this.deps.interruptTarget) {
+      const { hadActive, dropped } = this.deps.interruptTarget(
+        runtime,
+        targetThread ? targetThread.thread_id : null,
+      );
+      this.deps.log(
+        `[user:${runtime.userId}/voice] Interrupted ${targetLabel} (hadActive=${hadActive}, dropped=${dropped}) for replacement voice task`,
+      );
+    }
 
     // When a voice session hands off a task to a receiving session (main or a thread), print the
     // incoming message in that channel so live "working" progress and the final reply attach to it.
     if (delegated && (targetThread || this.deps.config.voicePostToText !== true)) {
       const quotedTask = taskText.replace(/\r?\n/g, "\n> ").slice(0, 1800);
-      const handoffBody = `🎙️ **${displayName}** *(handed off from <#${transcript.voiceChannelId}>)*\n> ${quotedTask}`;
+      const handoffVerb = shouldInterrupt ? "interrupted & handed off" : "handed off";
+      const handoffBody = `🎙️ **${displayName}** *(${handoffVerb} from <#${transcript.voiceChannelId}>)*\n> ${quotedTask}`;
       try {
         const sent = await this.deps.client.sendMessage(
           targetChannelId,
@@ -928,10 +975,20 @@ export class VoiceCoordinator {
 
     const mainStatus = runtime.busy ? "currently working on a background task" : "idle";
     const userThreads = this.deps.getUserActiveThreads?.(runtime.userId) ?? [];
-    const threadNames = userThreads.slice(0, 12).map((t) => stripThreadPinPrefix(t.name));
+    const busyThreadIds = new Set(this.deps.getBusyThreadIds?.(runtime) ?? []);
+    const threadSummaries = userThreads.slice(0, 12).map((t) => {
+      const cleanName = stripThreadPinPrefix(t.name);
+      return busyThreadIds.has(t.thread_id) ? `"${cleanName}" (working)` : `"${cleanName}"`;
+    });
     const threadsHeader =
-      threadNames.length > 0
-        ? `; active threads: ${threadNames.map((n) => `"${n}"`).join(", ")}`
+      threadSummaries.length > 0 ? `; active threads: ${threadSummaries.join(", ")}` : "";
+    const lastDelegatedThread =
+      runtime.lastVoiceDelegatedThreadId
+        ? userThreads.find((t) => t.thread_id === runtime.lastVoiceDelegatedThreadId) ?? null
+        : null;
+    const lastTaskHeader =
+      runtime.lastVoiceDelegatedThreadId !== undefined
+        ? `; last task: ${lastDelegatedThread ? `"${stripThreadPinPrefix(lastDelegatedThread.name)}"` : "main"}`
         : "";
     const preamble = !runtime.voicePromptSeeded
       ? [
@@ -941,16 +998,21 @@ export class VoiceCoordinator {
           "- Stay completely in character at all times. NEVER mention 'main session', 'voice layer', 'no tools', 'threads', or 'delegating' in your spoken words.",
           "- Keep direct answers short, calm, warm, and natural (1-3 conversational sentences, avoid excessive exclamation marks or hyper-excited anime screaming, no Markdown/code/tables).",
           "- Whenever Goshujin-sama asks for coding, file edits, debugging, running commands, homelab/server checks, web search, Discord actions, or anything requiring tools/history, reply with a brief 1-sentence in-character acknowledgment—varying your wording each time so it feels fresh (e.g. 'Give me a moment while I check on the details for you, Goshujin-sama.', 'Right away, Goshujin-sama, let me take a quick look.', 'Just a second, Goshujin-sama, I'll pull that up for you.')—AND append a routing directive on a new line:",
-          "  * If Goshujin-sama names one of their active threads or asks about a dedicated project listed in `active threads` (e.g. 'ElvenReader', 'MagicMV'), route directly to that thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]].",
-          "  * Otherwise (general tasks, or if they say 'main'), route to the main session: [[DELEGATE: <clear self-contained task description>]].",
-          "- If a background task is already running and Goshujin-sama just asks what's going on or chats casually, answer directly in voice WITHOUT delegating so you don't queue redundant work.",
+          "  * Normal (queues without cancelling running work):",
+          "    - Named active project/thread: [[DELEGATE_THREAD: <exact thread name> | <clear self-contained task description>]]",
+          "    - General / main: [[DELEGATE: <clear self-contained task description>]]",
+          "  * Interrupt / stop (cancels running & queued work immediately):",
+          "    - Stop & replace the implied last task (or main) with a new task (e.g. 'stop that and do Y instead', 'nevermind, check Y instead'): [[INTERRUPT: <clear self-contained replacement task>]]",
+          "    - Stop & replace a specific named project/thread (e.g. 'stop ElvenReader and check logs instead'): [[INTERRUPT_THREAD: <exact thread name> | <clear self-contained replacement task>]]",
+          "    - Stop/cancel only with no replacement (e.g. 'cancel what you're doing', 'stop ElvenReader'): [[STOP]] (implied last task) or [[STOP: <exact thread name or main>]]",
+          "- If a background task is already running and Goshujin-sama just asks what's going on or chats casually (without asking to cancel/replace it), answer directly in voice WITHOUT delegating so you don't queue redundant work.",
           "",
         ].join("\n")
       : "";
 
     const voicePrompt = `${preamble}[Voice from ${displayName}; main session (${
       runtime.activeModel ?? "default"
-    }) is ${mainStatus}${threadsHeader}]\n${spokenText}`;
+    }) is ${mainStatus}${threadsHeader}${lastTaskHeader}]\n${spokenText}`;
 
     const startedAt = Date.now();
     const voiceModel = this.deps.config.voiceModel?.trim() || "claude-haiku-5.5";
@@ -998,14 +1060,29 @@ export class VoiceCoordinator {
         return;
       }
 
-      const { spokenReply, delegateTask, delegateThread } = parseVoiceDelegateDirective(rawReply);
-      const matchedThread =
-        delegateTask && delegateThread ? resolveUserThreadByName(userThreads, delegateThread) : null;
-      if (delegateTask && delegateThread && !matchedThread) {
-        this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Requested thread "${delegateThread}" not found among user's active threads; falling back to main session`,
-        );
+      const { spokenReply, delegateTask, delegateThread, interrupt, stopOnly, stopTarget } =
+        parseVoiceDelegateDirective(rawReply);
+
+      // Resolve target thread (explicit thread name, explicit "main", or implied last delegated target on interrupt/stop)
+      const explicitTargetName = (delegateThread ?? stopTarget ?? "").trim();
+      let matchedThread: PersistedThreadSession | null = null;
+      if (explicitTargetName && explicitTargetName.toLowerCase() !== "main") {
+        matchedThread = resolveUserThreadByName(userThreads, explicitTargetName);
+        if (!matchedThread) {
+          this.deps.log(
+            `[user:${runtime.userId}/voice-fast] Requested thread "${explicitTargetName}" not found among user's active threads; falling back to main session`,
+          );
+        }
+      } else if (interrupt && !explicitTargetName) {
+        // Implied target = user's last voice-delegated target if valid, else sole busy thread if main is idle
+        if (lastDelegatedThread) {
+          matchedThread = lastDelegatedThread;
+        } else if (!runtime.busy && busyThreadIds.size === 1) {
+          const [onlyBusyId] = Array.from(busyThreadIds);
+          matchedThread = userThreads.find((t) => t.thread_id === onlyBusyId) ?? null;
+        }
       }
+
       const routeTargetLabel = matchedThread
         ? `thread "${stripThreadPinPrefix(matchedThread.name)}"`
         : "main";
@@ -1013,24 +1090,41 @@ export class VoiceCoordinator {
         this.deps.getEffectiveModelName?.(runtime, matchedThread ?? undefined) ??
         runtime.activeModel ??
         "default";
+      const cleanMatchedName = matchedThread ? stripThreadPinPrefix(matchedThread.name) : null;
       const finalSpoken =
         spokenReply ||
-        (delegateTask
-          ? pickInCharacterHandoffLine(matchedThread ? stripThreadPinPrefix(matchedThread.name) : null)
-          : "");
+        (stopOnly
+          ? pickInCharacterStopLine(cleanMatchedName)
+          : delegateTask
+            ? pickInCharacterHandoffLine(cleanMatchedName)
+            : "");
 
-      this.deps.log(
-        `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms${
-          delegateTask ? ` (delegating to ${routeTargetLabel}: "${delegateTask.slice(0, 80)}")` : ""
-        }`,
-      );
+      if (stopOnly && this.deps.interruptTarget) {
+        const { hadActive, dropped } = this.deps.interruptTarget(
+          runtime,
+          matchedThread ? matchedThread.thread_id : null,
+        );
+        this.deps.log(
+          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms (stopped ${routeTargetLabel}, hadActive=${hadActive}, dropped=${dropped})`,
+        );
+      } else {
+        this.deps.log(
+          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms${
+            delegateTask
+              ? ` (${interrupt ? "interrupting & " : ""}delegating to ${routeTargetLabel}: "${delegateTask.slice(0, 80)}")`
+              : ""
+          }`,
+        );
+      }
 
       const routeMention = matchedThread ? `<#${matchedThread.thread_id}>` : "main";
       const auditMsg =
-        finalSpoken || delegateTask
-          ? delegateTask
-            ? `🔊 **Teto:** ${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
-            : `🔊 **Teto:** ${finalSpoken}`
+        finalSpoken || delegateTask || stopOnly
+          ? stopOnly
+            ? `🔊 **Teto:** ${finalSpoken}\n-# ⏹ Interrupted ${routeMention}`
+            : delegateTask
+              ? `🔊 **Teto:** ${finalSpoken}\n-# ${interrupt ? "⚡ Interrupted & routed" : "↗️ Routed"} to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
+              : `🔊 **Teto:** ${finalSpoken}`
           : "";
 
       // Skip speaking a stale fast reply if Goshujin-sama already queued a newer utterance mid-turn
@@ -1112,7 +1206,7 @@ export class VoiceCoordinator {
           delegateTask,
           displayName,
           echoId ?? `vc-${Date.now()}`,
-          { delegated: true, targetThread: matchedThread },
+          { delegated: true, targetThread: matchedThread, interrupt },
         );
       }
     } catch (err) {

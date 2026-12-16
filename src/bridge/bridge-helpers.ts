@@ -375,6 +375,7 @@ export interface UserRuntime extends ExecutionLane {
   voiceCoalesceTimer: ReturnType<typeof setTimeout> | null;
   voicePendingBatch: PendingVoiceBatch | null;
   voiceActiveUntilMs: number;
+  lastVoiceDelegatedThreadId?: string | null;
   processedCount: number;
   lastRunAt: string | null;
   lastError: string | null;

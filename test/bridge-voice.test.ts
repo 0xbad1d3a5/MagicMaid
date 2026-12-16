@@ -111,6 +111,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         spokenReply: "On it, Master! Handing that over now.",
         delegateTask: "Restart the model server on the GPU host",
         delegateThread: null,
+        interrupt: false,
+        stopOnly: false,
+        stopTarget: null,
       },
     );
   });
@@ -1119,6 +1122,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         spokenReply: "Passing that to ElvenReader now.",
         delegateThread: "ElvenReader",
         delegateTask: "Check streaming abort",
+        interrupt: false,
+        stopOnly: false,
+        stopTarget: null,
       },
     );
 
@@ -1747,6 +1753,239 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.match(mainPrompts[0], /measure the latency/i);
       assert.ok(spokenReplies.some((s) => /Goshujin-sama/i.test(s) && !/main session/i.test(s)));
       assert.ok(spokenReplies.some((s) => /Latency is 3 seconds/i.test(s)));
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports [[STOP]] and [[INTERRUPT: <new task>]] to cancel an active delegated task and optionally replace it immediately", async () => {
+    // 1. Parser unit checks
+    assert.deepEqual(
+      parseVoiceDelegateDirective("On it, Goshujin-sama!\n[[INTERRUPT: check GPU temps instead]]"),
+      {
+        spokenReply: "On it, Goshujin-sama!",
+        delegateTask: "check GPU temps instead",
+        delegateThread: null,
+        interrupt: true,
+        stopOnly: false,
+        stopTarget: "",
+      },
+    );
+    assert.deepEqual(
+      parseVoiceDelegateDirective(
+        "Right away, Goshujin-sama.\n[[INTERRUPT_THREAD: ElvenReader | inspect stream logs]]",
+      ),
+      {
+        spokenReply: "Right away, Goshujin-sama.",
+        delegateTask: "inspect stream logs",
+        delegateThread: "ElvenReader",
+        interrupt: true,
+        stopOnly: false,
+        stopTarget: "ElvenReader",
+      },
+    );
+    assert.deepEqual(parseVoiceDelegateDirective("Stopped, Goshujin-sama.\n[[STOP]]"), {
+      spokenReply: "Stopped, Goshujin-sama.",
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: true,
+      stopOnly: true,
+      stopTarget: "",
+    });
+    assert.deepEqual(
+      parseVoiceDelegateDirective("Switching over, Goshujin-sama.\n[[STOP: ElvenReader | restart worker]]"),
+      {
+        spokenReply: "Switching over, Goshujin-sama.",
+        delegateTask: "restart worker",
+        delegateThread: "ElvenReader",
+        interrupt: true,
+        stopOnly: false,
+        stopTarget: "ElvenReader",
+      },
+    );
+
+    // 2. End-to-end interrupt + replace flow on CopilotBridge
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-interrupt-"));
+    const mainPrompts: string[] = [];
+    const abortedIndices: number[] = [];
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((r) => {
+      firstStarted = r;
+    });
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => ({
+        id: `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      deleteMessage: async (channelId, messageId) => ({
+        deleted: true,
+        channel_id: channelId,
+        message_id: messageId,
+      }),
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async () => true,
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+
+    let fastTurn = 0;
+    const fakeFastAcp = {
+      connected: true,
+      pid: 7779,
+      currentSessionId: "voice-interrupt-sess",
+      ensureReady: async () => "voice-interrupt-sess",
+      prompt: async () => {
+        fastTurn += 1;
+        if (fastTurn === 1) {
+          return {
+            text: "Give me a moment, Goshujin-sama.\n[[DELEGATE: run a slow full scan]]",
+            stopReason: "end_turn",
+            timedOut: false,
+          };
+        }
+        return {
+          text: "Right away, Goshujin-sama—I'll check GPU temps instead.\n[[INTERRUPT: check GPU temps instead]]",
+          stopReason: "end_turn",
+          timedOut: false,
+        };
+      },
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    let runIdx = 0;
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+      },
+      client: fakeClient,
+      cliRunner: async (req) => {
+        const myIdx = ++runIdx;
+        const pIdx = req.args.indexOf("-p");
+        mainPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
+        if (myIdx === 1) {
+          firstStarted();
+          await new Promise<void>((resolve) => {
+            req.signal?.addEventListener("abort", () => {
+              abortedIndices.push(myIdx);
+              resolve();
+            });
+            setTimeout(resolve, 5_000);
+          });
+          return { stdout: "", stderr: "", exitCode: 1, timedOut: false, cancelled: true };
+        }
+        return { stdout: "GPUs are at 38C, Goshujin-sama.", stderr: "", exitCode: 0, timedOut: false };
+      },
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+    });
+
+    try {
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Hey Teto, run a slow full scan.",
+        language: "English",
+        durationSeconds: 1.5,
+      });
+      await firstStartedPromise;
+
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Hey Teto, stop that and check GPU temps instead.",
+        language: "English",
+        durationSeconds: 2.0,
+      });
+      await bridge.waitForIdle();
+
+      assert.deepEqual(abortedIndices, [1]);
+      assert.equal(mainPrompts.length, 2);
+      assert.match(mainPrompts[1], /check GPU temps instead/i);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

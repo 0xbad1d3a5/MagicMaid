@@ -335,6 +335,27 @@ export class CopilotBridge {
         }
         this.enqueueThread(rt, tr, item);
       },
+      interruptTarget: (rt, targetThreadId) => {
+        if (targetThreadId) {
+          const tr = this.threads.runtimes.get(targetThreadId);
+          if (!tr) return { hadActive: false, dropped: 0 };
+          const hadActive = this.interruptActiveTurn(tr);
+          const dropped = this.dropQueuedPrompts(tr);
+          return { hadActive, dropped };
+        }
+        const hadActive = this.interruptActiveTurn(rt);
+        const dropped = this.dropQueuedPrompts(rt);
+        return { hadActive, dropped };
+      },
+      getBusyThreadIds: (rt) => {
+        const busy: string[] = [];
+        for (const [tid, tr] of this.threads.runtimes) {
+          if (tr.userId === rt.userId && (tr.busy || tr.queue.length > 0)) {
+            busy.push(tid);
+          }
+        }
+        return busy;
+      },
       getEffectiveModelName: (rt, threadEntry) =>
         this.modelController.getEffectiveModelSettings(rt, threadEntry).model,
       safeSendReply: (channelId, content, replyToMessageId) =>
