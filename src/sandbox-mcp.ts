@@ -202,7 +202,7 @@ export function createSandboxMcpServer(
     {
       title: "Create Scheduled Task",
       description:
-        "Create a one-shot, interval, or cron scheduled task scoped strictly to your own Discord session, sandbox, and permissions. Only call this tool when the user explicitly prefixes their request with `!schedule <request>` (do not create schedules from normal chat without `!schedule`). Threads with active schedules are automatically pinned until their tasks finish or are deleted.",
+        "Create a one-shot, interval, or cron scheduled task scoped strictly to your own Discord session, sandbox, and permissions. Only call this tool when the user explicitly uses `!schedule create <request>` (do not create schedules from normal chat without `!schedule create`). Threads with active schedules are automatically pinned until their tasks finish or are deleted.",
       inputSchema: {
         name: z.string().trim().min(1).max(100).describe("Short human-readable task name."),
         channel_id: snowflakeSchema.describe("Target Discord channel or thread ID (must be an allowed channel or your own thread)."),

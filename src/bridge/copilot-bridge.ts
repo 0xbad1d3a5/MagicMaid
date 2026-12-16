@@ -144,35 +144,12 @@ export {
   type RoleSandboxConfig,
 };
 
-function parseDirectScheduleSubcommand(
-  argsText: string,
-): { sub: "list" | "delete" | "run" | "help"; tokens: string[] } | null {
-  const tokens = argsText.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) {
-    return { sub: "list", tokens };
+function isScheduleCreateRequest(argsText: string): { requestText: string } | null {
+  const match = /^create(?:\s+([\s\S]*))?$/i.exec(argsText.trim());
+  if (!match) {
+    return null;
   }
-  const first = tokens[0].toLowerCase();
-  if (first === "help" && tokens.length === 1) {
-    return { sub: "help", tokens };
-  }
-  if (
-    first === "list" &&
-    (tokens.length === 1 ||
-      (tokens.length === 2 &&
-        (tokens[1].toLowerCase() === "here" || tokens[1].toLowerCase() === "all")))
-  ) {
-    return { sub: "list", tokens };
-  }
-  if (
-    (first === "delete" || first === "cancel" || first === "remove" || first === "rm") &&
-    tokens.length <= 2
-  ) {
-    return { sub: "delete", tokens };
-  }
-  if (first === "run" && tokens.length <= 2) {
-    return { sub: "run", tokens };
-  }
-  return null;
+  return { requestText: (match[1] ?? "").trim() };
 }
 
 export class CopilotBridge {
@@ -954,7 +931,7 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!schedules ");
     const isDirectScheduleCmd =
       isScheduleCmd &&
-      parseDirectScheduleSubcommand(initialCleanedText.replace(/^!schedules?\b/i, "").trim()) !== null;
+      isScheduleCreateRequest(initialCleanedText.replace(/^!schedules?\b/i, "").trim()) === null;
     const isExplicitControlCmd =
       initialLowerCmd === "!help" ||
       initialLowerCmd === "!commands" ||
@@ -1152,9 +1129,9 @@ export class CopilotBridge {
       lowerCmd.startsWith("!schedules ")
     ) {
       const rest = cleanedText.replace(/^!schedules?\b/i, "").trim();
-      const direct = parseDirectScheduleSubcommand(rest);
-      if (direct) {
-        void this.handleScheduleCommand(effectiveEvent, runtime, direct);
+      const createReq = isScheduleCreateRequest(rest);
+      if (!createReq) {
+        void this.handleScheduleCommand(effectiveEvent, runtime, rest);
         return;
       }
       if (!this.scheduler) {
@@ -1165,11 +1142,19 @@ export class CopilotBridge {
         );
         return;
       }
+      if (!createReq.requestText) {
+        void this.safeSendReply(
+          effectiveEvent.channel_id,
+          "Usage: `!schedule create <request>` (e.g. `!schedule create ping me in 1 minute`).",
+          effectiveEvent.id,
+        );
+        return;
+      }
       promptText =
-        `[Explicit !schedule request — create the requested scheduled task for channel ${effectiveEvent.channel_id}` +
+        `[Explicit !schedule create request — create the requested scheduled task for channel ${effectiveEvent.channel_id}` +
         `${effectiveEvent.guild_id ? ` (guild ${effectiveEvent.guild_id})` : ""} using the schedule_create tool` +
         ` (use action_kind="message" for simple reminders/pings, or action_kind="prompt" for tasks requiring Copilot to check/run something),` +
-        ` then confirm concisely with the schedule ID and next run time.]\n${rest}`;
+        ` then confirm concisely with the schedule ID and next run time.]\n${createReq.requestText}`;
     } else if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
       const keepInstructions = cleanedText.slice("!nuke".length).trim();
       void this.nukeController.handleNukeCommand(
@@ -1472,7 +1457,7 @@ export class CopilotBridge {
   private async handleScheduleCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
-    parsed: { sub: "list" | "delete" | "run" | "help"; tokens: string[] },
+    argsText: string,
   ): Promise<void> {
     if (!this.scheduler) {
       await this.safeSendReply(
@@ -1484,7 +1469,8 @@ export class CopilotBridge {
     }
 
     const actor = { userId: runtime.userId, role: runtime.role };
-    const { sub, tokens } = parsed;
+    const tokens = argsText.trim().split(/\s+/).filter(Boolean);
+    const sub = (tokens[0] ?? "list").toLowerCase();
 
     try {
       if (sub === "help") {
@@ -1492,8 +1478,8 @@ export class CopilotBridge {
           event.channel_id,
           [
             "**⏰ Schedule Commands**",
-            "• `!schedule <request>` — Create a schedule in natural language (e.g. `!schedule ping me in 1 minute`, `!schedule every weekday at 8am check server status`)",
             "• `!schedule` *(or `!schedule list`)* — List your active schedules (`!schedule list here` for this channel/thread, `!schedule list all` for admins)",
+            "• `!schedule create <request>` — Create a schedule in natural language (e.g. `!schedule create ping me in 1 minute`, `!schedule create every weekday at 8am check server status`)",
             "• `!schedule delete <id>` *(aliases: `cancel`, `rm`)* — Delete a schedule (auto-unpins thread when last schedule is removed)",
             "• `!schedule run <id>` — Trigger a schedule immediately",
           ].join("\n"),
@@ -1525,7 +1511,7 @@ export class CopilotBridge {
         return;
       }
 
-      if (sub === "delete") {
+      if (sub === "delete" || sub === "cancel" || sub === "remove" || sub === "rm") {
         const id = tokens[1];
         if (!id) {
           await this.safeSendReply(
@@ -1562,6 +1548,12 @@ export class CopilotBridge {
         );
         return;
       }
+
+      await this.safeSendReply(
+        event.channel_id,
+        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule list\`, \`!schedule create <request>\`, \`!schedule delete <id>\`, or \`!schedule run <id>\`.`,
+        event.id,
+      );
     } catch (err) {
       await this.safeSendReply(
         event.channel_id,
@@ -2028,8 +2020,8 @@ export class CopilotBridge {
       "**Threads & Cleanup**",
       "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
       "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`; scheduled threads auto-pin until done)",
-      "• `!schedule <request>` — Schedule a reminder or task in natural language; special subcommands: `!schedule` / `list`, `delete <id>`, `run <id>`",
-      "  *Example:* `!schedule ping me in 1 minute` · `!schedule list`",
+      "• `!schedule list | create <request> | delete <id> | run <id>` — Manage or schedule reminders & recurring tasks in natural language",
+      "  *Examples:* `!schedule create ping me in 1 minute` · `!schedule list` · `!schedule delete sch_1234` · `!schedule run sch_1234`",
       "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
       "  *Example:* `!nuke keep the final config screenshot`",
       "",

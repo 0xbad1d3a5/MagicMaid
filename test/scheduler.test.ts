@@ -786,7 +786,7 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
     }
   });
 
-  it("handles !schedule list/delete/run directly and forwards !schedule <natural language> to Copilot", async () => {
+  it("handles !schedule list/delete directly, forwards !schedule create <natural language> to Copilot, and rejects unknown subcommands", async () => {
     const tmpDir = makeTempDir("magic-maid-sched-cmd-");
     const sent: Array<{ id: string; channelId: string; content: string }> = [];
     const seenPrompts: string[] = [];
@@ -853,29 +853,27 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
     bridge.attachScheduler(scheduler);
 
     try {
-      // 1. Direct management subcommands do NOT call Copilot
+      // 1. Direct management subcommands & unknown subcommands do NOT call Copilot
       bridge.handleEvent(makeEvent("720000000000000001", `<@${BOT_ID}> !schedule`), BOT_ID);
       bridge.handleEvent(makeEvent("720000000000000002", `<@${BOT_ID}> !schedule list`), BOT_ID);
+      bridge.handleEvent(makeEvent("720000000000000003", `<@${BOT_ID}> !schedule create`), BOT_ID);
+      bridge.handleEvent(makeEvent("720000000000000004", `<@${BOT_ID}> !schedule ping me in 1 minute`), BOT_ID);
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(seenPrompts.length, 0);
       assert.ok(sent.some((m) => m.content.includes("Your Active Schedules")));
+      assert.ok(sent.some((m) => m.content.includes("Usage: `!schedule create <request>`")));
+      assert.ok(sent.some((m) => m.content.includes("Unknown `!schedule` subcommand `ping`")));
 
-      // 2. Natural-language !schedule requests (including ones starting with "run ...") forward to Copilot
+      // 2. !schedule create <natural language> forwards directly to Copilot
       bridge.handleEvent(
-        makeEvent("720000000000000003", `<@${BOT_ID}> !schedule ping me in 1 minute`),
-        BOT_ID,
-      );
-      bridge.handleEvent(
-        makeEvent("720000000000000004", `<@${BOT_ID}> !schedule run a health check every hour`),
+        makeEvent("720000000000000005", `<@${BOT_ID}> !schedule create ping me in 1 minute`),
         BOT_ID,
       );
       await bridge.waitForIdle();
 
-      assert.equal(seenPrompts.length, 2);
-      assert.match(seenPrompts[0], /Explicit !schedule request/);
+      assert.equal(seenPrompts.length, 1);
+      assert.match(seenPrompts[0], /Explicit !schedule create request/);
       assert.match(seenPrompts[0], /ping me in 1 minute/);
-      assert.match(seenPrompts[1], /Explicit !schedule request/);
-      assert.match(seenPrompts[1], /run a health check every hour/);
     } finally {
       scheduler.stop();
       bridge.stop();
