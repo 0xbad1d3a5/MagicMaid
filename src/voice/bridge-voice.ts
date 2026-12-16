@@ -1055,6 +1055,7 @@ export class DiscordVoiceManager {
   private readonly acousticWakeWordThreshold: number;
   private wakeWordEngine: OpenWakeWordEngine | null = null;
   private wakeWordInitPromise: Promise<OpenWakeWordEngine | null> | null = null;
+  private lastTtsWarmUpAtMs = 0;
   private readonly ttsCacheDir: string | null;
   private readonly ttsMemCache = new Map<string, Buffer>();
   private readonly prewarmQueue: string[] = [];
@@ -1467,6 +1468,16 @@ export class DiscordVoiceManager {
     return true;
   }
 
+  async warmUpBeforeJoin(): Promise<void> {
+    if (!this.enabled || this.disposed) {
+      return;
+    }
+    await Promise.all([
+      this.ensureWakeWordEngine().catch(() => null),
+      this.warmUpTts().catch(() => undefined),
+    ]);
+  }
+
   async join(options: {
     guildId: string;
     channelId: string;
@@ -1550,8 +1561,10 @@ export class DiscordVoiceManager {
       }
     });
 
-    // Pre-warm TTS (unparks ElvenReader VoxCPM2 onto GPU if idle) in parallel with Discord's VC handshake
-    void this.warmUpTts();
+    // Pre-warm TTS if not already warmed right before join (e.g. direct MCP join_voice_channel call)
+    if (Date.now() - this.lastTtsWarmUpAtMs > 30_000) {
+      void this.warmUpTts();
+    }
 
     try {
       await entersState(connection, VoiceConnectionStatus.Ready, VOICE_JOIN_TIMEOUT_MS);
@@ -1636,6 +1649,7 @@ export class DiscordVoiceManager {
         });
         if (res.ok) {
           await res.arrayBuffer();
+          this.lastTtsWarmUpAtMs = Date.now();
           this.log(
             `ElvenReader VoxCPM2 pre-warmed/unparked (voice=${this.elvenreaderVoice}, ${Date.now() - t0}ms)`,
           );

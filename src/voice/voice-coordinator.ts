@@ -524,8 +524,24 @@ export class VoiceCoordinator {
       if (!textChannelId || this.deps.isDisposed()) {
         return;
       }
-      // Overlap fast-voice ACP worker startup & silent prompt-cache seeding with Discord's VC handshake
-      this.warmUpVoiceAgentsForGuild(guildId, voiceChannelId, { seedPrompt: true });
+      // Wait until fast-voice ACP (including prompt-cache seed), openWakeWord ONNX, and
+      // ElvenReader VoxCPM2 are all warm before entering VC so Teto is 100% ready the moment she joins.
+      await Promise.all([
+        this.warmUpVoiceAgentsForGuild(guildId, voiceChannelId, { seedPrompt: true }),
+        this.voiceManager.warmUpBeforeJoin?.() ?? Promise.resolve(),
+      ]);
+      if (this.deps.isDisposed() || !this.deps.isAcceptingNewEvents()) {
+        return;
+      }
+      const stillPresent = this.voiceGateway
+        .getVoiceChannelMembers(guildId, voiceChannelId)
+        .some((id) => this.deps.userRuntimes.has(id));
+      if (!stillPresent) {
+        this.deps.log(
+          `[voice] Cancelled auto-join <#${voiceChannelId}> (no allowlisted users remained after warm-up)`,
+        );
+        return;
+      }
       const status = await this.voiceManager.join({
         guildId,
         channelId: voiceChannelId,
@@ -1518,13 +1534,13 @@ export class VoiceCoordinator {
     if (!targetId) return;
     const runtime = this.deps.userRuntimes.get(targetId);
     if (!runtime) return;
-    this.warmUpVoiceRuntime(runtime, { seedPrompt: false });
+    void this.warmUpVoiceRuntime(runtime, { seedPrompt: false });
   }
 
-  private warmUpVoiceRuntime(
+  private async warmUpVoiceRuntime(
     runtime: UserRuntime,
     options: { seedPrompt?: boolean } = {},
-  ): void {
+  ): Promise<void> {
     const client = this.ensureVoiceAcpClient(runtime);
     if (!client) return;
     const shouldSeed =
@@ -1534,62 +1550,60 @@ export class VoiceCoordinator {
       !runtime.voiceFastBusy &&
       !this.voiceSeedAborts.has(runtime.userId);
 
-    void client
-      .ensureReady(runtime.voiceSessionId)
-      .then(async () => {
-        if (
-          !shouldSeed ||
-          this.deps.isDisposed() ||
-          runtime.voicePromptSeeded ||
-          runtime.voiceFastBusy ||
-          this.voiceSeedAborts.has(runtime.userId)
-        ) {
-          return;
+    try {
+      await client.ensureReady(runtime.voiceSessionId);
+      if (
+        !shouldSeed ||
+        this.deps.isDisposed() ||
+        runtime.voicePromptSeeded ||
+        runtime.voiceFastBusy ||
+        this.voiceSeedAborts.has(runtime.userId)
+      ) {
+        return;
+      }
+      const seedAbort = new AbortController();
+      this.voiceSeedAborts.set(runtime.userId, seedAbort);
+      const startedAt = Date.now();
+      try {
+        const seedPrompt = `${this.buildVoiceSystemPreamble()}[Silent voice session warm-up — acknowledge with "OK" only.]`;
+        const res = await client.prompt(seedPrompt, {
+          preferredSessionId: runtime.voiceSessionId,
+          timeoutMs: 15_000,
+          signal: seedAbort.signal,
+        });
+        if (!seedAbort.signal.aborted && !res.cancelled && !this.deps.isDisposed()) {
+          runtime.voicePromptSeeded = true;
+          this.deps.log(
+            `[user:${runtime.userId}/voice-fast] Prompt cache pre-seeded in ${Date.now() - startedAt}ms`,
+          );
         }
-        const seedAbort = new AbortController();
-        this.voiceSeedAborts.set(runtime.userId, seedAbort);
-        const startedAt = Date.now();
-        try {
-          const seedPrompt = `${this.buildVoiceSystemPreamble()}[Silent voice session warm-up — acknowledge with "OK" only.]`;
-          const res = await client.prompt(seedPrompt, {
-            preferredSessionId: runtime.voiceSessionId,
-            timeoutMs: 15_000,
-            signal: seedAbort.signal,
-          });
-          if (!seedAbort.signal.aborted && !res.cancelled && !this.deps.isDisposed()) {
-            runtime.voicePromptSeeded = true;
-            this.deps.log(
-              `[user:${runtime.userId}/voice-fast] Prompt cache pre-seeded in ${Date.now() - startedAt}ms`,
-            );
-          }
-        } catch (err) {
-          if (!seedAbort.signal.aborted) {
-            this.deps.log(
-              `[user:${runtime.userId}/voice-fast] Prompt pre-seed skipped: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-            );
-          }
-        } finally {
-          if (this.voiceSeedAborts.get(runtime.userId) === seedAbort) {
-            this.voiceSeedAborts.delete(runtime.userId);
-          }
+      } catch (err) {
+        if (!seedAbort.signal.aborted) {
+          this.deps.log(
+            `[user:${runtime.userId}/voice-fast] Prompt pre-seed skipped: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
         }
-      })
-      .catch((err) => {
-        this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Warm-up error: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      });
+      } finally {
+        if (this.voiceSeedAborts.get(runtime.userId) === seedAbort) {
+          this.voiceSeedAborts.delete(runtime.userId);
+        }
+      }
+    } catch (err) {
+      this.deps.log(
+        `[user:${runtime.userId}/voice-fast] Warm-up error: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
   }
 
-  private warmUpVoiceAgentsForGuild(
+  private async warmUpVoiceAgentsForGuild(
     guildId: string,
     voiceChannelId: string,
     options: { seedPrompt?: boolean } = {},
-  ): void {
+  ): Promise<void> {
     const members = this.voiceGateway?.getVoiceChannelMembers(guildId, voiceChannelId) ?? [];
     const targets = new Set<string>(members.filter((id) => this.deps.userRuntimes.has(id)));
     if (
@@ -1599,10 +1613,12 @@ export class VoiceCoordinator {
     ) {
       targets.add(this.deps.primaryUserId);
     }
+    const jobs: Promise<void>[] = [];
     for (const userId of targets) {
       const runtime = this.deps.userRuntimes.get(userId);
       if (!runtime) continue;
-      this.warmUpVoiceRuntime(runtime, options);
+      jobs.push(this.warmUpVoiceRuntime(runtime, options));
     }
+    await Promise.all(jobs);
   }
 }

@@ -226,6 +226,7 @@ export interface BridgeVoiceGateway {
 }
 
 export interface BridgeVoiceController {
+  warmUpBeforeJoin?(): Promise<void>;
   join(options: {
     guildId: string;
     channelId: string;

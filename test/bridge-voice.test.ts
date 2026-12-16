@@ -477,6 +477,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     let activeSession: VoiceSessionStatus | null = null;
     let joinCount = 0;
     let leaveCount = 0;
+    const lifecycleOrder: string[] = [];
 
     const fakeClient: CopilotBridgeDiscordClient = {
       sendMessage: async (channelId, content) => ({
@@ -513,7 +514,13 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     };
 
     const fakeVoiceManager: BridgeVoiceController = {
+      warmUpBeforeJoin: async () => {
+        lifecycleOrder.push("warmup:start");
+        await new Promise((r) => setTimeout(r, 15));
+        lifecycleOrder.push("warmup:done");
+      },
       join: async (opts) => {
+        lifecycleOrder.push("join");
         joinCount += 1;
         activeSession = {
           guild_id: opts.guildId,
@@ -605,8 +612,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         oldChannelId: null,
         newChannelId: VOICE_CHANNEL_ID,
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 45));
       assert.equal(joinCount, 1);
+      assert.deepEqual(lifecycleOrder, ["warmup:start", "warmup:done", "join"]);
       assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.voice_channel_id, VOICE_CHANNEL_ID);
 
       // 3. Allowlisted user leaves while OTHER_USER is still in VC -> stays connected
