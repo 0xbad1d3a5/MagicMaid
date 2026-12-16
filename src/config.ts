@@ -790,7 +790,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       "http://127.0.0.1:8765/v1/audio/transcriptions",
     asrFallbackUrl: readSetting("COPILOT_BRIDGE_ASR_FALLBACK_URL")?.trim() || undefined,
     asrModel: readSetting("COPILOT_BRIDGE_ASR_MODEL")?.trim() || "Qwen/Qwen3-ASR-0.6B",
-    asrHotwords: readSetting("COPILOT_BRIDGE_ASR_HOTWORDS")?.trim() || "Teto",
+    asrHotwords: readSetting("COPILOT_BRIDGE_ASR_HOTWORDS")?.trim() ?? "",
     asrTimeoutMs: parsePositiveInt(readSetting("COPILOT_BRIDGE_ASR_TIMEOUT_MS"), 30_000),
     voiceEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_ENABLED"), true),
     ttsProvider: (() => {

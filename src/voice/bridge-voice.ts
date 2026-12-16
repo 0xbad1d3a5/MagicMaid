@@ -21,7 +21,7 @@ import OpusScript from "opusscript";
 export const DEFAULT_ASR_URL = "http://127.0.0.1:8765/v1/audio/transcriptions";
 export const DEFAULT_ASR_FALLBACK_URL = "";
 export const DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B";
-export const DEFAULT_ASR_HOTWORDS = "Teto";
+export const DEFAULT_ASR_HOTWORDS = "";
 export const DEFAULT_ASR_TIMEOUT_MS = 30_000;
 export const DEFAULT_TTS_PROVIDER = "elvenreader" as const;
 export const DEFAULT_ELVENREADER_TTS_URL = "http://127.0.0.1:3950/api/tts";
@@ -59,6 +59,8 @@ const DISCORD_CHANNELS = 2;
 const ASR_SAMPLE_RATE = 16_000;
 const MIN_UTTERANCE_MS = 350;
 const MAX_UTTERANCE_MS = 30_000;
+const PRE_ROLL_MS = 300; // Keep 300ms of pre-onset PCM so soft first syllables ("Hey...") are never clipped
+const ONSET_SPEECH_RMS = 120; // Sensitive onset gate to capture breathy "H-" starts before full speech RMS
 const MIN_SPEECH_RMS = 380; // Out of 32768 int16 full-scale; filters mic clicks, breaths & speaker bleed
 const BARGE_IN_VOICED_MS = 240; // Require ~240ms of real speech before cutting off Teto's TTS
 const VOICE_JOIN_TIMEOUT_MS = 15_000;
@@ -303,6 +305,7 @@ interface GuildVoiceSession {
   player: AudioPlayer;
   speakReplies: boolean;
   activeStreams: Set<string>;
+  listenerCleanups: Map<string, () => void>;
   speechQueue: SpeechQueueItem[];
   activeTtsAbort: AbortController | null;
   speakingNow: boolean;
@@ -745,7 +748,9 @@ export async function transcribeWavBuffer(
   try {
     const form = new FormData();
     form.append("model", asrModel);
-    if (asrPrompt) {
+    // Pass `prompt` whenever explicitly provided (including empty "") so local Qwen3-ASR uses no
+    // hotword bias instead of falling back to any container default.
+    if (options.asrPrompt !== undefined) {
       form.append("prompt", asrPrompt);
     }
     form.append("file", new Blob([new Uint8Array(wavBuf)], { type: "audio/wav" }), "vc-utterance.wav");
@@ -1319,6 +1324,7 @@ export class DiscordVoiceManager {
       player,
       speakReplies: this.speakRepliesDefault,
       activeStreams: new Set(),
+      listenerCleanups: new Map(),
       speechQueue: [],
       activeTtsAbort: null,
       speakingNow: false,
@@ -1404,6 +1410,17 @@ export class DiscordVoiceManager {
     }
     session.destroyed = true;
     this.sessions.delete(guildId);
+    if (session.listenerCleanups) {
+      for (const cleanup of session.listenerCleanups.values()) {
+        try {
+          cleanup();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      session.listenerCleanups.clear();
+    }
+    session.activeStreams?.clear();
     this.stopSpeakingSession(session);
     try {
       session.connection.destroy();
@@ -1815,51 +1832,59 @@ export class DiscordVoiceManager {
 
   private attachReceiver(session: GuildVoiceSession): void {
     const { receiver } = session.connection;
+    const bytesPerSecond = DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2;
+    const maxPcmBytes = (bytesPerSecond * MAX_UTTERANCE_MS) / 1000;
+    const preRollMaxBytes = (bytesPerSecond * PRE_ROLL_MS) / 1000;
 
-    receiver.speaking.on("start", (userId: string) => {
-      if (session.destroyed || this.disposed) {
-        return;
-      }
-      if (!this.allowedUserIds.has(userId)) {
-        return;
-      }
-      if (session.activeStreams.has(userId)) {
-        return;
-      }
-      session.activeStreams.add(userId);
+    const ensureUserStream = (userId: string) => {
+      if (session.destroyed || this.disposed) return;
+      if (!this.allowedUserIds.has(userId)) return;
+      if (session.listenerCleanups.has(userId)) return;
 
       const opusStream = receiver.subscribe(userId, {
-        end: {
-          behavior: EndBehaviorType.AfterSilence,
-          duration: this.silenceMs,
-        },
+        end: { behavior: EndBehaviorType.Manual },
       });
-
       const decoder = new OpusScript(DISCORD_SAMPLE_RATE, DISCORD_CHANNELS, OpusScript.Application.AUDIO);
-      const pcmChunks: Buffer[] = [];
+      session.activeStreams.add(userId);
+
+      let preRollChunks: Buffer[] = [];
+      let preRollBytes = 0;
+      let inUtterance = false;
+      let pcmChunks: Buffer[] = [];
       let totalPcmBytes = 0;
       let voicedMs = 0;
       let bargedIn = false;
-      const maxPcmBytes = (DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2 * MAX_UTTERANCE_MS) / 1000;
-      let finished = false;
+      let silenceTimer: ReturnType<typeof setTimeout> | null = null;
+      let closed = false;
 
-      const finalize = () => {
-        if (finished) return;
-        finished = true;
-        session.activeStreams.delete(userId);
-        try {
-          decoder.delete();
-        } catch {
-          // Ignore double-delete
+      const clearSilenceTimer = () => {
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          silenceTimer = null;
         }
-        if (session.destroyed || this.disposed || totalPcmBytes === 0) {
+      };
+
+      const flushUtterance = () => {
+        clearSilenceTimer();
+        if (!inUtterance) return;
+        const capturedChunks = pcmChunks;
+        const capturedBytes = totalPcmBytes;
+        inUtterance = false;
+        pcmChunks = [];
+        totalPcmBytes = 0;
+        preRollChunks = [];
+        preRollBytes = 0;
+        voicedMs = 0;
+        bargedIn = false;
+
+        if (session.destroyed || this.disposed || capturedBytes === 0) {
           return;
         }
-        const durationSeconds = totalPcmBytes / (DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2);
+        const durationSeconds = capturedBytes / bytesPerSecond;
         if (durationSeconds * 1000 < MIN_UTTERANCE_MS) {
           return;
         }
-        const pcm48kStereo = Buffer.concat(pcmChunks, totalPcmBytes);
+        const pcm48kStereo = Buffer.concat(capturedChunks, capturedBytes);
         const pcm16kMono = downsampleStereo48kToMono16k(pcm48kStereo);
         const rms = computePcm16Rms(pcm16kMono);
         if (rms < MIN_SPEECH_RMS) {
@@ -1869,41 +1894,108 @@ export class DiscordVoiceManager {
         void this.transcribeAndEmit(session, userId, wav, durationSeconds);
       };
 
+      const armSilenceTimer = () => {
+        clearSilenceTimer();
+        silenceTimer = setTimeout(() => {
+          silenceTimer = null;
+          flushUtterance();
+        }, this.silenceMs);
+        silenceTimer.unref();
+      };
+
+      const teardown = () => {
+        if (closed) return;
+        closed = true;
+        clearSilenceTimer();
+        session.listenerCleanups.delete(userId);
+        session.activeStreams.delete(userId);
+        try {
+          opusStream.destroy();
+        } catch {
+          // Ignore destroy errors
+        }
+        try {
+          decoder.delete();
+        } catch {
+          // Ignore double-delete
+        }
+      };
+
+      session.listenerCleanups.set(userId, teardown);
+
       opusStream.on("data", (packet: Buffer) => {
-        if (finished || session.destroyed) return;
+        if (closed || session.destroyed) return;
         try {
           const decoded = Buffer.from(decoder.decode(packet));
-          if (decoded.length > 0) {
-            pcmChunks.push(decoded);
-            totalPcmBytes += decoded.length;
-            // Speech-gated barge-in: require ~240ms of real speech (above noise floor)
-            // before interrupting Teto's TTS so mic clicks/breaths don't cut her off.
-            if (session.speakingNow && !bargedIn) {
-              const frameRms = computePcm16Rms(decoded);
-              if (frameRms >= MIN_SPEECH_RMS) {
-                voicedMs += (decoded.length / (DISCORD_SAMPLE_RATE * DISCORD_CHANNELS * 2)) * 1000;
-                if (voicedMs >= BARGE_IN_VOICED_MS) {
-                  bargedIn = true;
-                  this.stopSpeakingSession(session);
-                }
+          if (decoded.length === 0) return;
+
+          const frameRms = computePcm16Rms(decoded);
+          if (!inUtterance) {
+            if (frameRms >= ONSET_SPEECH_RMS) {
+              inUtterance = true;
+              pcmChunks = preRollChunks;
+              totalPcmBytes = preRollBytes;
+              preRollChunks = [];
+              preRollBytes = 0;
+              pcmChunks.push(decoded);
+              totalPcmBytes += decoded.length;
+              armSilenceTimer();
+            } else {
+              preRollChunks.push(decoded);
+              preRollBytes += decoded.length;
+              while (preRollBytes > preRollMaxBytes && preRollChunks.length > 1) {
+                const dropped = preRollChunks.shift()!;
+                preRollBytes -= dropped.length;
               }
             }
-            if (totalPcmBytes >= maxPcmBytes) {
-              opusStream.destroy();
-              finalize();
+          } else {
+            pcmChunks.push(decoded);
+            totalPcmBytes += decoded.length;
+            if (frameRms >= ONSET_SPEECH_RMS) {
+              armSilenceTimer();
             }
+          }
+
+          // Speech-gated barge-in: require ~240ms of real speech (above noise floor)
+          // before interrupting Teto's TTS so mic clicks/breaths don't cut her off.
+          if (session.speakingNow && !bargedIn && frameRms >= MIN_SPEECH_RMS) {
+            voicedMs += (decoded.length / bytesPerSecond) * 1000;
+            if (voicedMs >= BARGE_IN_VOICED_MS) {
+              bargedIn = true;
+              this.stopSpeakingSession(session);
+            }
+          }
+
+          if (inUtterance && totalPcmBytes >= maxPcmBytes) {
+            flushUtterance();
           }
         } catch {
           // Ignore transient undecodable packet (e.g. DAVE epoch transition)
         }
       });
 
-      opusStream.once("end", finalize);
-      opusStream.once("close", finalize);
+      opusStream.once("end", () => {
+        flushUtterance();
+        teardown();
+      });
+      opusStream.once("close", () => {
+        flushUtterance();
+        teardown();
+      });
       opusStream.once("error", (err) => {
         this.log(`Audio receive stream error (user ${userId}): ${err.message}`);
-        finalize();
+        flushUtterance();
+        teardown();
       });
+    };
+
+    // Pre-subscribe all allowlisted speakers immediately on join so the very first frames of
+    // "Hey Teto..." are buffered instead of dropped while lazily subscribing on `speaking: start`.
+    for (const userId of this.allowedUserIds) {
+      ensureUserStream(userId);
+    }
+    receiver.speaking.on("start", (userId: string) => {
+      ensureUserStream(userId);
     });
   }
 
@@ -1949,7 +2041,7 @@ export class DiscordVoiceManager {
         parsed = await transcribeWavBuffer(wav, {
           asrUrl: this.asrUrl,
           asrModel: this.asrModel,
-          asrPrompt: this.asrHotwords || undefined,
+          asrPrompt: this.asrHotwords,
           timeoutMs: this.asrTimeoutMs,
           fetchFn: this.fetchFn,
         });
