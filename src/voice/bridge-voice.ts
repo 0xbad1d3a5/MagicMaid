@@ -693,11 +693,8 @@ export function prepareTextForSpeech(markdown: string, maxChars = 650): string {
   text = text.replace(/\s*[—–]\s*/g, ", ");
   text = text.replace(/\r?\n+/g, ". ");
   text = text.replace(/\.\s*\./g, ".");
-  // Expand raw English numbers/units before kana name normalization so bilingual TTS never slips into Chinese
+  // Expand raw English numbers/units so bilingual TTS never slips into Chinese
   text = expandEnglishNumbersAndUnits(text);
-  // Use pure katakana (no Chinese-shared kanji) for authentic Teto pronunciation
-  text = text.replace(/\bkasane[\s-]+teto\b/gi, "カサネ テト");
-  text = text.replace(/\bteto\b/gi, "テト");
   text = text.replace(/\s+/g, " ").trim();
 
   if (text.length <= maxChars) {
