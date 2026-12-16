@@ -312,6 +312,7 @@ export interface DiscordVoiceManagerOptions {
 
 interface SpeechQueueItem {
   text: string;
+  sentencePauseMs?: number;
   wavPromise?: Promise<Buffer>;
   onStage?: (stage: VoiceSpeakStage) => void;
   resolve: () => void;
@@ -1667,12 +1668,32 @@ export class DiscordVoiceManager {
 
     const promises: Promise<void>[] = [];
     if (this.ttsProvider === "elvenreader") {
-      // ElvenReader streams chunked 48kHz PCM natively per full reply (and hits local PCM cache in <2ms!)
-      promises.push(
-        new Promise<void>((resolve, reject) => {
-          session.speechQueue.push({ text: cleanText, onStage: emitStage, resolve, reject });
-        }),
-      );
+      // Short replies stream as one request; longer multi-sentence replies split at sentence
+      // boundaries (~160-260 chars) with a natural 200ms pause so VoxCPM2 never rushes its pace.
+      const chunks = cleanText.length > 240 ? splitSpeechChunks(cleanText) : [cleanText];
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunkText = chunks[i];
+        const isFirst = i === 0;
+        const isLast = i === chunks.length - 1;
+        const chunkStage = emitStage
+          ? (stage: VoiceSpeakStage) => {
+              if (stage === "generating" && isFirst) emitStage("generating");
+              if (stage === "speaking" && isFirst) emitStage("speaking");
+              if (stage === "done" && isLast) emitStage("done");
+            }
+          : undefined;
+        promises.push(
+          new Promise<void>((resolve, reject) => {
+            session.speechQueue.push({
+              text: chunkText,
+              sentencePauseMs: isLast ? 0 : 200,
+              onStage: chunkStage,
+              resolve,
+              reject,
+            });
+          }),
+        );
+      }
     } else if (!this.ttsUrl) {
       this.log(`TTS skipped in guild ${guildId}: no TTS backend configured`);
       return false;
@@ -1732,6 +1753,7 @@ export class DiscordVoiceManager {
     session: GuildVoiceSession,
     text: string,
     onStage?: (stage: VoiceSpeakStage) => void,
+    sentencePauseMs = 0,
   ): Promise<void> {
     const startedAt = Date.now();
     const abortController = new AbortController();
@@ -1744,7 +1766,7 @@ export class DiscordVoiceManager {
       text,
       voice: this.elvenreaderVoice,
       cache: false,
-      sentence_pause_ms: 0,
+      sentence_pause_ms: sentencePauseMs,
       format: "pcm",
     };
     if (this.elvenreaderDelivery) {
@@ -1914,7 +1936,12 @@ export class DiscordVoiceManager {
 
           if (this.ttsProvider === "elvenreader" && !next.wavPromise) {
             try {
-              await this.playElvenReaderStream(session, next.text, next.onStage);
+              await this.playElvenReaderStream(
+                session,
+                next.text,
+                next.onStage,
+                next.sentencePauseMs ?? 0,
+              );
               next.onStage?.("done");
               next.resolve();
               continue;
