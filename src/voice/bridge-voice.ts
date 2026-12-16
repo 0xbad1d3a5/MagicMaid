@@ -254,7 +254,7 @@ export interface VoiceSessionStatus {
 }
 
 export interface VoiceDebugRecording {
-  kind: "tts_raw" | "tts_pcm48k" | "asr_in";
+  kind: "tts_raw" | "tts_pcm48k" | "asr_in" | "ww_trigger";
   filename: string;
   filePath: string;
   text: string;
@@ -2004,6 +2004,7 @@ export class DiscordVoiceManager {
     const maxPcmBytes = (bytesPerSecond * MAX_UTTERANCE_MS) / 1000;
     const preRollMaxBytes = (bytesPerSecond * PRE_ROLL_MS) / 1000;
     const postWakeTailMaxBytes = (bytesPerSecond * 220) / 1000; // 220ms overlap preserves the first word right after "Hey Teto"
+    const wwDebugRingMaxBytes = (ASR_SAMPLE_RATE * 2 * 1600) / 1000; // Keep last 1.6s of 16kHz PCM for ww_trigger debug WAV
     const AWAIT_COMMAND_MS = 1_500;
     const WW_GAP_FLUSH_MS = 160;
     const WW_IDLE_RESET_MS = 2_500;
@@ -2029,6 +2030,8 @@ export class DiscordVoiceManager {
       let wwMode: "idle" | "wake_armed" | "capturing_command" = "idle";
       let postWakeTail: Buffer[] = [];
       let postWakeTailBytes = 0;
+      let wwDebugRing: Buffer[] = [];
+      let wwDebugRingBytes = 0;
       let idleVoicedMs = 0;
       let idlePeakScore = 0;
       let wwAwaitCommandTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2140,6 +2143,17 @@ export class DiscordVoiceManager {
           wwIdleResetTimer = null;
         }
         this.log(`Wake word "Hey Teto" detected for ${userId} (score=${score.toFixed(3)})`);
+        if (wwDebugRingBytes > 0) {
+          const triggerPcm = Buffer.concat(wwDebugRing, wwDebugRingBytes);
+          this.saveDebugRecording(
+            "ww_trigger",
+            encodePcm16ToWav(triggerPcm, ASR_SAMPLE_RATE, 1),
+            `score=${score.toFixed(3)}`,
+            userId.slice(-6),
+          );
+          wwDebugRing = [];
+          wwDebugRingBytes = 0;
+        }
         if (session.speakingNow) {
           this.stopSpeakingSession(session);
         }
@@ -2260,6 +2274,12 @@ export class DiscordVoiceManager {
                 idleVoicedMs += (decoded.length / bytesPerSecond) * 1000;
               }
               const pcm16k = downsampleStereo48kToMono16k(decoded);
+              wwDebugRing.push(pcm16k);
+              wwDebugRingBytes += pcm16k.length;
+              while (wwDebugRingBytes > wwDebugRingMaxBytes && wwDebugRing.length > 1) {
+                const dropped = wwDebugRing.shift()!;
+                wwDebugRingBytes -= dropped.length;
+              }
               const activeStream = wwStream;
               void activeStream
                 .feedPcm16k(pcm16k)

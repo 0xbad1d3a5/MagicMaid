@@ -172,12 +172,19 @@ export class OpenWakeWordStream {
   }
 
   /** Pre-fills the streaming mel/embedding rings with silence so the first wake call triggers immediately. */
-  async warmSilence(): Promise<void> {
-    this.reset();
-    // 2.2s of silence @ 16kHz fills 76 mel frames + 16 embedding frames
+  warmSilence(): Promise<void> {
     const silence = Buffer.alloc(SAMPLE_RATE * 2 * 2.2);
-    await this.feedPcm16k(silence);
-    this.lastTriggerAtMs = 0;
+    const done = this.serialChain
+      .catch(() => ({ triggered: false, score: 0, maxScore: 0 }))
+      .then(async () => {
+        this.reset();
+        await this.processPcm16k(silence, true);
+        this.consecutiveHits = 0;
+        this.lastTriggerAtMs = 0;
+        return { triggered: false, score: 0, maxScore: 0 };
+      });
+    this.serialChain = done;
+    return done.then(() => undefined);
   }
 
   /**
@@ -188,11 +195,14 @@ export class OpenWakeWordStream {
     const copy = Buffer.from(pcm16kMono);
     this.serialChain = this.serialChain
       .catch(() => ({ triggered: false, score: 0, maxScore: 0 }))
-      .then(() => this.processPcm16k(copy));
+      .then(() => this.processPcm16k(copy, false));
     return this.serialChain;
   }
 
-  private async processPcm16k(pcm16kMono: Buffer): Promise<WakeWordFrameResult> {
+  private async processPcm16k(
+    pcm16kMono: Buffer,
+    suppressTrigger = false,
+  ): Promise<WakeWordFrameResult> {
     const sampleCount = Math.floor(pcm16kMono.length / 2);
     for (let i = 0; i < sampleCount; i++) {
       this.pendingSamples.push(pcm16kMono.readInt16LE(i * 2));
@@ -241,6 +251,9 @@ export class OpenWakeWordStream {
           lastScore = score;
           if (score > maxScore) maxScore = score;
 
+          if (suppressTrigger) {
+            continue;
+          }
           const now = Date.now();
           if (score >= this.engine.threshold) {
             this.consecutiveHits += 1;
