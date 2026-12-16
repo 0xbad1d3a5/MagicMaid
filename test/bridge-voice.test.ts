@@ -818,13 +818,16 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     // 1. Unit-check wake-word & cancel phrase helpers
     assert.deepEqual(matchWakeWord("Hey Teto, what time is it?"), {
       matched: true,
-      wakeWord: "teto",
+      wakeWord: "hey teto",
       wakeOnly: false,
     });
     assert.equal(matchWakeWord("Hey Teto").wakeOnly, true);
-    assert.equal(matchWakeWord("Can you hear me, Tito?").matched, true);
-    assert.equal(matchWakeWord("Tatto, can you hear me?").matched, true);
-    assert.equal(matchWakeWord("Petko, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("Hey, Teto!").wakeOnly, true);
+    assert.equal(matchWakeWord("Hey Tito, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("Hey Tatto, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("Hey Petko, can you hear me?").matched, true);
+    assert.equal(matchWakeWord("Teto").matched, false);
+    assert.equal(matchWakeWord("I was talking about Teto earlier").matched, false);
     assert.equal(matchWakeWord("just talking to myself here").matched, false);
     assert.equal(isVoiceCancelCommand("stop"), true);
     assert.equal(isVoiceCancelCommand("Hey Teto nevermind!"), true);
@@ -1605,17 +1608,18 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
   });
 
   it("merges per-user active thread titles into ASR hotwords and drops verbatim prompt-echo hallucinations", () => {
-    const merged = buildUserAsrHotwords("Hey Teto", ["ElvenReader", "MAA", "hey teto", "Inkstone"]);
-    assert.equal(merged, "Hey Teto, ElvenReader, MAA, Inkstone");
+    const merged = buildUserAsrHotwords("Teto", ["ElvenReader", "MAA", "teto", "Inkstone"]);
+    assert.equal(merged, "Teto, ElvenReader, MAA, Inkstone");
 
     // Verbatim multi-item prompt echoes (full or 2+ prefix) are dropped
     assert.equal(
-      isLikelyNoiseHallucination("Hey Teto, ElvenReader, MAA, Inkstone", 0.74, merged),
+      isLikelyNoiseHallucination("Teto, ElvenReader, MAA, Inkstone", 0.74, merged),
       true,
     );
-    assert.equal(isLikelyNoiseHallucination("Hey Teto, ElvenReader", 0.8, merged), true);
-    // Genuine bare wake calls and real spoken commands are preserved
+    assert.equal(isLikelyNoiseHallucination("Teto, ElvenReader", 0.8, merged), true);
+    // Genuine bare calls and real spoken commands are preserved
     assert.equal(isLikelyNoiseHallucination("Hey Teto", 0.74, merged), false);
+    assert.equal(isLikelyNoiseHallucination("Teto", 0.74, merged), false);
     assert.equal(
       isLikelyNoiseHallucination("Hey Teto, check my ElvenReader thread", 2.1, merged),
       false,

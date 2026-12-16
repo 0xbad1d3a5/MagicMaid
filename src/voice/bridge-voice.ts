@@ -21,7 +21,7 @@ import OpusScript from "opusscript";
 export const DEFAULT_ASR_URL = "http://127.0.0.1:8765/v1/audio/transcriptions";
 export const DEFAULT_ASR_FALLBACK_URL = "";
 export const DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B";
-export const DEFAULT_ASR_HOTWORDS = "Hey Teto";
+export const DEFAULT_ASR_HOTWORDS = "Teto";
 export const DEFAULT_ASR_TIMEOUT_MS = 30_000;
 export const DEFAULT_TTS_PROVIDER = "elvenreader" as const;
 export const DEFAULT_ELVENREADER_TTS_URL = "http://127.0.0.1:3950/api/tts";
@@ -66,25 +66,25 @@ const VOICE_RECONNECT_GRACE_MS = 5_000;
 const MAX_DEBUG_RECORDING_FILES = 24;
 
 export const DEFAULT_VOICE_WAKE_WORDS = [
-  "teto",
-  "tetto",
-  "tito",
-  "tatto",
-  "tattoo",
-  "tato",
-  "peto",
-  "petto",
-  "peta",
-  "petal",
-  "petko",
-  "kato",
-  "teito",
-  "teeto",
-  "tetou",
-  "tedo",
-  "tetro",
-  "テト",
-  "てと",
+  "hey teto",
+  "hey tetto",
+  "hey tito",
+  "hey tatto",
+  "hey tattoo",
+  "hey tato",
+  "hey peto",
+  "hey petto",
+  "hey peta",
+  "hey petal",
+  "hey petko",
+  "hey kato",
+  "hey teito",
+  "hey teeto",
+  "hey tetou",
+  "hey tedo",
+  "hey tetro",
+  "hey テト",
+  "hey てと",
 ] as const;
 
 const SHORT_NOISE_HALLUCINATIONS = new Set([
@@ -173,7 +173,7 @@ export interface WakeWordMatchResult {
 
 /**
  * Checks whether a transcribed utterance addresses the bot by wake phrase
- * (e.g. "Teto...", "Hey Teto...", "Can you hear me, Teto?", or common ASR phonetic variants).
+ * (e.g. "Hey Teto...", "Hey, Teto!", or common ASR phonetic variants).
  */
 export function matchWakeWord(
   text: string,
@@ -186,20 +186,20 @@ export function matchWakeWord(
   for (const rawWord of wakeWords) {
     const word = rawWord.trim();
     if (!word) continue;
-    const isAscii = /^[a-z0-9\s'-]+$/i.test(word);
-    let matched = false;
-    let remainder = trimmed;
-    if (isAscii) {
-      const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRegExp(word)})(?:$|[^a-z0-9])`, "i");
-      if (re.test(trimmed)) {
-        matched = true;
-        remainder = trimmed.replace(new RegExp(`\\b${escapeRegExp(word)}\\b`, "ig"), " ");
-      }
-    } else if (trimmed.toLowerCase().includes(word.toLowerCase())) {
-      matched = true;
-      remainder = trimmed.replace(new RegExp(escapeRegExp(word), "ig"), " ");
-    }
-    if (matched) {
+    const tokens = word.split(/\s+/).filter(Boolean);
+    const patternBody = tokens.map(escapeRegExp).join("[\\s,.:;!?…~-]+");
+    const startsAscii = /^[a-z0-9]/i.test(tokens[0] ?? "");
+    const endsAscii = /[a-z0-9]$/i.test(tokens[tokens.length - 1] ?? "");
+    const re = new RegExp(
+      `${startsAscii ? "(?:^|[^a-z0-9])" : ""}(${patternBody})${endsAscii ? "(?:$|[^a-z0-9])" : ""}`,
+      "i",
+    );
+    if (re.test(trimmed)) {
+      const stripRe = new RegExp(
+        `${startsAscii ? "(?<=^|[^a-z0-9])" : ""}${patternBody}${endsAscii ? "(?=$|[^a-z0-9])" : ""}`,
+        "ig",
+      );
+      const remainder = trimmed.replace(stripRe, " ");
       const cleanedRem = remainder
         .toLowerCase()
         .replace(/[.,!?;:…"'~-]+/g, " ")
@@ -228,14 +228,27 @@ export function isVoiceCancelCommand(
     .trim();
   if (!normalized) return false;
 
-  // Strip optional leading greeting + wake word ("hey teto stop" -> "stop")
-  normalized = normalized.replace(/^(?:hey|yo|ok|okay|hi|um|uh)\s+/, "");
+  // Strip optional leading wake phrase or greeting + name ("hey teto stop" / "teto stop" -> "stop")
+  let strippedWake = false;
   for (const rawWord of wakeWords) {
-    const w = rawWord.trim().toLowerCase();
+    const w = rawWord.trim().toLowerCase().replace(/\s+/g, " ");
     if (!w) continue;
     if (normalized.startsWith(`${w} `)) {
       normalized = normalized.slice(w.length).trim();
+      strippedWake = true;
       break;
+    }
+  }
+  if (!strippedWake) {
+    normalized = normalized.replace(/^(?:hey|yo|ok|okay|hi|um|uh)\s+/, "");
+    for (const rawWord of wakeWords) {
+      const w = rawWord.trim().toLowerCase().replace(/\s+/g, " ");
+      const tail = w.includes(" ") ? w.slice(w.lastIndexOf(" ") + 1) : w;
+      if (!tail) continue;
+      if (normalized.startsWith(`${tail} `)) {
+        normalized = normalized.slice(tail.length).trim();
+        break;
+      }
     }
   }
 
