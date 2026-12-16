@@ -785,6 +785,103 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("handles !schedule list/delete/run directly and forwards !schedule <natural language> to Copilot", async () => {
+    const tmpDir = makeTempDir("magic-maid-sched-cmd-");
+    const sent: Array<{ id: string; channelId: string; content: string }> = [];
+    const seenPrompts: string[] = [];
+    let nextId = 8000;
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      async sendMessage(channelId, content) {
+        const id = String(++nextId);
+        sent.push({ id, channelId, content: content ?? "" });
+        return {
+          id,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: null,
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      async editMessage(channelId, messageId, content) {
+        return {
+          id: messageId,
+          channel_id: channelId,
+          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+          content: content ?? "",
+          timestamp: new Date().toISOString(),
+          edited_timestamp: new Date().toISOString(),
+          reply_to_message_id: null,
+          attachments: [],
+          embed_count: 0,
+          reactions: [],
+        };
+      },
+      async deleteMessage(channelId, messageId) {
+        return { deleted: true as const, channel_id: channelId, message_id: messageId };
+      },
+      async addReaction(channelId, messageId, emoji) {
+        return { added: true as const, channel_id: channelId, message_id: messageId, emoji };
+      },
+      async triggerTyping() {},
+    };
+
+    const cliRunner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+      const pIdx = req.args.indexOf("-p");
+      seenPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
+      return { stdout: "Scheduled!", stderr: "", exitCode: 0, timedOut: false };
+    };
+
+    const bridge = new CopilotBridge({
+      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false }),
+      client: fakeClient,
+      cliRunner,
+    });
+    const scheduler = new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"),
+      getUserRole: (uid) => bridge.getUserRole(uid),
+      isChannelAllowed: (cid, parent) => bridge.isChannelAllowed(cid, parent),
+      executeMessage: (t) => bridge.executeScheduledMessage(t),
+      executePrompt: (t) => bridge.executeScheduledPrompt(t),
+    });
+    bridge.attachScheduler(scheduler);
+
+    try {
+      // 1. Direct management subcommands do NOT call Copilot
+      bridge.handleEvent(makeEvent("720000000000000001", `<@${BOT_ID}> !schedule`), BOT_ID);
+      bridge.handleEvent(makeEvent("720000000000000002", `<@${BOT_ID}> !schedule list`), BOT_ID);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(seenPrompts.length, 0);
+      assert.ok(sent.some((m) => m.content.includes("Your Active Schedules")));
+
+      // 2. Natural-language !schedule requests (including ones starting with "run ...") forward to Copilot
+      bridge.handleEvent(
+        makeEvent("720000000000000003", `<@${BOT_ID}> !schedule ping me in 1 minute`),
+        BOT_ID,
+      );
+      bridge.handleEvent(
+        makeEvent("720000000000000004", `<@${BOT_ID}> !schedule run a health check every hour`),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.equal(seenPrompts.length, 2);
+      assert.match(seenPrompts[0], /Explicit !schedule request/);
+      assert.match(seenPrompts[0], /ping me in 1 minute/);
+      assert.match(seenPrompts[1], /Explicit !schedule request/);
+      assert.match(seenPrompts[1], /run a health check every hour/);
+    } finally {
+      scheduler.stop();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => {

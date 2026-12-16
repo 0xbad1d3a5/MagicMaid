@@ -144,6 +144,37 @@ export {
   type RoleSandboxConfig,
 };
 
+function parseDirectScheduleSubcommand(
+  argsText: string,
+): { sub: "list" | "delete" | "run" | "help"; tokens: string[] } | null {
+  const tokens = argsText.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { sub: "list", tokens };
+  }
+  const first = tokens[0].toLowerCase();
+  if (first === "help" && tokens.length === 1) {
+    return { sub: "help", tokens };
+  }
+  if (
+    first === "list" &&
+    (tokens.length === 1 ||
+      (tokens.length === 2 &&
+        (tokens[1].toLowerCase() === "here" || tokens[1].toLowerCase() === "all")))
+  ) {
+    return { sub: "list", tokens };
+  }
+  if (
+    (first === "delete" || first === "cancel" || first === "remove" || first === "rm") &&
+    tokens.length <= 2
+  ) {
+    return { sub: "delete", tokens };
+  }
+  if (first === "run" && tokens.length <= 2) {
+    return { sub: "run", tokens };
+  }
+  return null;
+}
+
 export class CopilotBridge {
   private readonly config: CopilotBridgeConfig;
   private readonly client: CopilotBridgeDiscordClient;
@@ -916,6 +947,14 @@ export class CopilotBridge {
   ): void {
     const initialCleanedText = stripBotMention(event.content, botUserId, botRoleIds);
     const initialLowerCmd = initialCleanedText.toLowerCase();
+    const isScheduleCmd =
+      initialLowerCmd === "!schedule" ||
+      initialLowerCmd.startsWith("!schedule ") ||
+      initialLowerCmd === "!schedules" ||
+      initialLowerCmd.startsWith("!schedules ");
+    const isDirectScheduleCmd =
+      isScheduleCmd &&
+      parseDirectScheduleSubcommand(initialCleanedText.replace(/^!schedules?\b/i, "").trim()) !== null;
     const isExplicitControlCmd =
       initialLowerCmd === "!help" ||
       initialLowerCmd === "!commands" ||
@@ -931,10 +970,7 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!say ") ||
       initialLowerCmd === "!nuke" ||
       initialLowerCmd.startsWith("!nuke ") ||
-      initialLowerCmd === "!schedule" ||
-      initialLowerCmd.startsWith("!schedule ") ||
-      initialLowerCmd === "!schedules" ||
-      initialLowerCmd.startsWith("!schedules ") ||
+      isDirectScheduleCmd ||
       initialLowerCmd === "!sandbox reset" ||
       initialLowerCmd === "!reset sandbox";
 
@@ -1106,6 +1142,9 @@ export class CopilotBridge {
       return;
     }
 
+    let promptText = cleanedText;
+    let forceQueue = false;
+
     if (
       lowerCmd === "!schedule" ||
       lowerCmd.startsWith("!schedule ") ||
@@ -1113,11 +1152,25 @@ export class CopilotBridge {
       lowerCmd.startsWith("!schedules ")
     ) {
       const rest = cleanedText.replace(/^!schedules?\b/i, "").trim();
-      void this.handleScheduleCommand(effectiveEvent, runtime, rest);
-      return;
-    }
-
-    if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
+      const direct = parseDirectScheduleSubcommand(rest);
+      if (direct) {
+        void this.handleScheduleCommand(effectiveEvent, runtime, direct);
+        return;
+      }
+      if (!this.scheduler) {
+        void this.safeSendReply(
+          effectiveEvent.channel_id,
+          "⚠️ Scheduler is not enabled on this MagicMaid instance.",
+          effectiveEvent.id,
+        );
+        return;
+      }
+      promptText =
+        `[Explicit !schedule request — create the requested scheduled task for channel ${effectiveEvent.channel_id}` +
+        `${effectiveEvent.guild_id ? ` (guild ${effectiveEvent.guild_id})` : ""} using the schedule_create tool` +
+        ` (use action_kind="message" for simple reminders/pings, or action_kind="prompt" for tasks requiring Copilot to check/run something),` +
+        ` then confirm concisely with the schedule ID and next run time.]\n${rest}`;
+    } else if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
       const keepInstructions = cleanedText.slice("!nuke".length).trim();
       void this.nukeController.handleNukeCommand(
         effectiveEvent,
@@ -1127,11 +1180,7 @@ export class CopilotBridge {
         threadEntry,
       );
       return;
-    }
-
-    let promptText = cleanedText;
-    let forceQueue = false;
-    if (lowerCmd === "!queue" || lowerCmd.startsWith("!queue ")) {
+    } else if (lowerCmd === "!queue" || lowerCmd.startsWith("!queue ")) {
       forceQueue = true;
       promptText = cleanedText.slice("!queue".length).trim();
       if (!promptText && effectiveEvent.attachments.length === 0) {
@@ -1423,7 +1472,7 @@ export class CopilotBridge {
   private async handleScheduleCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
-    argsText: string,
+    parsed: { sub: "list" | "delete" | "run" | "help"; tokens: string[] },
   ): Promise<void> {
     if (!this.scheduler) {
       await this.safeSendReply(
@@ -1435,8 +1484,7 @@ export class CopilotBridge {
     }
 
     const actor = { userId: runtime.userId, role: runtime.role };
-    const tokens = argsText.trim().split(/\s+/).filter(Boolean);
-    const sub = (tokens[0] ?? "list").toLowerCase();
+    const { sub, tokens } = parsed;
 
     try {
       if (sub === "help") {
@@ -1444,10 +1492,10 @@ export class CopilotBridge {
           event.channel_id,
           [
             "**⏰ Schedule Commands**",
+            "• `!schedule <request>` — Create a schedule in natural language (e.g. `!schedule ping me in 1 minute`, `!schedule every weekday at 8am check server status`)",
             "• `!schedule` *(or `!schedule list`)* — List your active schedules (`!schedule list here` for this channel/thread, `!schedule list all` for admins)",
             "• `!schedule delete <id>` *(aliases: `cancel`, `rm`)* — Delete a schedule (auto-unpins thread when last schedule is removed)",
             "• `!schedule run <id>` — Trigger a schedule immediately",
-            "• **Creating schedules:** Just mention me in natural language (e.g. *\"remind me tomorrow at 9am to…\"* or *\"every weekday at 8am check…\"*)!",
           ].join("\n"),
           event.id,
         );
@@ -1477,7 +1525,7 @@ export class CopilotBridge {
         return;
       }
 
-      if (sub === "delete" || sub === "cancel" || sub === "remove" || sub === "rm") {
+      if (sub === "delete") {
         const id = tokens[1];
         if (!id) {
           await this.safeSendReply(
@@ -1514,12 +1562,6 @@ export class CopilotBridge {
         );
         return;
       }
-
-      await this.safeSendReply(
-        event.channel_id,
-        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule list\`, \`!schedule delete <id>\`, \`!schedule run <id>\`, or \`!schedule help\`.`,
-        event.id,
-      );
     } catch (err) {
       await this.safeSendReply(
         event.channel_id,
@@ -1986,7 +2028,8 @@ export class CopilotBridge {
       "**Threads & Cleanup**",
       "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
       "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`; scheduled threads auto-pin until done)",
-      "• `!schedule [list|delete <id>|run <id>]` — View, delete, or trigger scheduled tasks *(create via natural language!)*",
+      "• `!schedule <request>` — Schedule a reminder or task in natural language; special subcommands: `!schedule` / `list`, `delete <id>`, `run <id>`",
+      "  *Example:* `!schedule ping me in 1 minute` · `!schedule list`",
       "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
       "  *Example:* `!nuke keep the final config screenshot`",
       "",

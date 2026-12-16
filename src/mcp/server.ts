@@ -577,7 +577,7 @@ export function createDiscordMcpServer(
       {
         title: "Create Scheduled Task",
         description:
-          "Create a one-shot, interval, or cron scheduled task (either a static Discord message or a Copilot prompt turn). Enabled immediately upon creation; threads with active schedules are auto-pinned until all their schedules complete or are deleted.",
+          "Create a one-shot, interval, or cron scheduled task (either a static Discord message or a Copilot prompt turn). Only call this tool when the user explicitly prefixes their request with `!schedule <request>` (do not create schedules from normal chat without `!schedule`). Enabled immediately upon creation; threads with active schedules are auto-pinned until all their schedules complete or are deleted.",
         inputSchema: {
           name: z.string().trim().min(1).max(100).describe("Short human-readable name for the task."),
           channel_id: snowflakeSchema.describe(
