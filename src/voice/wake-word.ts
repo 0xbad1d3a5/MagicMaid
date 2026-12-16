@@ -11,8 +11,8 @@ const MEL_WINDOW_FRAMES = 76;
 const EMB_DIM = 96;
 const CLASSIFIER_WINDOW_FRAMES = 16;
 
-export const DEFAULT_WAKEWORD_THRESHOLD = 0.75;
-export const DEFAULT_WAKEWORD_PATIENCE = 2;
+export const DEFAULT_WAKEWORD_THRESHOLD = 0.7;
+export const DEFAULT_WAKEWORD_PATIENCE = 1;
 export const DEFAULT_WAKEWORD_COOLDOWN_MS = 1_200;
 
 export interface WakeWordEnginePaths {
