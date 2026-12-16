@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type {
   BridgeVoiceController,
@@ -23,6 +26,8 @@ import {
   type VoiceTranscriptEvent,
 } from "./bridge-voice.js";
 import {
+  DEFAULT_USER_DENY_TOOLS,
+  DEFAULT_USER_DISABLED_MCPS,
   redactToken,
   type CopilotBridgeConfig,
   type ReasoningEffort,
@@ -59,6 +64,30 @@ export interface VoiceCoordinatorDeps {
   getEffectiveModelName?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
+}
+
+// Copilot CLI ignores an empty `--available-tools` list and falls back to all built-in tools;
+// a non-matching sentinel forces `availableToolCount: 0` and `toolTokenCount: 0` (~15k tokens saved/turn).
+const VOICE_NO_TOOLS_SENTINEL = ["__none__"] as const;
+
+function resolveVoiceDisabledMcpServers(config: CopilotBridgeConfig): string[] {
+  const names = new Set<string>(["discord", ...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)]);
+  try {
+    const mcpConfigPath = path.join(os.homedir(), ".copilot", "mcp-config.json");
+    if (existsSync(mcpConfigPath)) {
+      const parsed = JSON.parse(readFileSync(mcpConfigPath, "utf8")) as {
+        mcpServers?: Record<string, unknown>;
+      };
+      if (parsed?.mcpServers && typeof parsed.mcpServers === "object") {
+        for (const name of Object.keys(parsed.mcpServers)) {
+          if (name.trim()) names.add(name.trim());
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable or malformed user mcp-config.json
+  }
+  return Array.from(names);
 }
 
 function formatVcExcerpt(text: string, maxChars = 90): string {
@@ -916,6 +945,27 @@ export class VoiceCoordinator {
       runtime.voicePromptSeeded = true;
       const rawReply = redactToken(result.text.trim(), this.deps.tokenProvider?.());
       if (!rawReply) {
+        this.deps.log(
+          `[user:${runtime.userId}/voice-fast] Fast voice returned empty reply; falling back to main session`,
+        );
+        const fallbackSpoken = "Right away, Goshujin-sama! Handing that to my main session now.";
+        const echoId = await echoMessagePromise;
+        const vcSession = this.voiceManager?.getSessionStatus(transcript.guildId);
+        if (this.voiceManager && (!vcSession || vcSession.speak_replies !== false)) {
+          void this.voiceManager.speak(transcript.guildId, fallbackSpoken).catch(() => {});
+        }
+        this.postVoiceAudit(
+          transcript.voiceChannelId,
+          `🔊 **Teto:** ${fallbackSpoken}\n-# ↗️ Routed to main (\`${runtime.activeModel ?? "default"}\`): ${spokenText.slice(0, 220)}`,
+        );
+        await this.enqueueVoiceMainTurn(
+          runtime,
+          transcript,
+          spokenText,
+          displayName,
+          echoId ?? `vc-${Date.now()}`,
+          { delegated: true },
+        );
         return;
       }
 
@@ -1205,6 +1255,9 @@ export class VoiceCoordinator {
       copilotGithubToken: this.deps.config.copilotGithubToken,
     });
 
+    const disableMcpServers = resolveVoiceDisabledMcpServers(this.deps.config);
+    const denyTools = [...(this.deps.config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)];
+
     if (this.deps.acpDaemonClient) {
       const envRecord: Record<string, string> = {};
       for (const [k, v] of Object.entries(sanitizedEnv)) {
@@ -1228,7 +1281,9 @@ export class VoiceCoordinator {
           disallowTempDir: true,
           noCustomInstructions: true,
           disableBuiltinMcps: true,
-          availableTools: [],
+          disableMcpServers,
+          availableTools: [...VOICE_NO_TOOLS_SENTINEL],
+          denyTools,
           initialModel: runtime.voiceModel,
           initialReasoningEffort: runtime.voiceReasoningEffort,
           initialContextTier: "default",
@@ -1257,7 +1312,9 @@ export class VoiceCoordinator {
       disallowTempDir: true,
       noCustomInstructions: true,
       disableBuiltinMcps: true,
-      availableTools: [],
+      disableMcpServers,
+      availableTools: [...VOICE_NO_TOOLS_SENTINEL],
+      denyTools,
       initialModel: runtime.voiceModel,
       initialReasoningEffort: runtime.voiceReasoningEffort,
       initialContextTier: "default",

@@ -1604,4 +1604,152 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("falls back to delegating to main session instead of silently dropping when fast voice returns empty text", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-empty-fallback-"));
+    const mainPrompts: string[] = [];
+    const spokenReplies: string[] = [];
+
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => ({
+        id: `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      editMessage: async (channelId, messageId, content) => ({
+        id: messageId,
+        channel_id: channelId,
+        author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+        content: content ?? "",
+        timestamp: new Date().toISOString(),
+        edited_timestamp: new Date().toISOString(),
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      }),
+      deleteMessage: async (channelId, messageId) => ({
+        deleted: true,
+        channel_id: channelId,
+        message_id: messageId,
+      }),
+      addReaction: async (channelId, messageId, emoji) => ({
+        added: true,
+        channel_id: channelId,
+        message_id: messageId,
+        emoji,
+      }),
+      triggerTyping: async () => {},
+    };
+
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      leave: () => true,
+      speak: async (_guildId, rawText) => {
+        spokenReplies.push(rawText);
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => ({
+        guild_id: GUILD_ID,
+        voice_channel_id: VOICE_CHANNEL_ID,
+        text_channel_id: TEXT_CHANNEL_ID,
+        state: "ready",
+        speaking: false,
+        speak_replies: true,
+        active_listeners: 0,
+        utterances_transcribed: 0,
+        last_transcript_at: null,
+        last_error: null,
+      }),
+      dispose: () => {},
+    };
+
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "owner_user", global_name: "Owner" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+
+    const fakeFastAcp = {
+      connected: true,
+      pid: 7778,
+      currentSessionId: "voice-empty-sess",
+      ensureReady: async () => "voice-empty-sess",
+      prompt: async () => ({ text: "", stopReason: "end_turn", timedOut: false }),
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 0,
+        maxQueueSize: 5,
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+      },
+      client: fakeClient,
+      cliRunner: async (req) => {
+        const pIdx = req.args.indexOf("-p");
+        mainPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
+        return { stdout: "Latency is 3 seconds, Goshujin-sama.", stderr: "", exitCode: 0, timedOut: false };
+      },
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+    });
+
+    try {
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Hey Teto, measure the latency.",
+        language: "English",
+        durationSeconds: 2.0,
+      });
+      await bridge.waitForIdle();
+
+      assert.equal(mainPrompts.length, 1);
+      assert.match(mainPrompts[0], /measure the latency/i);
+      assert.ok(spokenReplies.some((s) => /Handing that to my main session/i.test(s)));
+      assert.ok(spokenReplies.some((s) => /Latency is 3 seconds/i.test(s)));
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
