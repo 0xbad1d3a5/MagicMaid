@@ -1285,7 +1285,13 @@ export class VoiceCoordinator {
         });
         const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
         const spokenPair = `Your camera pairing code for ${spokenDomain} is ${pairInfo.spokenCode}. It expires in two minutes, Goshujin-sama.`;
-        const pairAudit = `📷 **Camera Pairing Code:** \`${pairInfo.formattedCode}\` (expires in ${pairInfo.ttlSeconds}s, single-use)\n🔗 ${pairInfo.publicUrl}`;
+        const pairAudit = [
+          `📷 **Camera Pairing Code** *(expires in ${pairInfo.ttlSeconds}s, single-use)*`,
+          "```",
+          pairInfo.code,
+          "```",
+          `🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
+        ].join("\n");
         indicatorHandedOff = true;
         indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
         void this.voiceManager
@@ -1680,7 +1686,13 @@ export class VoiceCoordinator {
       });
       await this.deps.safeSendReply(
         event.channel_id,
-        `📷 **Camera Pairing Code:** \`${pairInfo.formattedCode}\` *(single-use, expires in ${pairInfo.ttlSeconds}s, auto-revokes when you leave VC)*\n🔗 ${pairInfo.publicUrl}`,
+        [
+          `📷 **Camera Pairing Code** *(single-use, expires in ${pairInfo.ttlSeconds}s, auto-revokes when you leave VC)*`,
+          "```",
+          pairInfo.code,
+          "```",
+          `🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
+        ].join("\n"),
         event.id,
       );
       const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");

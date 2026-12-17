@@ -841,6 +841,16 @@ export function renderVisionPageHtml(publicUrl: string): string {
     closeSse();
   });
 
+  // Pre-fill code from client-only URL fragment (#code=123456) and scrub it from the address bar immediately
+  try {
+    const hashMatch = /code=(\\d{6})/.exec(window.location.hash || "");
+    if (hashMatch) {
+      const d = hashMatch[1];
+      codeInput.value = d.slice(0, 3) + "-" + d.slice(3);
+      history.replaceState(null, "", window.location.pathname);
+    }
+  } catch {}
+
   // Check if this browser already has an active paired session cookie
   fetch("/status", { credentials: "same-origin" })
     .then((r) => r.json())

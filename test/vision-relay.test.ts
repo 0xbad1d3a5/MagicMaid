@@ -477,10 +477,14 @@ describe("VisionRelayManager & VC vision integration", () => {
       bridge.handleEvent(camEvent, BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
 
-      const pairMsg = sentMessages.find((m) => /Camera Pairing Code:/i.test(m.content));
+      const pairMsg = sentMessages.find((m) => /Camera Pairing Code/i.test(m.content));
       assert.ok(pairMsg, "Expected !camera to reply with pairing code");
-      const codeMatch = /`(\d{3}-\d{3})`/.exec(pairMsg.content);
-      assert.ok(codeMatch, "Expected formatted 6-digit pairing code");
+      const codeMatch = /```\n(\d{6})\n```/.exec(pairMsg.content);
+      assert.ok(codeMatch, "Expected 6-digit pairing code in fenced code block");
+      assert.ok(
+        pairMsg.content.includes(`https://teto.example.com/#code=${codeMatch[1]}`),
+        "Expected #code= auto-fill link",
+      );
 
       // 2. Pair and upload a fresh frame
       const pairRes = await fetch(`${url}/pair`, {
