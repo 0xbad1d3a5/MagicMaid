@@ -47,6 +47,8 @@ TXT_ERR = (237, 66, 69, 255)     # Discord red
 OK_WORDS = {"ok", "pass", "passed", "done", "locked", "active", "ready", "yes", "healthy", "live", "online", "true"}
 WARN_WORDS = {"warn", "warning", "pending", "paused", "partial", "todo", "wip", "draft"}
 ERR_WORDS = {"fail", "failed", "error", "no", "offline", "blocked", "broken", "false", "denied"}
+STATUS_MARKS = {**dict.fromkeys("✅✓✔☑", TXT_OK), **dict.fromkeys("❌❎✕✖✗✘", TXT_ERR)}
+MARK_SIZE = 14 * SCALE
 
 
 def load_font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -151,6 +153,17 @@ def pick_cell_color(text: str, col_idx: int) -> tuple[int, int, int, int]:
     return TXT_HDR if col_idx == 0 else TXT_MAIN
 
 
+def draw_status_mark(draw: ImageDraw.ImageDraw, x: int, y: int, color: tuple[int, ...]) -> None:
+    # Pillow doesn't fall back to an emoji font when the body font lacks a glyph.
+    s = MARK_SIZE
+    if color == TXT_OK:
+        draw.line([(x, y + s // 2), (x + s // 3, y + s - 3), (x + s, y + 2)],
+                  fill=color, width=3 * SCALE, joint="curve")
+    else:
+        draw.line((x, y, x + s, y + s), fill=color, width=3 * SCALE)
+        draw.line((x, y + s, x + s, y), fill=color, width=3 * SCALE)
+
+
 def render_single_table(table: dict) -> bytes:
     headers: list[str] = [str(c) for c in table.get("headers", [])]
     rows: list[list[str]] = [[str(c) for c in r] for r in table.get("rows", [])]
@@ -162,11 +175,22 @@ def render_single_table(table: dict) -> bytes:
     while len(alignments) < ncols:
         alignments.append("left")
     norm_rows: list[list[str]] = []
-    for r in rows:
+    marks = {}
+    for ri, r in enumerate(rows):
         rr = r[:ncols]
         while len(rr) < ncols:
             rr.append("")
+        for ci, cell in enumerate(rr):
+            text = cell.strip()
+            if text[:1] in STATUS_MARKS:
+                marks[ri, ci] = STATUS_MARKS[text[0]]
+                rr[ci] = text[1:].lstrip("\ufe0f\ufe0e ").strip()
         norm_rows.append(rr)
+
+    def mark_width(ri: int, ci: int) -> int:
+        if (ri, ci) not in marks:
+            return 0
+        return MARK_SIZE + (6 * SCALE if norm_rows[ri][ci] else 0)
 
     d_tmp = ImageDraw.Draw(Image.new("RGBA", (16, 16)))
 
@@ -174,9 +198,10 @@ def render_single_table(table: dict) -> bytes:
     nat_w: list[int] = []
     for ci in range(ncols):
         w, _ = measure_text(d_tmp, headers[ci], FONT_HDR)
-        for r in norm_rows:
+        for ri, r in enumerate(norm_rows):
             f = FONT_BOLD if ci == 0 else FONT_CELL
             rw, _ = measure_text(d_tmp, r[ci], f)
+            rw += mark_width(ri, ci)
             if rw > w:
                 w = rw
         nat_w.append(max(MIN_COL_W, w + PAD_X * 2))
@@ -206,12 +231,12 @@ def render_single_table(table: dict) -> bytes:
 
     rows_wrapped: list[list[list[str]]] = []
     row_heights: list[int] = []
-    for r in norm_rows:
+    for ri, r in enumerate(norm_rows):
         rw_row: list[list[str]] = []
         max_lines = 1
         for ci in range(ncols):
             f = FONT_BOLD if ci == 0 else FONT_CELL
-            ls = wrap_text(d_tmp, r[ci], f, max(20, col_w[ci] - PAD_X * 2))
+            ls = wrap_text(d_tmp, r[ci], f, max(20, col_w[ci] - PAD_X * 2 - mark_width(ri, ci)))
             rw_row.append(ls)
             if len(ls) > max_lines:
                 max_lines = len(ls)
@@ -277,16 +302,19 @@ def render_single_table(table: dict) -> bytes:
             col = pick_cell_color(norm_rows[ri][ci], ci)
             block_h = len(ls) * ref_cell_h + (len(ls) - 1) * LINE_GAP
             ty = cur_y + (rh - block_h) // 2
-            for line in ls:
+            for li, line in enumerate(ls):
                 bb = d.textbbox((0, 0), line, font=f)
-                lw = bb[2] - bb[0]
+                prefix = mark_width(ri, ci)
+                lw = bb[2] - bb[0] + prefix
                 if align == "right":
                     tx = cx + cw - PAD_X - lw - bb[0]
                 elif align == "center":
                     tx = cx + (cw - lw) // 2 - bb[0]
                 else:
                     tx = cx + PAD_X - bb[0]
-                d.text((tx, ty - bb[1]), line, font=f, fill=col)
+                if prefix and li == 0:
+                    draw_status_mark(d, tx + bb[0], ty + (ref_cell_h - MARK_SIZE) // 2, marks[ri, ci])
+                d.text((tx + prefix, ty - bb[1]), line, font=f, fill=col)
                 ty += ref_cell_h + LINE_GAP
             cur_y += rh
 

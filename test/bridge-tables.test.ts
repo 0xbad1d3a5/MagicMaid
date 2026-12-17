@@ -116,6 +116,17 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     assert.match(res.sections[0].text, /• \*\*Verse 1\*\* — Japanese: 何も無いけど寂しくなった · English: Nothing is wrong/);
   });
 
+  it("distinguishes checkmarks and crosses even without an emoji font", async () => {
+    const [checked, crossed, empty] = await renderTablesToPngs(["✅", "❌", ""].map((status) => ({
+      headers: ["Component", "Independent per thread?"],
+      alignments: ["left", "center"],
+      rows: [["Session ID", status]],
+    })));
+    assert.notDeepEqual(checked, crossed);
+    assert.notDeepEqual(checked, empty);
+    assert.notDeepEqual(crossed, empty);
+  });
+
   it("renders a real dark-mode PNG via python/render-table.py for wide CJK/English tables", async () => {
     const wideTable: ParsedMarkdownTable = {
       headers: ["Section", "JP", "English", "Status"],

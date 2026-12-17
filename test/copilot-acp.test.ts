@@ -1355,6 +1355,23 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.match(diagnosticCalls[0].prompt, /Server returned 503/);
         assert.doesNotMatch(diagnosticCalls[0].prompt, /SIMULATE_MODEL_400/);
 
+        // A thread with its own working model must not consult or clear main's outage.
+        const threadId = "910000000000000078";
+        bridge.handleThreadCreate({
+          id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
+          name: "Lab", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
+        });
+        const inThread = async (id: string, text: string) => {
+          bridge.handleEvent({ ...makeEvent(id, `<@${BOT_ID}> ${text}`), channel_id: threadId }, BOT_ID);
+          await bridge.waitForIdle();
+          return sent.find((m) => m.replyToMessageId === id)?.content ?? "";
+        };
+        await inThread("600000000000000605", "!model gpt-5.3-codex");
+        assert.match(await inThread("600000000000000606", "check status"), /MODEL=gpt-5\.3-codex\//);
+        assert.equal(bridge.getStatus().acp_pid, statusDuringOutage.acp_pid);
+        assert.deepEqual(bridge.getStatus().users[0].model_outage, statusDuringOutage.users[0].model_outage);
+        assert.equal(bridge.getStatus().users[0].last_error, statusDuringOutage.users[0].last_error);
+
         // 2. While in outage, !nuke MUST NOT run (channel untouched!)
         bridge.handleEvent(
           {
@@ -1528,6 +1545,14 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(bridge.getStatus().acp_pid, pidMain);
         assert.equal(bridge.getStatus().users[0].model_outage, null);
         assert.equal(diagnosticCalls.length, 0);
+
+        // Main's cached catalog still has Sonnet, but the refreshed thread no longer does.
+        bridge.handleEvent(makeEv("760000000000000003", `<@${BOT_ID}> still unavailable`, THREAD), BOT_ID);
+        await bridge.waitForIdle();
+        const warning = sent.find((m) => m.replyToMessageId === "760000000000000003");
+        assert.match(warning?.content ?? "", /isn't available for this thread/);
+        assert.equal(bridge.getStatus().acp_pid, pidMain);
+        assert.equal(bridge.getStatus().users[0].model_outage, null);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));

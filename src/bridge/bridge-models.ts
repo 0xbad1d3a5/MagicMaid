@@ -538,6 +538,31 @@ export class ModelController {
     });
   }
 
+  async ensureThreadModel(
+    acp: AcpClientLike,
+    sessionId: string | null,
+    settings: AcpModelSettings,
+  ): Promise<void> {
+    const model = settings.model;
+    if (!model) return;
+    if (!acp.connected) await acp.ensureReady(sessionId);
+    const catalog = acp.getAvailableModels();
+    if (catalog.length && !catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase())) {
+      throw new Error(`Model "${model}" is not available in this thread's Copilot catalog.`);
+    }
+
+    // A persisted change can predate the current bridge's attachment to a warm worker.
+    const selected = () => acp.currentConfigOptions.find(
+      (opt) => opt.id === "model" || opt.category === "model",
+    )?.currentValue;
+    if (selected() && selected() !== model) {
+      await acp.applyModelSettings(settings);
+      if (selected() !== model) {
+        throw new Error(`Copilot did not switch this thread to "${model}". Try \`!model refresh\`.`);
+      }
+    }
+  }
+
   async runScheduledPrompt<T extends {
     timedOut: boolean;
     cancelled: boolean;

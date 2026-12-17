@@ -2484,7 +2484,6 @@ export class CopilotBridge {
             this.tokenProvider?.(),
           );
           tr.lastError = safe;
-          runtime.lastError = safe;
           this.log(`[user:${runtime.userId}/thread:${tr.threadId}] Unexpected thread turn error: ${safe}`);
           if (item.kind === "prompt" && item.scheduledContext) {
             await this.reportScheduledFailure(item.scheduledContext, item.event.channel_id, item.event.id, null, safe);
@@ -2618,8 +2617,8 @@ export class CopilotBridge {
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
-    // Scheduled prompts have their own lane-specific model check and never pause ordinary chats.
-    if (!scheduledContext) {
+    // Only main chat is subject to the main worker's outage and recovery cooldown.
+    if (!scheduledContext && !threadRuntime) {
       const gate = await this.modelController.guardModelHealthBeforeAction(
         runtime, event.channel_id, event.id, "chat", null,
       );
@@ -2723,6 +2722,10 @@ export class CopilotBridge {
       let rawOutput = "";
 
       if (useAcp && lane.acpClient) {
+        if (threadRuntime && !scheduledContext) {
+          await this.modelController.ensureThreadModel(lane.acpClient, threadEntry?.session_id ?? null, settings);
+          abortController.signal.throwIfAborted();
+        }
         const downloadedImages = await downloadDiscordImagesForAcp(
           event,
           this.fetchFn,
@@ -3049,7 +3052,7 @@ export class CopilotBridge {
     }
     if (timedOut) {
       const msg = timeoutMessage;
-      runtime.lastError = msg;
+      (params.threadRuntime ?? runtime).lastError = msg;
       this.log(`[user:${runtime.userId}] ${msg}`);
       void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
       await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
@@ -3068,7 +3071,7 @@ export class CopilotBridge {
         });
         return;
       }
-      runtime.lastError = errorMessage;
+      (params.threadRuntime ?? runtime).lastError = errorMessage;
       this.log(`[user:${runtime.userId}] ${errorMessage}`);
       void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
       await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
@@ -3089,7 +3092,8 @@ export class CopilotBridge {
       return;
     }
 
-    if (!scheduledContext || !runtime.modelOutage) runtime.lastError = null;
+    if (params.threadRuntime) params.threadRuntime.lastError = null;
+    else if (!scheduledContext || !runtime.modelOutage) runtime.lastError = null;
     if (!sanitizedOut) {
       const emptyMsg = "(Copilot completed with no text output.)";
       await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [

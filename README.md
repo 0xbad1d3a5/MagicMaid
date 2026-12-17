@@ -188,13 +188,14 @@ COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl
 
 Per-user persistent session UUIDs are stored atomically in gitignored `.data/copilot-sessions.json` (auto-migrating legacy `.data/copilot-session-id` for the primary admin).
 
-Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery.
+Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery. The renderer draws leading checks and crosses directly so they remain distinct without an emoji font.
 
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
 - `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
 - `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
+  - Ordinary thread messages check the thread's own model and worker. An unavailable main model does not block a thread configured with an available model, and switching a thread does not reset main's outage.
 - `@Bot !model refresh` — Restarts the Copilot ACP worker for the current chat (main or thread) to re-fetch the available model list, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it.
 - `@Bot !stop` (or `!cancel`) — Immediately cancels your in-flight turn and deletes its `⏳` progress message.
 - `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
