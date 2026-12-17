@@ -7,6 +7,7 @@ import { EventRingBuffer, type DiscordEventRecord } from "../dist/discord/events
 import {
   DEFAULT_GATEWAY_INTENTS,
   DiscordGateway,
+  GATEWAY_INTENT_GUILD_MESSAGE_REACTIONS,
   GATEWAY_INTENT_GUILD_MESSAGES,
   GATEWAY_INTENT_GUILD_VOICE_STATES,
   GATEWAY_INTENT_GUILDS,
@@ -171,13 +172,14 @@ describe("EventRingBuffer", () => {
 });
 
 describe("DiscordGateway", () => {
-  it("requests only server-channel intents (GUILDS | GUILD_VOICE_STATES | GUILD_MESSAGES | MESSAGE_CONTENT)", () => {
+  it("requests only server-channel intents (GUILDS | GUILD_VOICE_STATES | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | MESSAGE_CONTENT)", () => {
     const DIRECT_MESSAGES_INTENT = 1 << 12;
     assert.equal(
       DEFAULT_GATEWAY_INTENTS,
       GATEWAY_INTENT_GUILDS |
         GATEWAY_INTENT_GUILD_VOICE_STATES |
         GATEWAY_INTENT_GUILD_MESSAGES |
+        GATEWAY_INTENT_GUILD_MESSAGE_REACTIONS |
         GATEWAY_INTENT_MESSAGE_CONTENT,
     );
     assert.equal(DEFAULT_GATEWAY_INTENTS & DIRECT_MESSAGES_INTENT, 0);

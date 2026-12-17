@@ -20,7 +20,9 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-ask-v2";
+const VISION_UI_VERSION = "2026-12-16-emoji-pair-v3";
+const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
+const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
 export interface VisionPairingCodeInfo {
   code: string;
@@ -95,6 +97,36 @@ interface PendingPairRecord {
   failedAttempts: number;
 }
 
+interface PendingBrowserPairRecord {
+  requestId: string;
+  claimTokenHash: Buffer;
+  code: string;
+  formattedCode: string;
+  guildId: string;
+  voiceChannelId: string;
+  allowedUserIds: Set<string>;
+  messageId: string | null;
+  status: "pending" | "approved" | "denied";
+  approvedByUserId: string | null;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface VisionActiveVcTarget {
+  guildId: string;
+  voiceChannelId: string;
+  allowedUserIds: readonly string[];
+}
+
+export interface VisionReactionConfirmEvent {
+  guildId: string;
+  channelId: string;
+  messageId: string;
+  userId: string;
+  emojiName: string;
+  isBot: boolean;
+}
+
 interface PendingSnapWaiter {
   requestId: string;
   resolve: (frame: VisionFrameSnapshot | null) => void;
@@ -128,6 +160,29 @@ export interface VisionRelayOptions {
   maxPairFailures?: number;
   /** Optional path to persist hashed session metadata across http.js reloads (never stores frames or raw tokens). */
   stateFilePath?: string;
+  /** Returns the currently active VC + allowlisted speakers inside it (fail-closed if null/empty). */
+  getActiveVcTarget?: () => VisionActiveVcTarget | null;
+  /** Posts the browser-generated pairing code to VC chat with ✅/❌ confirmation reactions. */
+  onBrowserPairRequested?: (info: {
+    requestId: string;
+    code: string;
+    formattedCode: string;
+    guildId: string;
+    voiceChannelId: string;
+    deviceLabel: string;
+    ttlSeconds: number;
+  }) => Promise<{ messageId: string } | null>;
+  /** Called when a browser-initiated pairing request is approved, denied, or expired. */
+  onBrowserPairResolved?: (info: {
+    requestId: string;
+    code: string;
+    formattedCode: string;
+    guildId: string;
+    voiceChannelId: string;
+    messageId: string | null;
+    status: "approved" | "denied" | "expired";
+    userId?: string;
+  }) => void;
   onPaired?: (info: { guildId: string; userId: string; voiceChannelId: string }) => void;
   onDisconnected?: (info: { guildId: string; userId: string; voiceChannelId: string; reason: string }) => void;
   onAskFrame?: (info: {
@@ -137,6 +192,32 @@ export interface VisionRelayOptions {
     frame: VisionFrameSnapshot;
   }) => void;
   onLog?: (message: string) => void;
+}
+
+function parseDeviceLabel(ua: string | undefined): string {
+  const s = (ua ?? "").trim();
+  if (!s) return "Browser";
+  const os = /Android/i.test(s)
+    ? "Android"
+    : /iPhone|iPad|iOS/i.test(s)
+      ? "iOS"
+      : /Windows/i.test(s)
+        ? "Windows"
+        : /Mac OS X|Macintosh/i.test(s)
+          ? "macOS"
+          : /Linux/i.test(s)
+            ? "Linux"
+            : "";
+  const browser = /Edg\//i.test(s)
+    ? "Edge"
+    : /Firefox\//i.test(s)
+      ? "Firefox"
+      : /Chrome\//i.test(s)
+        ? "Chrome/Brave"
+        : /Safari\//i.test(s)
+          ? "Safari"
+          : "";
+  return [os, browser].filter(Boolean).join(" · ") || "Browser";
 }
 
 function sha256Buf(input: string): Buffer {
@@ -443,14 +524,38 @@ export function renderVisionPageHtml(publicUrl: string): string {
   .feed-item.system { background: transparent; color: var(--muted); font-size: 0.78rem; padding: 2px 4px; }
   .feed-time { color: var(--muted); font-size: 0.72rem; margin-right: 6px; }
   .hidden { display: none !important; }
-  .privacy {
+  .confirm-box {
+    background: #0d1018;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    text-align: center;
+    margin-bottom: 12px;
+  }
+  .confirm-code {
+    font-size: 2.1rem;
+    font-weight: 750;
+    letter-spacing: 0.16em;
+    color: #fff;
+    margin: 4px 0 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .confirm-hint { font-size: 0.85rem; color: var(--muted); line-height: 1.4; }
+  .full-btn { width: 100%; padding: 13px 16px; font-size: 1rem; margin-bottom: 10px; }
+  details.manual-pair {
     margin-top: 14px;
     padding-top: 12px;
     border-top: 1px solid var(--border);
-    font-size: 0.78rem;
-    color: var(--muted);
-    line-height: 1.45;
   }
+  details.manual-pair summary {
+    cursor: pointer;
+    font-size: 0.84rem;
+    color: var(--muted);
+    user-select: none;
+    list-style: none;
+  }
+  details.manual-pair summary::-webkit-details-marker { display: none; }
+  details.manual-pair[open] summary { margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -462,15 +567,24 @@ export function renderVisionPageHtml(publicUrl: string): string {
 
     <section id="pairView">
       <p class="note">
-        Ask Teto in Discord VC for a pairing code (or run <code>!camera</code> in VC chat), then enter the 6-digit code below.
+        Tap below to generate a pairing code, then tap <strong>✅</strong> on the matching message in Discord VC chat.
       </p>
-      <form id="pairForm" autocomplete="off">
-        <div class="code-row">
-          <input id="codeInput" type="text" inputmode="numeric" maxlength="7" placeholder="123-456" aria-label="6-digit pairing code" required />
-          <button id="pairBtn" type="submit">Pair</button>
-        </div>
-      </form>
+      <div id="confirmBox" class="confirm-box hidden">
+        <div id="confirmCode" class="confirm-code">---</div>
+        <div id="confirmHint" class="confirm-hint">Tap <strong>✅</strong> on this code in Discord VC chat to approve…</div>
+      </div>
+      <button id="reqPairBtn" type="button" class="full-btn">Connect Camera</button>
       <div id="pairMsg" class="msg"></div>
+
+      <details id="manualPairDetails" class="manual-pair">
+        <summary>Or enter a code from Teto ▾</summary>
+        <form id="pairForm" autocomplete="off">
+          <div class="code-row">
+            <input id="codeInput" type="text" inputmode="numeric" maxlength="7" placeholder="123-456" aria-label="6-digit pairing code" required />
+            <button id="pairBtn" type="submit">Pair</button>
+          </div>
+        </form>
+      </details>
     </section>
 
     <section id="camView" class="hidden">
@@ -497,6 +611,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
 (() => {
   const pairView = document.getElementById("pairView");
   const camView = document.getElementById("camView");
+  const reqPairBtn = document.getElementById("reqPairBtn");
+  const confirmBox = document.getElementById("confirmBox");
+  const confirmCode = document.getElementById("confirmCode");
+  const confirmHint = document.getElementById("confirmHint");
+  const manualPairDetails = document.getElementById("manualPairDetails");
   const pairForm = document.getElementById("pairForm");
   const codeInput = document.getElementById("codeInput");
   const pairBtn = document.getElementById("pairBtn");
@@ -514,6 +633,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
   let stream = null;
   let sse = null;
   let wakeLock = null;
+  let pairPollTimer = null;
+  let activePairReq = null;
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
@@ -600,7 +721,22 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   }
 
+  function stopPairPolling() {
+    if (pairPollTimer) {
+      clearInterval(pairPollTimer);
+      pairPollTimer = null;
+    }
+    activePairReq = null;
+  }
+
+  function generateBrowserCode() {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return String(100000 + (buf[0] % 900000));
+  }
+
   function showPairView(notice = "", kind = "") {
+    stopPairPolling();
     closeSse();
     stopTracks();
     void releaseWakeLock();
@@ -609,10 +745,12 @@ export function renderVisionPageHtml(publicUrl: string): string {
     renderFeed();
     camView.classList.add("hidden");
     pairView.classList.remove("hidden");
+    confirmBox.classList.add("hidden");
+    reqPairBtn.disabled = false;
+    reqPairBtn.textContent = "Connect Camera";
     setStatus(false, "Not Paired");
     setMsg(pairMsg, notice, kind);
     codeInput.value = "";
-    codeInput.focus();
   }
 
   async function startCamera() {
@@ -804,8 +942,99 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
+  async function claimApprovedPair(req) {
+    stopPairPolling();
+    confirmHint.textContent = "Approved! Starting camera…";
+    try {
+      const res = await fetch("/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "claim", requestId: req.requestId, claimToken: req.claimToken }),
+        credentials: "same-origin",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        confirmBox.classList.add("hidden");
+        reqPairBtn.disabled = false;
+        reqPairBtn.textContent = "Connect Camera";
+        setMsg(pairMsg, data.error || ("Pairing failed (" + res.status + ")"), "err");
+        return;
+      }
+      confirmBox.classList.add("hidden");
+      await enterCameraMode();
+    } catch {
+      confirmBox.classList.add("hidden");
+      reqPairBtn.disabled = false;
+      reqPairBtn.textContent = "Connect Camera";
+      setMsg(pairMsg, "Network error while completing pairing.", "err");
+    }
+  }
+
+  reqPairBtn.addEventListener("click", async () => {
+    stopPairPolling();
+    const digits = generateBrowserCode();
+    const formatted = digits.slice(0, 3) + "-" + digits.slice(3);
+    reqPairBtn.disabled = true;
+    reqPairBtn.textContent = "Requesting…";
+    setMsg(pairMsg, "");
+    try {
+      const res = await fetch("/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "confirm", code: digits }),
+        credentials: "same-origin",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        reqPairBtn.disabled = false;
+        reqPairBtn.textContent = "Connect Camera";
+        setMsg(pairMsg, data.error || ("Request failed (" + res.status + ")"), "err");
+        return;
+      }
+      activePairReq = { requestId: data.requestId, claimToken: data.claimToken };
+      confirmCode.textContent = data.formattedCode || formatted;
+      confirmHint.innerHTML = "Tap <strong>✅</strong> on this code in Discord VC chat to approve…";
+      confirmBox.classList.remove("hidden");
+      reqPairBtn.textContent = "Generate New Code";
+      reqPairBtn.disabled = false;
+      setStatus(false, "Waiting for ✅…");
+
+      const currentReq = activePairReq;
+      pairPollTimer = setInterval(async () => {
+        if (!activePairReq || activePairReq.requestId !== currentReq.requestId) return;
+        try {
+          const stRes = await fetch("/status?request_id=" + encodeURIComponent(currentReq.requestId), {
+            credentials: "same-origin",
+          });
+          if (!stRes.ok) return;
+          const st = await stRes.json().catch(() => ({}));
+          if (st.pending_status === "approved") {
+            void claimApprovedPair(currentReq);
+          } else if (st.pending_status === "denied") {
+            stopPairPolling();
+            confirmBox.classList.add("hidden");
+            reqPairBtn.textContent = "Connect Camera";
+            setStatus(false, "Not Paired");
+            setMsg(pairMsg, "Pairing denied in VC chat.", "err");
+          } else if (st.pending_status === "expired") {
+            stopPairPolling();
+            confirmBox.classList.add("hidden");
+            reqPairBtn.textContent = "Connect Camera";
+            setStatus(false, "Not Paired");
+            setMsg(pairMsg, "Code expired. Tap Connect Camera to generate a new one.", "err");
+          }
+        } catch {}
+      }, 1200);
+    } catch {
+      reqPairBtn.disabled = false;
+      reqPairBtn.textContent = "Connect Camera";
+      setMsg(pairMsg, "Network error while requesting pairing.", "err");
+    }
+  });
+
   pairForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    stopPairPolling();
     const digits = codeInput.value.replace(/\\D/g, "");
     if (digits.length !== 6) {
       setMsg(pairMsg, "Enter the 6-digit pairing code.", "err");
@@ -857,6 +1086,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
       if (hashMatch) {
         const d = hashMatch[1];
         codeInput.value = d.slice(0, 3) + "-" + d.slice(3);
+        if (manualPairDetails) manualPairDetails.open = true;
         history.replaceState(null, "", window.location.pathname);
       }
     } catch {}
@@ -882,6 +1112,9 @@ export class VisionRelayManager {
   private readonly pairTtlMs: number;
   private readonly maxPairFailures: number;
   private readonly stateFilePath?: string;
+  private readonly getActiveVcTarget?: VisionRelayOptions["getActiveVcTarget"];
+  private readonly onBrowserPairRequested?: VisionRelayOptions["onBrowserPairRequested"];
+  private readonly onBrowserPairResolved?: VisionRelayOptions["onBrowserPairResolved"];
   private readonly onPaired?: VisionRelayOptions["onPaired"];
   private readonly onDisconnected?: VisionRelayOptions["onDisconnected"];
   private readonly onAskFrame?: VisionRelayOptions["onAskFrame"];
@@ -890,6 +1123,7 @@ export class VisionRelayManager {
   private server: Server | null = null;
   private boundPort: number;
   private pendingPair: PendingPairRecord | null = null;
+  private pendingBrowserPair: PendingBrowserPairRecord | null = null;
   private activeSession: ActiveVisionSession | null = null;
   private readonly pairAttemptsByIp = new Map<string, number[]>();
   private disposed = false;
@@ -902,6 +1136,9 @@ export class VisionRelayManager {
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
     this.maxPairFailures = Math.max(1, options.maxPairFailures ?? MAX_PAIR_FAILURES);
     this.stateFilePath = options.stateFilePath;
+    this.getActiveVcTarget = options.getActiveVcTarget;
+    this.onBrowserPairRequested = options.onBrowserPairRequested;
+    this.onBrowserPairResolved = options.onBrowserPairResolved;
     this.onPaired = options.onPaired;
     this.onDisconnected = options.onDisconnected;
     this.onAskFrame = options.onAskFrame;
@@ -1034,7 +1271,7 @@ export class VisionRelayManager {
       host: this.host,
       port: this.boundPort,
       public_url: this.publicUrl,
-      pending_pair: Boolean(this.pendingPair),
+      pending_pair: Boolean(this.pendingPair || this.pendingBrowserPair?.status === "pending"),
       active_session: s
         ? {
             guild_id: s.guildId,
@@ -1138,10 +1375,111 @@ export class VisionRelayManager {
     };
   }
 
+  /**
+   * Handles a Discord VC chat emoji reaction (✅/👍 approve, ❌/🚫 deny) on a browser-initiated
+   * camera pairing prompt. Only allowlisted speakers currently in that VC can confirm.
+   */
+  handleReactionConfirm(event: VisionReactionConfirmEvent): boolean {
+    if (event.isBot) return false;
+    this.expireStaleRecords();
+    const pending = this.pendingBrowserPair;
+    if (!pending || pending.status !== "pending") return false;
+    if (
+      pending.guildId !== event.guildId ||
+      pending.voiceChannelId !== event.channelId ||
+      !pending.messageId ||
+      pending.messageId !== event.messageId
+    ) {
+      return false;
+    }
+    if (!pending.allowedUserIds.has(event.userId)) {
+      return false;
+    }
+    // Re-verify the approving user is still actively in VC right now when callback is available
+    if (this.getActiveVcTarget) {
+      const target = this.getActiveVcTarget();
+      if (
+        !target ||
+        target.guildId !== event.guildId ||
+        target.voiceChannelId !== event.channelId ||
+        !target.allowedUserIds.includes(event.userId)
+      ) {
+        return false;
+      }
+    }
+
+    if (APPROVE_EMOJIS.has(event.emojiName)) {
+      pending.status = "approved";
+      pending.approvedByUserId = event.userId;
+      this.log(
+        `Browser pairing ${pending.formattedCode} approved via ${event.emojiName} by user ${event.userId} in VC <#${event.channelId}>`,
+      );
+      try {
+        this.onBrowserPairResolved?.({
+          requestId: pending.requestId,
+          code: pending.code,
+          formattedCode: pending.formattedCode,
+          guildId: pending.guildId,
+          voiceChannelId: pending.voiceChannelId,
+          messageId: pending.messageId,
+          status: "approved",
+          userId: event.userId,
+        });
+      } catch {
+        // Ignore listener errors
+      }
+      return true;
+    }
+
+    if (DENY_EMOJIS.has(event.emojiName)) {
+      pending.status = "denied";
+      this.log(
+        `Browser pairing ${pending.formattedCode} denied via ${event.emojiName} by user ${event.userId} in VC <#${event.channelId}>`,
+      );
+      try {
+        this.onBrowserPairResolved?.({
+          requestId: pending.requestId,
+          code: pending.code,
+          formattedCode: pending.formattedCode,
+          guildId: pending.guildId,
+          voiceChannelId: pending.voiceChannelId,
+          messageId: pending.messageId,
+          status: "denied",
+          userId: event.userId,
+        });
+      } catch {
+        // Ignore listener errors
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   revokeGuild(guildId: string, reason = "Left voice channel"): boolean {
     let revoked = false;
     if (this.pendingPair && this.pendingPair.guildId === guildId) {
       this.pendingPair = null;
+      revoked = true;
+    }
+    if (this.pendingBrowserPair && this.pendingBrowserPair.guildId === guildId) {
+      const old = this.pendingBrowserPair;
+      this.pendingBrowserPair = null;
+      if (old.status === "pending") {
+        try {
+          this.onBrowserPairResolved?.({
+            requestId: old.requestId,
+            code: old.code,
+            formattedCode: old.formattedCode,
+            guildId: old.guildId,
+            voiceChannelId: old.voiceChannelId,
+            messageId: old.messageId,
+            status: "expired",
+          });
+        } catch {
+          // Ignore listener errors
+        }
+      }
       revoked = true;
     }
     if (this.activeSession && this.activeSession.guildId === guildId) {
@@ -1153,6 +1491,7 @@ export class VisionRelayManager {
 
   revokeAll(reason = "Server shutting down"): void {
     this.pendingPair = null;
+    this.pendingBrowserPair = null;
     if (this.activeSession) {
       this.destroyActiveSession(reason);
     }
@@ -1345,6 +1684,25 @@ export class VisionRelayManager {
     if (this.pendingPair && now >= this.pendingPair.expiresAtMs) {
       this.pendingPair = null;
     }
+    if (this.pendingBrowserPair && now >= this.pendingBrowserPair.expiresAtMs) {
+      const expired = this.pendingBrowserPair;
+      this.pendingBrowserPair = null;
+      if (expired.status === "pending") {
+        try {
+          this.onBrowserPairResolved?.({
+            requestId: expired.requestId,
+            code: expired.code,
+            formattedCode: expired.formattedCode,
+            guildId: expired.guildId,
+            voiceChannelId: expired.voiceChannelId,
+            messageId: expired.messageId,
+            status: "expired",
+          });
+        } catch {
+          // Ignore listener errors
+        }
+      }
+    }
     if (this.activeSession && now >= this.activeSession.expiresAtMs) {
       this.destroyActiveSession("Session expired");
     }
@@ -1443,9 +1801,61 @@ export class VisionRelayManager {
     return parts.join("; ");
   }
 
+  private activateSessionAndRespond(
+    params: { guildId: string; userId: string; voiceChannelId: string },
+    ip: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): void {
+    if (this.activeSession) {
+      this.destroyActiveSession("Replaced by a new camera pairing");
+    }
+
+    const token = randomBytes(32).toString("base64url");
+    const now = Date.now();
+    const session: ActiveVisionSession = {
+      id: randomUUID(),
+      tokenHash: sha256Buf(token),
+      guildId: params.guildId,
+      userId: params.userId,
+      voiceChannelId: params.voiceChannelId,
+      connectedAtMs: now,
+      expiresAtMs: now + DEFAULT_SESSION_MAX_AGE_MS,
+      lastFrameAtMs: 0,
+      frameCount: 0,
+      latestFrame: null,
+      feed: [],
+      liveActivity: null,
+      sseRes: null,
+      keepaliveTimer: null,
+      snapWaiters: new Map(),
+      inFlightSnap: null,
+    };
+    this.activeSession = session;
+    this.persistActiveSession();
+    this.log(`Camera paired for user ${session.userId} in VC <#${session.voiceChannelId}> (ip=${ip})`);
+    try {
+      this.onPaired?.({
+        guildId: session.guildId,
+        userId: session.userId,
+        voiceChannelId: session.voiceChannelId,
+      });
+    } catch {
+      // Ignore callback errors
+    }
+
+    sendJson(
+      res,
+      200,
+      { ok: true, paired: true },
+      { "set-cookie": this.buildSessionCookie(token, isHttpsRequest(req), false) },
+    );
+  }
+
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
 
     if (pathname === "/" && method === "GET") {
       const html = renderVisionPageHtml(this.publicUrl);
@@ -1459,9 +1869,16 @@ export class VisionRelayManager {
 
     if (pathname === "/status" && method === "GET") {
       const session = this.authenticateRequest(req);
+      const reqId = parsedUrl.searchParams.get("request_id")?.trim() || "";
+      let pendingStatus: "pending" | "approved" | "denied" | "expired" | undefined;
+      if (reqId) {
+        const bp = this.pendingBrowserPair;
+        pendingStatus = bp && bp.requestId === reqId ? bp.status : "expired";
+      }
       sendJson(res, 200, {
         paired: Boolean(session),
         frame_count: session?.frameCount ?? 0,
+        ...(pendingStatus ? { pending_status: pendingStatus } : {}),
       });
       return;
     }
@@ -1482,21 +1899,167 @@ export class VisionRelayManager {
         sendJson(res, bodyResult.status, { error: bodyResult.error });
         return;
       }
-      let submitted = "";
+      let parsedBody: { mode?: unknown; code?: unknown; requestId?: unknown; claimToken?: unknown };
       try {
-        const parsed = JSON.parse(bodyResult.data.toString("utf8")) as { code?: unknown };
-        if (typeof parsed.code === "string" || typeof parsed.code === "number") {
-          submitted = String(parsed.code).replace(/\D/g, "");
-        }
+        parsedBody = JSON.parse(bodyResult.data.toString("utf8")) as {
+          mode?: unknown;
+          code?: unknown;
+          requestId?: unknown;
+          claimToken?: unknown;
+        };
       } catch {
         sendJson(res, 400, { error: "Invalid JSON body." });
         return;
       }
 
+      const mode = typeof parsedBody.mode === "string" ? parsedBody.mode.trim().toLowerCase() : "code";
       this.expireStaleRecords();
+
+      // Mode 1: Browser-generated code -> post VC chat confirmation message with ✅ / ❌ reactions
+      if (mode === "confirm") {
+        const rawCode =
+          typeof parsedBody.code === "string" || typeof parsedBody.code === "number"
+            ? String(parsedBody.code).replace(/\D/g, "")
+            : "";
+        if (!/^\d{6}$/.test(rawCode)) {
+          sendJson(res, 400, { error: "A 6-digit browser code is required." });
+          return;
+        }
+        const vcTarget = this.getActiveVcTarget?.() ?? null;
+        if (!vcTarget || vcTarget.allowedUserIds.length === 0) {
+          sendJson(res, 403, { error: "Join a voice channel with Teto first before pairing." });
+          return;
+        }
+
+        // Replace any older pending browser request cleanly
+        if (this.pendingBrowserPair?.status === "pending") {
+          const prev = this.pendingBrowserPair;
+          this.pendingBrowserPair = null;
+          try {
+            this.onBrowserPairResolved?.({
+              requestId: prev.requestId,
+              code: prev.code,
+              formattedCode: prev.formattedCode,
+              guildId: prev.guildId,
+              voiceChannelId: prev.voiceChannelId,
+              messageId: prev.messageId,
+              status: "expired",
+            });
+          } catch {
+            // Ignore listener errors
+          }
+        }
+
+        const requestId = randomUUID().slice(0, 16);
+        const claimToken = randomBytes(32).toString("base64url");
+        const now = Date.now();
+        const formattedCode = formatCodeDigits(rawCode);
+        const ttlSeconds = Math.round(this.pairTtlMs / 1000);
+        const deviceLabel = parseDeviceLabel(
+          Array.isArray(req.headers["user-agent"])
+            ? req.headers["user-agent"][0]
+            : req.headers["user-agent"],
+        );
+
+        const record: PendingBrowserPairRecord = {
+          requestId,
+          claimTokenHash: sha256Buf(claimToken),
+          code: rawCode,
+          formattedCode,
+          guildId: vcTarget.guildId,
+          voiceChannelId: vcTarget.voiceChannelId,
+          allowedUserIds: new Set(vcTarget.allowedUserIds),
+          messageId: null,
+          status: "pending",
+          approvedByUserId: null,
+          createdAtMs: now,
+          expiresAtMs: now + this.pairTtlMs,
+        };
+        this.pendingBrowserPair = record;
+
+        try {
+          const posted = await this.onBrowserPairRequested?.({
+            requestId,
+            code: rawCode,
+            formattedCode,
+            guildId: vcTarget.guildId,
+            voiceChannelId: vcTarget.voiceChannelId,
+            deviceLabel,
+            ttlSeconds,
+          });
+          if (posted?.messageId) {
+            record.messageId = posted.messageId;
+          }
+        } catch (err) {
+          this.pendingBrowserPair = null;
+          this.log(
+            `Failed to post browser pairing confirmation to VC <#${vcTarget.voiceChannelId}>: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+          sendJson(res, 502, { error: "Could not send confirmation prompt to Discord VC chat." });
+          return;
+        }
+
+        this.log(
+          `Browser requested vision pairing (code=${formattedCode}, device=${deviceLabel}, ip=${ip}) in VC <#${vcTarget.voiceChannelId}>`,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          requestId,
+          claimToken,
+          code: rawCode,
+          formattedCode,
+          expiresInSeconds: ttlSeconds,
+        });
+        return;
+      }
+
+      // Mode 2: Browser claims its approved pairing request and receives the HttpOnly session cookie
+      if (mode === "claim") {
+        const requestId = typeof parsedBody.requestId === "string" ? parsedBody.requestId.trim() : "";
+        const claimToken = typeof parsedBody.claimToken === "string" ? parsedBody.claimToken.trim() : "";
+        const pending = this.pendingBrowserPair;
+        if (!pending || pending.requestId !== requestId) {
+          sendJson(res, 403, { error: "Pairing request expired or not found." });
+          return;
+        }
+        if (pending.status !== "approved" || !pending.approvedByUserId) {
+          sendJson(res, 403, { error: "Pairing request has not been approved yet." });
+          return;
+        }
+        const tokenHash = sha256Buf(claimToken);
+        if (
+          !claimToken ||
+          tokenHash.length !== pending.claimTokenHash.length ||
+          !timingSafeEqual(tokenHash, pending.claimTokenHash)
+        ) {
+          sendJson(res, 403, { error: "Invalid pairing claim token." });
+          return;
+        }
+        this.pendingBrowserPair = null;
+        this.activateSessionAndRespond(
+          {
+            guildId: pending.guildId,
+            userId: pending.approvedByUserId,
+            voiceChannelId: pending.voiceChannelId,
+          },
+          ip,
+          req,
+          res,
+        );
+        return;
+      }
+
+      // Mode 3 (legacy/fallback): Manual 6-digit code issued by Teto (!camera / spoken code)
+      const submitted =
+        typeof parsedBody.code === "string" || typeof parsedBody.code === "number"
+          ? String(parsedBody.code).replace(/\D/g, "")
+          : "";
+
       const pending = this.pendingPair;
       if (!pending) {
-        sendJson(res, 403, { error: "No active pairing code. Ask Teto in VC for a new code." });
+        sendJson(res, 403, { error: "No active pairing code. Tap Connect Camera or ask Teto in VC." });
         return;
       }
 
@@ -1519,48 +2082,15 @@ export class VisionRelayManager {
 
       // Valid pairing code: consume single-use code & enforce 1 active camera stream at a time
       this.pendingPair = null;
-      if (this.activeSession) {
-        this.destroyActiveSession("Replaced by a new camera pairing");
-      }
-
-      const token = randomBytes(32).toString("base64url");
-      const now = Date.now();
-      const session: ActiveVisionSession = {
-        id: randomUUID(),
-        tokenHash: sha256Buf(token),
-        guildId: pending.guildId,
-        userId: pending.userId,
-        voiceChannelId: pending.voiceChannelId,
-        connectedAtMs: now,
-        expiresAtMs: now + DEFAULT_SESSION_MAX_AGE_MS,
-        lastFrameAtMs: 0,
-        frameCount: 0,
-        latestFrame: null,
-        feed: [],
-        liveActivity: null,
-        sseRes: null,
-        keepaliveTimer: null,
-        snapWaiters: new Map(),
-        inFlightSnap: null,
-      };
-      this.activeSession = session;
-      this.persistActiveSession();
-      this.log(`Camera paired for user ${session.userId} in VC <#${session.voiceChannelId}> (ip=${ip})`);
-      try {
-        this.onPaired?.({
-          guildId: session.guildId,
-          userId: session.userId,
-          voiceChannelId: session.voiceChannelId,
-        });
-      } catch {
-        // Ignore callback errors
-      }
-
-      sendJson(
+      this.activateSessionAndRespond(
+        {
+          guildId: pending.guildId,
+          userId: pending.userId,
+          voiceChannelId: pending.voiceChannelId,
+        },
+        ip,
+        req,
         res,
-        200,
-        { ok: true, paired: true },
-        { "set-cookie": this.buildSessionCookie(token, isHttpsRequest(req), false) },
       );
       return;
     }

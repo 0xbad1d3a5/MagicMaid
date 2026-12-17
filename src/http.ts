@@ -176,6 +176,7 @@ export async function startDiscordHttpServer(
   copilotBridge.attachScheduler(scheduler);
 
   let statusDashboard: StatusDashboard | null = null;
+  let visionRelay: VisionRelayManager | null = null;
 
   const gateway =
     options.gateway ??
@@ -195,6 +196,9 @@ export async function startDiscordHttpServer(
           gateway.getStatus().bot_user?.id,
           gateway.getBotRoleIds(event.guild_id),
         );
+      },
+      onReactionAdd: (reaction) => {
+        visionRelay?.handleReactionConfirm(reaction);
       },
       onThreadCreate: (thread) => {
         if (statusDashboard?.handleThreadCreate(thread)) {
@@ -304,12 +308,51 @@ export async function startDiscordHttpServer(
     config.copilotBridge.voiceEnabled !== false &&
     config.copilotBridge.visionEnabled !== false;
 
-  const visionRelay: VisionRelayManager | null = visionActive
+  const allowedVoiceUsers = new Set(config.copilotBridge.allowedUserIds);
+  visionRelay = visionActive
     ? new VisionRelayManager({
         host: config.copilotBridge.visionHost ?? "127.0.0.1",
         port: config.copilotBridge.visionPort ?? 3849,
         publicUrl: config.copilotBridge.visionPublicUrl ?? "https://teto.example.com",
         stateFilePath: path.join(path.dirname(config.copilotBridge.sessionIdFilePath), "vision-session.json"),
+        getActiveVcTarget: () => {
+          const activeVc = voiceManager.getStatus().sessions[0];
+          if (!activeVc) return null;
+          const members = gateway
+            .getVoiceChannelMembers(activeVc.guild_id, activeVc.voice_channel_id)
+            .filter((uid) => allowedVoiceUsers.has(uid));
+          if (members.length === 0) return null;
+          return {
+            guildId: activeVc.guild_id,
+            voiceChannelId: activeVc.voice_channel_id,
+            allowedUserIds: members,
+          };
+        },
+        onBrowserPairRequested: async (info) => {
+          const sent = await client.sendMessage(
+            info.voiceChannelId,
+            `📷 **Camera Pairing Request** *(${info.deviceLabel})*\nCode: **\`${info.formattedCode}\`** — React ✅ to approve or ❌ to deny *(expires in ${info.ttlSeconds}s)*`,
+            { silent: true, repliedUser: false },
+          );
+          if (sent?.id) {
+            void client
+              .addReaction(info.voiceChannelId, sent.id, "✅")
+              .then(() => client.addReaction(info.voiceChannelId, sent.id, "❌"))
+              .catch(() => {});
+            return { messageId: sent.id };
+          }
+          return null;
+        },
+        onBrowserPairResolved: (info) => {
+          if (!info.messageId) return;
+          const updated =
+            info.status === "approved"
+              ? `✅ **Camera Pairing Approved** (\`${info.formattedCode}\`)${info.userId ? ` by <@${info.userId}>` : ""}`
+              : info.status === "denied"
+                ? `❌ **Camera Pairing Denied** (\`${info.formattedCode}\`)${info.userId ? ` by <@${info.userId}>` : ""}`
+                : `-# ⏱️ Camera pairing request (\`${info.formattedCode}\`) expired.`;
+          void client.editMessage(info.voiceChannelId, info.messageId, updated).catch(() => {});
+        },
         onPaired: (info) => {
           if (config.copilotBridge.voiceAuditToVcChat !== false) {
             void client

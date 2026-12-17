@@ -578,4 +578,177 @@ describe("VisionRelayManager & VC vision integration", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports browser-generated pairing code with VC chat emoji confirmation (fail-closed outside VC, ✅ approves, ❌ denies)", async () => {
+    let inVc = false;
+    const postedPrompts: Array<{ code: string; formattedCode: string; deviceLabel: string; messageId: string }> = [];
+    const resolvedEvents: Array<{ status: string; userId?: string }> = [];
+
+    const relay = new VisionRelayManager({
+      host: "127.0.0.1",
+      port: 0,
+      getActiveVcTarget: () =>
+        inVc
+          ? { guildId: GUILD_ID, voiceChannelId: VOICE_CHANNEL_ID, allowedUserIds: [USER_ID] }
+          : null,
+      onBrowserPairRequested: async (info) => {
+        const messageId = `pair-msg-${postedPrompts.length + 1}`;
+        postedPrompts.push({
+          code: info.code,
+          formattedCode: info.formattedCode,
+          deviceLabel: info.deviceLabel,
+          messageId,
+        });
+        return { messageId };
+      },
+      onBrowserPairResolved: (info) => {
+        resolvedEvents.push({ status: info.status, userId: info.userId });
+      },
+    });
+    const { url } = await relay.start();
+
+    try {
+      // 1. Fail-closed when no allowlisted user is in VC
+      const noVcRes = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.50" },
+        body: JSON.stringify({ mode: "confirm", code: "482915" }),
+      });
+      assert.equal(noVcRes.status, 403);
+      assert.equal(postedPrompts.length, 0);
+
+      // 2. User joins VC -> browser generates code and requests emoji confirmation
+      inVc = true;
+      const reqRes = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.51",
+          "user-agent": "Mozilla/5.0 (Linux; Android 15) Chrome/130.0.0.0 Mobile",
+        },
+        body: JSON.stringify({ mode: "confirm", code: "482915" }),
+      });
+      assert.equal(reqRes.status, 200);
+      const reqData = (await reqRes.json()) as {
+        requestId: string;
+        claimToken: string;
+        formattedCode: string;
+      };
+      assert.equal(reqData.formattedCode, "482-915");
+      assert.equal(postedPrompts.length, 1);
+      assert.equal(postedPrompts[0].deviceLabel, "Android · Chrome/Brave");
+
+      // Status is pending before emoji confirmation; claiming early fails
+      const stPending = await (
+        await fetch(`${url}/status?request_id=${encodeURIComponent(reqData.requestId)}`)
+      ).json();
+      assert.equal((stPending as { pending_status?: string }).pending_status, "pending");
+      const earlyClaim = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.52" },
+        body: JSON.stringify({
+          mode: "claim",
+          requestId: reqData.requestId,
+          claimToken: reqData.claimToken,
+        }),
+      });
+      assert.equal(earlyClaim.status, 403);
+
+      // Bot's own seed ✅ reaction & unauthorized user's ✅ reaction are ignored
+      assert.equal(
+        relay.handleReactionConfirm({
+          guildId: GUILD_ID,
+          channelId: VOICE_CHANNEL_ID,
+          messageId: postedPrompts[0].messageId,
+          userId: BOT_ID,
+          emojiName: "✅",
+          isBot: true,
+        }),
+        false,
+      );
+      assert.equal(
+        relay.handleReactionConfirm({
+          guildId: GUILD_ID,
+          channelId: VOICE_CHANNEL_ID,
+          messageId: postedPrompts[0].messageId,
+          userId: "999999999999999999",
+          emojiName: "✅",
+          isBot: false,
+        }),
+        false,
+      );
+
+      // Allowlisted VC user reacts ✅ -> status flips to approved
+      assert.equal(
+        relay.handleReactionConfirm({
+          guildId: GUILD_ID,
+          channelId: VOICE_CHANNEL_ID,
+          messageId: postedPrompts[0].messageId,
+          userId: USER_ID,
+          emojiName: "✅",
+          isBot: false,
+        }),
+        true,
+      );
+      const stApproved = await (
+        await fetch(`${url}/status?request_id=${encodeURIComponent(reqData.requestId)}`)
+      ).json();
+      assert.equal((stApproved as { pending_status?: string }).pending_status, "approved");
+
+      // Wrong claimToken is rejected; valid claimToken succeeds and issues Secure HttpOnly cookie
+      const badClaim = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.53" },
+        body: JSON.stringify({ mode: "claim", requestId: reqData.requestId, claimToken: "wrong-token" }),
+      });
+      assert.equal(badClaim.status, 403);
+
+      const goodClaim = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.54",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          mode: "claim",
+          requestId: reqData.requestId,
+          claimToken: reqData.claimToken,
+        }),
+      });
+      assert.equal(goodClaim.status, 200);
+      const cookie = extractCookiePair(goodClaim.headers.get("set-cookie"));
+      const stPaired = await (await fetch(`${url}/status`, { headers: { cookie } })).json();
+      assert.equal((stPaired as { paired: boolean }).paired, true);
+
+      // 3. ❌ reaction denies a subsequent browser pairing request
+      const req2Res = await fetch(`${url}/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.55" },
+        body: JSON.stringify({ mode: "confirm", code: "731042" }),
+      });
+      const req2 = (await req2Res.json()) as { requestId: string };
+      assert.equal(
+        relay.handleReactionConfirm({
+          guildId: GUILD_ID,
+          channelId: VOICE_CHANNEL_ID,
+          messageId: postedPrompts[1].messageId,
+          userId: USER_ID,
+          emojiName: "❌",
+          isBot: false,
+        }),
+        true,
+      );
+      const stDenied = await (
+        await fetch(`${url}/status?request_id=${encodeURIComponent(req2.requestId)}`)
+      ).json();
+      assert.equal((stDenied as { pending_status?: string }).pending_status, "denied");
+      assert.deepEqual(resolvedEvents, [
+        { status: "approved", userId: USER_ID },
+        { status: "denied", userId: USER_ID },
+      ]);
+    } finally {
+      await relay.close();
+    }
+  });
 });

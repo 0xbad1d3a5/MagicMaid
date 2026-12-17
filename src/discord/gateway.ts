@@ -10,11 +10,13 @@ import type { DiscordEventRecord, EventRingBuffer } from "./events.js";
 export const GATEWAY_INTENT_GUILDS = 1 << 0; // 1
 export const GATEWAY_INTENT_GUILD_VOICE_STATES = 1 << 7; // 128
 export const GATEWAY_INTENT_GUILD_MESSAGES = 1 << 9; // 512
+export const GATEWAY_INTENT_GUILD_MESSAGE_REACTIONS = 1 << 10; // 1024
 export const GATEWAY_INTENT_MESSAGE_CONTENT = 1 << 15; // 32768
 export const DEFAULT_GATEWAY_INTENTS =
   GATEWAY_INTENT_GUILDS |
   GATEWAY_INTENT_GUILD_VOICE_STATES |
   GATEWAY_INTENT_GUILD_MESSAGES |
+  GATEWAY_INTENT_GUILD_MESSAGE_REACTIONS |
   GATEWAY_INTENT_MESSAGE_CONTENT;
 
 export const GATEWAY_OP = {
@@ -82,6 +84,16 @@ export interface GatewayVoiceStateChangeEvent {
   newChannelId: string | null;
 }
 
+export interface GatewayReactionAddEvent {
+  guildId: string;
+  channelId: string;
+  messageId: string;
+  userId: string;
+  emojiName: string;
+  emojiId: string | null;
+  isBot: boolean;
+}
+
 export interface GatewayThreadInfo {
   id: string;
   guildId: string;
@@ -108,6 +120,7 @@ export interface DiscordGatewayOptions {
   maxReconnectDelayMs?: number;
   invalidSessionDelayMs?: number;
   onMessageCreate?: (event: DiscordEventRecord) => void;
+  onReactionAdd?: (event: GatewayReactionAddEvent) => void;
   onThreadCreate?: (thread: GatewayThreadInfo) => void;
   onThreadUpdate?: (thread: GatewayThreadInfo) => void;
   onThreadDelete?: (thread: { id: string; guildId: string; parentId: string | null }) => void;
@@ -183,6 +196,23 @@ interface RawGuildRoleDelete {
   role_id?: string;
 }
 
+interface RawReactionAdd {
+  guild_id?: string;
+  channel_id?: string;
+  message_id?: string;
+  user_id?: string;
+  emoji?: {
+    id?: string | null;
+    name?: string | null;
+  };
+  member?: {
+    user?: {
+      id?: string;
+      bot?: boolean;
+    };
+  };
+}
+
 interface RawMessageCreate {
   id: string;
   guild_id?: string;
@@ -242,6 +272,7 @@ export class DiscordGateway {
   private readonly maxReconnectDelayMs: number;
   private readonly invalidSessionDelayMs: number;
   private readonly onMessageCreate?: (event: DiscordEventRecord) => void;
+  private readonly onReactionAdd?: (event: GatewayReactionAddEvent) => void;
   private readonly onThreadCreate?: (thread: GatewayThreadInfo) => void;
   private readonly onThreadUpdate?: (thread: GatewayThreadInfo) => void;
   private readonly onThreadDelete?: (thread: {
@@ -295,6 +326,7 @@ export class DiscordGateway {
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
     this.invalidSessionDelayMs = options.invalidSessionDelayMs ?? 1_500;
     this.onMessageCreate = options.onMessageCreate;
+    this.onReactionAdd = options.onReactionAdd;
     this.onThreadCreate = options.onThreadCreate;
     this.onThreadUpdate = options.onThreadUpdate;
     this.onThreadDelete = options.onThreadDelete;
@@ -819,6 +851,41 @@ export class DiscordGateway {
 
     if (eventType === "MESSAGE_CREATE") {
       this.handleMessageCreate(data as RawMessageCreate | null);
+      return;
+    }
+
+    if (eventType === "MESSAGE_REACTION_ADD") {
+      this.handleReactionAdd(data as RawReactionAdd | null);
+    }
+  }
+
+  private handleReactionAdd(raw: RawReactionAdd | null): void {
+    if (!raw?.guild_id || !raw.channel_id || !raw.message_id || !raw.user_id || !raw.emoji) {
+      return;
+    }
+    const emojiName = (raw.emoji.name ?? "").trim();
+    if (!emojiName && !raw.emoji.id) {
+      return;
+    }
+    const isBot =
+      Boolean(raw.member?.user?.bot) ||
+      Boolean(this.botUser?.id && raw.user_id === this.botUser.id);
+    if (this.onReactionAdd) {
+      try {
+        this.onReactionAdd({
+          guildId: raw.guild_id,
+          channelId: raw.channel_id,
+          messageId: raw.message_id,
+          userId: raw.user_id,
+          emojiName,
+          emojiId: raw.emoji.id ?? null,
+          isBot,
+        });
+      } catch (err) {
+        this.log(
+          `onReactionAdd callback error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 
