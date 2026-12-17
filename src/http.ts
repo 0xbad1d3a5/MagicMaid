@@ -312,7 +312,7 @@ export async function startDiscordHttpServer(
             void client
               .sendMessage(
                 info.voiceChannelId,
-                `-# 📷 Camera connected for <@${info.userId}> (on-demand only — ask Teto to look anytime, or tap Stop on the page).`,
+                `-# 📷 Camera connected for <@${info.userId}> (on-demand only — ask Teto to look anytime, or say "disconnect my camera" / leave VC to stop).`,
                 { silent: true, repliedUser: false },
               )
               .catch(() => {});

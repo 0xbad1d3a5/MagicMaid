@@ -468,7 +468,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
       <div class="controls">
         <button id="snapBtn" type="button">Send Frame</button>
         <button id="flipBtn" type="button" class="secondary">Flip Camera</button>
-        <button id="stopBtn" type="button" class="danger full">Stop Camera &amp; Disconnect</button>
       </div>
       <div id="camMsg" class="msg"></div>
       <div class="feed-wrap">
@@ -500,7 +499,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const flash = document.getElementById("flash");
   const snapBtn = document.getElementById("snapBtn");
   const flipBtn = document.getElementById("flipBtn");
-  const stopBtn = document.getElementById("stopBtn");
   const feedEl = document.getElementById("feed");
   const activityEl = document.getElementById("activity");
 
@@ -807,16 +805,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     } catch (err) {
       setMsg(camMsg, err && err.message ? err.message : "Could not switch camera.", "err");
     }
-  });
-
-  stopBtn.addEventListener("click", async () => {
-    intentionalStop = true;
-    closeSse();
-    stopTracks();
-    try {
-      await fetch("/disconnect", { method: "POST", credentials: "same-origin" });
-    } catch {}
-    showPairView("Camera stopped and disconnected.", "ok");
   });
 
   window.addEventListener("pagehide", () => {

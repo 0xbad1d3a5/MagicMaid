@@ -48,12 +48,12 @@ describe("VisionRelayManager & VC vision integration", () => {
     const { url } = await relay.start();
 
     try {
-      // Root HTML page renders camera UI with Stop button & on-demand notice
+      // Root HTML page renders camera UI with on-demand notice and no stop/disconnect button
       const home = await fetch(`${url}/`);
       assert.equal(home.status, 200);
       const html = await home.text();
       assert.match(html, /Teto Vision/);
-      assert.match(html, /Stop Camera/);
+      assert.doesNotMatch(html, /Stop Camera/);
       assert.match(html, /On-demand only/i);
 
       // Unknown path returns 404
