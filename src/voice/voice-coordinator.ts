@@ -154,6 +154,18 @@ function pickInCharacterStopLine(threadName?: string | null): string {
   return IN_CHARACTER_STOP_LINES[idx];
 }
 
+function cleanDiscordMarkdownForFeed(raw: string): string {
+  return raw
+    .replace(/<a?:[^:>]+:\d+>/g, "⏳")
+    .replace(/^-#\s*/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/<#\d+>/g, "#channel")
+    .replace(/<@!?\d+>/g, "@user")
+    .trim();
+}
+
 function formatVcExcerpt(text: string, maxChars = 90): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   if (!oneLine) return "";
@@ -335,6 +347,8 @@ export class VoiceCoordinator {
           return;
         }
         lastContent = trimmed;
+        const firstLine = cleanDiscordMarkdownForFeed(trimmed).split(/\r?\n/)[0] ?? "";
+        this.visionRelay?.setLiveActivity({ voiceChannelId }, firstLine || null);
         void enqueue(async () => {
           if (cleared || this.deps.isDisposed()) return;
           if (!messageId) {
@@ -354,6 +368,7 @@ export class VoiceCoordinator {
       clear: () => {
         if (cleared) return chain;
         cleared = true;
+        this.visionRelay?.setLiveActivity({ voiceChannelId }, null);
         return enqueue(async () => {
           const idToDelete = messageId;
           messageId = null;
@@ -718,6 +733,15 @@ export class VoiceCoordinator {
     }
     const trimmed = content.trim();
     if (!trimmed) return;
+    if (this.visionRelay && !trimmed.includes("🔇")) {
+      const cleaned = cleanDiscordMarkdownForFeed(trimmed);
+      const kind = cleaned.startsWith("🎙️")
+        ? "user"
+        : cleaned.startsWith("🔊") || cleaned.startsWith("⚠️") || cleaned.startsWith("⏹️")
+          ? "teto"
+          : "system";
+      this.visionRelay.pushFeedEvent({ voiceChannelId }, { kind, text: cleaned });
+    }
     void this.deps.client
       .sendMessage(voiceChannelId, trimmed.slice(0, MAX_MESSAGE_LENGTH), { silent: true })
       .catch((err) => {

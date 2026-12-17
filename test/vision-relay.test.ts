@@ -226,6 +226,8 @@ describe("VisionRelayManager & VC vision integration", () => {
       const decoder = new TextDecoder();
       let sseBuf = "";
       let sawRevoked = false;
+      const feedTexts: string[] = [];
+      const activities: string[] = [];
 
       const pumpSse = (async () => {
         try {
@@ -236,6 +238,16 @@ describe("VisionRelayManager & VC vision integration", () => {
             const blocks = sseBuf.split("\n\n");
             sseBuf = blocks.pop() ?? "";
             for (const block of blocks) {
+              if (block.includes("event: feed")) {
+                const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+                const item = JSON.parse(dataLine!.slice(5).trim()) as { text: string };
+                feedTexts.push(item.text);
+              }
+              if (block.includes("event: activity")) {
+                const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+                const ev = JSON.parse(dataLine!.slice(5).trim()) as { text: string };
+                activities.push(ev.text);
+              }
               if (block.includes("event: snap")) {
                 const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
                 const reqId = (JSON.parse(dataLine!.slice(5).trim()) as { requestId: string }).requestId;
@@ -260,6 +272,10 @@ describe("VisionRelayManager & VC vision integration", () => {
       })();
 
       await new Promise((r) => setTimeout(r, 40));
+      relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, "Thinking…");
+      relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "user", text: "Owner: What do you see?" });
+      relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "teto", text: "Teto: A mug!" });
+      relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, null);
       const pulled = await relay.requestLiveFrame(GUILD_ID, {
         userId: USER_ID,
         timeoutMs: 2_000,
@@ -271,6 +287,8 @@ describe("VisionRelayManager & VC vision integration", () => {
         assert.equal(pulled.frame.mimeType, "image/webp");
         assert.equal(pulled.frame.data, TINY_WEBP.toString("base64"));
       }
+      assert.deepEqual(feedTexts, ["Owner: What do you see?", "Teto: A mug!"]);
+      assert.deepEqual(activities, ["Thinking…", ""]);
 
       // Revoking guild on VC leave clears session, sends SSE revoked event, and blocks subsequent uploads
       assert.equal(relay.revokeGuild(GUILD_ID, "Left voice channel"), true);

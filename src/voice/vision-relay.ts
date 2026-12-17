@@ -39,6 +39,15 @@ export interface VisionFrameSnapshot {
   requestId: string | null;
 }
 
+export interface VisionFeedItem {
+  id: string;
+  kind: "user" | "teto" | "system";
+  text: string;
+  timestamp: string;
+}
+
+const MAX_VISION_FEED_ITEMS = 30;
+
 export interface VisionSessionSummary {
   guild_id: string;
   user_id: string;
@@ -100,6 +109,8 @@ interface ActiveVisionSession {
   lastFrameAtMs: number;
   frameCount: number;
   latestFrame: VisionFrameSnapshot | null;
+  feed: VisionFeedItem[];
+  liveActivity: string | null;
   sseRes: ServerResponse | null;
   keepaliveTimer: ReturnType<typeof setInterval> | null;
   snapWaiters: Map<string, PendingSnapWaiter>;
@@ -370,6 +381,53 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
   .msg.err { color: #ff8073; }
   .msg.ok { color: #6ee7a8; }
+  .feed-wrap {
+    margin-top: 12px;
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+  }
+  .feed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .activity {
+    font-size: 0.78rem;
+    color: #f6c967;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .feed {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 8px;
+    background: #0d1018;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 0.84rem;
+    line-height: 1.38;
+  }
+  .feed-empty { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 10px 0; }
+  .feed-item {
+    padding: 6px 8px;
+    border-radius: 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .feed-item.user { background: #1c2233; color: #dbe5ff; }
+  .feed-item.teto { background: rgba(224, 82, 121, 0.14); border: 1px solid rgba(224, 82, 121, 0.28); color: #fff; }
+  .feed-item.system { background: transparent; color: var(--muted); font-size: 0.78rem; padding: 2px 4px; }
+  .feed-time { color: var(--muted); font-size: 0.72rem; margin-right: 6px; }
   .hidden { display: none !important; }
   .privacy {
     margin-top: 14px;
@@ -412,6 +470,13 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <button id="stopBtn" type="button" class="danger full">Stop Camera &amp; Disconnect</button>
       </div>
       <div id="camMsg" class="msg"></div>
+      <div class="feed-wrap">
+        <div class="feed-head">
+          <span>VC Live Feed</span>
+          <span id="activity" class="activity"></span>
+        </div>
+        <div id="feed" class="feed"><div class="feed-empty">Voice chat messages will appear here…</div></div>
+      </div>
     </section>
 
     <div class="privacy">
@@ -435,12 +500,16 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const snapBtn = document.getElementById("snapBtn");
   const flipBtn = document.getElementById("flipBtn");
   const stopBtn = document.getElementById("stopBtn");
+  const feedEl = document.getElementById("feed");
+  const activityEl = document.getElementById("activity");
 
   let stream = null;
   let sse = null;
+  let wakeLock = null;
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
+  const feedItems = [];
 
   const setStatus = (live, label) => {
     pill.classList.toggle("live", live);
@@ -450,6 +519,58 @@ export function renderVisionPageHtml(publicUrl: string): string {
     el.textContent = text;
     el.className = "msg" + (kind ? " " + kind : "");
   };
+  const setActivity = (text) => {
+    activityEl.textContent = text || "";
+  };
+  function renderFeed() {
+    feedEl.textContent = "";
+    if (feedItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "feed-empty";
+      empty.textContent = "Voice chat messages will appear here…";
+      feedEl.appendChild(empty);
+      return;
+    }
+    for (const item of feedItems) {
+      const row = document.createElement("div");
+      row.className = "feed-item " + (item.kind || "system");
+      if (item.timestamp) {
+        const ts = document.createElement("span");
+        ts.className = "feed-time";
+        try {
+          ts.textContent = new Date(item.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        } catch { ts.textContent = ""; }
+        row.appendChild(ts);
+      }
+      row.appendChild(document.createTextNode(item.text || ""));
+      feedEl.appendChild(row);
+    }
+    feedEl.scrollTop = feedEl.scrollHeight;
+  }
+  function pushFeedItem(item) {
+    if (!item || !item.text) return;
+    if (item.id && feedItems.some((x) => x.id === item.id)) return;
+    feedItems.push(item);
+    while (feedItems.length > 30) feedItems.shift();
+    renderFeed();
+  }
+  async function acquireWakeLock() {
+    try {
+      if (navigator.wakeLock && !wakeLock && !document.hidden) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      }
+    } catch {}
+  }
+  async function releaseWakeLock() {
+    try {
+      if (wakeLock) {
+        const wl = wakeLock;
+        wakeLock = null;
+        await wl.release();
+      }
+    } catch {}
+  }
 
   codeInput.addEventListener("input", () => {
     const digits = codeInput.value.replace(/\\D/g, "").slice(0, 6);
@@ -474,6 +595,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
   function showPairView(notice = "", kind = "") {
     closeSse();
     stopTracks();
+    void releaseWakeLock();
+    feedItems.length = 0;
+    setActivity("");
+    renderFeed();
     camView.classList.add("hidden");
     pairView.classList.remove("hidden");
     setStatus(false, "Not Paired");
@@ -566,9 +691,24 @@ export function renderVisionPageHtml(publicUrl: string): string {
   function connectEvents() {
     closeSse();
     sse = new EventSource("/events");
-    sse.addEventListener("ready", () => {
+    sse.addEventListener("ready", (ev) => {
       setStatus(true, "LIVE · Connected");
       setMsg(camMsg, "Ready — Teto will pull a frame only when you ask her to look.", "ok");
+      try {
+        const data = JSON.parse(ev.data) || {};
+        if (Array.isArray(data.feed)) {
+          feedItems.length = 0;
+          for (const item of data.feed) feedItems.push(item);
+          renderFeed();
+        }
+        setActivity(data.activity || "");
+      } catch {}
+    });
+    sse.addEventListener("feed", (ev) => {
+      try { pushFeedItem(JSON.parse(ev.data)); } catch {}
+    });
+    sse.addEventListener("activity", (ev) => {
+      try { setActivity((JSON.parse(ev.data) || {}).text || ""); } catch {}
     });
     sse.addEventListener("snap", (ev) => {
       let reqId = "";
@@ -604,12 +744,23 @@ export function renderVisionPageHtml(publicUrl: string): string {
     setMsg(camMsg, "Requesting camera permission…");
     try {
       await startCamera();
+      void acquireWakeLock();
       connectEvents();
     } catch (err) {
       setMsg(camMsg, err && err.message ? err.message : "Camera permission denied.", "err");
       setStatus(false, "Camera Error");
     }
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || camView.classList.contains("hidden") || intentionalStop) return;
+    void acquireWakeLock();
+    const tracks = stream ? stream.getVideoTracks() : [];
+    const needsRestart = tracks.length === 0 || tracks.some((t) => t.readyState !== "live" || t.muted);
+    if (needsRestart) {
+      void startCamera().catch(() => {});
+    }
+  });
 
   pairForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -746,6 +897,52 @@ export class VisionRelayManager {
     if (!s || s.guildId !== guildId) return false;
     if (userId && s.userId !== userId) return false;
     return true;
+  }
+
+  private matchSessionTarget(target: { guildId?: string; voiceChannelId?: string }): ActiveVisionSession | null {
+    this.expireStaleRecords();
+    const s = this.activeSession;
+    if (!s) return null;
+    if (target.guildId && s.guildId !== target.guildId) return null;
+    if (target.voiceChannelId && s.voiceChannelId !== target.voiceChannelId) return null;
+    return s;
+  }
+
+  pushFeedEvent(
+    target: { guildId?: string; voiceChannelId?: string },
+    entry: { kind: VisionFeedItem["kind"]; text: string },
+  ): void {
+    const s = this.matchSessionTarget(target);
+    if (!s) return;
+    const clean = entry.text.trim();
+    if (!clean) return;
+    const item: VisionFeedItem = {
+      id: randomUUID().slice(0, 10),
+      kind: entry.kind,
+      text: clean.slice(0, 1200),
+      timestamp: new Date().toISOString(),
+    };
+    s.feed.push(item);
+    while (s.feed.length > MAX_VISION_FEED_ITEMS) {
+      s.feed.shift();
+    }
+    if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
+      writeSseEvent(s.sseRes, "feed", item);
+    }
+  }
+
+  setLiveActivity(
+    target: { guildId?: string; voiceChannelId?: string },
+    text: string | null,
+  ): void {
+    const s = this.matchSessionTarget(target);
+    if (!s) return;
+    const next = text ? text.trim().slice(0, 160) : null;
+    if (s.liveActivity === next) return;
+    s.liveActivity = next;
+    if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
+      writeSseEvent(s.sseRes, "activity", { text: next ?? "" });
+    }
   }
 
   issuePairingCode(params: {
@@ -912,6 +1109,8 @@ export class VisionRelayManager {
     }
     s.snapWaiters.clear();
     s.latestFrame = null;
+    s.feed.length = 0;
+    s.liveActivity = null;
 
     if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
       writeSseEvent(s.sseRes, "revoked", { reason });
@@ -1079,6 +1278,8 @@ export class VisionRelayManager {
         lastFrameAtMs: 0,
         frameCount: 0,
         latestFrame: null,
+        feed: [],
+        liveActivity: null,
         sseRes: null,
         keepaliveTimer: null,
         snapWaiters: new Map(),
@@ -1135,7 +1336,11 @@ export class VisionRelayManager {
         "x-accel-buffering": "no",
       });
       session.sseRes = res;
-      writeSseEvent(res, "ready", { connectedAt: new Date(session.connectedAtMs).toISOString() });
+      writeSseEvent(res, "ready", {
+        connectedAt: new Date(session.connectedAtMs).toISOString(),
+        feed: session.feed,
+        activity: session.liveActivity ?? "",
+      });
 
       const keepalive = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
