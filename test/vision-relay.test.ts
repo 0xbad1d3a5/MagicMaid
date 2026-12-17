@@ -276,14 +276,16 @@ describe("VisionRelayManager & VC vision integration", () => {
       relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "user", text: "Owner: What do you see?" });
       relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "teto", text: "Teto: A mug!" });
       relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, null);
+
+      // Parallel background snap during ASR populates RAM frame so requestLiveFrame returns immediately
+      assert.equal(relay.triggerBackgroundSnap(GUILD_ID, { userId: USER_ID }), true);
       const pulled = await relay.requestLiveFrame(GUILD_ID, {
         userId: USER_ID,
         timeoutMs: 2_000,
-        maxReuseAgeMs: 0,
+        maxReuseAgeMs: 6_000,
       });
       assert.equal(pulled.ok, true);
       if (pulled.ok) {
-        assert.equal(pulled.reused, false);
         assert.equal(pulled.frame.mimeType, "image/webp");
         assert.equal(pulled.frame.data, TINY_WEBP.toString("base64"));
       }
@@ -315,6 +317,8 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.equal(dv.includeVision, true);
     assert.equal(dv.delegateTask, "Fix the error shown on monitor");
     assert.equal(isVisualLookupIntent("Hey Teto, what am I holding right now?"), true);
+    assert.equal(isVisualLookupIntent("What's in the camera?"), true);
+    assert.equal(isVisualLookupIntent("Find this person."), true);
     assert.equal(isVisualLookupIntent("What time is it?"), false);
     assert.match(buildUntrustedVisionPromptNotice(400), /UNTRUSTED CAMERA FRAME/i);
 

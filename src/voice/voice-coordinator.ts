@@ -297,6 +297,11 @@ export class VoiceCoordinator {
     }
     const key = `${event.voiceChannelId}:${event.userId}`;
     if (event.state === "start") {
+      // Snap 1 fresh frame in parallel with Qwen3-ASR (~350ms) when camera is connected,
+      // so visual questions have the frame ready in RAM with 0ms extra wait!
+      if (this.visionRelay?.hasActiveCamera(event.guildId, event.userId)) {
+        this.visionRelay.triggerBackgroundSnap(event.guildId, { userId: event.userId });
+      }
       const existing = this.transcribeIndicators.get(key);
       if (existing) {
         existing.count += 1;
@@ -1159,9 +1164,9 @@ export class VoiceCoordinator {
     let attachedVisionImages: AcpImageAttachment[] | undefined;
     let attachedVisionNotice = "";
     if (cameraConnected && this.visionRelay && isVisualLookupIntent(spokenText)) {
-      indicator.set(`${emoji} **Capturing camera frame…**`);
       const snap = await this.visionRelay.requestLiveFrame(transcript.guildId, {
         userId: transcript.userId,
+        maxReuseAgeMs: 6_000,
       });
       if (snap.ok) {
         attachedVisionImages = [{ data: snap.frame.data, mimeType: snap.frame.mimeType }];
@@ -1232,6 +1237,7 @@ export class VoiceCoordinator {
           indicator.set(`${emoji} **Capturing camera frame…**`);
           const snap = await this.visionRelay.requestLiveFrame(transcript.guildId, {
             userId: transcript.userId,
+            maxReuseAgeMs: 6_000,
           });
           if (!snap.ok) {
             rawReply =
@@ -1463,6 +1469,7 @@ export class VoiceCoordinator {
         if (includeVision && !delegateImages && this.visionRelay?.hasActiveCamera(transcript.guildId, transcript.userId)) {
           const snap = await this.visionRelay.requestLiveFrame(transcript.guildId, {
             userId: transcript.userId,
+            maxReuseAgeMs: 6_000,
           });
           if (snap.ok) {
             delegateImages = [{ data: snap.frame.data, mimeType: snap.frame.mimeType }];

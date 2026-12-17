@@ -114,6 +114,7 @@ interface ActiveVisionSession {
   sseRes: ServerResponse | null;
   keepaliveTimer: ReturnType<typeof setInterval> | null;
   snapWaiters: Map<string, PendingSnapWaiter>;
+  inFlightSnap: { startedAtMs: number; promise: Promise<VisionFrameSnapshot | null> } | null;
 }
 
 export interface VisionRelayOptions {
@@ -634,7 +635,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     requestAnimationFrame(() => setTimeout(() => flash.classList.remove("on"), 90));
   }
 
-  async function captureAndUpload(requestId = "") {
+  async function captureAndUpload(requestId = "", silent = false) {
     if (snapping || !stream || !video.videoWidth || !video.videoHeight) return;
     snapping = true;
     snapBtn.disabled = true;
@@ -660,7 +661,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
       }
       if (!blob) throw new Error("Could not encode camera frame.");
 
-      triggerFlash();
+      if (!silent) triggerFlash();
       const headers = { "content-type": "image/jpeg" };
       if (requestId) headers["x-vision-request-id"] = requestId;
       const res = await fetch("/frame", {
@@ -712,9 +713,14 @@ export function renderVisionPageHtml(publicUrl: string): string {
     });
     sse.addEventListener("snap", (ev) => {
       let reqId = "";
-      try { reqId = (JSON.parse(ev.data) || {}).requestId || ""; } catch {}
-      setMsg(camMsg, "Teto is taking a look…");
-      void captureAndUpload(reqId);
+      let silent = false;
+      try {
+        const d = JSON.parse(ev.data) || {};
+        reqId = d.requestId || "";
+        silent = Boolean(d.silent);
+      } catch {}
+      if (!silent) setMsg(camMsg, "Teto is taking a look…");
+      void captureAndUpload(reqId, silent);
     });
     sse.addEventListener("revoked", (ev) => {
       let reason = "VC session ended.";
@@ -999,6 +1005,68 @@ export class VisionRelayManager {
     }
   }
 
+  /**
+   * Fires a non-blocking single-frame snap over SSE (e.g. in parallel with Qwen3-ASR) so a fresh
+   * frame is already sitting in RAM by the time the transcript arrives. Reuses any snap already
+   * in flight to avoid duplicate uploads.
+   */
+  triggerBackgroundSnap(
+    guildId: string,
+    options: { userId?: string; timeoutMs?: number } = {},
+  ): boolean {
+    this.expireStaleRecords();
+    const session = this.activeSession;
+    if (!session || session.guildId !== guildId || (options.userId && session.userId !== options.userId)) {
+      return false;
+    }
+    if (!session.sseRes || session.sseRes.writableEnded || session.sseRes.destroyed) {
+      return false;
+    }
+    if (session.inFlightSnap) {
+      return true;
+    }
+    if (session.latestFrame && Date.now() - session.latestFrame.capturedAtMs < 400) {
+      return true;
+    }
+    void this.startSnapRequest(session, options.timeoutMs ?? DEFAULT_SNAP_TIMEOUT_MS, true);
+    return true;
+  }
+
+  private startSnapRequest(
+    session: ActiveVisionSession,
+    timeoutMs: number,
+    silent = false,
+  ): Promise<VisionFrameSnapshot | null> {
+    if (session.inFlightSnap) {
+      return session.inFlightSnap.promise;
+    }
+    const requestId = randomUUID().slice(0, 12);
+    const startedAtMs = Date.now();
+    const promise = new Promise<VisionFrameSnapshot | null>((resolve) => {
+      const timer = setTimeout(() => {
+        session.snapWaiters.delete(requestId);
+        if (session.inFlightSnap?.promise === promise) {
+          session.inFlightSnap = null;
+        }
+        resolve(null);
+      }, timeoutMs);
+      timer.unref();
+      session.snapWaiters.set(requestId, {
+        requestId,
+        resolve: (frame) => {
+          if (session.inFlightSnap?.promise === promise) {
+            session.inFlightSnap = null;
+          }
+          resolve(frame);
+        },
+        timer,
+      });
+      writeSseEvent(session.sseRes!, "snap", { requestId, ...(silent ? { silent: true } : {}) });
+    });
+    session.inFlightSnap = { startedAtMs, promise };
+    return promise;
+  }
+
   async requestLiveFrame(
     guildId: string,
     options: { userId?: string; timeoutMs?: number; maxReuseAgeMs?: number } = {},
@@ -1019,22 +1087,32 @@ export class VisionRelayManager {
       };
     }
 
+    if (session.inFlightSnap) {
+      const frame = await session.inFlightSnap.promise;
+      if (frame) {
+        return {
+          ok: true,
+          frame,
+          ageMs: Math.max(0, Date.now() - frame.capturedAtMs),
+          reused: false,
+        };
+      }
+      if (session.latestFrame && Date.now() - session.latestFrame.capturedAtMs <= maxReuse) {
+        return {
+          ok: true,
+          frame: session.latestFrame,
+          ageMs: Date.now() - session.latestFrame.capturedAtMs,
+          reused: true,
+        };
+      }
+    }
+
     if (!session.sseRes || session.sseRes.writableEnded || session.sseRes.destroyed) {
       return { ok: false, reason: "browser_disconnected" };
     }
 
     const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_SNAP_TIMEOUT_MS);
-    const requestId = randomUUID().slice(0, 12);
-
-    const frame = await new Promise<VisionFrameSnapshot | null>((resolve) => {
-      const timer = setTimeout(() => {
-        session.snapWaiters.delete(requestId);
-        resolve(null);
-      }, timeoutMs);
-      timer.unref();
-      session.snapWaiters.set(requestId, { requestId, resolve, timer });
-      writeSseEvent(session.sseRes!, "snap", { requestId });
-    });
+    const frame = await this.startSnapRequest(session, timeoutMs, false);
 
     if (!frame) {
       return { ok: false, reason: "timeout" };
@@ -1108,6 +1186,7 @@ export class VisionRelayManager {
       waiter.resolve(null);
     }
     s.snapWaiters.clear();
+    s.inFlightSnap = null;
     s.latestFrame = null;
     s.feed.length = 0;
     s.liveActivity = null;
@@ -1283,6 +1362,7 @@ export class VisionRelayManager {
         sseRes: null,
         keepaliveTimer: null,
         snapWaiters: new Map(),
+        inFlightSnap: null,
       };
       this.activeSession = session;
       this.log(`Camera paired for user ${session.userId} in VC <#${session.voiceChannelId}> (ip=${ip})`);
