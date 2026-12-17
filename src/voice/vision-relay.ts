@@ -754,13 +754,32 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   }
 
+  let resumeTimer = null;
+  let wasHidden = false;
+
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden || camView.classList.contains("hidden") || intentionalStop) return;
+    if (camView.classList.contains("hidden") || intentionalStop) return;
+    if (document.hidden) {
+      wasHidden = true;
+      if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null; }
+      return;
+    }
     void acquireWakeLock();
-    const tracks = stream ? stream.getVideoTracks() : [];
-    const needsRestart = tracks.length === 0 || tracks.some((t) => t.readyState !== "live" || t.muted);
-    if (needsRestart) {
-      void startCamera().catch(() => {});
+    if (wasHidden) {
+      wasHidden = false;
+      if (resumeTimer) clearTimeout(resumeTimer);
+      // Android Chromium/Brave often leaves track.readyState === "live" on a frozen Camera2 surface
+      // after app switching; briefly delay then always re-open getUserMedia so the feed unfreezes.
+      resumeTimer = setTimeout(() => {
+        resumeTimer = null;
+        if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop) {
+          void startCamera()
+            .then(() => { setMsg(camMsg, "Camera resumed.", "ok"); })
+            .catch((err) => {
+              setMsg(camMsg, err && err.message ? err.message : "Could not resume camera.", "err");
+            });
+        }
+      }, 250);
     }
   });
 
