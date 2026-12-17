@@ -37,93 +37,114 @@ function extractCookiePair(setCookieHeader: string | null): string {
   return setCookieHeader.split(";")[0] ?? "";
 }
 
+async function pairViaBrowserEmoji(
+  relay: VisionRelayManager,
+  url: string,
+  messageIdRef: { id: string },
+  code: string,
+  ip = "203.0.113.10",
+  https = false,
+): Promise<{ cookie: string; setCookie: string; requestId: string; claimToken: string }> {
+  const reqRes = await fetch(`${url}/pair`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "cf-connecting-ip": ip,
+      ...(https ? { "x-forwarded-proto": "https" } : {}),
+    },
+    body: JSON.stringify({ mode: "confirm", code }),
+  });
+  assert.equal(reqRes.status, 200);
+  const reqData = (await reqRes.json()) as { requestId: string; claimToken: string };
+  assert.equal(
+    relay.handleReactionConfirm({
+      guildId: GUILD_ID,
+      channelId: VOICE_CHANNEL_ID,
+      messageId: messageIdRef.id,
+      userId: USER_ID,
+      emojiName: "✅",
+      isBot: false,
+    }),
+    true,
+  );
+  const claimRes = await fetch(`${url}/pair`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "cf-connecting-ip": ip,
+      ...(https ? { "x-forwarded-proto": "https" } : {}),
+    },
+    body: JSON.stringify({ mode: "claim", requestId: reqData.requestId, claimToken: reqData.claimToken }),
+  });
+  assert.equal(claimRes.status, 200);
+  const setCookie = claimRes.headers.get("set-cookie") ?? "";
+  return {
+    cookie: extractCookiePair(setCookie),
+    setCookie,
+    requestId: reqData.requestId,
+    claimToken: reqData.claimToken,
+  };
+}
+
 describe("VisionRelayManager & VC vision integration", () => {
-  it("enforces single-use 6-digit pairing, 3-failure lockout, CF-Connecting-IP rate limit, Secure HttpOnly cookie, and single active stream", async () => {
+  it("removes manual Teto code entry, enforces CF-Connecting-IP rate limit, Secure HttpOnly cookie, and single active stream", async () => {
+    const msgRef = { id: "" };
+    let seq = 0;
     const relay = new VisionRelayManager({
       host: "127.0.0.1",
       port: 0,
       publicUrl: "https://teto.example.com",
       pairTtlMs: 60_000,
+      getActiveVcTarget: () => ({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        allowedUserIds: [USER_ID],
+      }),
+      onBrowserPairRequested: async () => {
+        msgRef.id = `confirm-msg-${++seq}`;
+        return { messageId: msgRef.id };
+      },
     });
     const { url } = await relay.start();
 
     try {
-      // Root HTML page renders camera UI without stop button or footer blurb
+      // Root HTML page has only Connect Camera button — no manual code entry, stop button, or footer blurb
       const home = await fetch(`${url}/`);
       assert.equal(home.status, 200);
       const html = await home.text();
       assert.match(html, /Teto Vision/);
+      assert.match(html, /Connect Camera/);
       assert.match(html, />Ask<\/button>/);
+      assert.doesNotMatch(html, /Or enter a code from Teto/i);
+      assert.doesNotMatch(html, /codeInput/);
       assert.doesNotMatch(html, /Stop Camera/);
       assert.doesNotMatch(html, /On-demand only/i);
+      assert.equal(formatCodeForSpeech("482915"), "4 8 2, 9 1 5");
 
       // Unknown path returns 404
       const unknown = await fetch(`${url}/mcp`);
       assert.equal(unknown.status, 404);
 
-      // Issue code #1 and fail 3 times -> code invalidated on 3rd failure
-      const p1 = relay.issuePairingCode({
-        guildId: GUILD_ID,
-        userId: USER_ID,
-        voiceChannelId: VOICE_CHANNEL_ID,
-      });
-      assert.match(p1.code, /^\d{6}$/);
-      assert.match(p1.formattedCode, /^\d{3}-\d{3}$/);
-      assert.equal(formatCodeForSpeech("482915"), "4 8 2, 9 1 5");
-
-      for (let i = 0; i < 3; i += 1) {
-        const bad = await fetch(`${url}/pair`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "cf-connecting-ip": "203.0.113.10",
-            "x-forwarded-proto": "https",
-          },
-          body: JSON.stringify({ code: "000000" }),
-        });
-        assert.equal(bad.status, 403);
-      }
-
-      // Correct code #1 must now fail because it was invalidated after 3 failures
-      const afterLockout = await fetch(`${url}/pair`, {
+      // Legacy manual code pairing mode is completely disabled (400)
+      const legacyManual = await fetch(`${url}/pair`, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "cf-connecting-ip": "203.0.113.11",
-          "x-forwarded-proto": "https",
-        },
-        body: JSON.stringify({ code: p1.code }),
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({ code: "482915" }),
       });
-      assert.equal(afterLockout.status, 403);
+      assert.equal(legacyManual.status, 400);
 
-      // Issue code #2 and pair cleanly over HTTPS -> __Host-teto_vision HttpOnly Secure SameSite=Strict
-      const p2 = relay.issuePairingCode({
-        guildId: GUILD_ID,
-        userId: USER_ID,
-        voiceChannelId: VOICE_CHANNEL_ID,
-      });
-      const pairOk = await fetch(`${url}/pair`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "cf-connecting-ip": "203.0.113.12",
-          "x-forwarded-proto": "https",
-        },
-        body: JSON.stringify({ code: p2.formattedCode }),
-      });
-      assert.equal(pairOk.status, 200);
-      const setCookie1 = pairOk.headers.get("set-cookie") ?? "";
-      assert.match(setCookie1, /^__Host-teto_vision=[A-Za-z0-9_-]{32,};/);
-      assert.match(setCookie1, /HttpOnly/i);
-      assert.match(setCookie1, /Secure/i);
-      assert.match(setCookie1, /SameSite=Strict/i);
-      const cookie1 = extractCookiePair(setCookie1);
+      // Pair #1 over HTTPS -> __Host-teto_vision HttpOnly Secure SameSite=Strict
+      const p1 = await pairViaBrowserEmoji(relay, url, msgRef, "482915", "203.0.113.12", true);
+      assert.match(p1.setCookie, /^__Host-teto_vision=[A-Za-z0-9_-]{32,};/);
+      assert.match(p1.setCookie, /HttpOnly/i);
+      assert.match(p1.setCookie, /Secure/i);
+      assert.match(p1.setCookie, /SameSite=Strict/i);
 
-      // Single-use: replaying code #2 fails
+      // Single-use claim: replaying claimToken fails
       const replay = await fetch(`${url}/pair`, {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.13" },
-        body: JSON.stringify({ code: p2.code }),
+        body: JSON.stringify({ mode: "claim", requestId: p1.requestId, claimToken: p1.claimToken }),
       });
       assert.equal(replay.status, 403);
 
@@ -132,29 +153,19 @@ describe("VisionRelayManager & VC vision integration", () => {
         await fetch(`${url}/pair`, {
           method: "POST",
           headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77" },
-          body: JSON.stringify({ code: "111111" }),
+          body: JSON.stringify({ mode: "confirm", code: "111111" }),
         });
       }
       const rateLimited = await fetch(`${url}/pair`, {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77" },
-        body: JSON.stringify({ code: "111111" }),
+        body: JSON.stringify({ mode: "confirm", code: "111111" }),
       });
       assert.equal(rateLimited.status, 429);
 
-      // Single active camera stream: pairing code #3 revokes cookie1 immediately
-      const p3 = relay.issuePairingCode({
-        guildId: GUILD_ID,
-        userId: USER_ID,
-        voiceChannelId: VOICE_CHANNEL_ID,
-      });
-      const pair2 = await fetch(`${url}/pair`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.14" },
-        body: JSON.stringify({ code: p3.code }),
-      });
-      assert.equal(pair2.status, 200);
-      const stOld = await fetch(`${url}/status`, { headers: { cookie: cookie1 } });
+      // Single active camera stream: pairing #2 revokes cookie1 immediately
+      await pairViaBrowserEmoji(relay, url, msgRef, "654321", "203.0.113.14", true);
+      const stOld = await fetch(`${url}/status`, { headers: { cookie: p1.cookie } });
       assert.deepEqual(await stOld.json(), { paired: false, frame_count: 0 });
     } finally {
       await relay.close();
@@ -166,21 +177,24 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.equal(verifyImageMagicBytes(TINY_WEBP, "image/webp"), true);
     assert.equal(verifyImageMagicBytes(Buffer.from("not-an-image"), "image/jpeg"), false);
 
-    const relay = new VisionRelayManager({ host: "127.0.0.1", port: 0 });
+    const msgRef = { id: "" };
+    const relay = new VisionRelayManager({
+      host: "127.0.0.1",
+      port: 0,
+      getActiveVcTarget: () => ({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        allowedUserIds: [USER_ID],
+      }),
+      onBrowserPairRequested: async () => {
+        msgRef.id = "sse-msg-1";
+        return { messageId: msgRef.id };
+      },
+    });
     const { url } = await relay.start();
 
     try {
-      const p = relay.issuePairingCode({
-        guildId: GUILD_ID,
-        userId: USER_ID,
-        voiceChannelId: VOICE_CHANNEL_ID,
-      });
-      const pairRes = await fetch(`${url}/pair`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: p.code }),
-      });
-      const cookie = extractCookiePair(pairRes.headers.get("set-cookie"));
+      const { cookie } = await pairViaBrowserEmoji(relay, url, msgRef, "222333");
 
       // Unauthenticated upload -> 401
       const unauth = await fetch(`${url}/frame`, {
@@ -325,7 +339,21 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.match(buildUntrustedVisionPromptNotice(400), /UNTRUSTED CAMERA FRAME/i);
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vision-vc-"));
-    const relay = new VisionRelayManager({ host: "127.0.0.1", port: 0, publicUrl: "https://teto.example.com" });
+    const msgRef = { id: "" };
+    const relay = new VisionRelayManager({
+      host: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://teto.example.com",
+      getActiveVcTarget: () => ({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        allowedUserIds: [USER_ID],
+      }),
+      onBrowserPairRequested: async () => {
+        msgRef.id = "vc-pair-msg-1";
+        return { messageId: msgRef.id };
+      },
+    });
     const { url } = await relay.start();
 
     const sentMessages: Array<{ channelId: string; content: string }> = [];
@@ -461,7 +489,7 @@ describe("VisionRelayManager & VC vision integration", () => {
     });
 
     try {
-      // 1. User runs !camera in VC chat -> receives 6-digit pairing code & spoken code
+      // 1. User runs !camera in VC chat -> receives teto.example.com link (no bypass code issued)
       const camEvent: DiscordEventRecord = {
         guild_id: GUILD_ID,
         channel_id: VOICE_CHANNEL_ID,
@@ -477,24 +505,13 @@ describe("VisionRelayManager & VC vision integration", () => {
       bridge.handleEvent(camEvent, BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
 
-      const pairMsg = sentMessages.find((m) => /Camera Pairing Code/i.test(m.content));
-      assert.ok(pairMsg, "Expected !camera to reply with pairing info");
-      const codeOnlyMsg = sentMessages.find((m) => /^\d{6}$/.test(m.content.trim()));
-      assert.ok(codeOnlyMsg, "Expected 6-digit pairing code in its own standalone message");
-      const codeStr = codeOnlyMsg.content.trim();
-      assert.ok(
-        pairMsg.content.includes(`https://teto.example.com/#code=${codeStr}`),
-        "Expected #code= auto-fill link",
-      );
+      const pairMsg = sentMessages.find((m) => m.content.includes("https://teto.example.com"));
+      assert.ok(pairMsg, "Expected !camera to reply with teto.example.com link");
+      assert.match(pairMsg.content, /Connect Camera/i);
+      assert.ok(!sentMessages.some((m) => /^\d{6}$/.test(m.content.trim())), "Must not emit Teto-issued codes");
 
-      // 2. Pair and upload a fresh frame
-      const pairRes = await fetch(`${url}/pair`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: codeStr }),
-      });
-      assert.equal(pairRes.status, 200);
-      const cookie = extractCookiePair(pairRes.headers.get("set-cookie"));
+      // 2. Pair via browser-generated code + ✅ reaction and upload a fresh frame
+      const { cookie } = await pairViaBrowserEmoji(relay, url, msgRef, "314159");
       const up = await fetch(`${url}/frame`, {
         method: "POST",
         headers: { cookie, "content-type": "image/jpeg" },
@@ -540,23 +557,26 @@ describe("VisionRelayManager & VC vision integration", () => {
   it("persists hashed session token across server reloads and revokes only once user leaves VC", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vision-persist-"));
     const stateFilePath = path.join(tmpDir, "vision-session.json");
-    const relay1 = new VisionRelayManager({ host: "127.0.0.1", port: 0, stateFilePath });
+    const msgRef = { id: "" };
+    const relay1 = new VisionRelayManager({
+      host: "127.0.0.1",
+      port: 0,
+      stateFilePath,
+      getActiveVcTarget: () => ({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        allowedUserIds: [USER_ID],
+      }),
+      onBrowserPairRequested: async () => {
+        msgRef.id = "persist-msg-1";
+        return { messageId: msgRef.id };
+      },
+    });
     const { url: url1 } = await relay1.start();
 
     let relay2: VisionRelayManager | null = null;
     try {
-      const p = relay1.issuePairingCode({
-        guildId: GUILD_ID,
-        userId: USER_ID,
-        voiceChannelId: VOICE_CHANNEL_ID,
-      });
-      const pairRes = await fetch(`${url1}/pair`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: p.code }),
-      });
-      assert.equal(pairRes.status, 200);
-      const cookie = extractCookiePair(pairRes.headers.get("set-cookie"));
+      const { cookie } = await pairViaBrowserEmoji(relay1, url1, msgRef, "888999");
 
       // Graceful reload preserves session token hash on disk without revoking
       await relay1.close({ preserveSession: true });

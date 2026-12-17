@@ -1278,24 +1278,10 @@ export class VoiceCoordinator {
           }
           return;
         }
-        const pairInfo = this.visionRelay.issuePairingCode({
-          guildId: transcript.guildId,
-          userId: transcript.userId,
-          voiceChannelId: transcript.voiceChannelId,
-        });
-        const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
-        const spokenPair = `Your camera pairing code for ${spokenDomain} is ${pairInfo.spokenCode}. It expires in two minutes, Goshujin-sama.`;
-        const pairAudit = `📷 **Camera Pairing Code** *(expires in ${pairInfo.ttlSeconds}s, single-use)*\n🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`;
-        const postPairMessages = () => {
-          void this.deps.client
-            .sendMessage(transcript.voiceChannelId, pairAudit, { silent: true })
-            .then(() =>
-              this.deps.client.sendMessage(transcript.voiceChannelId, pairInfo.code, {
-                silent: true,
-              }),
-            )
-            .catch(() => {});
-        };
+        const publicUrl = this.visionRelay.publicUrl;
+        const spokenDomain = publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
+        const spokenPair = `Open ${spokenDomain}, tap Connect Camera, and tap the checkmark in voice chat to confirm, Goshujin-sama.`;
+        const pairAudit = `📷 Open ${publicUrl}, tap **Connect Camera**, then react ✅ on the matching code in this chat.`;
         indicatorHandedOff = true;
         indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
         let pairPosted = false;
@@ -1303,7 +1289,9 @@ export class VoiceCoordinator {
           if (pairPosted) return;
           pairPosted = true;
           void indicator.clear().finally(() => {
-            postPairMessages();
+            void this.deps.client
+              .sendMessage(transcript.voiceChannelId, pairAudit, { silent: true })
+              .catch(() => {});
           });
         };
         void this.voiceManager
@@ -1683,7 +1671,7 @@ export class VoiceCoordinator {
           event.channel_id,
           active
             ? `📷 Camera **connected** (${active.sse_connected ? "live SSE" : "reconnecting"} · ${active.frame_count} frame(s) captured) · ${st.public_url}`
-            : `📷 Camera **not connected**. Join VC and run \`!camera\` to get a 6-digit pairing code.`,
+            : `📷 Camera **not connected**. Open ${st.public_url}, tap **Connect Camera**, and react ✅ in VC chat.`,
           event.id,
         );
         return;
@@ -1692,32 +1680,18 @@ export class VoiceCoordinator {
       if (!session || !userVcId || userVcId !== session.voice_channel_id) {
         await this.deps.safeSendReply(
           event.channel_id,
-          "Join a voice channel with Teto first — camera pairing codes can only be issued while you are actively in VC.",
+          "Join a voice channel with Teto first — camera pairing only works while you are actively in VC.",
           event.id,
         );
         return;
       }
 
-      const pairInfo = this.visionRelay.issuePairingCode({
-        guildId: event.guild_id,
-        userId: event.author.id,
-        voiceChannelId: session.voice_channel_id,
-      });
+      const publicUrl = this.visionRelay.publicUrl;
       await this.deps.safeSendReply(
         event.channel_id,
-        `📷 **Camera Pairing Code** *(single-use, expires in ${pairInfo.ttlSeconds}s, auto-revokes when you leave VC)*\n🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
+        `📷 Open ${publicUrl}, tap **Connect Camera**, then react ✅ on the matching code in <#${session.voice_channel_id}> to pair *(auto-revokes when you leave VC)*.`,
         event.id,
       );
-      await this.deps.client
-        .sendMessage(event.channel_id, pairInfo.code, { silent: true })
-        .catch(() => {});
-      const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
-      void this.voiceManager
-        .speak(
-          event.guild_id,
-          `Your camera pairing code for ${spokenDomain} is ${pairInfo.spokenCode}.`,
-        )
-        .catch(() => {});
       return;
     }
   }

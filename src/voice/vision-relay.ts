@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { atomicWriteFileSync } from "../fs-utils.js";
@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-emoji-pair-v3";
+const VISION_UI_VERSION = "2026-12-16-emoji-only-v4";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -86,16 +86,6 @@ export type VisionFrameRequestResult =
       ok: false;
       reason: "not_paired" | "browser_disconnected" | "timeout";
     };
-
-interface PendingPairRecord {
-  code: string;
-  guildId: string;
-  userId: string;
-  voiceChannelId: string;
-  createdAtMs: number;
-  expiresAtMs: number;
-  failedAttempts: number;
-}
 
 interface PendingBrowserPairRecord {
   requestId: string;
@@ -542,20 +532,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
   .confirm-hint { font-size: 0.85rem; color: var(--muted); line-height: 1.4; }
   .full-btn { width: 100%; padding: 13px 16px; font-size: 1rem; margin-bottom: 10px; }
-  details.manual-pair {
-    margin-top: 14px;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-  }
-  details.manual-pair summary {
-    cursor: pointer;
-    font-size: 0.84rem;
-    color: var(--muted);
-    user-select: none;
-    list-style: none;
-  }
-  details.manual-pair summary::-webkit-details-marker { display: none; }
-  details.manual-pair[open] summary { margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -575,16 +551,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
       </div>
       <button id="reqPairBtn" type="button" class="full-btn">Connect Camera</button>
       <div id="pairMsg" class="msg"></div>
-
-      <details id="manualPairDetails" class="manual-pair">
-        <summary>Or enter a code from Teto ▾</summary>
-        <form id="pairForm" autocomplete="off">
-          <div class="code-row">
-            <input id="codeInput" type="text" inputmode="numeric" maxlength="7" placeholder="123-456" aria-label="6-digit pairing code" required />
-            <button id="pairBtn" type="submit">Pair</button>
-          </div>
-        </form>
-      </details>
     </section>
 
     <section id="camView" class="hidden">
@@ -615,10 +581,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const confirmBox = document.getElementById("confirmBox");
   const confirmCode = document.getElementById("confirmCode");
   const confirmHint = document.getElementById("confirmHint");
-  const manualPairDetails = document.getElementById("manualPairDetails");
-  const pairForm = document.getElementById("pairForm");
-  const codeInput = document.getElementById("codeInput");
-  const pairBtn = document.getElementById("pairBtn");
   const pairMsg = document.getElementById("pairMsg");
   const camMsg = document.getElementById("camMsg");
   const pill = document.getElementById("pill");
@@ -701,11 +663,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     } catch {}
   }
 
-  codeInput.addEventListener("input", () => {
-    const digits = codeInput.value.replace(/\\D/g, "").slice(0, 6);
-    codeInput.value = digits.length > 3 ? digits.slice(0, 3) + "-" + digits.slice(3) : digits;
-  });
-
   function stopTracks() {
     if (stream) {
       for (const track of stream.getTracks()) track.stop();
@@ -750,7 +707,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     reqPairBtn.textContent = "Connect Camera";
     setStatus(false, "Not Paired");
     setMsg(pairMsg, notice, kind);
-    codeInput.value = "";
   }
 
   async function startCamera() {
@@ -1032,36 +988,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
-  pairForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    stopPairPolling();
-    const digits = codeInput.value.replace(/\\D/g, "");
-    if (digits.length !== 6) {
-      setMsg(pairMsg, "Enter the 6-digit pairing code.", "err");
-      return;
-    }
-    pairBtn.disabled = true;
-    setMsg(pairMsg, "Pairing…");
-    try {
-      const res = await fetch("/pair", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: digits }),
-        credentials: "same-origin",
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setMsg(pairMsg, data.error || ("Pairing failed (" + res.status + ")"), "err");
-        return;
-      }
-      await enterCameraMode();
-    } catch {
-      setMsg(pairMsg, "Network error while pairing.", "err");
-    } finally {
-      pairBtn.disabled = false;
-    }
-  });
-
   snapBtn.addEventListener("click", () => { void captureAndUpload("", false, true); });
 
   flipBtn.addEventListener("click", async () => {
@@ -1079,21 +1005,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     closeSse();
   });
 
-  // Pre-fill code from client-only URL fragment (#code=123456) and scrub it from the address bar immediately
-  function applyHashCode() {
-    try {
-      const hashMatch = /code=(\\d{6})/.exec(window.location.hash || "");
-      if (hashMatch) {
-        const d = hashMatch[1];
-        codeInput.value = d.slice(0, 3) + "-" + d.slice(3);
-        if (manualPairDetails) manualPairDetails.open = true;
-        history.replaceState(null, "", window.location.pathname);
-      }
-    } catch {}
-  }
-  applyHashCode();
-  window.addEventListener("hashchange", applyHashCode);
-
   // Check if this browser already has an active paired session cookie
   fetch("/status", { credentials: "same-origin" })
     .then((r) => r.json())
@@ -1110,7 +1021,6 @@ export class VisionRelayManager {
   private readonly port: number;
   readonly publicUrl: string;
   private readonly pairTtlMs: number;
-  private readonly maxPairFailures: number;
   private readonly stateFilePath?: string;
   private readonly getActiveVcTarget?: VisionRelayOptions["getActiveVcTarget"];
   private readonly onBrowserPairRequested?: VisionRelayOptions["onBrowserPairRequested"];
@@ -1122,7 +1032,6 @@ export class VisionRelayManager {
 
   private server: Server | null = null;
   private boundPort: number;
-  private pendingPair: PendingPairRecord | null = null;
   private pendingBrowserPair: PendingBrowserPairRecord | null = null;
   private activeSession: ActiveVisionSession | null = null;
   private readonly pairAttemptsByIp = new Map<string, number[]>();
@@ -1134,7 +1043,6 @@ export class VisionRelayManager {
     this.boundPort = this.port;
     this.publicUrl = (options.publicUrl?.trim() || DEFAULT_VISION_PUBLIC_URL).replace(/\/+$/, "");
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
-    this.maxPairFailures = Math.max(1, options.maxPairFailures ?? MAX_PAIR_FAILURES);
     this.stateFilePath = options.stateFilePath;
     this.getActiveVcTarget = options.getActiveVcTarget;
     this.onBrowserPairRequested = options.onBrowserPairRequested;
@@ -1271,7 +1179,7 @@ export class VisionRelayManager {
       host: this.host,
       port: this.boundPort,
       public_url: this.publicUrl,
-      pending_pair: Boolean(this.pendingPair || this.pendingBrowserPair?.status === "pending"),
+      pending_pair: Boolean(this.pendingBrowserPair?.status === "pending"),
       active_session: s
         ? {
             guild_id: s.guildId,
@@ -1339,40 +1247,6 @@ export class VisionRelayManager {
     if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
       writeSseEvent(s.sseRes, "activity", { text: next ?? "" });
     }
-  }
-
-  issuePairingCode(params: {
-    guildId: string;
-    userId: string;
-    voiceChannelId: string;
-  }): VisionPairingCodeInfo {
-    this.expireStaleRecords();
-    const code = String(randomInt(100_000, 1_000_000));
-    const now = Date.now();
-    const expiresAtMs = now + this.pairTtlMs;
-    this.pendingPair = {
-      code,
-      guildId: params.guildId,
-      userId: params.userId,
-      voiceChannelId: params.voiceChannelId,
-      createdAtMs: now,
-      expiresAtMs,
-      failedAttempts: 0,
-    };
-    this.log(
-      `Issued 6-digit vision pairing code for user ${params.userId} in VC <#${params.voiceChannelId}> (TTL ${Math.round(this.pairTtlMs / 1000)}s)`,
-    );
-    return {
-      code,
-      formattedCode: formatCodeDigits(code),
-      spokenCode: formatCodeForSpeech(code),
-      guildId: params.guildId,
-      userId: params.userId,
-      voiceChannelId: params.voiceChannelId,
-      publicUrl: this.publicUrl,
-      expiresAtMs,
-      ttlSeconds: Math.round(this.pairTtlMs / 1000),
-    };
   }
 
   /**
@@ -1458,10 +1332,6 @@ export class VisionRelayManager {
 
   revokeGuild(guildId: string, reason = "Left voice channel"): boolean {
     let revoked = false;
-    if (this.pendingPair && this.pendingPair.guildId === guildId) {
-      this.pendingPair = null;
-      revoked = true;
-    }
     if (this.pendingBrowserPair && this.pendingBrowserPair.guildId === guildId) {
       const old = this.pendingBrowserPair;
       this.pendingBrowserPair = null;
@@ -1490,7 +1360,6 @@ export class VisionRelayManager {
   }
 
   revokeAll(reason = "Server shutting down"): void {
-    this.pendingPair = null;
     this.pendingBrowserPair = null;
     if (this.activeSession) {
       this.destroyActiveSession(reason);
@@ -1681,9 +1550,6 @@ export class VisionRelayManager {
 
   private expireStaleRecords(): void {
     const now = Date.now();
-    if (this.pendingPair && now >= this.pendingPair.expiresAtMs) {
-      this.pendingPair = null;
-    }
     if (this.pendingBrowserPair && now >= this.pendingBrowserPair.expiresAtMs) {
       const expired = this.pendingBrowserPair;
       this.pendingBrowserPair = null;
@@ -2051,47 +1917,8 @@ export class VisionRelayManager {
         return;
       }
 
-      // Mode 3 (legacy/fallback): Manual 6-digit code issued by Teto (!camera / spoken code)
-      const submitted =
-        typeof parsedBody.code === "string" || typeof parsedBody.code === "number"
-          ? String(parsedBody.code).replace(/\D/g, "")
-          : "";
-
-      const pending = this.pendingPair;
-      if (!pending) {
-        sendJson(res, 403, { error: "No active pairing code. Tap Connect Camera or ask Teto in VC." });
-        return;
-      }
-
-      const expectedBuf = Buffer.from(pending.code, "utf8");
-      const actualBuf = Buffer.from(submitted.padEnd(pending.code.length, "x").slice(0, pending.code.length), "utf8");
-      const matches = submitted.length === pending.code.length && timingSafeEqual(expectedBuf, actualBuf);
-
-      if (!matches) {
-        pending.failedAttempts += 1;
-        const remaining = this.maxPairFailures - pending.failedAttempts;
-        if (remaining <= 0) {
-          this.pendingPair = null;
-          this.log(`Invalidated pairing code after ${this.maxPairFailures} failed attempts (ip=${ip})`);
-          sendJson(res, 403, { error: "Pairing code invalidated after too many failed attempts. Request a new code in VC." });
-        } else {
-          sendJson(res, 403, { error: `Invalid pairing code (${remaining} attempt${remaining === 1 ? "" : "s"} left).` });
-        }
-        return;
-      }
-
-      // Valid pairing code: consume single-use code & enforce 1 active camera stream at a time
-      this.pendingPair = null;
-      this.activateSessionAndRespond(
-        {
-          guildId: pending.guildId,
-          userId: pending.userId,
-          voiceChannelId: pending.voiceChannelId,
-        },
-        ip,
-        req,
-        res,
-      );
+      // Reject any other /pair mode: only browser-generated code + VC emoji confirmation is allowed.
+      sendJson(res, 400, { error: "Unsupported pairing mode. Tap Connect Camera and approve with ✅ in VC chat." });
       return;
     }
 

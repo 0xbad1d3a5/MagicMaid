@@ -2336,7 +2336,7 @@ export class CopilotBridge {
       "• `!mute` / `!unmute` — Silence or re-enable spoken TTS replies in VC (still listens)",
       "• `!say <text>` *(VC chat only)* — Speak text verbatim in VC without calling the LLM",
       "  *Example:* `!say Testing one two`",
-      "• `!camera` / `!camera stop` — Get a 6-digit pairing code for VC camera vision (`teto.example.com`) or disconnect camera",
+      "• `!camera` / `!camera stop` — Show `teto.example.com` pairing link or disconnect camera",
     ].join("\n");
   }
 
