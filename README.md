@@ -209,6 +209,8 @@ Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get
 
 ### Teto Vision on mobile
 
+Say “Hey Teto, connect to the camera” to get the link in VC chat, even when a previous pairing is still saved.
+
 While in voice chat, open `https://teto.example.com`, tap **Connect Camera**, and wait for the code. You can close the tab, approve the matching code with ✅ in VC chat, and tap **Reopen Teto Vision** in the same browser within two minutes. A temporary HttpOnly cookie lets that browser resume the original request without another code. The browser must retain cookies; reopening does not extend the deadline. Leaving VC invalidates the approval.
 
 Browser camera permission is separate from pairing. If the camera cannot start, follow the displayed error guidance and tap **Retry Camera** without pairing again while the session is active.

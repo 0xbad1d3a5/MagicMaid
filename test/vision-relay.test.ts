@@ -13,6 +13,7 @@ import {
 } from "../dist/voice/vision-relay.js";
 import { filterAnswerSdpCandidates } from "../dist/voice/vision-webrtc.js";
 import {
+  isCameraLinkRequest,
   isVisualLookupIntent,
   parseVoiceDelegateDirective,
 } from "../dist/voice/bridge-voice.js";
@@ -364,6 +365,9 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.equal(isVisualLookupIntent("Find this person."), true);
     assert.equal(isVisualLookupIntent("Tell me about this picture."), true);
     assert.equal(isVisualLookupIntent("What time is it?"), false);
+    assert.equal(isCameraLinkRequest("Hey Teto, please reconnect my camera."), true);
+    assert.equal(isCameraLinkRequest("Disconnect the camera."), false);
+    assert.equal(isCameraLinkRequest("Why won't my phone connect to the camera?"), false);
     assert.match(buildUntrustedVisionPromptNotice(400), /UNTRUSTED CAMERA FRAME/i);
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vision-vc-"));
@@ -540,6 +544,26 @@ describe("VisionRelayManager & VC vision integration", () => {
 
       // 2. Pair via browser-generated code + ✅ reaction and upload a fresh frame
       const { cookie } = await pairViaBrowserEmoji(relay, url, msgRef, "314159");
+      // The pairing survives browser closure. A reconnect request must still post the link.
+      for (const text of ["Connect to the camera.", "Send me the camera link again."]) {
+        const before = sentMessages.length;
+        await bridge.handleVoiceTranscript({
+          guildId: GUILD_ID,
+          voiceChannelId: VOICE_CHANNEL_ID,
+          textChannelId: TEXT_CHANNEL_ID,
+          userId: USER_ID,
+          text,
+          language: "English",
+          durationSeconds: 1.3,
+          wakeWordDetected: true,
+        });
+        const links = sentMessages.slice(before).filter((m) => m.content.includes(relay.publicUrl));
+        assert.equal(links.length, 1);
+        assert.equal(links[0].channelId, VOICE_CHANNEL_ID);
+        assert.match(links[0].content, /Reopen/);
+        assert.match(spokenReplies.at(-1) ?? "", /link.*Goshujin-sama/);
+      }
+      assert.equal(fastCalls.length, 0);
       const up = await fetch(`${url}/frame`, {
         method: "POST",
         headers: { cookie, "content-type": "image/jpeg" },

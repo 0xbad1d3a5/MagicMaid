@@ -167,21 +167,17 @@ export function matchWakeWord(
   return { matched: false, wakeWord: null, wakeOnly: false };
 }
 
-/**
- * Returns true if the spoken utterance is an explicit short cancel/hush command
- * ("stop", "nevermind", "cancel", "shut up", "quiet", "hold on", with optional wake prefix).
- */
-export function isVoiceCancelCommand(
+function normalizeVoiceCommand(
   text: string,
   wakeWords: readonly string[] = DEFAULT_VOICE_WAKE_WORDS,
-): boolean {
+): string {
   let normalized = text
     .trim()
     .toLowerCase()
     .replace(/[.,!?;:…"'~-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!normalized) return false;
+  if (!normalized) return "";
 
   // Strip optional leading wake phrase or greeting + name ("hey teto stop" / "teto stop" -> "stop")
   let strippedWake = false;
@@ -207,9 +203,27 @@ export function isVoiceCancelCommand(
     }
   }
 
+  return normalized;
+}
+
+export function isVoiceCancelCommand(
+  text: string,
+  wakeWords: readonly string[] = DEFAULT_VOICE_WAKE_WORDS,
+): boolean {
   return /^(?:stop|stop talking|shut up|be quiet|quiet|cancel|never\s*mind|hold on|wait|pause|abort|hush)(?:\s+please)?$/i.test(
-    normalized,
+    normalizeVoiceCommand(text, wakeWords),
   );
+}
+
+export function isCameraLinkRequest(
+  text: string,
+  wakeWords: readonly string[] = DEFAULT_VOICE_WAKE_WORDS,
+): boolean {
+  const command = normalizeVoiceCommand(text, wakeWords)
+    .replace(/^(?:(?:can|could|would) you )?(?:please )?/, "")
+    .replace(/(?: again)?(?: please)?$/, "");
+  return /^(?:connect|reconnect|pair|open|reopen|start|enable|turn on)(?: me)?(?: to)? (?:(?:my|the|your) )?(?:camera|webcam|vision|teto vision)$/.test(command) ||
+    /^(?:send|show|give|get)(?: me)? (?:the |a )?(?:camera|vision|teto vision) (?:link|url|pairing code)$/.test(command);
 }
 
 /**
