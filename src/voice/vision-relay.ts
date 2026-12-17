@@ -2,6 +2,11 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { atomicWriteFileSync } from "../fs-utils.js";
+import {
+  DEFAULT_WEBRTC_PORT_RANGE,
+  DEFAULT_WEBRTC_STUN_URL,
+  VisionRtcPeer,
+} from "./vision-webrtc.js";
 
 export const DEFAULT_VISION_HOST = "127.0.0.1";
 export const DEFAULT_VISION_PORT = 3849;
@@ -20,7 +25,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-17-screen-share-v10";
+const VISION_UI_VERSION = "2026-12-17-webrtc-p2p-v11";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -59,6 +64,7 @@ export interface VisionSessionSummary {
   voice_channel_id: string;
   connected_at: string;
   sse_connected: boolean;
+  rtc_connected: boolean;
   frame_count: number;
   last_frame_at: string | null;
   last_frame_bytes: number | null;
@@ -137,6 +143,7 @@ interface ActiveVisionSession {
   feed: VisionFeedItem[];
   liveActivity: string | null;
   sseRes: ServerResponse | null;
+  rtcPeer: VisionRtcPeer | null;
   keepaliveTimer: ReturnType<typeof setInterval> | null;
   snapWaiters: Map<string, PendingSnapWaiter>;
   inFlightSnap: { startedAtMs: number; promise: Promise<VisionFrameSnapshot | null> } | null;
@@ -148,6 +155,12 @@ export interface VisionRelayOptions {
   publicUrl?: string;
   pairTtlMs?: number;
   maxPairFailures?: number;
+  /** Enable WebRTC DataChannel P2P transport with automatic HTTP/SSE fallback (default true). */
+  webrtcEnabled?: boolean;
+  /** Local UDP port range for WebRTC ICE sockets (default 3850-3860; pass undefined for ephemeral in tests). */
+  webrtcPortRange?: [number, number] | null;
+  /** STUN server URL for WebRTC ICE (default Cloudflare STUN; pass null to disable STUN). */
+  webrtcStunUrl?: string | null;
   /** Optional path to persist hashed session metadata across http.js reloads (never stores frames or raw tokens). */
   stateFilePath?: string;
   /** Returns the currently active VC + allowlisted speakers inside it (fail-closed if null/empty). */
@@ -683,6 +696,12 @@ export function renderVisionPageHtml(publicUrl: string): string {
   );
   let stream = null;
   let sse = null;
+  let rtcPc = null;
+  let rtcDc = null;
+  let rtcOpen = false;
+  let rtcConnecting = false;
+  let rtcConnectTimer = null;
+  const rtcAckWaiters = new Map();
   let wakeLock = null;
   let pairPollTimer = null;
   let activePairReq = null;
@@ -696,8 +715,9 @@ export function renderVisionPageHtml(publicUrl: string): string {
 
   const baseLiveLabel = () => {
     if (currentActivity) return "LIVE · " + currentActivity;
-    if (!stream && supportsScreen) return "LIVE · Click 🖥️ Screen";
-    return captureSource === "screen" ? "LIVE · Screen" : "LIVE · Connected";
+    const modeTag = rtcOpen ? "P2P" : "Relay";
+    if (!stream && supportsScreen) return "LIVE · " + modeTag + " · Click 🖥️ Screen";
+    return captureSource === "screen" ? "LIVE · " + modeTag + " Screen" : "LIVE · " + modeTag;
   };
   const syncSourceUi = () => {
     stage.classList.toggle("screen", captureSource === "screen");
@@ -795,6 +815,28 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   }
 
+  function closeWebRtc() {
+    if (rtcConnectTimer) {
+      clearTimeout(rtcConnectTimer);
+      rtcConnectTimer = null;
+    }
+    rtcOpen = false;
+    rtcConnecting = false;
+    for (const waiter of rtcAckWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    }
+    rtcAckWaiters.clear();
+    if (rtcDc) {
+      try { rtcDc.close(); } catch {}
+      rtcDc = null;
+    }
+    if (rtcPc) {
+      try { rtcPc.close(); } catch {}
+      rtcPc = null;
+    }
+  }
+
   function stopPairPolling() {
     if (pairPollTimer) {
       clearInterval(pairPollTimer);
@@ -811,6 +853,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
 
   function showPairView(notice = "", kind = "") {
     stopPairPolling();
+    closeWebRtc();
     closeSse();
     stopTracks();
     void releaseWakeLock();
@@ -894,6 +937,48 @@ export function renderVisionPageHtml(publicUrl: string): string {
     requestAnimationFrame(() => setTimeout(() => flash.classList.remove("on"), 90));
   }
 
+  async function sendFrameOverRtc(blob, requestId, ask) {
+    if (!rtcOpen || !rtcDc || rtcDc.readyState !== "open") return false;
+    const arr = new Uint8Array(await blob.arrayBuffer());
+    const chunkSize = 16384;
+    const totalChunks = Math.ceil(arr.length / chunkSize);
+    const frameId = String(Date.now()) + "-" + Math.random().toString(36).slice(2, 7);
+    const ackPromise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        rtcAckWaiters.delete(frameId);
+        resolve(false);
+      }, 3000);
+      rtcAckWaiters.set(frameId, { resolve, timer });
+    });
+    try {
+      rtcDc.send(JSON.stringify({
+        type: "frame_start",
+        frameId,
+        mimeType: "image/jpeg",
+        totalBytes: arr.length,
+        chunks: totalChunks,
+        requestId: requestId || undefined,
+        ask: Boolean(ask),
+      }));
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = arr.subarray(i * chunkSize, (i + 1) * chunkSize);
+        let bin = "";
+        for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
+        rtcDc.send(JSON.stringify({
+          type: "frame_chunk",
+          frameId,
+          index: i,
+          b64: btoa(bin),
+        }));
+      }
+      return await ackPromise;
+    } catch {
+      const w = rtcAckWaiters.get(frameId);
+      if (w) { clearTimeout(w.timer); rtcAckWaiters.delete(frameId); }
+      return false;
+    }
+  }
+
   async function captureAndUpload(requestId = "", silent = false, ask = false) {
     if (snapping || !stream || !video.videoWidth || !video.videoHeight) return;
     snapping = true;
@@ -921,6 +1006,18 @@ export function renderVisionPageHtml(publicUrl: string): string {
       if (!blob) throw new Error("Could not encode camera frame.");
 
       if (!silent) triggerFlash();
+      const kb = Math.round(blob.size / 1024);
+
+      if (rtcOpen && rtcDc && rtcDc.readyState === "open") {
+        const sentP2p = await sendFrameOverRtc(blob, requestId, ask);
+        if (sentP2p) {
+          if (!silent) {
+            flashStatus(true, ask ? "LIVE · P2P Asked (" + kb + " KB)" : "LIVE · P2P (" + kb + " KB)");
+          }
+          return;
+        }
+      }
+
       const headers = { "content-type": "image/jpeg" };
       if (requestId) headers["x-vision-request-id"] = requestId;
       if (ask) headers["x-vision-ask"] = "1";
@@ -938,7 +1035,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || ("Upload failed (" + res.status + ")"));
       }
-      const kb = Math.round(blob.size / 1024);
       if (!silent) {
         flashStatus(true, ask ? "LIVE · Asked (" + kb + " KB)" : "LIVE · Sent (" + kb + " KB)");
       }
@@ -946,6 +1042,110 @@ export function renderVisionPageHtml(publicUrl: string): string {
       flashStatus(false, err && err.message ? err.message.slice(0, 36) : "Capture failed", 3500);
     } finally {
       snapping = false;
+    }
+  }
+
+  async function connectWebRtc() {
+    if (rtcOpen || rtcConnecting || intentionalStop || camView.classList.contains("hidden")) return;
+    if (typeof RTCPeerConnection !== "function") return;
+    rtcConnecting = true;
+    try {
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "${DEFAULT_WEBRTC_STUN_URL}" }],
+      });
+      rtcPc = pc;
+      const dc = pc.createDataChannel("teto-vision", { ordered: true });
+      rtcDc = dc;
+
+      rtcConnectTimer = setTimeout(() => {
+        if (!rtcOpen && rtcPc === pc) {
+          closeWebRtc();
+        }
+      }, 4500);
+
+      const fallbackToSse = () => {
+        if (rtcPc !== pc) return;
+        const wasOpen = rtcOpen;
+        closeWebRtc();
+        if (wasOpen && !intentionalStop && !camView.classList.contains("hidden")) {
+          setStatus(true, baseLiveLabel());
+          connectEvents();
+        }
+      };
+
+      dc.onopen = () => {
+        if (rtcPc !== pc || intentionalStop) return;
+        if (rtcConnectTimer) { clearTimeout(rtcConnectTimer); rtcConnectTimer = null; }
+        rtcConnecting = false;
+        rtcOpen = true;
+        closeSse();
+        setStatus(true, baseLiveLabel());
+      };
+
+      dc.onmessage = (ev) => {
+        let d = null;
+        try { d = JSON.parse(ev.data); } catch {}
+        if (!d || typeof d.type !== "string") return;
+        if (d.type === "snap") {
+          if (!d.silent) flashStatus(true, "LIVE · P2P Looking…");
+          void captureAndUpload(d.requestId || "", Boolean(d.silent));
+        } else if (d.type === "feed" && d.item) {
+          pushFeedItem(d.item);
+        } else if (d.type === "activity") {
+          setActivity(d.text || "");
+        } else if (d.type === "frame_ack" && d.frameId) {
+          const w = rtcAckWaiters.get(d.frameId);
+          if (w) {
+            clearTimeout(w.timer);
+            rtcAckWaiters.delete(d.frameId);
+            w.resolve(Boolean(d.ok));
+          }
+        } else if (d.type === "revoked") {
+          showPairView("Camera disconnected: " + (d.reason || "VC session ended."));
+        }
+      };
+
+      dc.onclose = fallbackToSse;
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+          fallbackToSse();
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") { resolve(); return; }
+        const t = setTimeout(resolve, 1800);
+        const onState = () => {
+          if (pc.iceGatheringState === "complete") {
+            clearTimeout(t);
+            pc.removeEventListener("icegatheringstatechange", onState);
+            resolve();
+          }
+        };
+        pc.addEventListener("icegatheringstatechange", onState);
+      });
+      if (rtcPc !== pc || !pc.localDescription) return;
+
+      const res = await fetch("/rtc/offer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "offer", sdp: pc.localDescription.sdp }),
+        credentials: "same-origin",
+      });
+      if (!res.ok || rtcPc !== pc) {
+        closeWebRtc();
+        return;
+      }
+      const answer = await res.json();
+      if (!answer || typeof answer.sdp !== "string" || rtcPc !== pc) {
+        closeWebRtc();
+        return;
+      }
+      await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    } catch {
+      closeWebRtc();
     }
   }
 
@@ -966,6 +1166,9 @@ export function renderVisionPageHtml(publicUrl: string): string {
           renderFeed();
         }
         setActivity(data.activity || "");
+        if (data.webrtcEnabled !== false && !rtcOpen) {
+          void connectWebRtc();
+        }
       } catch {}
     });
     sse.addEventListener("feed", (ev) => {
@@ -1198,6 +1401,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
 
   window.addEventListener("pagehide", () => {
     stopTracks();
+    closeWebRtc();
     closeSse();
   });
 
@@ -1217,6 +1421,9 @@ export class VisionRelayManager {
   private readonly port: number;
   readonly publicUrl: string;
   private readonly pairTtlMs: number;
+  private readonly webrtcEnabled: boolean;
+  private readonly webrtcPortRange: [number, number] | undefined;
+  private readonly webrtcStunUrl: string | null;
   private readonly stateFilePath?: string;
   private readonly getActiveVcTarget?: VisionRelayOptions["getActiveVcTarget"];
   private readonly loadChannelFeedHistory?: VisionRelayOptions["loadChannelFeedHistory"];
@@ -1240,6 +1447,13 @@ export class VisionRelayManager {
     this.boundPort = this.port;
     this.publicUrl = (options.publicUrl?.trim() || DEFAULT_VISION_PUBLIC_URL).replace(/\/+$/, "");
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
+    this.webrtcEnabled = options.webrtcEnabled ?? true;
+    this.webrtcPortRange =
+      options.webrtcPortRange === null
+        ? undefined
+        : (options.webrtcPortRange ?? DEFAULT_WEBRTC_PORT_RANGE);
+    this.webrtcStunUrl =
+      options.webrtcStunUrl === undefined ? DEFAULT_WEBRTC_STUN_URL : options.webrtcStunUrl;
     this.stateFilePath = options.stateFilePath;
     this.getActiveVcTarget = options.getActiveVcTarget;
     this.loadChannelFeedHistory = options.loadChannelFeedHistory;
@@ -1329,6 +1543,7 @@ export class VisionRelayManager {
         feed: [],
         liveActivity: null,
         sseRes: null,
+        rtcPeer: null,
         keepaliveTimer: null,
         snapWaiters: new Map(),
         inFlightSnap: null,
@@ -1385,6 +1600,7 @@ export class VisionRelayManager {
             voice_channel_id: s.voiceChannelId,
             connected_at: new Date(s.connectedAtMs).toISOString(),
             sse_connected: Boolean(s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed),
+            rtc_connected: Boolean(s.rtcPeer?.isOpen()),
             frame_count: s.frameCount,
             last_frame_at: s.latestFrame ? new Date(s.latestFrame.capturedAtMs).toISOString() : null,
             last_frame_bytes: s.latestFrame ? s.latestFrame.bytes : null,
@@ -1410,6 +1626,43 @@ export class VisionRelayManager {
     return s;
   }
 
+  private hasControlChannel(session: ActiveVisionSession): boolean {
+    return Boolean(
+      session.rtcPeer?.isOpen() ||
+        (session.sseRes && !session.sseRes.writableEnded && !session.sseRes.destroyed),
+    );
+  }
+
+  private sendFeedToClient(session: ActiveVisionSession, item: VisionFeedItem): void {
+    if (session.rtcPeer?.isOpen() && session.rtcPeer.sendJson({ type: "feed", item })) {
+      return;
+    }
+    if (session.sseRes && !session.sseRes.writableEnded && !session.sseRes.destroyed) {
+      writeSseEvent(session.sseRes, "feed", item);
+    }
+  }
+
+  private sendActivityToClient(session: ActiveVisionSession, text: string): void {
+    if (session.rtcPeer?.isOpen() && session.rtcPeer.sendJson({ type: "activity", text })) {
+      return;
+    }
+    if (session.sseRes && !session.sseRes.writableEnded && !session.sseRes.destroyed) {
+      writeSseEvent(session.sseRes, "activity", { text });
+    }
+  }
+
+  private sendSnapToClient(session: ActiveVisionSession, requestId: string, silent: boolean): void {
+    if (
+      session.rtcPeer?.isOpen() &&
+      session.rtcPeer.sendJson({ type: "snap", requestId, ...(silent ? { silent: true } : {}) })
+    ) {
+      return;
+    }
+    if (session.sseRes && !session.sseRes.writableEnded && !session.sseRes.destroyed) {
+      writeSseEvent(session.sseRes, "snap", { requestId, ...(silent ? { silent: true } : {}) });
+    }
+  }
+
   pushFeedEvent(
     target: { guildId?: string; voiceChannelId?: string },
     entry: { id?: string; kind: VisionFeedItem["kind"]; text: string; timestamp?: string },
@@ -1432,9 +1685,7 @@ export class VisionRelayManager {
     while (s.feed.length > MAX_VISION_FEED_ITEMS) {
       s.feed.shift();
     }
-    if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
-      writeSseEvent(s.sseRes, "feed", item);
-    }
+    this.sendFeedToClient(s, item);
   }
 
   setLiveActivity(
@@ -1446,9 +1697,7 @@ export class VisionRelayManager {
     const next = text ? text.trim().slice(0, 160) : null;
     if (s.liveActivity === next) return;
     s.liveActivity = next;
-    if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
-      writeSseEvent(s.sseRes, "activity", { text: next ?? "" });
-    }
+    this.sendActivityToClient(s, next ?? "");
   }
 
   /**
@@ -1582,7 +1831,7 @@ export class VisionRelayManager {
     if (!session || session.guildId !== guildId || (options.userId && session.userId !== options.userId)) {
       return false;
     }
-    if (!session.sseRes || session.sseRes.writableEnded || session.sseRes.destroyed) {
+    if (!this.hasControlChannel(session)) {
       return false;
     }
     if (session.inFlightSnap) {
@@ -1624,7 +1873,7 @@ export class VisionRelayManager {
         },
         timer,
       });
-      writeSseEvent(session.sseRes!, "snap", { requestId, ...(silent ? { silent: true } : {}) });
+      this.sendSnapToClient(session, requestId, silent);
     });
     session.inFlightSnap = { startedAtMs, promise };
     return promise;
@@ -1670,7 +1919,7 @@ export class VisionRelayManager {
       }
     }
 
-    if (!session.sseRes || session.sseRes.writableEnded || session.sseRes.destroyed) {
+    if (!this.hasControlChannel(session)) {
       return { ok: false, reason: "browser_disconnected" };
     }
 
@@ -1730,6 +1979,11 @@ export class VisionRelayManager {
       }
       s.snapWaiters.clear();
       s.inFlightSnap = null;
+      if (s.rtcPeer) {
+        const peer = s.rtcPeer;
+        s.rtcPeer = null;
+        await peer.close().catch(() => {});
+      }
       if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
         try {
           s.sseRes.end();
@@ -1796,6 +2050,11 @@ export class VisionRelayManager {
     s.feed.length = 0;
     s.liveActivity = null;
 
+    if (s.rtcPeer) {
+      const peer = s.rtcPeer;
+      s.rtcPeer = null;
+      void peer.close(reason).catch(() => {});
+    }
     if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
       writeSseEvent(s.sseRes, "revoked", { reason });
       try {
@@ -1835,6 +2094,71 @@ export class VisionRelayManager {
       }
     }
     return true;
+  }
+
+  private ingestValidatedFrame(
+    session: ActiveVisionSession,
+    input: { data: Buffer; mimeType: string; requestId: string | null; ask: boolean },
+  ):
+    | { ok: true; snapshot: VisionFrameSnapshot }
+    | { ok: false; status: number; error: string } {
+    const now = Date.now();
+    if (session.lastFrameAtMs > 0 && now - session.lastFrameAtMs < FRAME_MIN_INTERVAL_MS) {
+      return { ok: false, status: 429, error: "Frame upload rate limit exceeded." };
+    }
+    const mimeType = normalizeMimeType(input.mimeType);
+    if (!mimeType) {
+      return { ok: false, status: 415, error: "Content-Type must be image/jpeg or image/webp." };
+    }
+    if (input.data.length > MAX_VISION_FRAME_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Payload exceeds maximum size (${Math.round(MAX_VISION_FRAME_BYTES / 1024)} KB).`,
+      };
+    }
+    if (input.data.length === 0 || !verifyImageMagicBytes(input.data, mimeType)) {
+      return { ok: false, status: 415, error: "Invalid image bytes for declared Content-Type." };
+    }
+
+    const snapshot: VisionFrameSnapshot = {
+      data: input.data.toString("base64"),
+      mimeType,
+      bytes: input.data.length,
+      capturedAtMs: now,
+      requestId: input.requestId,
+    };
+    session.latestFrame = snapshot;
+    session.lastFrameAtMs = now;
+    session.frameCount += 1;
+
+    if (input.requestId && session.snapWaiters.has(input.requestId)) {
+      const waiter = session.snapWaiters.get(input.requestId)!;
+      session.snapWaiters.delete(input.requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve(snapshot);
+    } else if (session.snapWaiters.size > 0) {
+      for (const [id, waiter] of session.snapWaiters.entries()) {
+        session.snapWaiters.delete(id);
+        clearTimeout(waiter.timer);
+        waiter.resolve(snapshot);
+      }
+    }
+
+    if (input.ask) {
+      try {
+        this.onAskFrame?.({
+          guildId: session.guildId,
+          userId: session.userId,
+          voiceChannelId: session.voiceChannelId,
+          frame: snapshot,
+        });
+      } catch {
+        // Ignore callback errors
+      }
+    }
+
+    return { ok: true, snapshot };
   }
 
   private authenticateRequest(req: IncomingMessage): ActiveVisionSession | null {
@@ -1895,6 +2219,7 @@ export class VisionRelayManager {
       feed: [],
       liveActivity: null,
       sseRes: null,
+      rtcPeer: null,
       keepaliveTimer: null,
       snapWaiters: new Map(),
       inFlightSnap: null,
@@ -2188,6 +2513,7 @@ export class VisionRelayManager {
       writeSseEvent(res, "ready", {
         connectedAt: new Date(session.connectedAtMs).toISOString(),
         uiVersion: VISION_UI_VERSION,
+        webrtcEnabled: this.webrtcEnabled,
         feed: session.feed,
         activity: session.liveActivity ?? "",
       });
@@ -2216,6 +2542,79 @@ export class VisionRelayManager {
       return;
     }
 
+    if (pathname === "/rtc/offer") {
+      if (method !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      if (!this.webrtcEnabled) {
+        sendJson(res, 404, { error: "WebRTC P2P is disabled." });
+        return;
+      }
+      const session = this.authenticateRequest(req);
+      if (!session) {
+        sendJson(res, 401, { error: "Not paired." });
+        return;
+      }
+      const bodyResult = await readBodyWithLimit(req, 64 * 1024);
+      if (!bodyResult.ok) {
+        sendJson(res, bodyResult.status, { error: bodyResult.error });
+        return;
+      }
+      let offerSdp = "";
+      try {
+        const parsed = JSON.parse(bodyResult.data.toString("utf8")) as { type?: unknown; sdp?: unknown };
+        if (parsed.type === "offer" && typeof parsed.sdp === "string") {
+          offerSdp = parsed.sdp;
+        }
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON body." });
+        return;
+      }
+      if (!offerSdp) {
+        sendJson(res, 400, { error: "Valid SDP offer is required." });
+        return;
+      }
+
+      if (session.rtcPeer) {
+        const oldPeer = session.rtcPeer;
+        session.rtcPeer = null;
+        await oldPeer.close().catch(() => {});
+      }
+
+      const peer = new VisionRtcPeer({
+        icePortRange: this.webrtcPortRange,
+        stunUrl: this.webrtcStunUrl,
+        onOpen: () => {
+          this.log(`WebRTC P2P active for user ${session.userId} in VC <#${session.voiceChannelId}>`);
+        },
+        onClose: () => {
+          if (session.rtcPeer === peer) {
+            session.rtcPeer = null;
+          }
+        },
+        onFrame: (frame) => {
+          const r = this.ingestValidatedFrame(session, frame);
+          return r.ok ? { ok: true, bytes: r.snapshot.bytes } : { ok: false, error: r.error };
+        },
+        onLog: this.onLog,
+      });
+      session.rtcPeer = peer;
+
+      try {
+        const answer = await peer.acceptOffer(offerSdp);
+        sendJson(res, 200, answer);
+      } catch (err) {
+        if (session.rtcPeer === peer) {
+          session.rtcPeer = null;
+        }
+        await peer.close().catch(() => {});
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "Failed to negotiate WebRTC offer." });
+      }
+      return;
+    }
+
     if (pathname === "/frame") {
       if (method !== "POST") {
         res.setHeader("Allow", "POST");
@@ -2232,8 +2631,10 @@ export class VisionRelayManager {
         sendJson(res, 429, { error: "Frame upload rate limit exceeded." });
         return;
       }
-      const mimeType = normalizeMimeType(req.headers["content-type"]);
-      if (!mimeType) {
+      const rawMime = Array.isArray(req.headers["content-type"])
+        ? req.headers["content-type"][0]
+        : req.headers["content-type"];
+      if (!normalizeMimeType(rawMime)) {
         sendJson(res, 415, { error: "Content-Type must be image/jpeg or image/webp." });
         return;
       }
@@ -2243,56 +2644,28 @@ export class VisionRelayManager {
         sendJson(res, bodyResult.status, { error: bodyResult.error });
         return;
       }
-      if (bodyResult.data.length === 0 || !verifyImageMagicBytes(bodyResult.data, mimeType)) {
-        sendJson(res, 415, { error: "Invalid image bytes for declared Content-Type." });
-        return;
-      }
 
       const reqIdHeader = req.headers["x-vision-request-id"];
       const requestId = (Array.isArray(reqIdHeader) ? reqIdHeader[0] : reqIdHeader)?.trim() || null;
-
-      const snapshot: VisionFrameSnapshot = {
-        data: bodyResult.data.toString("base64"),
-        mimeType,
-        bytes: bodyResult.data.length,
-        capturedAtMs: Date.now(),
-        requestId,
-      };
-      session.latestFrame = snapshot;
-      session.lastFrameAtMs = snapshot.capturedAtMs;
-      session.frameCount += 1;
-
-      if (requestId && session.snapWaiters.has(requestId)) {
-        const waiter = session.snapWaiters.get(requestId)!;
-        session.snapWaiters.delete(requestId);
-        clearTimeout(waiter.timer);
-        waiter.resolve(snapshot);
-      } else if (session.snapWaiters.size > 0) {
-        // Resolve any waiting snap request with the freshly uploaded frame
-        for (const [id, waiter] of session.snapWaiters.entries()) {
-          session.snapWaiters.delete(id);
-          clearTimeout(waiter.timer);
-          waiter.resolve(snapshot);
-        }
-      }
-
       const askHeader = req.headers["x-vision-ask"];
       const askRequested = (Array.isArray(askHeader) ? askHeader[0] : askHeader)?.trim() === "1";
 
-      if (askRequested) {
-        try {
-          this.onAskFrame?.({
-            guildId: session.guildId,
-            userId: session.userId,
-            voiceChannelId: session.voiceChannelId,
-            frame: snapshot,
-          });
-        } catch {
-          // Ignore callback errors
-        }
+      const result = this.ingestValidatedFrame(session, {
+        data: bodyResult.data,
+        mimeType: rawMime ?? "",
+        requestId,
+        ask: askRequested,
+      });
+      if (!result.ok) {
+        sendJson(res, result.status, { error: result.error });
+        return;
       }
-
-      sendJson(res, 200, { ok: true, bytes: snapshot.bytes, mime_type: snapshot.mimeType, asked: askRequested });
+      sendJson(res, 200, {
+        ok: true,
+        bytes: result.snapshot.bytes,
+        mime_type: result.snapshot.mimeType,
+        asked: askRequested,
+      });
       return;
     }
 

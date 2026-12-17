@@ -28,6 +28,7 @@
     "croner": "^11.1.0",
     "onnxruntime-node": "^1.31.1",
     "opusscript": "^0.0.8",
+    "werift": "^0.29.4",
     "zod": "^3.24.0"
   },
   "devDependencies": {

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { RTCPeerConnection } from "werift";
 import {
   MAX_VISION_FRAME_BYTES,
   VisionRelayManager,
@@ -10,6 +11,7 @@ import {
   formatCodeForSpeech,
   verifyImageMagicBytes,
 } from "../dist/voice/vision-relay.js";
+import { filterAnswerSdpCandidates } from "../dist/voice/vision-webrtc.js";
 import {
   isVisualLookupIntent,
   parseVoiceDelegateDirective,
@@ -809,6 +811,184 @@ describe("VisionRelayManager & VC vision integration", () => {
         { status: "denied", userId: USER_ID },
       ]);
     } finally {
+      await relay.close();
+    }
+  });
+
+  it("negotiates WebRTC P2P DataChannel via POST /rtc/offer, pulls & validates chunked JPEG frames over P2P, and filters internal NAT candidates", async () => {
+    const sampleSdp = [
+      "v=0",
+      "a=candidate:1 1 udp 2122260223 192.168.101.1 3850 typ host",
+      "a=candidate:2 1 udp 2122260222 192.168.100.1 3851 typ host",
+      "a=candidate:3 1 udp 2122260221 172.20.0.1 3852 typ host",
+      "a=candidate:4 1 udp 2122260220 10.0.1.10 3853 typ host",
+      "a=candidate:5 1 udp 2122260219 192.168.0.10 3854 typ host",
+      "a=candidate:6 1 udp 2122260218 10.0.2.1 3855 typ host",
+      "a=candidate:7 1 udp 2122260217 127.0.0.1 3856 typ host",
+      "a=candidate:8 1 udp 1686052607 203.0.113.134 3856 typ srflx raddr 192.168.0.10 rport 3854",
+    ].join("\r\n");
+    const filtered = filterAnswerSdpCandidates(sampleSdp);
+    assert.doesNotMatch(filtered, /192\.168\.101\.1/);
+    assert.doesNotMatch(filtered, /192\.168\.100\.1/);
+    assert.doesNotMatch(filtered, /172\.20\.0\.1/);
+    assert.doesNotMatch(filtered, /10\.0\.1\.10/);
+    assert.match(filtered, /192\.168\.0\.10/);
+    assert.match(filtered, /10\.0\.2\.1/);
+    assert.match(filtered, /127\.0\.0\.1/);
+    assert.match(filtered, /typ srflx/);
+
+    const msgRef = { id: "" };
+    const askFrames: number[] = [];
+    const relay = new VisionRelayManager({
+      host: "127.0.0.1",
+      port: 0,
+      webrtcEnabled: true,
+      webrtcPortRange: null,
+      webrtcStunUrl: null,
+      getActiveVcTarget: () => ({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        allowedUserIds: [USER_ID],
+      }),
+      onBrowserPairRequested: async () => {
+        msgRef.id = "rtc-pair-msg-1";
+        return { messageId: msgRef.id };
+      },
+      onAskFrame: (info) => {
+        askFrames.push(info.frame.bytes);
+      },
+    });
+    const { url } = await relay.start();
+
+    const clientPc = new RTCPeerConnection({
+      iceUseDefaultStunServer: false,
+      iceServers: [],
+      iceUseIpv4: true,
+      iceUseIpv6: false,
+      iceUseTcp: false,
+      iceAdditionalHostAddresses: ["127.0.0.1"],
+    });
+
+    try {
+      // Unauthenticated /rtc/offer -> 401
+      const unauthOffer = await fetch(`${url}/rtc/offer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "offer", sdp: "v=0" }),
+      });
+      assert.equal(unauthOffer.status, 401);
+
+      const { cookie } = await pairViaBrowserEmoji(relay, url, msgRef, "777888");
+      const dc = clientPc.createDataChannel("teto-vision", { ordered: true });
+      const dcOpen = new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("WebRTC DataChannel open timeout")), 5_000);
+        dc.stateChanged.subscribe((state) => {
+          if (state === "open") {
+            clearTimeout(t);
+            resolve();
+          }
+        });
+      });
+
+      const receivedMsgs: Array<Record<string, unknown>> = [];
+      dc.onMessage.subscribe((raw) => {
+        const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8")) as Record<string, unknown>;
+        receivedMsgs.push(msg);
+        if (msg.type === "snap" && typeof msg.requestId === "string") {
+          // Respond to P2P snap trigger with chunked TINY_JPEG over DataChannel
+          const fid = "p2p-snap-1";
+          dc.send(
+            JSON.stringify({
+              type: "frame_start",
+              frameId: fid,
+              mimeType: "image/jpeg",
+              totalBytes: TINY_JPEG.length,
+              chunks: 2,
+              requestId: msg.requestId,
+              ask: false,
+            }),
+          );
+          dc.send(
+            JSON.stringify({
+              type: "frame_chunk",
+              frameId: fid,
+              index: 0,
+              b64: TINY_JPEG.subarray(0, 6).toString("base64"),
+            }),
+          );
+          dc.send(
+            JSON.stringify({
+              type: "frame_chunk",
+              frameId: fid,
+              index: 1,
+              b64: TINY_JPEG.subarray(6).toString("base64"),
+            }),
+          );
+        }
+      });
+
+      const offer = await clientPc.createOffer();
+      await clientPc.setLocalDescription(offer);
+      const offerRes = await fetch(`${url}/rtc/offer`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ type: "offer", sdp: clientPc.localDescription!.sdp }),
+      });
+      assert.equal(offerRes.status, 200);
+      const answer = (await offerRes.json()) as { type: "answer"; sdp: string };
+      assert.equal(answer.type, "answer");
+      await clientPc.setRemoteDescription(answer);
+      await dcOpen;
+
+      // Verify server status reports rtc_connected: true (with zero SSE!)
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(relay.getStatus().active_session?.rtc_connected, true);
+      assert.equal(relay.getStatus().active_session?.sse_connected, false);
+
+      // Push feed & activity over P2P
+      relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, "Thinking…");
+      relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "teto", text: "Hello over P2P!" });
+
+      // Pull live frame over P2P DataChannel
+      const pulled = await relay.requestLiveFrame(GUILD_ID, {
+        userId: USER_ID,
+        timeoutMs: 3_000,
+        maxReuseAgeMs: 0,
+      });
+      assert.equal(pulled.ok, true);
+      if (pulled.ok) {
+        assert.equal(pulled.frame.mimeType, "image/jpeg");
+        assert.equal(pulled.frame.data, TINY_JPEG.toString("base64"));
+      }
+
+      await new Promise((r) => setTimeout(r, 350)); // respect 300ms frame rate limit
+      // Spoofed magic bytes over DataChannel -> frame_ack { ok: false }
+      dc.send(
+        JSON.stringify({
+          type: "frame_start",
+          frameId: "bad-1",
+          mimeType: "image/jpeg",
+          totalBytes: 5,
+          chunks: 1,
+          ask: true,
+        }),
+      );
+      dc.send(
+        JSON.stringify({
+          type: "frame_chunk",
+          frameId: "bad-1",
+          index: 0,
+          b64: Buffer.from("hello").toString("base64"),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      const badAck = receivedMsgs.find((m) => m.type === "frame_ack" && m.frameId === "bad-1");
+      assert.equal(badAck?.ok, false);
+      assert.equal(askFrames.length, 0);
+      assert.ok(receivedMsgs.some((m) => m.type === "feed"));
+      assert.ok(receivedMsgs.some((m) => m.type === "activity" && m.text === "Thinking…"));
+    } finally {
+      await clientPc.close().catch(() => {});
       await relay.close();
     }
   });
