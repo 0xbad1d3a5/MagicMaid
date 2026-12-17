@@ -326,6 +326,7 @@ export interface DiscordVoiceManagerOptions {
   onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
   onTranscript?: (event: VoiceTranscriptEvent) => void;
+  onLeave?: (guildId: string) => void;
   onLog?: (message: string) => void;
 }
 
@@ -633,16 +634,102 @@ export interface VoiceDirectiveResult {
   interrupt: boolean;
   stopOnly: boolean;
   stopTarget: string | null;
+  cameraAction?: "pair" | "stop" | null;
+  lookRequested?: boolean;
+  includeVision?: boolean;
 }
 
 /**
- * Parses an optional delegation or interrupt/stop directive emitted by the fast voice model:
- * - `[[DELEGATE: <task>]]` / `[[DELEGATE_THREAD: <thread> | <task>]]` (queues behind active work)
- * - `[[INTERRUPT: <new task>]]` / `[[INTERRUPT_THREAD: <thread> | <new task>]]` (cancels active/queued work and runs new task immediately)
+ * Heuristic detector for utterances clearly asking Teto to look at the live camera
+ * when a camera is already paired (enables 1-turn vision without waiting on [[LOOK]]).
+ */
+export function isVisualLookupIntent(text: string): boolean {
+  const s = text.trim().toLowerCase();
+  if (!s) return false;
+  return /\b(?:look at|take a look|have a look|can you see|do you see|what am i holding|what's this|what is this|what's that|what is that|what's on my|what is on my|read this|check my camera|check the camera|on camera|in front of me|show you|showing you|see this|see what)\b/i.test(
+    s,
+  );
+}
+
+/**
+ * Parses an optional delegation, camera/vision, or interrupt/stop directive emitted by the fast voice model:
+ * - `[[CAMERA_PAIR]]` / `[[CAMERA_STOP]]` / `[[LOOK]]`
+ * - `[[DELEGATE: <task>]]` / `[[DELEGATE_VISION: <task>]]`
+ * - `[[DELEGATE_THREAD: <thread> | <task>]]` / `[[DELEGATE_THREAD_VISION: <thread> | <task>]]`
+ * - `[[INTERRUPT: <new task>]]` / `[[INTERRUPT_THREAD: <thread> | <new task>]]`
  * - `[[STOP]]` / `[[STOP: <optional target>]]` / `[[STOP: <optional target> | <new task>]]`
  */
 export function parseVoiceDelegateDirective(rawText: string): VoiceDirectiveResult {
   const stripTag = (tag: string) => rawText.replace(tag, "").replace(/\n{3,}/g, "\n\n").trim();
+
+  const cameraPairMatch = /\[\[CAMERA_PAIR\]\]/i.exec(rawText);
+  if (cameraPairMatch) {
+    return {
+      spokenReply: stripTag(cameraPairMatch[0]),
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+      cameraAction: "pair",
+    };
+  }
+
+  const cameraStopMatch = /\[\[CAMERA_STOP\]\]/i.exec(rawText);
+  if (cameraStopMatch) {
+    return {
+      spokenReply: stripTag(cameraStopMatch[0]),
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+      cameraAction: "stop",
+    };
+  }
+
+  const lookMatch = /\[\[LOOK\]\]/i.exec(rawText);
+  if (lookMatch) {
+    return {
+      spokenReply: stripTag(lookMatch[0]),
+      delegateTask: null,
+      delegateThread: null,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+      lookRequested: true,
+    };
+  }
+
+  const delegateThreadVisionMatch =
+    /\[\[DELEGATE_THREAD_VISION:\s*([^|\]]+?)\s*\|\s*([\s\S]*?)\]\]/i.exec(rawText);
+  if (delegateThreadVisionMatch) {
+    const delegateThread = (delegateThreadVisionMatch[1] ?? "").trim() || null;
+    const delegateTask = (delegateThreadVisionMatch[2] ?? "").trim() || null;
+    return {
+      spokenReply: stripTag(delegateThreadVisionMatch[0]),
+      delegateTask,
+      delegateThread,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+      includeVision: true,
+    };
+  }
+
+  const delegateVisionMatch = /\[\[DELEGATE_VISION:\s*([\s\S]*?)\]\]/i.exec(rawText);
+  if (delegateVisionMatch) {
+    const delegateTask = (delegateVisionMatch[1] ?? "").trim() || null;
+    return {
+      spokenReply: stripTag(delegateVisionMatch[0]),
+      delegateTask,
+      delegateThread: null,
+      interrupt: false,
+      stopOnly: false,
+      stopTarget: null,
+      includeVision: true,
+    };
+  }
 
   const interruptThreadMatch =
     /\[\[INTERRUPT_THREAD:\s*([^|\]]+?)\s*\|\s*([\s\S]*?)\]\]/i.exec(rawText);
@@ -1068,6 +1155,7 @@ export class DiscordVoiceManager {
   private readonly onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   private readonly onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
   private readonly onTranscript?: (event: VoiceTranscriptEvent) => void;
+  private readonly onLeave?: (guildId: string) => void;
   private readonly onLog?: (message: string) => void;
 
   private readonly sessions = new Map<string, GuildVoiceSession>();
@@ -1131,6 +1219,7 @@ export class DiscordVoiceManager {
     this.onTranscribeState = options.onTranscribeState;
     this.onNoWakeAudio = options.onNoWakeAudio;
     this.onTranscript = options.onTranscript;
+    this.onLeave = options.onLeave;
     this.onLog = options.onLog;
 
     // Pre-load openWakeWord ONNX sessions at startup so first VC join has 0ms model-load lag.
@@ -1710,6 +1799,11 @@ export class DiscordVoiceManager {
       // Ignore already-destroyed errors
     }
     this.log(`Left voice channel ${session.voiceChannelId} (guild ${guildId}).`);
+    try {
+      this.onLeave?.(guildId);
+    } catch {
+      // Ignore onLeave listener errors
+    }
     return true;
   }
 

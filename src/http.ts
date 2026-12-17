@@ -8,6 +8,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { DiscordVoiceManager } from "./voice/bridge-voice.js";
+import { VisionRelayManager } from "./voice/vision-relay.js";
+import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
 import { DiscordClient } from "./discord/discord.js";
@@ -289,8 +291,52 @@ export async function startDiscordHttpServer(
         log(`Voice transcript routing error: ${err instanceof Error ? err.message : String(err)}`);
       });
     },
+    onLeave: (guildId) => {
+      visionRelay?.revokeGuild(guildId, "Left voice channel");
+    },
     onLog: log,
   });
+
+  const visionActive =
+    config.copilotBridge.enabled &&
+    config.copilotBridge.voiceEnabled !== false &&
+    config.copilotBridge.visionEnabled !== false;
+
+  const visionRelay: VisionRelayManager | null = visionActive
+    ? new VisionRelayManager({
+        host: config.copilotBridge.visionHost ?? "127.0.0.1",
+        port: config.copilotBridge.visionPort ?? 3849,
+        publicUrl: config.copilotBridge.visionPublicUrl ?? "https://teto.example.com",
+        onPaired: (info) => {
+          if (config.copilotBridge.voiceAuditToVcChat !== false) {
+            void client
+              .sendMessage(
+                info.voiceChannelId,
+                `-# 📷 Camera connected for <@${info.userId}> (on-demand only — ask Teto to look anytime, or tap Stop on the page).`,
+                { silent: true, repliedUser: false },
+              )
+              .catch(() => {});
+          }
+        },
+        onDisconnected: (info) => {
+          if (config.copilotBridge.voiceAuditToVcChat !== false && info.reason !== "Server shutting down") {
+            void client
+              .sendMessage(
+                info.voiceChannelId,
+                `-# 📷 Camera disconnected (${info.reason}).`,
+                { silent: true, repliedUser: false },
+              )
+              .catch(() => {});
+          }
+        },
+        onLog: log,
+      })
+    : null;
+
+  let visionTunnel: VisionSshTunnel | null = null;
+  if (visionRelay) {
+    copilotBridge.attachVision(visionRelay);
+  }
   copilotBridge.attachVoice(voiceManager, gateway);
   copilotBridge.attachThreads(gateway);
 
@@ -451,6 +497,12 @@ export async function startDiscordHttpServer(
         gateway: gateway.getStatus(),
         copilot_bridge: copilotBridge.getStatus(),
         voice: voiceManager.getStatus(),
+        vision: visionRelay
+          ? {
+              ...visionRelay.getStatus(),
+              tunnel_connected: visionTunnel?.isConnected() ?? false,
+            }
+          : { enabled: false, listening: false },
         scheduler: scheduler.getStatus(),
       });
       return;
@@ -840,6 +892,29 @@ export async function startDiscordHttpServer(
   const host = config.httpHost;
   const baseUrl = `http://${host}:${actualPort}`;
 
+  if (visionRelay) {
+    try {
+      const bound = await visionRelay.start();
+      if (config.copilotBridge.visionTunnelEnabled !== false) {
+        visionTunnel = new VisionSshTunnel({
+          target: config.copilotBridge.visionTunnelTarget ?? "user@192.0.2.10",
+          keyPath:
+            config.copilotBridge.visionTunnelKeyPath ??
+            "C:\\keys\\web_ed25519",
+          knownHostsPath:
+            config.copilotBridge.visionTunnelKnownHostsPath ??
+            "C:\\keys\\known_hosts",
+          localPort: bound.port,
+          remotePort: config.copilotBridge.visionPort ?? bound.port,
+          onLog: log,
+        });
+        visionTunnel.start();
+      }
+    } catch (err) {
+      log(`Vision relay startup error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // Start single shared Gateway listener without blocking HTTP startup
   void gateway.start().catch((err) => {
     log(`Gateway startup error: ${err instanceof Error ? err.message : String(err)}`);
@@ -919,9 +994,11 @@ export async function startDiscordHttpServer(
       wslKeepAlive = null;
     }
 
-    // Stop Scheduler, Status Dashboard, Voice & Gateway first so no new messages/edits fire while shutting down
+    // Stop Scheduler, Status Dashboard, Vision, Voice & Gateway first so no new messages/edits fire while shutting down
     scheduler.stop();
     statusDashboard?.stop();
+    visionTunnel?.stop();
+    await visionRelay?.close().catch(() => {});
     voiceManager.dispose();
     gateway.stop();
     await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });

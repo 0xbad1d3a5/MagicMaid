@@ -15,6 +15,7 @@ import type {
   VoiceSessionStatus,
   VoiceTranscriptEvent,
 } from "../voice/bridge-voice.js";
+import type { VisionRelayManager } from "../voice/vision-relay.js";
 import type {
   ContextTier,
   CopilotBridgeConfig,
@@ -274,6 +275,7 @@ export interface CopilotBridgeOptions {
   voiceManager?: BridgeVoiceController | DiscordVoiceManager;
   voiceGateway?: BridgeVoiceGateway;
   threadGateway?: BridgeThreadGateway;
+  visionRelay?: VisionRelayManager;
   onLog?: (message: string) => void;
 }
 
@@ -304,6 +306,7 @@ export type QueueItem =
       threadId?: string;
       voiceContext?: PromptVoiceContext;
       scheduledContext?: PromptScheduledContext;
+      images?: AcpImageAttachment[];
     }
   | {
       kind: "reset";

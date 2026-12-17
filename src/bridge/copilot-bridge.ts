@@ -87,6 +87,8 @@ import type {
   VoiceTranscribeStateEvent,
   VoiceTranscriptEvent,
 } from "../voice/bridge-voice.js";
+import type { VisionRelayManager } from "../voice/vision-relay.js";
+import type { AcpImageAttachment } from "../acp/copilot-acp.js";
 import {
   redactToken,
   type CopilotBridgeConfig,
@@ -328,6 +330,7 @@ export class CopilotBridge {
       lastTextChannelByGuild: this.lastTextChannelByGuild,
       initialVoiceManager: options.voiceManager,
       initialVoiceGateway: options.voiceGateway,
+      initialVisionRelay: options.visionRelay,
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
       ensureUserWorkingDir: (permissions) => this.ensureUserWorkingDir(permissions),
@@ -839,7 +842,11 @@ export class CopilotBridge {
         vcLower === "!mute" ||
         vcLower === "!unmute" ||
         vcLower === "!say" ||
-        vcLower.startsWith("!say ")
+        vcLower.startsWith("!say ") ||
+        vcLower === "!camera" ||
+        vcLower.startsWith("!camera ") ||
+        vcLower === "!vision" ||
+        vcLower.startsWith("!vision ")
       ) {
         void this.voiceCoordinator.handleVoiceCommand(event, vcCleaned);
         return;
@@ -985,6 +992,10 @@ export class CopilotBridge {
       initialLowerCmd === "!unmute" ||
       initialLowerCmd === "!say" ||
       initialLowerCmd.startsWith("!say ") ||
+      initialLowerCmd === "!camera" ||
+      initialLowerCmd.startsWith("!camera ") ||
+      initialLowerCmd === "!vision" ||
+      initialLowerCmd.startsWith("!vision ") ||
       initialLowerCmd === "!nuke" ||
       initialLowerCmd.startsWith("!nuke ") ||
       isDirectScheduleCmd ||
@@ -1148,7 +1159,11 @@ export class CopilotBridge {
       lowerCmd === "!mute" ||
       lowerCmd === "!unmute" ||
       lowerCmd === "!say" ||
-      lowerCmd.startsWith("!say ")
+      lowerCmd.startsWith("!say ") ||
+      lowerCmd === "!camera" ||
+      lowerCmd.startsWith("!camera ") ||
+      lowerCmd === "!vision" ||
+      lowerCmd.startsWith("!vision ")
     ) {
       void this.voiceCoordinator.handleVoiceCommand(effectiveEvent, cleanedText);
       return;
@@ -1303,6 +1318,10 @@ export class CopilotBridge {
 
   attachVoice(voiceManager: BridgeVoiceController, voiceGateway: BridgeVoiceGateway): void {
     this.voiceCoordinator.attachVoice(voiceManager, voiceGateway);
+  }
+
+  attachVision(visionRelay: VisionRelayManager): void {
+    this.voiceCoordinator.attachVision(visionRelay);
   }
 
   attachScheduler(scheduler: Scheduler): void {
@@ -2317,6 +2336,7 @@ export class CopilotBridge {
       "• `!mute` / `!unmute` — Silence or re-enable spoken TTS replies in VC (still listens)",
       "• `!say <text>` *(VC chat only)* — Speak text verbatim in VC without calling the LLM",
       "  *Example:* `!say Testing one two`",
+      "• `!camera` / `!camera stop` — Get a 6-digit pairing code for VC camera vision (`teto.example.com`) or disconnect camera",
     ].join("\n");
   }
 
@@ -2363,6 +2383,7 @@ export class CopilotBridge {
               item.voiceContext,
               undefined,
               item.scheduledContext,
+              item.images,
             );
           }
         } catch (err) {
@@ -2410,6 +2431,7 @@ export class CopilotBridge {
               item.voiceContext,
               tr,
               item.scheduledContext,
+              item.images,
             );
           }
         } catch (err) {
@@ -2545,6 +2567,7 @@ export class CopilotBridge {
     voiceContext?: PromptVoiceContext,
     threadRuntime?: ThreadRuntime,
     scheduledContext?: PromptScheduledContext,
+    extraImages?: readonly AcpImageAttachment[],
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
@@ -2656,12 +2679,16 @@ export class CopilotBridge {
       let rawOutput = "";
 
       if (useAcp && lane.acpClient) {
-        const acpImages = await downloadDiscordImagesForAcp(
+        const downloadedImages = await downloadDiscordImagesForAcp(
           event,
           this.fetchFn,
           (m) => this.log(m),
           abortController.signal,
         );
+        const acpImages =
+          extraImages && extraImages.length > 0
+            ? [...extraImages, ...downloadedImages]
+            : downloadedImages;
         const preferredSid = threadEntry ? threadEntry.session_id : runtime.sessionId;
         const result = await lane.acpClient.prompt(prompt, {
           preferredSessionId: preferredSid,

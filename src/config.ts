@@ -168,6 +168,14 @@ export interface CopilotBridgeConfig {
   voiceTtsCacheDir?: string;
   voiceModel?: string;
   voiceReasoningEffort?: ReasoningEffort;
+  visionEnabled?: boolean;
+  visionHost?: string;
+  visionPort?: number;
+  visionPublicUrl?: string;
+  visionTunnelEnabled?: boolean;
+  visionTunnelTarget?: string;
+  visionTunnelKeyPath?: string;
+  visionTunnelKnownHostsPath?: string;
   statusChannelId?: string;
   statusRefreshIntervalMs?: number;
   statusStateFilePath?: string;
@@ -884,6 +892,20 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     voiceModel: readSetting("COPILOT_BRIDGE_VOICE_MODEL")?.trim() || "claude-haiku-5.5",
     voiceReasoningEffort:
       parseReasoningEffort(readSetting("COPILOT_BRIDGE_VOICE_REASONING_EFFORT")) ?? "low",
+    visionEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VISION_ENABLED"), true),
+    visionHost: readSetting("COPILOT_BRIDGE_VISION_HOST")?.trim() || "127.0.0.1",
+    visionPort: parsePositiveInt(readSetting("COPILOT_BRIDGE_VISION_PORT"), 3849),
+    visionPublicUrl:
+      readSetting("COPILOT_BRIDGE_VISION_PUBLIC_URL")?.trim() || "https://teto.example.com",
+    visionTunnelEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VISION_TUNNEL_ENABLED"), true),
+    visionTunnelTarget:
+      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_TARGET")?.trim() || "user@192.0.2.10",
+    visionTunnelKeyPath:
+      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KEY")?.trim() ||
+      "C:\\keys\\web_ed25519",
+    visionTunnelKnownHostsPath:
+      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KNOWN_HOSTS")?.trim() ||
+      "C:\\keys\\known_hosts",
     statusChannelId: readSetting("COPILOT_BRIDGE_STATUS_CHANNEL_ID")?.trim() || undefined,
     statusRefreshIntervalMs: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_STATUS_INTERVAL_MS"),
