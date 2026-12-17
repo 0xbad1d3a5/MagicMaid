@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
-import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
+import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
 import type { TurnProgressTracker } from "./bridge-format.js";
 import type { ModelOutageState } from "./bridge-model-health.js";
 import {
@@ -290,13 +290,7 @@ export interface PromptVoiceContext {
   targetLabel?: string;
 }
 
-export interface PromptScheduledContext {
-  taskId: string;
-  taskName: string;
-  ownerUserId: string;
-  guildId: string | null;
-  dmOwner: boolean;
-}
+export type PromptScheduledContext = AcpScheduledContext;
 
 export type QueueItem =
   | {

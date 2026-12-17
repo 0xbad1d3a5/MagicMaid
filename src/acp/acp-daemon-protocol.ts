@@ -15,6 +15,8 @@ export interface AcpScheduledContext {
   ownerUserId: string;
   guildId: string | null;
   dmOwner: boolean;
+  fallbackFrom?: string;
+  previousModel?: string;
 }
 
 export interface AcpTurnMetadata {

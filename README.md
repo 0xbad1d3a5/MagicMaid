@@ -201,6 +201,8 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
 - `@Bot !schedule [list|delete <id>|run <id>]` — Lists, deletes, or triggers active scheduled tasks (create tasks via natural language; scheduled threads auto-pin until all their schedules finish or are deleted).
+  - Scheduled prompts use the target chat's model. If it is missing or rejected, MagicMaid tries `auto` once for that run only. It does not replay a timed-out or cancelled prompt, or one that has already reported tool activity. Normal chat preferences and outage handling are unchanged.
+  - Replies and owner DMs (unless `dm_owner: false`) indicate fallback or failure. For recurring prompts, `!schedule list` shows pending or failed runs. Only delivered replies count as successes. Failed runs keep their normal next run time; `!schedule run <id>` retries manually.
 - `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.

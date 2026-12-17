@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig } from "../dist/config.js";
+import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import {
   buildCopilotAcpArgs,
   CopilotAcpClient,
@@ -19,6 +20,7 @@ import {
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { Scheduler } from "../dist/scheduler/scheduler.js";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";
@@ -229,7 +231,7 @@ function handle(msg) {
       return;
     }
 
-    if (text.includes("DELAY_180MS")) {
+    if (text.includes("DELAY_180MS") && (!text.includes("REJECT_PRIMARY") || currentModel === "auto")) {
       pendingPromptId = msg.id;
       pendingPromptTimer = setTimeout(() => {
         pendingPromptId = null;
@@ -363,10 +365,17 @@ function handle(msg) {
       return;
     }
 
-    if (text.includes("SIMULATE_MODEL_400")) {
-      const st = loadState();
-      st.availableModels = ["auto", "gpt-5.3-codex"];
-      saveState(st);
+    if (text.includes("SIMULATE_MODEL_400") || (text.includes("REJECT_PRIMARY") && currentModel !== "auto")) {
+      if (text.includes("AFTER_TOOL")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId: sid, update: { sessionUpdate: "tool_call", title: "already_ran" },
+        } });
+      }
+      if (text.includes("SIMULATE_MODEL_400")) {
+        const st = loadState();
+        st.availableModels = ["auto", "gpt-5.3-codex"];
+        saveState(st);
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -1524,6 +1533,117 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("uses auto only for scheduled thread runs with a missing or rejected model, then restores the preference", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-scheduled-acp-"));
+    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    const { client, sent } = createFakeDiscordClient();
+    const threadId = "910000000000000010";
+    const dmId = "920000000000000010";
+    client.openDm = async (id) => ({
+      channel_id: dmId, type: 1, type_name: "dm", recipient: { id, username: "owner", global_name: null },
+    });
+    const statePath = path.join(tmpDir, "fake-acp-state.json");
+    const config: CopilotBridgeConfig = {
+      enabled: true, mode: "acp", acpDaemonUrl: daemon.url, allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
+      sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
+      cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon",
+      allowAll: false, allowAllTools: false, timeoutMs: 0, progressIntervalMs: 0, maxQueueSize: 10,
+    };
+    writeFileSync(statePath, JSON.stringify({
+      sessions: {}, spawns: 0, configCalls: [], permissionOutcomes: [], cancels: 0,
+      availableModels: ["claude-sonnet-5.5", "auto"],
+    }));
+    let bridge = new CopilotBridge({ config, client });
+    const makeScheduler = () => new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"),
+      getUserRole: (id) => bridge.getUserRole(id),
+      isChannelAllowed: (id, parent) => bridge.isChannelAllowed(id, parent),
+      resolveChannelInfo: (id) => bridge.resolveScheduleChannelInfo(id),
+      executeMessage: (task) => bridge.executeScheduledMessage(task),
+      executePrompt: (task) => bridge.executeScheduledPrompt(task),
+    });
+    let scheduler = makeScheduler();
+    bridge.attachScheduler(scheduler);
+    try {
+      await bridge.warmUp();
+      const mainPid = bridge.getStatus().acp_pid;
+      bridge.handleThreadCreate({
+        id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
+        name: "summary", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      const actor = { userId: ALLOWED_USER, role: "admin" } as const;
+      const input = {
+        name: "Daily summary", channel_id: threadId, action_kind: "prompt",
+        schedule_kind: "interval", every_ms: 86400000, payload: "Summarize",
+      } as const;
+      const task = await scheduler.createTask(input, actor);
+      const run = async (id: string) => {
+        sent.length = 0;
+        await scheduler.runTaskNow(id, actor);
+        await bridge.waitForIdle();
+        return sent.filter((m) => m.channelId === dmId).map((m) => m.content);
+      };
+      const first = await run(task.id);
+      assert.equal(first.length, 1);
+      assert.match(first[0], /Used `auto`.*`gemini-4-neon`/);
+      assert.match(first[0], /MODEL=auto\//);
+      assert.ok(sent.some((m) => m.channelId === threadId && m.content.includes("MODEL=auto/")));
+      assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === threadId)?.model, "gemini-4-neon");
+      assert.equal(scheduler.getTask(task.id)?.run_count, 1);
+
+      const state = JSON.parse(readFileSync(statePath, "utf8"));
+      state.availableModels.push("gemini-4-neon");
+      writeFileSync(statePath, JSON.stringify(state));
+      const recovered = await run(task.id);
+      assert.match(recovered[0], /MODEL=gemini-4-neon\//);
+      assert.doesNotMatch(recovered[0], /Used `auto`/);
+
+      const rejected = await scheduler.createTask({ ...input, payload: "REJECT_PRIMARY" }, actor);
+      const retry = await run(rejected.id);
+      assert.equal(retry.length, 1);
+      assert.match(retry[0], /MODEL=auto\//);
+      const afterTool = await scheduler.createTask({ ...input, payload: "REJECT_PRIMARY AFTER_TOOL" }, actor);
+      const stopped = await run(afterTool.id);
+      assert.equal(stopped.length, 1);
+      assert.match(stopped[0], /Scheduled task failed/);
+      assert.doesNotMatch(stopped[0], /Used `auto`/);
+      assert.equal(scheduler.getTask(afterTool.id)?.run_count, 0);
+      assert.equal(bridge.getStatus().acp_pid, mainPid);
+      assert.equal(bridge.getStatus().users[0].model_outage, null);
+      assert.equal(bridge.getStatus().model, "gemini-4-neon");
+
+      const delayed = await scheduler.createTask({ ...input, payload: "REJECT_PRIMARY DELAY_180MS" }, actor);
+      sent.length = 0;
+      await scheduler.runTaskNow(delayed.id, actor);
+      const worker = () => daemon.getHealth().workers.find((w) => w.workerKey === `thread:${threadId}`);
+      const selected = () => worker()?.configOptions.find((opt) => opt.id === "model")?.currentValue;
+      for (let i = 0; i < 100 && !(worker()?.busy && selected() === "auto"); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(selected(), "auto");
+      assert.equal(worker()?.busy, true);
+      assert.equal(scheduler.getStatus().in_flight_count, 1);
+      await assert.rejects(scheduler.runTaskNow(delayed.id, actor), /already running/);
+      scheduler.stop();
+      await bridge.gracefulStop({ drainTimeoutMs: 0 });
+      bridge = new CopilotBridge({ config, client });
+      scheduler = makeScheduler();
+      bridge.attachScheduler(scheduler);
+      assert.equal(await bridge.reattachPendingTurns(), 1);
+      await bridge.waitForIdle();
+      assert.equal(selected(), "gemini-4-neon");
+      assert.equal(scheduler.getTask(delayed.id)?.run_count, 1);
+      assert.equal(scheduler.getStatus().in_flight_count, 0);
+      assert.equal(sent.filter((m) => m.channelId === dmId && m.content.includes("Used `auto`")).length, 1);
+    } finally {
+      scheduler.stop();
+      bridge.stop();
+      await daemon.close();
       rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });

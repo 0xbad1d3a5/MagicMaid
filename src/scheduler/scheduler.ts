@@ -40,6 +40,7 @@ export interface ScheduledTask {
   next_run_at: string;
   last_run_at: string | null;
   last_error: string | null;
+  pending_prompt_id?: string;
   run_count: number;
   created_at: string;
   updated_at: string;
@@ -121,7 +122,7 @@ export interface SchedulerOptions {
   isChannelAllowed: (channelId: string, parentChannelId?: string | null) => boolean;
   resolveChannelInfo?: (channelId: string) => Promise<ScheduleChannelResolution | null>;
   executeMessage: (task: ScheduledTask) => Promise<void>;
-  executePrompt: (task: ScheduledTask) => Promise<void>;
+  executePrompt: (task: ScheduledTask) => Promise<void | { queuedMessageId: string }>;
   onThreadScheduleCountChanged?: (threadId: string, activeCount: number) => void | Promise<void>;
   onLog?: (message: string) => void;
 }
@@ -236,7 +237,7 @@ export class Scheduler {
   private readonly isChannelAllowed: (channelId: string, parentChannelId?: string | null) => boolean;
   private readonly resolveChannelInfo?: (channelId: string) => Promise<ScheduleChannelResolution | null>;
   private readonly executeMessage: (task: ScheduledTask) => Promise<void>;
-  private readonly executePrompt: (task: ScheduledTask) => Promise<void>;
+  private readonly executePrompt: SchedulerOptions["executePrompt"];
   private readonly onThreadScheduleCountChanged?: (
     threadId: string,
     activeCount: number,
@@ -342,6 +343,7 @@ export class Scheduler {
       next_run_at: nextRunAt,
       last_run_at: typeof r.last_run_at === "string" ? r.last_run_at : null,
       last_error: typeof r.last_error === "string" ? r.last_error : null,
+      ...(typeof r.pending_prompt_id === "string" ? { pending_prompt_id: r.pending_prompt_id } : {}),
       run_count: typeof r.run_count === "number" && Number.isFinite(r.run_count) ? r.run_count : 0,
       created_at: typeof r.created_at === "string" ? r.created_at : nextRunAt,
       updated_at: typeof r.updated_at === "string" ? r.updated_at : nextRunAt,
@@ -770,6 +772,7 @@ export class Scheduler {
     }
 
     this.tasks.delete(task.id);
+    this.inFlightIds.delete(task.id);
     this.persist();
     this.armNextTimer();
 
@@ -795,8 +798,31 @@ export class Scheduler {
       throw new SchedulerPermissionError("You can only run your own schedules.");
     }
 
+    if (this.inFlightIds.has(task.id)) {
+      throw new SchedulerValidationError(`Schedule "${task.name}" is already running.`);
+    }
     await this.fireTask(task.id, { manual: true });
     return this.getTask(task.id) ?? { ...task };
+  }
+
+  resumePrompt(id: string, messageId: string): void {
+    if (this.tasks.get(id)?.pending_prompt_id === messageId) {
+      this.inFlightIds.add(id);
+      this.armNextTimer();
+    }
+  }
+
+  // A prompt can be queued behind the very turn that triggered it. Never block dispatch on it.
+  finishPrompt(id: string, messageId: string, error: string | null): void {
+    const task = this.tasks.get(id);
+    if (!task || task.pending_prompt_id !== messageId) return;
+    delete task.pending_prompt_id;
+    task.last_error = error;
+    if (error === null) task.run_count += 1;
+    task.updated_at = new Date(this.nowFn()).toISOString();
+    this.inFlightIds.delete(id);
+    this.persist();
+    this.armNextTimer();
   }
 
   private async fireTask(id: string, options: { manual: boolean }): Promise<void> {
@@ -848,27 +874,22 @@ export class Scheduler {
       this.log(
         `[user:${snapshot.owner_user_id}] Firing ${options.manual ? "(manual) " : ""}${snapshot.action_kind} schedule "${snapshot.name}" (${snapshot.id}) -> channel=${snapshot.channel_id}`,
       );
-      if (snapshot.action_kind === "message") {
-        await this.executeMessage(snapshot);
-      } else {
-        await this.executePrompt(snapshot);
-      }
+      const dispatch = snapshot.action_kind === "message"
+        ? await this.executeMessage(snapshot)
+        : await this.executePrompt(snapshot);
 
       const current = this.tasks.get(id);
       if (current) {
         current.last_run_at = startedIso;
-        current.last_error = null;
-        current.run_count += 1;
+        if (dispatch) {
+          current.pending_prompt_id = dispatch.queuedMessageId;
+        } else {
+          current.last_error = null;
+          current.run_count += 1;
+        }
         current.updated_at = new Date(this.nowFn()).toISOString();
 
-        if (current.schedule_kind === "once" && !options.manual) {
-          this.tasks.delete(id);
-          this.persist();
-          if (current.thread_id) {
-            this.notifyThreadScheduleCount(current.thread_id);
-          }
-        } else if (current.schedule_kind === "once" && options.manual) {
-          // Manual trigger of a one-shot job completes it as well (no paused state)
+        if (current.schedule_kind === "once") {
           this.tasks.delete(id);
           this.persist();
           if (current.thread_id) {
@@ -888,6 +909,7 @@ export class Scheduler {
       const current = this.tasks.get(id);
       if (current) {
         current.last_run_at = startedIso;
+        delete current.pending_prompt_id;
         current.last_error = msg;
         current.updated_at = new Date(this.nowFn()).toISOString();
         if (current.schedule_kind === "once") {
@@ -909,7 +931,7 @@ export class Scheduler {
         }
       }
     } finally {
-      this.inFlightIds.delete(id);
+      if (!this.tasks.get(id)?.pending_prompt_id) this.inFlightIds.delete(id);
       this.armNextTimer();
     }
   }
@@ -971,6 +993,7 @@ export class Scheduler {
     for (const [id, task] of Array.from(this.tasks.entries())) {
       if (task.thread_id === threadId) {
         this.tasks.delete(id);
+        this.inFlightIds.delete(id);
         removed += 1;
       }
     }
@@ -1055,6 +1078,11 @@ export function formatSchedulesListForDiscord(
       `• \`${task.id}\` ${kindIcon} **${task.name}** — ${formatScheduleCadence(task)} · next ${timePart} · <#${task.channel_id}>${modePart}${dmPart}${ownerPart}`,
     );
     lines.push(`  ↳ *${preview}${ellipsis}*`);
+    if (task.pending_prompt_id) {
+      lines.push("  ⏳ Waiting for the scheduled reply.");
+    } else if (task.last_error) {
+      lines.push(`  ❌ Last run failed: ${task.last_error.replace(/\s+/g, " ").slice(0, 180)}`);
+    }
   }
   lines.push("", "*Commands:* `!schedule delete <id>` · `!schedule run <id>`");
   return lines.join("\n");

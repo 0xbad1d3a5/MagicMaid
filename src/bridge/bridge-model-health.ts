@@ -49,7 +49,7 @@ const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
   /model\s+["'`]?[\w.:/-]*["'`]?\s+is\s+not\s+(?:supported|available|found|enabled)/i,
   /model_not_supported/i,
   /unsupported\s+model/i,
-  /model\s+is\s+(?:currently\s+)?unavailable/i,
+  /model(?:\s+["'`]?[\w.:/-]+["'`]?)?\s+is\s+(?:(?:currently|temporarily)\s+)?unavailable/i,
   /model\s+not\s+(?:found|available)/i,
   /unknown\s+model/i,
   /invalid\s+model/i,

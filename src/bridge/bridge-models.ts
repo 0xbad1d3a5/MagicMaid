@@ -1,4 +1,5 @@
-import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
+import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
+import type { AcpModelSettings } from "../acp/copilot-acp.js";
 import { splitDiscordMessage } from "./bridge-format.js";
 import {
   MODEL_DIAGNOSTIC_TIMEOUT_MS,
@@ -10,6 +11,7 @@ import {
 import {
   buildModelDiagnosticPrompt,
   collectRecentCopilotLogDiagnostics,
+  isModelUnavailableError,
   isModelUnavailableReplyText,
   pickBestAvailableModel,
   type ModelOutageState,
@@ -534,6 +536,98 @@ export class ModelController {
       reasoningEffort: effective.reasoningEffort,
       contextTier: effective.contextTier,
     });
+  }
+
+  async runScheduledPrompt<T extends {
+    timedOut: boolean;
+    cancelled: boolean;
+    errorMessage: string | null;
+    rawOutput: string;
+  }>(options: {
+    context: AcpScheduledContext;
+    settings: AcpModelSettings;
+    acp: AcpClientLike | null;
+    sessionId: string | null;
+    runAttempt: (model: string | null) => Promise<T>;
+    canRetry: () => boolean;
+    beforeFallback: () => Promise<void>;
+  }): Promise<T> {
+    const { context, settings, acp, sessionId, runAttempt, canRetry } = options;
+    const preferred = settings.model;
+    const selected = () => acp?.currentConfigOptions.find(
+      (opt) => opt.id === "model" || opt.category === "model",
+    )?.currentValue;
+    const missing = () => {
+      const catalog = acp?.getAvailableModels() ?? [];
+      return preferred && catalog.length > 0 &&
+        !catalog.some((m) => m.toLowerCase() === preferred.toLowerCase());
+    };
+
+    let restore = false;
+    try {
+      try {
+        if (acp && preferred) {
+          // A removed --model can prevent a cold worker from starting at all.
+          if ((!acp.connected && preferred !== "auto") || missing()) {
+            restore = true;
+            await acp.applyModelSettings({ ...settings, model: null });
+            if (acp.connected) await acp.restart(sessionId);
+            else await acp.ensureReady(sessionId);
+          }
+          if (missing()) throw new Error(`Model "${preferred}" is not available.`);
+          if (restore || selected() !== preferred) {
+            await acp.applyModelSettings(settings);
+            restore = false;
+            if (selected() && selected() !== preferred) {
+              throw new Error(`Model "${preferred}" is not available.`);
+            }
+          }
+        }
+        const result = await runAttempt(preferred);
+        if (preferred === "auto" || result.timedOut || result.cancelled || !canRetry() ||
+            !(isModelUnavailableError(result.errorMessage) || isModelUnavailableReplyText(result.rawOutput))) {
+          return result;
+        }
+      } catch (err) {
+        if (preferred === "auto" || !canRetry() || !isModelUnavailableError(err instanceof Error ? err.message : String(err))) {
+          throw err;
+        }
+      }
+
+      await options.beforeFallback();
+      context.fallbackFrom = preferred ?? "CLI default";
+      if (acp) {
+        context.previousModel = selected();
+        restore = true;
+        await acp.applyModelSettings({ ...settings, model: "auto" });
+        await acp.ensureReady(acp.currentSessionId ?? sessionId);
+        // ACP can silently ignore an unsupported config option.
+        if (selected() !== "auto") {
+          throw new Error("Copilot could not select the `auto` fallback.");
+        }
+      }
+      return await runAttempt("auto");
+    } finally {
+      if (restore && acp && !this.deps.isDisposed()) {
+        await this.restoreScheduledModel(acp, settings, context);
+      }
+    }
+  }
+
+  async restoreScheduledModel(
+    acp: AcpClientLike,
+    settings: AcpModelSettings,
+    context: AcpScheduledContext,
+  ): Promise<void> {
+    try {
+      // Restore the actual selection too if ACP cannot select the saved preference.
+      if (context.previousModel && context.previousModel !== settings.model) {
+        await acp.applyModelSettings({ ...settings, model: context.previousModel });
+      }
+      await acp.applyModelSettings(settings);
+    } catch (err) {
+      this.deps.log(`Could not restore model after schedule ${context.taskId}: ${redactToken(String(err), this.deps.tokenProvider?.())}`);
+    }
   }
 
   private async attemptAcpPolicyRefresh(

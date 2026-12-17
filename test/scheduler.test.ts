@@ -958,15 +958,20 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       },
     };
 
+    const attempts: string[] = [];
+    let unavailable = false;
     const bridge = new CopilotBridge({
-      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false }),
+      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false, model: "gemini-4-neon" }),
       client: fakeClient,
-      cliRunner: async () => ({
-        stdout: "All services are healthy!",
-        stderr: "",
-        exitCode: 0,
-        timedOut: false,
-      }),
+      cliRunner: async ({ args }) => {
+        const model = args[args.indexOf("--model") + 1];
+        if (unavailable) {
+          attempts.push(model);
+          if (model === "auto") throw new Error('Model "auto" is not available.');
+          return { stdout: "", stderr: `Model "${model}" is not available.`, exitCode: 1, timedOut: false };
+        }
+        return { stdout: "All services are healthy!", stderr: "", exitCode: 0, timedOut: false };
+      },
     });
 
     const scheduler = new Scheduler({
@@ -1054,7 +1059,39 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       assert.ok(sent.some((m) => m.channelId === THREAD_ID && m.content === "Thread only!"));
       assert.equal(sent.filter((m) => m.channelId === DM_CHANNEL_ID).length, dmCountBefore);
 
-      // 4. DM failure (e.g. Discord 50007) does NOT fail thread delivery
+      unavailable = true;
+      const actor = { userId: ADMIN_ID, role: "admin" } as const;
+      const recurring = {
+        name: "Daily summary", channel_id: THREAD_ID, action_kind: "prompt", payload: "Check health",
+        schedule_kind: "interval", every_ms: 86400000,
+      } as const;
+      const daily = await scheduler.createTask(recurring, actor);
+      const pending = await scheduler.runTaskNow(daily.id, actor);
+      assert.equal(pending.run_count, 0);
+      await bridge.waitForIdle();
+      assert.deepEqual(attempts, ["gemini-4-neon", "auto"]);
+      const failed = scheduler.getTask(daily.id)!;
+      assert.equal(failed.run_count, 0);
+      assert.equal(failed.pending_prompt_id, undefined);
+      assert.match(failed.last_error ?? "", /auto fallback failed/);
+      assert.equal(failed.next_run_at, daily.next_run_at);
+      const failures = sent.filter((m) => m.content.includes("Scheduled task failed"));
+      assert.deepEqual(failures.map((m) => m.channelId), [THREAD_ID, DM_CHANNEL_ID]);
+      assert.ok(failures[1].content.includes(`!schedule run ${daily.id}`));
+      assert.ok(failures[1].content.includes(`${THREAD_ID}/${failures[0].id}`));
+      assert.equal(bridge.getStatus().users[0].model_outage, null);
+
+      const quietPrompt = await scheduler.createTask({ ...recurring, dm_owner: false }, actor);
+      await scheduler.runTaskNow(quietPrompt.id, actor);
+      await bridge.waitForIdle();
+      assert.equal(sent.filter((m) => m.channelId === DM_CHANNEL_ID).length, dmCountBefore + 1);
+      unavailable = false;
+      await scheduler.runTaskNow(daily.id, actor);
+      await bridge.waitForIdle();
+      assert.equal(scheduler.getTask(daily.id)?.last_error, null);
+      assert.equal(scheduler.getTask(daily.id)?.run_count, 1);
+
+      // DM failure (e.g. Discord 50007) does NOT fail thread delivery
       failDm = true;
       const resilientTask = await scheduler.createTask(
         {
