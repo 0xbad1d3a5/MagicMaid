@@ -738,15 +738,6 @@ export class VoiceCoordinator {
     }
     const trimmed = content.trim();
     if (!trimmed) return;
-    if (this.visionRelay && !trimmed.includes("🔇")) {
-      const cleaned = cleanDiscordMarkdownForFeed(trimmed);
-      const kind = cleaned.startsWith("🎙️")
-        ? "user"
-        : cleaned.startsWith("🔊") || cleaned.startsWith("⚠️") || cleaned.startsWith("⏹️")
-          ? "teto"
-          : "system";
-      this.visionRelay.pushFeedEvent({ voiceChannelId }, { kind, text: cleaned });
-    }
     void this.deps.client
       .sendMessage(voiceChannelId, trimmed.slice(0, MAX_MESSAGE_LENGTH), { silent: true })
       .catch((err) => {

@@ -8,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { DiscordVoiceManager } from "./voice/bridge-voice.js";
-import { VisionRelayManager } from "./voice/vision-relay.js";
+import { VisionRelayManager, type VisionFeedItem } from "./voice/vision-relay.js";
 import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
@@ -178,6 +178,63 @@ export async function startDiscordHttpServer(
   let statusDashboard: StatusDashboard | null = null;
   let visionRelay: VisionRelayManager | null = null;
 
+  const formatVcMessageForVisionFeed = (msg: {
+    id: string;
+    content: string;
+    timestamp: string;
+    author: { id: string; username: string; global_name: string | null; bot: boolean };
+  }): VisionFeedItem | null => {
+    const raw = (msg.content ?? "").trim();
+    if (!raw) return null;
+    // Skip transient working indicator messages (already surfaced in the top-right status pill)
+    const strippedRaw = raw.replace(/<a?:[^:>]+:\d+>\s*/g, "").trim();
+    if (
+      msg.author.bot &&
+      /^(?:⏳\s*)?(?:\*\*)?(?:Transcribing…|Thinking…|Generating voice…|Capturing camera frame…|Looking…|Speaking…)/i.test(
+        strippedRaw,
+      )
+    ) {
+      return null;
+    }
+
+    const cleaned = raw
+      .replace(/<a?:[^:>]+:\d+>/g, "")
+      .replace(/^-#\s*/gm, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/<@!?(\d+)>/g, (_m, uid: string) => {
+        const known = gateway.getKnownUserLabel(uid);
+        return known ? `@${known.global_name ?? known.username}` : "@user";
+      })
+      .replace(/<#\d+>/g, "#vc")
+      .replace(/\s+\n/g, "\n")
+      .trim();
+    if (!cleaned) return null;
+
+    if (!msg.author.bot) {
+      const name = msg.author.global_name ?? msg.author.username;
+      return {
+        id: msg.id,
+        kind: "user",
+        text: `${name}: ${cleaned}`,
+        timestamp: msg.timestamp,
+      };
+    }
+
+    const kind: VisionFeedItem["kind"] = cleaned.startsWith("🎙️")
+      ? "user"
+      : cleaned.startsWith("🔊") || cleaned.startsWith("⚠️") || cleaned.startsWith("⏹️")
+        ? "teto"
+        : "system";
+    return {
+      id: msg.id,
+      kind,
+      text: cleaned,
+      timestamp: msg.timestamp,
+    };
+  };
+
   const gateway =
     options.gateway ??
     new DiscordGateway({
@@ -190,6 +247,12 @@ export async function startDiscordHttpServer(
       onMessageCreate: (event) => {
         if (statusDashboard?.handleMessageCreate(event)) {
           return;
+        }
+        if (visionRelay) {
+          const item = formatVcMessageForVisionFeed(event);
+          if (item) {
+            visionRelay.pushFeedEvent({ voiceChannelId: event.channel_id }, item);
+          }
         }
         copilotBridge.handleEvent(
           event,
@@ -327,6 +390,15 @@ export async function startDiscordHttpServer(
             voiceChannelId: activeVc.voice_channel_id,
             allowedUserIds: members,
           };
+        },
+        loadChannelFeedHistory: async (voiceChannelId) => {
+          const res = await client.getMessages(voiceChannelId, { limit: 35 });
+          const items: VisionFeedItem[] = [];
+          for (const msg of [...(res.messages ?? [])].reverse()) {
+            const item = formatVcMessageForVisionFeed(msg);
+            if (item) items.push(item);
+          }
+          return items;
         },
         onBrowserPairRequested: async (info) => {
           const sent = await client.sendMessage(

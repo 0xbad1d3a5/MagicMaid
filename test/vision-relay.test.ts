@@ -118,6 +118,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       assert.match(html, /Tap video to ask Teto/);
       assert.doesNotMatch(html, />Ask<\/button>/);
       assert.doesNotMatch(html, /id="camMsg"/);
+      assert.doesNotMatch(html, /VC Live Feed/);
       assert.doesNotMatch(html, /Or enter a code from Teto/i);
       assert.doesNotMatch(html, /codeInput/);
       assert.doesNotMatch(html, /Stop Camera/);
@@ -189,6 +190,14 @@ describe("VisionRelayManager & VC vision integration", () => {
         voiceChannelId: VOICE_CHANNEL_ID,
         allowedUserIds: [USER_ID],
       }),
+      loadChannelFeedHistory: async () => [
+        {
+          id: "hist-1",
+          kind: "system",
+          text: "🔇 Owner (1.2s audio, trigger match: 1%)",
+          timestamp: "2026-12-17T06:00:00.000Z",
+        },
+      ],
       onBrowserPairRequested: async () => {
         msgRef.id = "sse-msg-1";
         return { messageId: msgRef.id };
@@ -256,6 +265,11 @@ describe("VisionRelayManager & VC vision integration", () => {
             const blocks = sseBuf.split("\n\n");
             sseBuf = blocks.pop() ?? "";
             for (const block of blocks) {
+              if (block.includes("event: ready")) {
+                const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+                const ready = JSON.parse(dataLine!.slice(5).trim()) as { feed?: Array<{ text: string }> };
+                for (const item of ready.feed ?? []) feedTexts.push(item.text);
+              }
               if (block.includes("event: feed")) {
                 const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
                 const item = JSON.parse(dataLine!.slice(5).trim()) as { text: string };
@@ -307,7 +321,11 @@ describe("VisionRelayManager & VC vision integration", () => {
         assert.equal(pulled.frame.mimeType, "image/webp");
         assert.equal(pulled.frame.data, TINY_WEBP.toString("base64"));
       }
-      assert.deepEqual(feedTexts, ["Owner: What do you see?", "Teto: A mug!"]);
+      assert.deepEqual(feedTexts, [
+        "🔇 Owner (1.2s audio, trigger match: 1%)",
+        "Owner: What do you see?",
+        "Teto: A mug!",
+      ]);
       assert.deepEqual(activities, ["Thinking…", ""]);
 
       // Revoking guild on VC leave clears session, sends SSE revoked event, and blocks subsequent uploads

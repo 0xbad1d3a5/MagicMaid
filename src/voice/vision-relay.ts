@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-pill-status-v8";
+const VISION_UI_VERSION = "2026-12-16-full-vc-sync-v9";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -51,7 +51,7 @@ export interface VisionFeedItem {
   timestamp: string;
 }
 
-const MAX_VISION_FEED_ITEMS = 30;
+const MAX_VISION_FEED_ITEMS = 50;
 
 export interface VisionSessionSummary {
   guild_id: string;
@@ -152,6 +152,8 @@ export interface VisionRelayOptions {
   stateFilePath?: string;
   /** Returns the currently active VC + allowlisted speakers inside it (fail-closed if null/empty). */
   getActiveVcTarget?: () => VisionActiveVcTarget | null;
+  /** Optional loader to hydrate recent Discord VC chat history when SSE connects with an empty feed. */
+  loadChannelFeedHistory?: (voiceChannelId: string) => Promise<VisionFeedItem[]>;
   /** Posts the browser-generated pairing code to VC chat with ✅/❌ confirmation reactions. */
   onBrowserPairRequested?: (info: {
     requestId: string;
@@ -561,27 +563,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     display: flex;
     flex-direction: column;
     margin-top: 8px;
-    border-top: 1px solid var(--border);
-    padding-top: 8px;
-  }
-  .feed-head {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
-    font-size: 0.8rem;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  .activity {
-    font-size: 0.78rem;
-    color: #f6c967;
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .feed {
     flex: 1 1 auto;
@@ -600,7 +581,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     line-height: 1.38;
   }
   .feed::-webkit-scrollbar { display: none; }
-  .feed-empty { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 10px 0; }
   .feed-item {
     padding: 6px 8px;
     border-radius: 8px;
@@ -658,11 +638,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <button id="flipBtn" type="button" class="flip-overlay" aria-label="Flip camera">🔄 Flip</button>
       </div>
       <div class="feed-wrap">
-        <div class="feed-head">
-          <span>VC Live Feed</span>
-          <span id="activity" class="activity"></span>
-        </div>
-        <div id="feed" class="feed"><div class="feed-empty">Voice chat messages will appear here…</div></div>
+        <div id="feed" class="feed"></div>
       </div>
     </section>
   </main>
@@ -683,7 +659,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const flash = document.getElementById("flash");
   const flipBtn = document.getElementById("flipBtn");
   const feedEl = document.getElementById("feed");
-  const activityEl = document.getElementById("activity");
 
   let stream = null;
   let sse = null;
@@ -691,6 +666,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
   let pairPollTimer = null;
   let activePairReq = null;
   let pillRevertTimer = null;
+  let currentActivity = "";
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
@@ -707,7 +683,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
       pillRevertTimer = setTimeout(() => {
         pillRevertTimer = null;
         if (!camView.classList.contains("hidden") && !intentionalStop) {
-          setStatus(true, "LIVE · Connected");
+          setStatus(true, currentActivity ? "LIVE · " + currentActivity : "LIVE · Connected");
         }
       }, revertMs);
     }
@@ -717,17 +693,14 @@ export function renderVisionPageHtml(publicUrl: string): string {
     el.className = "msg" + (kind ? " " + kind : "");
   };
   const setActivity = (text) => {
-    activityEl.textContent = text || "";
+    const clean = (text || "").replace(/^⏳\s*/, "").trim();
+    currentActivity = clean;
+    if (!camView.classList.contains("hidden") && !intentionalStop) {
+      setStatus(true, clean ? "LIVE · " + clean : "LIVE · Connected");
+    }
   };
   function renderFeed() {
     feedEl.textContent = "";
-    if (feedItems.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "feed-empty";
-      empty.textContent = "Voice chat messages will appear here…";
-      feedEl.appendChild(empty);
-      return;
-    }
     for (const item of feedItems) {
       const row = document.createElement("div");
       row.className = "feed-item " + (item.kind || "system");
@@ -748,7 +721,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     if (!item || !item.text) return;
     if (item.id && feedItems.some((x) => x.id === item.id)) return;
     feedItems.push(item);
-    while (feedItems.length > 30) feedItems.shift();
+    while (feedItems.length > 50) feedItems.shift();
     renderFeed();
   }
   async function acquireWakeLock() {
@@ -1127,6 +1100,7 @@ export class VisionRelayManager {
   private readonly pairTtlMs: number;
   private readonly stateFilePath?: string;
   private readonly getActiveVcTarget?: VisionRelayOptions["getActiveVcTarget"];
+  private readonly loadChannelFeedHistory?: VisionRelayOptions["loadChannelFeedHistory"];
   private readonly onBrowserPairRequested?: VisionRelayOptions["onBrowserPairRequested"];
   private readonly onBrowserPairResolved?: VisionRelayOptions["onBrowserPairResolved"];
   private readonly onPaired?: VisionRelayOptions["onPaired"];
@@ -1149,6 +1123,7 @@ export class VisionRelayManager {
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
     this.stateFilePath = options.stateFilePath;
     this.getActiveVcTarget = options.getActiveVcTarget;
+    this.loadChannelFeedHistory = options.loadChannelFeedHistory;
     this.onBrowserPairRequested = options.onBrowserPairRequested;
     this.onBrowserPairResolved = options.onBrowserPairResolved;
     this.onPaired = options.onPaired;
@@ -1318,17 +1293,21 @@ export class VisionRelayManager {
 
   pushFeedEvent(
     target: { guildId?: string; voiceChannelId?: string },
-    entry: { kind: VisionFeedItem["kind"]; text: string },
+    entry: { id?: string; kind: VisionFeedItem["kind"]; text: string; timestamp?: string },
   ): void {
     const s = this.matchSessionTarget(target);
     if (!s) return;
     const clean = entry.text.trim();
     if (!clean) return;
+    const id = entry.id?.trim() || randomUUID().slice(0, 10);
+    if (s.feed.some((existing) => existing.id === id)) {
+      return;
+    }
     const item: VisionFeedItem = {
-      id: randomUUID().slice(0, 10),
+      id,
       kind: entry.kind,
       text: clean.slice(0, 1200),
-      timestamp: new Date().toISOString(),
+      timestamp: entry.timestamp || new Date().toISOString(),
     };
     s.feed.push(item);
     while (s.feed.length > MAX_VISION_FEED_ITEMS) {
@@ -2071,6 +2050,21 @@ export class VisionRelayManager {
         connection: "keep-alive",
         "x-accel-buffering": "no",
       });
+      if (session.feed.length === 0 && this.loadChannelFeedHistory) {
+        try {
+          const hist = await this.loadChannelFeedHistory(session.voiceChannelId);
+          for (const item of hist) {
+            if (!session.feed.some((existing) => existing.id === item.id)) {
+              session.feed.push(item);
+            }
+          }
+          while (session.feed.length > MAX_VISION_FEED_ITEMS) {
+            session.feed.shift();
+          }
+        } catch {
+          // Ignore initial history load errors; live events still flow
+        }
+      }
       session.sseRes = res;
       writeSseEvent(res, "ready", {
         connectedAt: new Date(session.connectedAtMs).toISOString(),
