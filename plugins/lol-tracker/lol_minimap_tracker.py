@@ -7,7 +7,7 @@ Runs silently in interactive Session 1 (`pythonw.exe`) and continuously:
   3. Detects visible champion icons on the minimap (colored ring + foreground circle cues),
      identifies each champion against all 173 Riot Data Dragon icons (RGB + edge cosine),
      and maps every champion into the 11 concrete League zones (`lol_minimap_zones.py`).
-  4. Writes live state atomically to `C:\\MagicMaid\\.data\\lol-tracker\\state.json`,
+  4. Writes live state atomically to `plugins/lol-tracker/.data/lol-tracker/state.json`,
      logs zone transitions to `events.jsonl`, and saves `latest_annotated.png`.
 """
 from __future__ import annotations
@@ -22,35 +22,23 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def _resolve_project_root(start_dir: str = SCRIPT_DIR) -> str:
-    cur = start_dir
-    for _ in range(6):
-        if os.path.exists(os.path.join(cur, "package.json")):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    return os.path.dirname(start_dir)
-
-
-PROJECT_ROOT = _resolve_project_root()
 DATA_DIR = os.environ.get("LOL_TRACKER_DATA_DIR") or os.path.join(SCRIPT_DIR, ".data")
 DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
 TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
+MAGIC_MAID_URL = os.environ.get("MAGIC_MAID_URL", "http://127.0.0.1:3847").rstrip("/")
 
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import lol_minimap_zones as zones
+import lol_stacked_tracker as stacked
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -493,9 +481,15 @@ def save_annotated_snapshot(
         cy = int(round(det["v"] * out_sz))
         r = max(12, int(round(det["radius_px"] * scale)))
         team = det["team"]
-        color = (70, 175, 255) if team == "BLUE" else ((255, 80, 80) if team == "RED" else ((90, 245, 130) if team == "SELF" else (255, 230, 90)))
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=3)
-        lbl = f"{det['champion']} ({det['score']:.2f})"
+        is_occ = det.get("state") == "OCCLUDED" or det.get("occluded", False)
+        if is_occ:
+            color = (255, 210, 70)
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=2)
+            lbl = f"{det['champion']} [OCC]"
+        else:
+            color = (70, 175, 255) if team == "BLUE" else ((255, 80, 80) if team == "RED" else ((90, 245, 130) if team == "SELF" else (255, 230, 90)))
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=3)
+            lbl = f"{det['champion']} ({det['score']:.2f})"
         bb = draw.textbbox((0, 0), lbl, font=font, stroke_width=2)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
         tx = max(4, min(out_sz - tw - 6, cx - tw // 2))
@@ -506,19 +500,38 @@ def save_annotated_snapshot(
     vis.save(out_path, optimize=True)
 
 
-def load_discord_bot_token() -> str:
-    env_path = os.path.join(PROJECT_ROOT, ".env")
-    if os.path.isfile(env_path):
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if s.startswith("DISCORD_BOT_TOKEN="):
-                    return s.split("=", 1)[1].strip().strip('"').strip("'")
-    return os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+def parse_roster_arg(roster_arg: str | None, matcher: ChampionMatcher) -> list[tuple[str, str, str]]:
+    """
+    Parse optional `--roster` string like:
+      "SELF:Jinx;BLUE:Thresh,Ahri,Lee Sin,Darius;RED:Caitlyn,Lux,Yasuo,Viego,Garen"
+    Returns list of (canonical_name, champion_id, team).
+    """
+    if not roster_arg:
+        return []
+    by_lower: dict[str, tuple[str, str]] = {}
+    for name, cid in zip(matcher.names, matcher.ids):
+        by_lower[name.lower()] = (name, cid)
+        by_lower[cid.lower()] = (name, cid)
+
+    out: list[tuple[str, str, str]] = []
+    for seg in roster_arg.split(";"):
+        seg = seg.strip()
+        if not seg or ":" not in seg:
+            continue
+        team_raw, champs_raw = seg.split(":", 1)
+        team = team_raw.strip().upper()
+        if team not in ("BLUE", "RED", "SELF"):
+            continue
+        for token in champs_raw.split(","):
+            key = token.strip().lower()
+            if key in by_lower:
+                cname, cid = by_lower[key]
+                out.append((cname, cid, team))
+    return out
 
 
 class LiveAnnouncer:
-    """Non-blocking voice + Discord chat callout dispatcher for confirmed zone transitions."""
+    """Non-blocking voice + Discord chat callout dispatcher via MagicMaid's local HTTP API (zero bot token)."""
 
     def __init__(
         self,
@@ -532,8 +545,10 @@ class LiveAnnouncer:
         self.channel_id = channel_id
         self.announce_voice = announce_voice and bool(guild_id)
         self.announce_chat = announce_chat and bool(channel_id)
-        self.bot_token = load_discord_bot_token() if self.announce_chat else ""
         self.log = log_fn
+        parsed = urllib.parse.urlparse(MAGIC_MAID_URL)
+        self._mm_host = parsed.hostname or "127.0.0.1"
+        self._mm_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self._lock = threading.Lock()
         self._http_lock = threading.Lock()
         self._http_conn: http.client.HTTPConnection | None = None
@@ -557,7 +572,7 @@ class LiveAnnouncer:
     def _send_prewarm(self, champ: str, phrases: list[str]) -> None:
         try:
             req = urllib.request.Request(
-                "http://127.0.0.1:3847/voice/prewarm",
+                f"{MAGIC_MAID_URL}/voice/prewarm",
                 data=json.dumps({"texts": phrases}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
@@ -588,7 +603,7 @@ class LiveAnnouncer:
 
         if self.announce_voice and self.guild_id:
             threading.Thread(target=self._send_voice, args=(spoken,), daemon=True).start()
-        if self.announce_chat and self.channel_id and self.bot_token:
+        if self.announce_chat and self.channel_id:
             threading.Thread(target=self._send_chat, args=(chat_line,), daemon=True).start()
 
     def _send_voice(self, text: str) -> None:
@@ -601,7 +616,7 @@ class LiveAnnouncer:
             for _ in range(2):
                 try:
                     if self._http_conn is None:
-                        self._http_conn = http.client.HTTPConnection("127.0.0.1", 3847, timeout=15)
+                        self._http_conn = http.client.HTTPConnection(self._mm_host, self._mm_port, timeout=15)
                     self._http_conn.request(
                         "POST",
                         "/voice/speak",
@@ -624,13 +639,13 @@ class LiveAnnouncer:
     def _send_chat(self, content: str) -> None:
         try:
             req = urllib.request.Request(
-                f"https://discord.com/api/v10/channels/{self.channel_id}/messages",
-                data=json.dumps({"content": content, "flags": 4096}).encode("utf-8"),  # 4096 = SUPPRESS_NOTIFICATIONS
-                headers={
-                    "Authorization": f"Bot {self.bot_token}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "DiscordBot (magic-maid, 1.0.0)",
-                },
+                f"{MAGIC_MAID_URL}/messages/send",
+                data=json.dumps({
+                    "channel_id": self.channel_id,
+                    "content": content,
+                    "silent": True,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
@@ -667,6 +682,9 @@ def run_tracker(args: argparse.Namespace) -> None:
         raise FileNotFoundError("Missing map11.png in lol-ddragon")
     ref_map_gray = cv2.cvtColor(ref_map_bgr, cv2.COLOR_BGR2GRAY)
     matcher = ChampionMatcher(DDRAGON_DIR)
+    stacked_tracker = stacked.StackedMinimapTracker(matcher.icons_by_name)
+    for cname, cid, team in parse_roster_arg(getattr(args, "roster", None), matcher):
+        stacked_tracker.register_champion(cname, cid, team)
 
     announcer = LiveAnnouncer(
         guild_id=args.guild_id,
@@ -678,7 +696,8 @@ def run_tracker(args: argparse.Namespace) -> None:
 
     log(
         f"Tracker started (pid={os.getpid()}, interval={args.interval}s, ally_side={args.ally_side}, "
-        f"voice={args.announce_voice}, chat={args.announce_chat}, confirm={args.confirm_frames}, once={args.once})"
+        f"voice={args.announce_voice}, chat={args.announce_chat}, confirm={args.confirm_frames}, "
+        f"seeded_roster={len(stacked_tracker.roster)}, once={args.once})"
     )
 
     capturer = WindowCapturer()
@@ -746,11 +765,14 @@ def run_tracker(args: argparse.Namespace) -> None:
                 time.sleep(1.0)
                 continue
             score, sz, mx0, my0 = calibrate_minimap_rect(frame_bgr, ref_map_gray)
+            prev_sz = cached_mm_rect[2] if cached_mm_rect is not None else 0
             cached_win_size = (w, h)
             cached_mm_rect = (mx0, my0, sz)
             cached_ref_resized = cv2.resize(ref_map_bgr, (sz, sz), interpolation=cv2.INTER_AREA)
             cached_mm_score = score
             last_calib_ts = now_ts
+            if abs(sz - prev_sz) >= 6:
+                stacked_tracker.reset_for_minimap_size(sz)
             log(f"Calibrated minimap rect=({mx0},{my0},{sz}x{sz}) map_score={score:.3f} win={w}x{h} title={title!r}")
             mm_bgr = frame_bgr[my0 : my0 + sz, mx0 : mx0 + sz]
         else:
@@ -764,68 +786,176 @@ def run_tracker(args: argparse.Namespace) -> None:
                 time.sleep(0.5)
                 continue
 
-        # Detect and match champions on the minimap (Hough backup runs every 15th frame)
+        # Phase A: 173-champion discovery pass (runs until 10-champ roster is locked, or every 30th frame)
         t_det0 = time.perf_counter()
         assert cached_ref_resized is not None
-        cands = detect_champion_circles(mm_bgr, cached_ref_resized, run_hough=(frame_count % 15 == 0))
+        run_discovery = (len(stacked_tracker.roster) < 10) or (frame_count % 30 == 0)
+        cands: list[tuple[str, int, int, int]] = []
+        if run_discovery:
+            # High-recall full-res single-icon ring blobs + legacy 0.5x/Hough fallback
+            tm_masks, ring_blobs = stacked.find_ring_blobs(mm_bgr, stacked_tracker.rad)
+            max_single_dim = int(round(stacked_tracker.rad * 3.1))
+            for bx, by, bw, bh, present in ring_blobs:
+                if bw <= max_single_dim and bh <= max_single_dim and 0.70 <= (bw / float(bh)) <= 1.42:
+                    # Pick dominant team ring color around perimeter (avoids portrait hair/skin bias)
+                    team = max(present, key=lambda t: float(tm_masks[t][by : by + bh, bx : bx + bw].sum()))
+                    cx = bx + bw // 2
+                    cy = by + bh // 2
+                    rad = max(8, int(round((bw + bh) * 0.25)) - 1)
+                    cands.append((team, cx, cy, rad))
+            # Merge legacy detector (especially Hough every 15th frame for white-ringed SELF icons)
+            min_sep2 = max(12, int(round(sz * 0.055))) ** 2
+            for team, cx, cy, rad in detect_champion_circles(mm_bgr, cached_ref_resized, run_hough=(frame_count % 15 == 0)):
+                if not any((cx - ux) ** 2 + (cy - uy) ** 2 < min_sep2 for _, ux, uy, _ in cands):
+                    cands.append((team, cx, cy, rad))
         detect_ms = round((time.perf_counter() - t_det0) * 1000.0, 1)
         t_mat0 = time.perf_counter()
         visible_now: list[dict] = []
+        occluded_now: list[dict] = []
         used_champs: set[str] = set()
         zone_changed_this_frame = False
 
-        matched_raw = []
-        for team, cx, cy, rad in cands:
-            if team == "UNK":
-                continue
-            name, cid, score, top3 = matcher.match_patch(mm_bgr, cx, cy, rad)
-            second_score = top3[1][1] if len(top3) > 1 else 0.0
-            margin = score - second_score
-            # Real LoL champion minimap portraits score strongly (~0.70-0.95) with a clear gap
-            # over the runner-up; jungle camps, Baron/Dragon pits, and turrets sit below ~0.65.
-            if score < args.min_score or (score < 0.78 and margin < args.min_margin):
-                continue
-            matched_raw.append((score, team, name, cid, cx, cy, rad, top3))
+        discovery_for_roster: list[dict] = []
+        discovery_unregistered: list[dict] = []
+        if cands:
+            matched_raw = []
+            for team, cx, cy, rad in cands:
+                if team == "UNK":
+                    continue
+                name, cid, score, top3 = matcher.match_patch(mm_bgr, cx, cy, rad)
+                second_score = top3[1][1] if len(top3) > 1 else 0.0
+                margin = score - second_score
+                if score < args.min_score or (score < 0.78 and margin < args.min_margin):
+                    continue
+                matched_raw.append((score, team, name, cid, cx, cy, rad, top3))
 
-        matched_raw.sort(key=lambda x: x[0], reverse=True)
-        for score, team, name, cid, cx, cy, rad, top3 in matched_raw:
+            matched_raw.sort(key=lambda x: x[0], reverse=True)
+            seen_disc: set[str] = set()
+            for score, team, name, cid, cx, cy, rad, top3 in matched_raw:
+                if name in seen_disc:
+                    continue
+                seen_disc.add(name)
+                prev_seen = tracked.get(name, {}).get("seen_count", 0)
+                should_lock = (name in stacked_tracker.roster) or (prev_seen >= 1 and score >= 0.68) or (score >= 0.80)
+                if should_lock and name not in stacked_tracker.roster:
+                    if stacked_tracker.register_champion(name, cid, team, observed_rad=rad, cx=cx, cy=cy, t_sec=now_ts):
+                        log(f"ROSTER_LOCK {name} ({team}, rad={rad}, score={score:.3f}, locked={len(stacked_tracker.roster)}/10)")
+                if name in stacked_tracker.roster:
+                    stacked_tracker.register_champion(name, cid, team, observed_rad=rad)
+                    discovery_for_roster.append({
+                        "champion": name,
+                        "champion_id": cid,
+                        "team": stacked_tracker.roster[name].team,
+                        "cx": cx,
+                        "cy": cy,
+                        "rad": rad,
+                        "score": round(score, 3),
+                        "top3": top3,
+                        "source": "discovery",
+                    })
+                else:
+                    discovery_unregistered.append({
+                        "champion": name,
+                        "champion_id": cid,
+                        "team": team,
+                        "cx": cx,
+                        "cy": cy,
+                        "rad": rad,
+                        "score": round(score, 3),
+                        "top3": top3,
+                        "vis_frac": 1.0,
+                        "source": "discovery",
+                    })
+
+        # Phase B: Motion-guided hybrid single + cluster masked peeling + collision-gated occlusion state
+        hybrid_vis, hybrid_occ, _track_states = stacked_tracker.detect_and_track(
+            mm_bgr,
+            now_ts,
+            extra_detections=discovery_for_roster,
+        )
+
+        # Build normalized visible_now entries
+        for det in hybrid_vis + discovery_unregistered:
+            name = det["champion"]
             if name in used_champs:
                 continue
             used_champs.add(name)
-            u = round(cx / float(sz), 4)
-            v = round(cy / float(sz), 4)
+            u = round(det["cx"] / float(sz), 4)
+            v = round(det["cy"] / float(sz), 4)
             zid = zones.classify_uv(u, v)
             callout = zones.format_callout(zid, args.ally_side)
-            entry = {
+            visible_now.append({
                 "champion": name,
-                "champion_id": cid,
-                "team": team,
-                "score": round(score, 3),
+                "champion_id": det["champion_id"],
+                "team": det["team"],
+                "score": round(float(det["score"]), 3),
                 "u": u,
                 "v": v,
-                "radius_px": rad,
+                "radius_px": int(det["rad"]),
                 "zone_id": zid,
                 "zone": zones.ZONES[zid].label,
                 "callout": callout,
-                "top3": top3,
+                "top3": det.get("top3") or [[name, round(float(det["score"]), 3)]],
+                "state": "VISIBLE",
+                "occluded": False,
+                "vis_frac": round(float(det.get("vis_frac", 1.0)), 3),
+                "source": det.get("source", "single"),
                 "last_seen": now_iso,
                 "last_seen_ts": round(now_ts, 2),
-            }
-            visible_now.append(entry)
+            })
 
-        # Generic active-roster re-acquisition: if any recently confirmed champion (seen >= 2 times,
-        # seen within last 20s) missed ring contour detection on this frame, locate it directly!
-        for name, rec in list(tracked.items()):
+        # Build normalized occluded_now entries (buried inside an active teamfight / duo stack)
+        occluded_names: set[str] = set()
+        for det in hybrid_occ:
+            name = det["champion"]
             if name in used_champs:
                 continue
-            if rec.get("seen_count", 0) < 2 or (now_ts - float(rec.get("last_seen_ts", 0))) > 20.0:
+            occluded_names.add(name)
+            u = round(det["cx"] / float(sz), 4)
+            v = round(det["cy"] / float(sz), 4)
+            zid = zones.classify_uv(u, v)
+            callout = zones.format_callout(zid, args.ally_side)
+            prev = tracked.get(name, {})
+            occluded_now.append({
+                "champion": name,
+                "champion_id": det["champion_id"],
+                "team": det["team"],
+                "score": round(float(det["score"]), 3),
+                "u": u,
+                "v": v,
+                "radius_px": int(det["rad"]),
+                "zone_id": zid,
+                "zone": zones.ZONES[zid].label,
+                "callout": callout,
+                "top3": [[name, round(float(det["score"]), 3)]],
+                "state": "OCCLUDED",
+                "occluded": True,
+                "vis_frac": 0.0,
+                "source": "occluded",
+                "last_seen": prev.get("last_seen", now_iso),
+                "last_seen_ts": prev.get("last_seen_ts", round(now_ts, 2)),
+            })
+
+        # Lightweight camera-box fallback: if a recently visible champion (<= 5s) missed ring
+        # contours and is NOT occluded in a stack, try fast local-ROI template re-acquisition.
+        for name, rec in list(tracked.items()):
+            if name in used_champs or name in occluded_names:
+                continue
+            if rec.get("seen_count", 0) < 2 or (now_ts - float(rec.get("last_seen_ts", 0))) > 5.0:
                 continue
             last_xy = (int(round(rec["u"] * sz)), int(round(rec["v"] * sz)))
-            reloc = matcher.relocate_champion(mm_bgr, name, int(rec.get("radius_px", 16)), last_xy=last_xy)
+            reloc = matcher.relocate_champion(mm_bgr, name, int(rec.get("radius_px", stacked_tracker.rad)), last_xy=last_xy)
             if reloc is None:
                 continue
             cx, cy, rad, score = reloc
             used_champs.add(name)
+            if name in stacked_tracker.tracks:
+                tr = stacked_tracker.tracks[name]
+                tr.state = "VISIBLE"
+                tr.cx, tr.cy = float(cx), float(cy)
+                tr.last_t = now_ts
+                tr.last_direct_t = now_ts
+                tr.last_score = score
             u = round(cx / float(sz), 4)
             v = round(cy / float(sz), 4)
             zid = zones.classify_uv(u, v)
@@ -842,11 +972,15 @@ def run_tracker(args: argparse.Namespace) -> None:
                 "zone": zones.ZONES[zid].label,
                 "callout": callout,
                 "top3": [[name, round(score, 3)]],
+                "state": "VISIBLE",
+                "occluded": False,
+                "vis_frac": 1.0,
+                "source": "relocate",
                 "last_seen": now_iso,
                 "last_seen_ts": round(now_ts, 2),
             })
 
-        # Update roster memory + confirmed zone transitions (with N-frame hysteresis to prevent border jitter)
+        # Update roster memory + confirmed zone transitions (directly visible detections only)
         for entry in visible_now:
             name = entry["champion"]
             team = entry["team"]
@@ -863,6 +997,9 @@ def run_tracker(args: argparse.Namespace) -> None:
                 "seen_count": seen_count,
                 "best_score": best_score,
                 "visible": True,
+                "occluded": False,
+                "state": "VISIBLE",
+                "age_seconds": 0.0,
             }
 
             confirmed_z = confirmed_zone_by_champ.get(name)
@@ -895,9 +1032,25 @@ def run_tracker(args: argparse.Namespace) -> None:
                     announcer.prewarm_champion(name, args.ally_side)
                     announcer.announce(name, team, zid, callout, from_callout)
 
-        # Mark previously seen champions not currently visible as fog-of-war (expire stale champs on champ switch)
+        # Keep occluded-in-cluster champions alive in `tracked` without falsely marking them fog-of-war
+        for entry in occluded_now:
+            name = entry["champion"]
+            prev = tracked.get(name, {})
+            age = max(0.0, now_ts - float(entry.get("last_seen_ts", now_ts)))
+            tracked[name] = {
+                **prev,
+                **entry,
+                "seen_count": prev.get("seen_count", 1),
+                "best_score": prev.get("best_score", entry["score"]),
+                "visible": True,
+                "occluded": True,
+                "state": "OCCLUDED",
+                "age_seconds": round(age, 1),
+            }
+
+        # Mark previously seen champions neither visible nor occluded as MISSING (fog-of-war / dead)
         for name, rec in list(tracked.items()):
-            if name not in used_champs:
+            if name not in used_champs and name not in occluded_names:
                 age = now_ts - float(rec.get("last_seen_ts", 0))
                 if age > 45.0:
                     del tracked[name]
@@ -905,9 +1058,14 @@ def run_tracker(args: argparse.Namespace) -> None:
                     pending_zone_by_champ.pop(name, None)
                 else:
                     rec["visible"] = False
+                    rec["occluded"] = False
+                    rec["state"] = "MISSING"
                     rec["age_seconds"] = round(age, 1)
-            else:
-                rec["age_seconds"] = 0.0
+
+        # Expire truly stale locked roster entries (e.g., new game / Practice Tool champ swap after 3 min)
+        for rname, tr in list(stacked_tracker.tracks.items()):
+            if tr.last_direct_t > 0 and (now_ts - tr.last_direct_t) > 180.0:
+                stacked_tracker.unregister_champion(rname)
 
         match_ms = round((time.perf_counter() - t_mat0) * 1000.0, 1)
         frame_count += 1
@@ -916,14 +1074,14 @@ def run_tracker(args: argparse.Namespace) -> None:
         # Save annotated snapshot on first frame and every 3 seconds
         if args.once or (now_ts - last_snap_ts >= 3.0):
             cv2.imwrite(raw_mm_path, mm_bgr)
-            save_annotated_snapshot(mm_bgr, visible_now, snap_path, args.ally_side)
+            save_annotated_snapshot(mm_bgr, visible_now + occluded_now, snap_path, args.ally_side)
             last_snap_ts = now_ts
 
         # Throttle disk writes to 4 Hz (immediate on zone changes) so disk I/O never stalls 20 Hz capture
         if args.once or zone_changed_this_frame or (now_ts - last_state_write_ts >= 0.25):
             roster_sorted = sorted(
                 tracked.values(),
-                key=lambda r: (r.get("visible", False), r.get("seen_count", 0), r.get("best_score", 0)),
+                key=lambda r: (r.get("state") == "VISIBLE", r.get("state") == "OCCLUDED", r.get("seen_count", 0), r.get("best_score", 0)),
                 reverse=True,
             )
             atomic_write_json(state_path, {
@@ -942,7 +1100,13 @@ def run_tracker(args: argparse.Namespace) -> None:
                 "ally_side": args.ally_side,
                 "candidates_found": len(cands),
                 "visible_count": len(visible_now),
+                "occluded_count": len(occluded_now),
+                "locked_roster": [
+                    {"champion": e.name, "team": e.team, "state": stacked_tracker.tracks[e.name].state}
+                    for e in stacked_tracker.roster.values()
+                ],
                 "visible_now": visible_now,
+                "occluded_now": occluded_now,
                 "tracked_roster": roster_sorted[:15],
             })
             last_state_write_ts = now_ts
@@ -974,6 +1138,7 @@ def main() -> None:
     p.add_argument("--announce-voice", action="store_true", help="Speak zone transitions aloud in Discord VC.")
     p.add_argument("--announce-chat", action="store_true", help="Post silent zone transitions in Discord chat.")
     p.add_argument("--data-dir", default=None, help="Plugin .data directory (default: plugins/lol-tracker/.data).")
+    p.add_argument("--roster", default=None, help="Optional pre-locked roster, e.g. 'SELF:Jinx;BLUE:Ahri,Thresh;RED:Lux,Caitlyn'.")
     p.add_argument("--guild-id", default="100000000000000001", help="Discord guild ID for voice announcements.")
     p.add_argument("--channel-id", default="100000000000000002", help="Discord channel ID for chat announcements.")
     args = p.parse_args()

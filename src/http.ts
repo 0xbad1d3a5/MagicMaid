@@ -676,6 +676,51 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname === "/messages/send") {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      if ((req.method ?? "GET").toUpperCase() !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      (async () => {
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) {
+          sendJson(res, bodyResult.status, { error: bodyResult.message });
+          return;
+        }
+        const body = (bodyResult.value ?? {}) as Record<string, unknown>;
+        const channelId = typeof body.channel_id === "string" ? body.channel_id.trim() : "";
+        if (!/^\d{17,22}$/.test(channelId)) {
+          sendJson(res, 400, { error: "Valid channel_id is required." });
+          return;
+        }
+        const content = typeof body.content === "string" ? body.content : "";
+        if (!content.trim() || content.length > 2000) {
+          sendJson(res, 400, { error: "Non-empty content (<= 2000 chars) is required." });
+          return;
+        }
+        const replyTo =
+          typeof body.reply_to_message_id === "string" && /^\d{17,22}$/.test(body.reply_to_message_id.trim())
+            ? body.reply_to_message_id.trim()
+            : undefined;
+        const silent = body.silent === true;
+        const sent = await client.sendMessage(channelId, content, {
+          replyToMessageId: replyTo,
+          silent,
+          repliedUser: false,
+        });
+        sendJson(res, 200, sent);
+      })().catch((err) => {
+        const msg = redactToken(err instanceof Error ? err.message : String(err));
+        sendJson(res, 500, { error: msg });
+      });
+      return;
+    }
+
     if (pathname === "/admin/shutdown") {
       if (!isAllowedOrigin(req.headers.origin)) {
         sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
@@ -708,6 +753,7 @@ export async function startDiscordHttpServer(
         "/mcp",
         "/health",
         "/schedules",
+        "/messages/send",
         "/voice/status",
         "/voice/join",
         "/voice/leave",

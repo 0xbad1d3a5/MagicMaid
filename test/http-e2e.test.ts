@@ -466,6 +466,27 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       assert.equal(JSON.parse(extractText(guildsB as never)).guilds[0].name, "Shared Guild");
       assert.equal(JSON.parse(extractText(sentA as never)).content, "Reply from Project A");
 
+      // Verify POST /messages/send allows local plugins to post silently without holding DISCORD_BOT_TOKEN
+      const msgRes = await fetch(`${runningHttp.url}/messages/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          channel_id: CHANNEL_ID,
+          content: "Plugin callout without bot token",
+          silent: true,
+        }),
+      });
+      assert.equal(msgRes.status, 200);
+      const msgJson = (await msgRes.json()) as { content: string };
+      assert.equal(msgJson.content, "Plugin callout without bot token");
+
+      const badMsgRes = await fetch(`${runningHttp.url}/messages/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel_id: "invalid", content: "hi" }),
+      });
+      assert.equal(badMsgRes.status, 400);
+
       // Verify persistence flush writes events.json
       runningHttp.eventStore.flush();
       assert.equal(existsSync(eventStorePath), true);
