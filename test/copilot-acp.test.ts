@@ -1182,6 +1182,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       true,
     );
     assert.equal(
+      isModelUnavailableReplyText('Error: Execution failed: Model "gemini-4-neon" is not available.'),
+      true,
+    );
+    assert.equal(isModelUnavailableError("Model `gpt-x` is not found"), true);
+    assert.equal(
       isModelUnavailableReplyText(
         "Error: Execution failed: 400 The requested model is not supported. (Request ID: ABC)",
       ),
@@ -1318,6 +1323,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.ok(replies601.length >= 2);
         assert.match(replies601[0].content, /Favored model `gemini-4-neon` stopped responding/i);
         assert.match(replies601[1].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
+        assert.match(replies601[1].content, /\*\*Available Models \(2\)\*\*/);
+        assert.match(replies601[1].content, /\*\*OpenAI:\*\* `gpt-5\.3-codex`/);
 
         // Diagnostic CLI ran ONLY on best available model (gpt-5.3-codex) with zero tools and recent log excerpt
         assert.equal(diagnosticCalls.length, 1);
@@ -1399,6 +1406,103 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(bridge.getStatus().users[0].model_outage, null);
         const recoveredReply = sent.find((m) => m.replyToMessageId === "600000000000000604");
         assert.ok(recoveredReply?.content.includes("PID="));
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("refreshes only the thread's ACP worker and lists available models when a thread's model is unavailable, without pausing main", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-thread-outage-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const { client, sent } = createFakeDiscordClient();
+      const THREAD = "910000000000000077";
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        model: "claude-sonnet-5.5",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+      const diagnosticCalls: string[] = [];
+      const bridge = new CopilotBridge({
+        config,
+        client,
+        modelRestartAttempts: 1,
+        modelRestartDelayMs: 0,
+        cliRunner: async (req) => {
+          diagnosticCalls.push(req.args.join(" "));
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      const makeEv = (id: string, content: string, channelId: string): DiscordEventRecord => ({
+        guild_id: GUILD_ID,
+        channel_id: channelId,
+        id,
+        author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+        content,
+        timestamp: "2026-12-17T18:00:00.000Z",
+        reply_to_message_id: null,
+        mentions_bot: true,
+        attachments: [],
+        embed_count: 0,
+      });
+
+      try {
+        await bridge.warmUp();
+        const pidMain = bridge.getStatus().acp_pid!;
+        bridge.handleThreadCreate({
+          id: THREAD,
+          guildId: GUILD_ID,
+          parentId: CHANNEL_ID,
+          ownerId: ALLOWED_USER,
+          name: "thread-outage",
+          type: 11,
+          archived: false,
+          locked: false,
+          autoArchiveDuration: 1440,
+        });
+        bridge.handleEvent(makeEv("760000000000000001", `<@${BOT_ID}> hello thread`, THREAD), BOT_ID);
+        await bridge.waitForIdle();
+        const threadPidBefore = bridge.getThreadRuntimeStatus(THREAD)?.pid;
+        assert.ok(threadPidBefore);
+
+        bridge.handleEvent(
+          makeEv("760000000000000002", `<@${BOT_ID}> SIMULATE_MODEL_400`, THREAD),
+          BOT_ID,
+        );
+        await bridge.waitForIdle();
+
+        const replies = sent.filter((m) => m.replyToMessageId === "760000000000000002");
+        assert.ok(replies.length >= 2, JSON.stringify(replies));
+        assert.match(replies[0].content, /Model `claude-sonnet-5\.5` isn't available for this thread/);
+        const report = replies.slice(1).map((m) => m.content).join("\n");
+        assert.match(report, /\*\*Available Models \(2\)\*\*/);
+        assert.match(report, /`gpt-5\.3-codex`/);
+        assert.match(report, /Switch this thread with `!model <name>`/);
+
+        // Only the thread worker restarted; main is untouched and not paused
+        const threadPidAfter = bridge.getThreadRuntimeStatus(THREAD)?.pid;
+        assert.ok(threadPidAfter);
+        assert.notEqual(threadPidAfter, threadPidBefore);
+        assert.equal(bridge.getStatus().acp_pid, pidMain);
+        assert.equal(bridge.getStatus().users[0].model_outage, null);
+        assert.equal(diagnosticCalls.length, 0);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));

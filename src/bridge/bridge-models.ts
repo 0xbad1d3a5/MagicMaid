@@ -515,13 +515,18 @@ export class ModelController {
     runtime: UserRuntime,
     favoredModel: string,
     maxAttempts: number,
+    target?: {
+      acp: AcpClientLike | null;
+      sessionId: string | null;
+      onSessionId: (sessionId: string) => void;
+    },
   ): Promise<{
     recovered: boolean;
     availableModels: string[];
     attemptsMade: number;
     lastError: string | null;
   }> {
-    const acp = runtime.acpClient;
+    const acp = target ? target.acp : runtime.acpClient;
     if (!acp || this.deps.config.mode !== "acp" || typeof acp.restart !== "function") {
       return {
         recovered: false,
@@ -542,10 +547,16 @@ export class ModelController {
       }
       attemptsMade = attempt;
       try {
-        const res = await acp.restart(runtime.sessionId);
-        if (res.sessionId && res.sessionId !== runtime.sessionId) {
-          runtime.sessionId = res.sessionId;
-          this.deps.persistAllSessions();
+        const currentSessionId = target ? target.sessionId : runtime.sessionId;
+        const res = await acp.restart(currentSessionId);
+        if (res.sessionId && res.sessionId !== currentSessionId) {
+          if (target) {
+            target.sessionId = res.sessionId;
+            target.onSessionId(res.sessionId);
+          } else {
+            runtime.sessionId = res.sessionId;
+            this.deps.persistAllSessions();
+          }
         }
         availableModels = res.availableModels;
         lastError = null;
@@ -668,20 +679,15 @@ export class ModelController {
       actionKind === "nuke"
         ? "`!nuke` was **not** run (channel untouched)"
         : "Normal chats & `!nuke` are **paused**";
-    const availPreview =
-      outage.availableModels.length > 0
-        ? outage.availableModels.slice(0, 10).map((m) => `\`${m}\``).join(", ") +
-          (outage.availableModels.length > 10
-            ? ` (+${outage.availableModels.length - 10} more)`
-            : "")
-        : "_none reported_";
+    const modelLines = formatAvailableModelsList(outage.availableModels, null);
 
     const lines = [
       `⚠️ **Favored model \`${outage.favoredModel}\` is still unavailable** — ${actionLabel}.`,
       refreshedNow
         ? `- Restarted Copilot ACP to refresh the model policy list, and \`${outage.favoredModel}\` is still missing.`
         : `- Last error: \`${outage.reason.slice(0, 180)}\``,
-      `- Models currently in catalog (${outage.availableModels.length}): ${availPreview}`,
+      "",
+      ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
     ];
     if (outage.diagnosticSummary) {
       lines.push(
@@ -694,7 +700,74 @@ export class ModelController {
       "",
       `I'll re-check automatically on your next message, or switch models explicitly with \`!model <name>\`.`,
     );
-    return lines.join("\n").slice(0, MAX_MESSAGE_LENGTH);
+    // Callers split this across Discord messages; don't truncate the model list here.
+    return lines.join("\n");
+  }
+
+  /**
+   * Thread-scoped variant of handleModelOutage: refreshes only the thread's ACP worker and
+   * reports the available models without pausing the user's main chat.
+   */
+  async handleThreadModelUnavailable(params: {
+    runtime: UserRuntime;
+    threadRuntime: ThreadRuntime;
+    threadEntry: PersistedThreadSession | null | undefined;
+    channelId: string;
+    triggerMessageId: string;
+    favoredModel: string;
+    reason: string;
+    progressMessageId: string | null;
+  }): Promise<"recovered" | "unavailable"> {
+    const { runtime, threadRuntime, threadEntry, channelId, triggerMessageId, favoredModel } = params;
+    const cleanReason = redactToken(params.reason, this.deps.tokenProvider?.()).slice(0, 220);
+    threadRuntime.lastError = `Model unavailable (${favoredModel}): ${cleanReason}`;
+    this.deps.log(
+      `[user:${runtime.userId}/thread:${threadRuntime.threadId}] Model ${favoredModel} unavailable: ${cleanReason}`,
+    );
+
+    await this.deps.postFinalChunks(channelId, triggerMessageId, params.progressMessageId, [
+      `⚠️ **Model \`${favoredModel}\` isn't available for this thread** (\`${cleanReason}\`).\nRefreshing the Copilot model list…`,
+    ]);
+
+    const refresh = await this.attemptAcpPolicyRefresh(runtime, favoredModel, 1, {
+      acp: threadRuntime.acpClient,
+      sessionId: threadEntry?.session_id ?? null,
+      onSessionId: (sessionId) => {
+        if (threadEntry) {
+          threadEntry.session_id = sessionId;
+          this.deps.persistThreadSessions();
+        }
+      },
+    });
+
+    if (refresh.recovered) {
+      threadRuntime.lastError = null;
+      await this.deps.safeSendReply(
+        channelId,
+        `✅ Refreshed the model list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is available again.** Please resend your message.`,
+        triggerMessageId,
+      );
+      return "recovered";
+    }
+
+    const catalog =
+      refresh.availableModels.length > 0
+        ? refresh.availableModels
+        : this.getAvailableModelCatalog(runtime, threadEntry);
+    const modelLines = formatAvailableModelsList(catalog, null);
+    const lines = [
+      `⚠️ **\`${favoredModel}\` is still unavailable after refreshing.**`,
+      refresh.lastError ? `- Refresh error: \`${refresh.lastError.slice(0, 180)}\`` : null,
+      "",
+      ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
+      "",
+      "Switch this thread with `!model <name>` and resend your message.",
+    ].filter((line): line is string => line !== null);
+    const chunks = splitDiscordMessage(lines.join("\n"), MAX_MESSAGE_LENGTH);
+    for (let i = 0; i < chunks.length; i++) {
+      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
+    }
+    return "unavailable";
   }
 
   async handleModelOutage(

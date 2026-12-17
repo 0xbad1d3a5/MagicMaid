@@ -46,7 +46,7 @@ export const PREFERRED_DIAGNOSTIC_MODELS: readonly string[] = [
 
 const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
   /requested model is not supported/i,
-  /model\s+["'`]?[\w.:/-]*["'`]?\s+is\s+not\s+supported/i,
+  /model\s+["'`]?[\w.:/-]*["'`]?\s+is\s+not\s+(?:supported|available|found|enabled)/i,
   /model_not_supported/i,
   /unsupported\s+model/i,
   /model\s+is\s+(?:currently\s+)?unavailable/i,

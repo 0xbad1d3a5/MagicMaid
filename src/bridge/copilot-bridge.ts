@@ -2852,6 +2852,43 @@ export class CopilotBridge {
     }
   }
 
+  private async handleModelUnavailable(params: {
+    runtime: UserRuntime;
+    threadRuntime?: ThreadRuntime;
+    channelId: string;
+    triggerMessageId: string;
+    progressMessageId: string | null;
+    reason: string;
+  }): Promise<void> {
+    const { runtime, threadRuntime, channelId, triggerMessageId, progressMessageId, reason } = params;
+    if (threadRuntime) {
+      const threadEntry = this.threads.sessions.get(threadRuntime.threadId);
+      const favoredModel =
+        this.modelController.getEffectiveModelSettings(runtime, threadEntry).model ??
+        "configured default";
+      await this.modelController.handleThreadModelUnavailable({
+        runtime,
+        threadRuntime,
+        threadEntry,
+        channelId,
+        triggerMessageId,
+        favoredModel,
+        reason,
+        progressMessageId,
+      });
+      return;
+    }
+    await this.modelController.handleModelOutage(
+      runtime,
+      channelId,
+      triggerMessageId,
+      runtime.activeModel ?? "configured default",
+      reason,
+      progressMessageId,
+      "chat",
+    );
+  }
+
   private async deliverPromptOutcome(params: {
     runtime: UserRuntime;
     threadRuntime?: ThreadRuntime;
@@ -2922,15 +2959,14 @@ export class CopilotBridge {
 
     if (errorMessage) {
       if (isModelUnavailableError(errorMessage)) {
-        await this.modelController.handleModelOutage(
+        await this.handleModelUnavailable({
           runtime,
+          threadRuntime: params.threadRuntime,
           channelId,
           triggerMessageId,
-          runtime.activeModel ?? "configured default",
-          errorMessage,
           progressMessageId,
-          "chat",
-        );
+          reason: errorMessage,
+        });
         return;
       }
       runtime.lastError = errorMessage;
@@ -2945,15 +2981,14 @@ export class CopilotBridge {
 
     const sanitizedOut = redactToken(rawOutput.trim(), this.tokenProvider?.());
     if (isModelUnavailableReplyText(sanitizedOut)) {
-      await this.modelController.handleModelOutage(
+      await this.handleModelUnavailable({
         runtime,
+        threadRuntime: params.threadRuntime,
         channelId,
         triggerMessageId,
-        runtime.activeModel ?? "configured default",
-        sanitizedOut,
         progressMessageId,
-        "chat",
-      );
+        reason: sanitizedOut,
+      });
       return;
     }
 
@@ -3035,15 +3070,14 @@ export class CopilotBridge {
       this.tokenProvider?.(),
     ).slice(0, 300);
     if (isModelUnavailableError(safeErr)) {
-      await this.modelController.handleModelOutage(
+      await this.handleModelUnavailable({
         runtime,
+        threadRuntime,
         channelId,
         triggerMessageId,
-        runtime.activeModel ?? "configured default",
-        safeErr,
         progressMessageId,
-        "chat",
-      );
+        reason: safeErr,
+      });
       return;
     }
     const msg = `Failed to run ${backendLabel}: ${safeErr}`;
