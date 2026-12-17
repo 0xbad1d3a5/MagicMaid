@@ -1528,6 +1528,89 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     }
   });
 
+  it("!model refresh restarts the scope's ACP worker, edits one status message with the fresh list, and flags chats on unavailable models", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-model-refresh-"));
+    try {
+      const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const { client, sent } = createFakeDiscordClient();
+      const THREAD = "910000000000000088";
+      const config: CopilotBridgeConfig = {
+        enabled: true,
+        mode: "acp",
+        allowedUserIds: [ALLOWED_USER],
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
+        sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
+        settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
+        cliPath: fakeAcpScript,
+        cwd: tmpDir,
+        model: "claude-sonnet-5.5",
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      };
+      const bridge = new CopilotBridge({ config, client });
+      const makeEv = (id: string, content: string, channelId: string): DiscordEventRecord => ({
+        guild_id: GUILD_ID,
+        channel_id: channelId,
+        id,
+        author: { id: ALLOWED_USER, username: "owner_user", global_name: "Owner", bot: false },
+        content,
+        timestamp: "2026-12-17T18:10:00.000Z",
+        reply_to_message_id: null,
+        mentions_bot: true,
+        attachments: [],
+        embed_count: 0,
+      });
+
+      try {
+        await bridge.warmUp();
+        const pidBefore = bridge.getStatus().acp_pid!;
+        bridge.handleThreadCreate({
+          id: THREAD,
+          guildId: GUILD_ID,
+          parentId: CHANNEL_ID,
+          ownerId: ALLOWED_USER,
+          name: "thread-stale-model",
+          type: 11,
+          archived: false,
+          locked: false,
+          autoArchiveDuration: 1440,
+        });
+        bridge.handleEvent(makeEv("770000000000000001", `<@${BOT_ID}> !model gpt-5`, THREAD), BOT_ID);
+        await bridge.waitForIdle();
+
+        // gpt-5 disappears from the server's model list
+        const st = JSON.parse(readFileSync(statePath, "utf8"));
+        st.availableModels = ["claude-sonnet-5.5", "claude-opus-5.5"];
+        writeFileSync(statePath, JSON.stringify(st), "utf8");
+
+        bridge.handleEvent(makeEv("770000000000000002", `<@${BOT_ID}> !model refresh`, CHANNEL_ID), BOT_ID);
+        await bridge.waitForIdle();
+
+        const status = sent.find((m) => m.replyToMessageId === "770000000000000002");
+        assert.match(status?.content ?? "", /Refreshing the Copilot model list for main chat/);
+        const edits = sent.filter((m) => m.editedMessageId === status?.id);
+        assert.equal(edits.length, 1);
+        const report = edits[0].content;
+        assert.match(report, /Refreshed the Copilot model list\*\* for main chat/);
+        assert.match(report, /Current model: `claude-sonnet-5\.5` ✅/);
+        assert.match(report, new RegExp(`<#${THREAD}> → \`gpt-5\``));
+        assert.match(report, /\*\*Available Models \(2\)\*\*/);
+        assert.notEqual(bridge.getStatus().acp_pid, pidBefore);
+      } finally {
+        bridge.stop();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   it("uses dedicated sessionLoadTimeoutMs and recovers cleanly when session/load reports already loaded", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-already-loaded-"));
     try {

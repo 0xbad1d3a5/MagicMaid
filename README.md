@@ -193,6 +193,7 @@ Per-user persistent session UUIDs are stored atomically in gitignored `.data/cop
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
 - `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
 - `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
+- `@Bot !model refresh` — Restarts the Copilot ACP worker for the current chat (main or thread) to re-fetch the available model list, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it.
 - `@Bot !stop` (or `!cancel`) — Immediately cancels your in-flight turn and deletes its `⏳` progress message.
 - `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.

@@ -155,6 +155,7 @@ export interface ModelControllerDeps {
   persistThreadSessions(): void;
   enqueueUser(runtime: UserRuntime, item: QueueItem): void;
   enqueueThread(runtime: UserRuntime, tr: ThreadRuntime, item: QueueItem): void;
+  getOrCreateThreadRuntime(runtime: UserRuntime, threadId: string): ThreadRuntime;
   postFinalChunks(
     channelId: string,
     triggerMessageId: string | undefined,
@@ -312,7 +313,10 @@ export class ModelController {
         lines.push("", ...modelLines);
       }
       if (runtime.permissions.canManageModel) {
-        lines.push("", `Usage: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\``);
+        lines.push(
+          "",
+          `Usage: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\``,
+        );
       }
       void this.deps.safeSendReply(event.channel_id, lines.join("\n").slice(0, 2000), event.id);
       return;
@@ -324,6 +328,26 @@ export class ModelController {
         "⛔ Your role does not have permission to change Copilot model settings.",
         event.id,
       );
+      return;
+    }
+
+    if (args.length === 1 && args[0].toLowerCase() === "refresh") {
+      const tr = threadEntry
+        ? this.deps.getOrCreateThreadRuntime(runtime, threadEntry.thread_id)
+        : null;
+      const lane = tr ?? runtime;
+      if (lane.busy || lane.queue.length > 0) {
+        void this.deps.safeSendReply(
+          event.channel_id,
+          `⏳ Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`,
+          event.id,
+        );
+      }
+      if (tr) {
+        this.deps.enqueueThread(runtime, tr, { kind: "refresh_models", event });
+      } else {
+        this.deps.enqueueUser(runtime, { kind: "refresh_models", event });
+      }
       return;
     }
 
@@ -377,7 +401,7 @@ export class ModelController {
     if (args.length > 3) {
       void this.deps.safeSendReply(
         event.channel_id,
-        `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\` or \`!model reset\`.`,
+        `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\`.`,
         event.id,
       );
       return;
@@ -793,6 +817,89 @@ export class ModelController {
     ].filter((line): line is string => line !== null);
     await this.replaceStatusMessage(channelId, triggerMessageId, statusMessageId, lines.join("\n"));
     return "unavailable";
+  }
+
+  /**
+   * `!model refresh`: restarts the ACP worker for the current scope (thread or main) to fetch a
+   * fresh model list, then edits one status message with the grouped list and flags any of the
+   * user's chats still set to a model that's no longer available.
+   */
+  async executeRefreshModels(
+    runtime: UserRuntime,
+    event: DiscordEventRecord,
+    threadRuntime?: ThreadRuntime,
+  ): Promise<void> {
+    const threadEntry = threadRuntime
+      ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null
+      : null;
+    const scopeLabel = threadEntry ? "this thread" : "main chat";
+    const current = this.getEffectiveModelSettings(runtime, threadEntry);
+    const statusMessageId = await this.deps.postFinalChunks(event.channel_id, event.id, null, [
+      `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
+    ]);
+
+    const refresh = await this.attemptAcpPolicyRefresh(
+      runtime,
+      current.model ?? "auto",
+      1,
+      threadRuntime
+        ? {
+            acp: threadRuntime.acpClient,
+            sessionId: threadEntry?.session_id ?? null,
+            onSessionId: (sessionId) => {
+              if (threadEntry) {
+                threadEntry.session_id = sessionId;
+                this.deps.persistThreadSessions();
+              }
+            },
+          }
+        : undefined,
+    );
+
+    if (refresh.availableModels.length === 0) {
+      await this.replaceStatusMessage(
+        event.channel_id,
+        event.id,
+        statusMessageId,
+        `⚠️ **Model refresh failed** for ${scopeLabel}: \`${(refresh.lastError ?? "no models reported").slice(0, 220)}\``,
+      );
+      return;
+    }
+
+    const available = new Set(refresh.availableModels.map((m) => m.trim().toLowerCase()));
+    const isMissing = (model: string | null | undefined): model is string =>
+      Boolean(model && model.trim() && !available.has(model.trim().toLowerCase()));
+
+    if (!threadRuntime && runtime.modelOutage && !isMissing(runtime.modelOutage.favoredModel)) {
+      runtime.modelOutage = null;
+      runtime.lastError = null;
+    }
+
+    const lines = [
+      `🔄 **Refreshed the Copilot model list** for ${scopeLabel}.`,
+      isMissing(current.model)
+        ? `- ⚠️ Current model \`${current.model}\` is **not available** — switch with \`!model <name>\`.`
+        : `- Current model: \`${current.model ?? "CLI default"}\` ✅`,
+    ];
+
+    const stale: string[] = [];
+    if (threadEntry && isMissing(runtime.activeModel)) {
+      stale.push(`main chat → \`${runtime.activeModel}\``);
+    }
+    for (const entry of this.deps.threadSessions.values()) {
+      if (entry.owner_user_id !== runtime.userId || entry.archived) continue;
+      if (threadEntry && entry.thread_id === threadEntry.thread_id) continue;
+      const model = this.getEffectiveModelSettings(runtime, entry).model;
+      if (isMissing(model)) {
+        stale.push(`<#${entry.thread_id}> → \`${model}\``);
+      }
+    }
+    if (stale.length > 0) {
+      lines.push(`- ⚠️ Also set to unavailable models: ${stale.join(" · ")}`);
+    }
+
+    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model));
+    await this.replaceStatusMessage(event.channel_id, event.id, statusMessageId, lines.join("\n"));
   }
 
   async handleModelOutage(

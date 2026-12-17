@@ -308,6 +308,7 @@ export class CopilotBridge {
       persistThreadSessions: () => this.threads.persistSessions(),
       enqueueUser: (rt, item) => this.enqueue(rt, item),
       enqueueThread: (rt, tr, item) => this.enqueueThread(rt, tr, item),
+      getOrCreateThreadRuntime: (rt, threadId) => this.threads.getOrCreateThreadRuntime(rt, threadId),
       postFinalChunks: (channelId, triggerMessageId, progressMessageId, chunks) =>
         this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks),
       editMessage: async (channelId, messageId, content) => {
@@ -2325,7 +2326,7 @@ export class CopilotBridge {
       "",
       "**Chat & Sessions**",
       "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
-      "  *Examples:* `!model neon high default` · `!model opus` · `!model reset`",
+      "  *Examples:* `!model neon high default` · `!model opus` · `!model reset` · `!model refresh` *(re-fetch available models)*",
       "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
       "• `!queue <msg>` — Queue a message behind the active turn without interrupting",
       "• `!ask <question>` *(alias: `!btw`)* — Ask a quick tool-free side question using this chat's context without interrupting or adding to session history",
@@ -2383,6 +2384,8 @@ export class CopilotBridge {
             await this.executeResetSandbox(runtime, item.event);
           } else if (item.kind === "apply_settings") {
             await this.modelController.executeApplySettings(runtime, runtime.acpClient);
+          } else if (item.kind === "refresh_models") {
+            await this.modelController.executeRefreshModels(runtime, item.event);
           } else {
             await this.executePrompt(
               runtime,
@@ -2431,6 +2434,8 @@ export class CopilotBridge {
               tr.acpClient,
               this.threads.sessions.get(tr.threadId),
             );
+          } else if (item.kind === "refresh_models") {
+            await this.modelController.executeRefreshModels(runtime, item.event, tr);
           } else if (item.kind === "prompt") {
             await this.executePrompt(
               runtime,

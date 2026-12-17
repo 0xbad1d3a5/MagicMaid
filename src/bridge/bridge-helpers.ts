@@ -319,6 +319,10 @@ export type QueueItem =
     }
   | {
       kind: "apply_settings";
+    }
+  | {
+      kind: "refresh_models";
+      event: DiscordEventRecord;
     };
 
 export interface NukeSnapshotMessage {
