@@ -3257,11 +3257,12 @@ export class CopilotBridge {
       return;
     }
 
-    // Still-running turn: mark lane busy, resume progress tracker & stream until completion
+    // Still-running turn: mark lane busy & draining so queued messages wait cleanly until it completes
     if (!remoteClient) {
       return;
     }
     lane.busy = true;
+    lane.draining = true;
     const triggerTypingSafe = () => {
       void this.client.triggerTyping(meta.channelId).catch(() => {});
     };
@@ -3386,7 +3387,14 @@ export class CopilotBridge {
         lane.activeTurn = null;
       }
       lane.busy = false;
-      if (threadRuntime && this.threads.runtimes.get(threadRuntime.threadId) === threadRuntime) {
+      lane.draining = false;
+      if (!this.disposed && lane.queue.length > 0) {
+        if (threadRuntime) {
+          void this.drainThreadQueue(runtime, threadRuntime);
+        } else {
+          void this.drainUserQueue(runtime);
+        }
+      } else if (threadRuntime && this.threads.runtimes.get(threadRuntime.threadId) === threadRuntime) {
         this.threads.scheduleThreadIdleReap(threadRuntime);
       }
       this.resolveIdleWaiters();

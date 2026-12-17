@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-emoji-only-v4";
+const VISION_UI_VERSION = "2026-12-16-top-layout-v5";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -412,6 +412,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
     justify-content: center;
     padding: 16px;
   }
+  body.cam-active {
+    align-items: flex-start;
+    padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+  }
   .card {
     width: 100%;
     max-width: 460px;
@@ -420,6 +424,24 @@ export function renderVisionPageHtml(publicUrl: string): string {
     border-radius: 16px;
     padding: 20px;
     box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  body.cam-active .card {
+    max-width: 520px;
+    height: calc(100dvh - 20px);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  body.cam-active header {
+    margin-bottom: 10px;
+    flex: 0 0 auto;
+  }
+  #camView {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
   }
   header {
     display: flex;
@@ -483,12 +505,14 @@ export function renderVisionPageHtml(publicUrl: string): string {
   .stage {
     position: relative;
     width: 100%;
+    flex: 0 0 auto;
     aspect-ratio: 4 / 3;
+    max-height: 40dvh;
     background: #090b10;
     border-radius: 12px;
     overflow: hidden;
     border: 1px solid var(--border);
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .flash {
@@ -500,27 +524,33 @@ export function renderVisionPageHtml(publicUrl: string): string {
     transition: opacity 0.25s ease;
   }
   .flash.on { opacity: 1; transition: none; }
-  .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .controls { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 6px; }
   .controls .full { grid-column: 1 / -1; }
   .msg {
+    flex: 0 0 auto;
     min-height: 1.2em;
-    font-size: 0.85rem;
+    font-size: 0.82rem;
     color: var(--muted);
-    margin-top: 6px;
+    margin-top: 2px;
   }
   .msg.err { color: #ff8073; }
   .msg.ok { color: #6ee7a8; }
   .feed-wrap {
-    margin-top: 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    margin-top: 8px;
     border-top: 1px solid var(--border);
-    padding-top: 10px;
+    padding-top: 8px;
   }
   .feed-head {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 8px;
+    margin-bottom: 6px;
     font-size: 0.8rem;
     font-weight: 600;
     color: var(--muted);
@@ -534,10 +564,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
     white-space: nowrap;
   }
   .feed {
+    flex: 1 1 auto;
+    min-height: 120px;
     display: flex;
     flex-direction: column;
     gap: 6px;
-    max-height: 220px;
     overflow-y: auto;
     padding: 8px;
     background: #0d1018;
@@ -744,6 +775,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     feedItems.length = 0;
     setActivity("");
     renderFeed();
+    document.body.classList.remove("cam-active");
     camView.classList.add("hidden");
     pairView.classList.remove("hidden");
     confirmBox.classList.add("hidden");
@@ -899,6 +931,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
 
   async function enterCameraMode() {
     intentionalStop = false;
+    document.body.classList.add("cam-active");
     pairView.classList.add("hidden");
     camView.classList.remove("hidden");
     setStatus(false, "Starting camera…");
