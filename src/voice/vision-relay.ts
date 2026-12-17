@@ -320,20 +320,23 @@ export function renderVisionPageHtml(publicUrl: string): string {
   .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   p.note { margin: 0 0 14px; color: var(--muted); font-size: 0.88rem; line-height: 1.45; }
-  .code-row { display: flex; gap: 10px; margin-bottom: 12px; }
+  .code-row { display: flex; gap: 10px; margin-bottom: 12px; width: 100%; }
   input[type="text"] {
-    flex: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
     background: #0d1018;
     border: 1px solid var(--border);
     border-radius: 10px;
     color: var(--text);
-    font-size: 1.5rem;
+    font-size: 1.4rem;
     font-weight: 600;
-    letter-spacing: 0.18em;
+    letter-spacing: 0.14em;
     text-align: center;
-    padding: 12px;
+    padding: 12px 10px;
     outline: none;
   }
+  .code-row button { flex: 0 0 auto; white-space: nowrap; }
   input[type="text"]:focus { border-color: var(--accent); }
   button {
     border: 0;
