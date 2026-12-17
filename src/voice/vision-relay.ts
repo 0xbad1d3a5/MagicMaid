@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-full-vc-sync-v9";
+const VISION_UI_VERSION = "2026-12-17-screen-share-v10";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -523,6 +523,19 @@ export function renderVisionPageHtml(publicUrl: string): string {
     -webkit-tap-highlight-color: transparent;
   }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .stage.screen video { object-fit: contain; }
+  .stage-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 16px;
+    color: var(--muted);
+    font-size: 0.9rem;
+    pointer-events: none;
+  }
   .flash {
     position: absolute;
     inset: 0;
@@ -532,9 +545,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
     transition: opacity 0.25s ease;
   }
   .flash.on { opacity: 1; transition: none; }
-  .flip-overlay {
+  .stage-overlay-btn {
     position: absolute;
-    right: 10px;
     bottom: 10px;
     z-index: 2;
     padding: 7px 11px;
@@ -547,7 +559,9 @@ export function renderVisionPageHtml(publicUrl: string): string {
     backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
   }
-  .flip-overlay:hover:not(:disabled) { background: rgba(30, 34, 48, 0.88); }
+  .stage-overlay-btn:hover:not(:disabled) { background: rgba(30, 34, 48, 0.88); }
+  .flip-overlay { right: 10px; }
+  .source-overlay { left: 10px; }
   .msg {
     flex: 0 0 auto;
     min-height: 1.2em;
@@ -634,8 +648,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
     <section id="camView" class="hidden">
       <div id="stage" class="stage" role="button" tabindex="0" aria-label="Tap video to ask Teto about this picture">
         <video id="video" autoplay playsinline muted></video>
+        <div id="stageHint" class="stage-placeholder hidden">Click <strong>🖥️ Screen</strong> to share your screen</div>
         <div id="flash" class="flash"></div>
-        <button id="flipBtn" type="button" class="flip-overlay" aria-label="Flip camera">🔄 Flip</button>
+        <button id="sourceBtn" type="button" class="stage-overlay-btn source-overlay hidden" aria-label="Switch between camera and screen share">🖥️ Screen</button>
+        <button id="flipBtn" type="button" class="stage-overlay-btn flip-overlay" aria-label="Flip camera">🔄 Flip</button>
       </div>
       <div class="feed-wrap">
         <div id="feed" class="feed"></div>
@@ -655,11 +671,16 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const pill = document.getElementById("pill");
   const pillText = document.getElementById("pillText");
   const stage = document.getElementById("stage");
+  const stageHint = document.getElementById("stageHint");
   const video = document.getElementById("video");
   const flash = document.getElementById("flash");
+  const sourceBtn = document.getElementById("sourceBtn");
   const flipBtn = document.getElementById("flipBtn");
   const feedEl = document.getElementById("feed");
 
+  const supportsScreen = Boolean(
+    navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function",
+  );
   let stream = null;
   let sse = null;
   let wakeLock = null;
@@ -667,11 +688,28 @@ export function renderVisionPageHtml(publicUrl: string): string {
   let activePairReq = null;
   let pillRevertTimer = null;
   let currentActivity = "";
+  let captureSource = "camera";
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
   const feedItems = [];
 
+  const baseLiveLabel = () => {
+    if (currentActivity) return "LIVE · " + currentActivity;
+    if (!stream && supportsScreen) return "LIVE · Click 🖥️ Screen";
+    return captureSource === "screen" ? "LIVE · Screen" : "LIVE · Connected";
+  };
+  const syncSourceUi = () => {
+    stage.classList.toggle("screen", captureSource === "screen");
+    stageHint.classList.toggle("hidden", Boolean(stream) || !supportsScreen);
+    flipBtn.classList.toggle("hidden", captureSource !== "camera" || !stream);
+    if (supportsScreen) {
+      sourceBtn.classList.remove("hidden");
+      sourceBtn.textContent = captureSource === "screen" ? "📷 Camera" : "🖥️ Screen";
+    } else {
+      sourceBtn.classList.add("hidden");
+    }
+  };
   const setStatus = (live, label) => {
     if (pillRevertTimer) { clearTimeout(pillRevertTimer); pillRevertTimer = null; }
     pill.classList.toggle("live", live);
@@ -683,7 +721,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
       pillRevertTimer = setTimeout(() => {
         pillRevertTimer = null;
         if (!camView.classList.contains("hidden") && !intentionalStop) {
-          setStatus(true, currentActivity ? "LIVE · " + currentActivity : "LIVE · Connected");
+          setStatus(true, baseLiveLabel());
         }
       }, revertMs);
     }
@@ -696,7 +734,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     const clean = (text || "").replace(/^⏳\s*/, "").trim();
     currentActivity = clean;
     if (!camView.classList.contains("hidden") && !intentionalStop) {
-      setStatus(true, clean ? "LIVE · " + clean : "LIVE · Connected");
+      setStatus(true, baseLiveLabel());
     }
   };
   function renderFeed() {
@@ -790,7 +828,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
 
   async function startCamera() {
-    stopTracks();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("Camera API unavailable (HTTPS required).");
     }
@@ -802,13 +839,54 @@ export function renderVisionPageHtml(publicUrl: string): string {
         height: { ideal: 720, max: 1080 },
       },
     };
+    let nextStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      nextStream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      nextStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
+    stopTracks();
+    stream = nextStream;
+    captureSource = "camera";
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    syncSourceUi();
+  }
+
+  async function startScreenShare() {
+    if (!supportsScreen) {
+      throw new Error("Screen sharing is only supported on desktop browsers.");
+    }
+    const nextStream = await navigator.mediaDevices.getDisplayMedia({
+      audio: false,
+      video: {
+        width: { ideal: 1920, max: 2560 },
+        height: { ideal: 1080, max: 1440 },
+        frameRate: { ideal: 5, max: 15 },
+      },
+    });
+    stopTracks();
+    stream = nextStream;
+    captureSource = "screen";
+    const vTrack = nextStream.getVideoTracks()[0];
+    if (vTrack) {
+      vTrack.addEventListener("ended", () => {
+        if (stream !== nextStream || intentionalStop) return;
+        stopTracks();
+        captureSource = "none";
+        syncSourceUi();
+        void startCamera()
+          .then(() => { setStatus(true, baseLiveLabel()); })
+          .catch(() => {
+            captureSource = "none";
+            syncSourceUi();
+            setStatus(true, baseLiveLabel());
+          });
+      });
     }
     video.srcObject = stream;
     await video.play().catch(() => {});
+    syncSourceUi();
   }
 
   function triggerFlash() {
@@ -820,7 +898,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     if (snapping || !stream || !video.videoWidth || !video.videoHeight) return;
     snapping = true;
     try {
-      const maxDim = 1024;
+      const maxDim = captureSource === "screen" ? 1440 : 1024;
       let w = video.videoWidth;
       let h = video.videoHeight;
       if (Math.max(w, h) > maxDim) {
@@ -835,7 +913,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
       ctx.drawImage(video, 0, 0, w, h);
 
       let blob = null;
-      for (const q of [0.80, 0.65, 0.50, 0.35]) {
+      const qualities = captureSource === "screen" ? [0.85, 0.72, 0.58, 0.42] : [0.80, 0.65, 0.50, 0.35];
+      for (const q of qualities) {
         blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", q));
         if (blob && blob.size <= 490 * 1024) break;
       }
@@ -874,7 +953,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     closeSse();
     sse = new EventSource("/events");
     sse.addEventListener("ready", (ev) => {
-      setStatus(true, "LIVE · Connected");
+      setStatus(true, baseLiveLabel());
       try {
         const data = JSON.parse(ev.data) || {};
         if (data.uiVersion && data.uiVersion !== "${VISION_UI_VERSION}") {
@@ -931,13 +1010,22 @@ export function renderVisionPageHtml(publicUrl: string): string {
     document.body.classList.add("cam-active");
     pairView.classList.add("hidden");
     camView.classList.remove("hidden");
-    setStatus(false, "Starting camera…");
+    setStatus(false, "Starting…");
+    syncSourceUi();
     try {
       await startCamera();
       void acquireWakeLock();
       connectEvents();
     } catch {
-      setStatus(false, "Camera Permission Denied");
+      captureSource = "none";
+      syncSourceUi();
+      if (supportsScreen) {
+        void acquireWakeLock();
+        connectEvents();
+        setStatus(true, baseLiveLabel());
+      } else {
+        setStatus(false, "Camera Permission Denied");
+      }
     }
   }
 
@@ -952,19 +1040,21 @@ export function renderVisionPageHtml(publicUrl: string): string {
       return;
     }
     void acquireWakeLock();
-    if (wasHidden) {
+    if (wasHidden && captureSource === "camera") {
       wasHidden = false;
       if (resumeTimer) clearTimeout(resumeTimer);
       // Android Chromium/Brave often leaves track.readyState === "live" on a frozen Camera2 surface
       // after app switching; briefly delay then always re-open getUserMedia so the feed unfreezes.
       resumeTimer = setTimeout(() => {
         resumeTimer = null;
-        if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop) {
+        if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop && captureSource === "camera") {
           void startCamera()
             .then(() => { flashStatus(true, "LIVE · Resumed", 1800); })
             .catch(() => { setStatus(false, "Camera Error"); });
         }
       }, 250);
+    } else {
+      wasHidden = false;
     }
   });
 
@@ -1058,12 +1148,41 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
-  stage.addEventListener("click", () => { void captureAndUpload("", false, true); });
+  stage.addEventListener("click", () => {
+    if (!stream && supportsScreen) {
+      void startScreenShare()
+        .then(() => { flashStatus(true, "LIVE · Screen", 1800); })
+        .catch(() => {});
+      return;
+    }
+    void captureAndUpload("", false, true);
+  });
   stage.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      void captureAndUpload("", false, true);
+      stage.click();
     }
+  });
+
+  sourceBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (captureSource === "screen") {
+      try {
+        await startCamera();
+        flashStatus(true, "LIVE · Camera", 1800);
+      } catch {
+        // No webcam available (desktop): let user pick another screen/window instead
+        try {
+          await startScreenShare();
+          flashStatus(true, "LIVE · Screen", 1800);
+        } catch {}
+      }
+      return;
+    }
+    try {
+      await startScreenShare();
+      flashStatus(true, "LIVE · Screen", 1800);
+    } catch {}
   });
 
   flipBtn.addEventListener("click", async (e) => {
