@@ -18,6 +18,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
+const VISION_UI_VERSION = "2026-12-16-ask-v2";
 
 export interface VisionPairingCodeInfo {
   code: string;
@@ -702,9 +703,13 @@ export function renderVisionPageHtml(publicUrl: string): string {
     sse = new EventSource("/events");
     sse.addEventListener("ready", (ev) => {
       setStatus(true, "LIVE · Connected");
-      setMsg(camMsg, "Ready — Teto will pull a frame only when you ask her to look.", "ok");
+      setMsg(camMsg, "Ready — tap Ask or ask Teto in VC to look.", "ok");
       try {
         const data = JSON.parse(ev.data) || {};
+        if (data.uiVersion && data.uiVersion !== "${VISION_UI_VERSION}") {
+          window.location.reload();
+          return;
+        }
         if (Array.isArray(data.feed)) {
           feedItems.length = 0;
           for (const item of data.feed) feedItems.push(item);
@@ -842,14 +847,18 @@ export function renderVisionPageHtml(publicUrl: string): string {
   });
 
   // Pre-fill code from client-only URL fragment (#code=123456) and scrub it from the address bar immediately
-  try {
-    const hashMatch = /code=(\\d{6})/.exec(window.location.hash || "");
-    if (hashMatch) {
-      const d = hashMatch[1];
-      codeInput.value = d.slice(0, 3) + "-" + d.slice(3);
-      history.replaceState(null, "", window.location.pathname);
-    }
-  } catch {}
+  function applyHashCode() {
+    try {
+      const hashMatch = /code=(\\d{6})/.exec(window.location.hash || "");
+      if (hashMatch) {
+        const d = hashMatch[1];
+        codeInput.value = d.slice(0, 3) + "-" + d.slice(3);
+        history.replaceState(null, "", window.location.pathname);
+      }
+    } catch {}
+  }
+  applyHashCode();
+  window.addEventListener("hashchange", applyHashCode);
 
   // Check if this browser already has an active paired session cookie
   fetch("/status", { credentials: "same-origin" })
@@ -1447,6 +1456,7 @@ export class VisionRelayManager {
       session.sseRes = res;
       writeSseEvent(res, "ready", {
         connectedAt: new Date(session.connectedAtMs).toISOString(),
+        uiVersion: VISION_UI_VERSION,
         feed: session.feed,
         activity: session.liveActivity ?? "",
       });
