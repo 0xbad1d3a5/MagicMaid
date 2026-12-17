@@ -207,6 +207,12 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
 
+### Training “Hey Teto” with background noise
+
+Run `python/train-wakeword.py` in the WSL `~/oww-train/venv` with `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only 16 kHz mono WAV at least 6.5 seconds long. The trainer mixes raw and high-pass-filtered noise into both labels, retains clean and synthetic-noise examples, and adds noise alone as a negative. The last 3.5 seconds of noise and last four clips per labeled voice-memo folder are reserved for testing.
+
+Compare the candidate and current classifier on identical held-out mixes and clean recordings at the live 0.70 threshold before replacing `assets/wakeword/hey_teto.onnx`. Keep source recordings outside Git.
+
 ### Teto Vision on mobile
 
 Say “Hey Teto, connect to the camera” to get the link in VC chat, even when a previous pairing is still saved.

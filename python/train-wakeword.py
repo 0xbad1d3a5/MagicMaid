@@ -9,15 +9,11 @@ exported `hey_teto.onnx` runs in ~1 ms on CPU directly inside Node.js (`onnxrunt
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import glob
-import io
 import math
-import os
 import random
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -40,7 +36,6 @@ WORK_DIR = Path.home() / "oww-train"
 TTS_CACHE_DIR = WORK_DIR / "tts_cache"
 VAL_FEATURES_PATH = WORK_DIR / "data" / "validation_set_features.npy"
 ASSETS_DIR = REPO_ROOT / "assets" / "wakeword"
-VOICE_DEBUG_DIR = REPO_ROOT / ".data" / "voice-debug"
 WAKE_CAPTURE_DIR = REPO_ROOT / ".data" / "wake-capture"
 REAL_CAPTURE_POS_DIR = WAKE_CAPTURE_DIR / "split_013120"
 REAL_CAPTURE_NEG_DIR = WAKE_CAPTURE_DIR / "split_013249"
@@ -52,6 +47,7 @@ OUT_ONNX_PATH = ASSETS_DIR / "hey_teto.onnx"
 SR = 16_000
 WINDOW_FRAMES = 16
 EMB_DIM = 96
+NOISE_HOLDOUT_S = 3.5
 
 # 28 diverse English neural voices (22 train, 6 held-out validation speakers)
 TRAIN_VOICES = [
@@ -172,18 +168,6 @@ HARD_NEGATIVE_PHRASES = [
     "Never mind",
     "Hello how are you doing",
 ]
-
-# All 6 real user "Hey Teto, can you hear me?" clips kept 100% HELD OUT for honest real-voice testing
-# (never used in training so the model cannot overfit to speaker identity or "can you hear me"!)
-REAL_POS_TEST = [
-    "2026-12-16T06-54-02-796Z_asr_in_968064.wav",
-    "2026-12-16T06-54-24-808Z_asr_in_968064.wav",
-    "2026-12-16T06-54-31-881Z_asr_in_968064.wav",
-    "2026-12-16T06-54-37-532Z_asr_in_968064.wav",
-    "2026-12-16T06-54-53-686Z_asr_in_968064.wav",
-    "2026-12-16T06-55-02-964Z_asr_in_968064.wav",
-]
-
 
 def mp3_bytes_to_pcm16k(mp3_bytes: bytes) -> np.ndarray:
     proc = subprocess.run(
@@ -315,7 +299,16 @@ async def generate_tts_corpus() -> tuple[list[Path], list[Path], list[Path], lis
     return pos_tr, pos_va, neg_tr, neg_va
 
 
-def augment_clip(pcm: np.ndarray, is_positive: bool, rng: np.random.Generator) -> np.ndarray:
+def noise_sample(noise: np.ndarray, length: int, rng: np.random.Generator) -> np.ndarray:
+    start = int(rng.integers(len(noise) - length + 1))
+    chunk = noise[start : start + length]
+    return (chunk - chunk.mean()) / max(float(chunk.std()), 1e-6)
+
+
+def augment_clip(
+    pcm: np.ndarray, is_positive: bool, rng: np.random.Generator,
+    backgrounds: tuple[np.ndarray, ...] = (),
+) -> np.ndarray:
     x = pcm.astype(np.float32).copy()
 
     # 1. Speed / pitch perturbation via resampling (0.90x - 1.12x)
@@ -362,8 +355,14 @@ def augment_clip(pcm: np.ndarray, is_positive: bool, rng: np.random.Generator) -
     out = np.zeros(lead + len(x) + trail, dtype=np.float32)
     out[lead : lead + len(x)] = x
 
-    # 6. Additive white/pink noise
-    if rng.random() < 0.80:
+    # Mix across the entire window (including pauses) at the same odds for both labels.
+    if backgrounds and rng.random() < 0.65:
+        index = int(rng.integers(len(backgrounds)))
+        noise = noise_sample(backgrounds[index], len(out), rng)
+        snr_db = rng.uniform(-14.0 if index == 0 else -6.0, 12.0)
+        out += noise * (target_rms * 10.0 ** (-snr_db / 20.0))
+        out *= min(1.0, 32000.0 / max(1.0, float(np.max(np.abs(out)))))
+    elif rng.random() < 0.80:
         snr_db = float(rng.uniform(10.0, 35.0))
         sig_power = float(np.mean(x * x) + 1e-6)
         noise_power = sig_power / (10.0 ** (snr_db / 10.0))
@@ -380,7 +379,7 @@ def augment_clip(pcm: np.ndarray, is_positive: bool, rng: np.random.Generator) -
 class OwwFeatureExtractor:
     def __init__(self) -> None:
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(2, (os.cpu_count() or 4) // 2)
+        opts.intra_op_num_threads = 2
         self.mel_sess = ort.InferenceSession(str(MEL_ONNX_PATH), sess_options=opts, providers=["CPUExecutionProvider"])
         self.emb_sess = ort.InferenceSession(str(EMB_ONNX_PATH), sess_options=opts, providers=["CPUExecutionProvider"])
         self.mel_in = self.mel_sess.get_inputs()[0].name
@@ -424,7 +423,8 @@ def build_feature_sets(
     pos_va_files: list[Path],
     neg_tr_files: list[Path],
     neg_va_files: list[Path],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    backgrounds: tuple[np.ndarray, ...] = (),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, slice, slice]:
     rng = np.random.default_rng(SEED)
     t0 = time.perf_counter()
 
@@ -433,7 +433,7 @@ def build_feature_sets(
         raw = load_wav_int16_f32(p)
         # 5 diverse augmented variants per synthetic clip (~2,600 multi-speaker positive windows)
         for _ in range(5):
-            aug = augment_clip(raw, is_positive=True, rng=rng)
+            aug = augment_clip(raw, is_positive=True, rng=rng, backgrounds=backgrounds)
             w = fe.extract_last_window(aug)
             if w is not None:
                 pos_train_wins.append(w)
@@ -445,7 +445,7 @@ def build_feature_sets(
     for p in real_cap_pos_train:
         raw = trim_silence(load_wav_int16_f32(p))
         for _ in range(65):
-            aug = augment_clip(raw, is_positive=True, rng=rng)
+            aug = augment_clip(raw, is_positive=True, rng=rng, backgrounds=backgrounds)
             w = fe.extract_last_window(aug)
             if w is not None:
                 pos_train_wins.append(w)
@@ -466,12 +466,13 @@ def build_feature_sets(
     for p in neg_tr_files:
         raw = load_wav_int16_f32(p)
         for _ in range(4):
-            aug = augment_clip(raw, is_positive=False, rng=rng)
+            aug = augment_clip(raw, is_positive=False, rng=rng, backgrounds=backgrounds)
             w = fe.extract_last_window(aug)
             if w is not None:
                 neg_train_wins.append(w)
 
     # Add 1:1 balanced real user hard negatives (hold out last 4 clips as 100% unseen real-voice test!)
+    real_neg_start = len(neg_train_wins)
     real_cap_neg_all = sorted(REAL_CAPTURE_NEG_DIR.glob("seg_*.wav")) if REAL_CAPTURE_NEG_DIR.exists() else []
     real_cap_neg_train = real_cap_neg_all[:-4] if len(real_cap_neg_all) > 4 else real_cap_neg_all
     real_neg_added = 0
@@ -479,24 +480,19 @@ def build_feature_sets(
         raw = trim_silence(load_wav_int16_f32(p))
         # Use BOTH positive-style tail alignment AND random alignment so real negatives reject at every offset!
         for k in range(65):
-            aug = augment_clip(raw, is_positive=(k % 2 == 0), rng=rng)
+            aug = augment_clip(raw, is_positive=(k % 2 == 0), rng=rng, backgrounds=backgrounds)
             w = fe.extract_last_window(aug)
             if w is not None:
                 neg_train_wins.append(w)
                 real_neg_added += 1
 
-    # Also add the user's non-wake voice-debug clips as real training negatives!
-    pos_set = set(REAL_POS_TEST)
-    for p in sorted(VOICE_DEBUG_DIR.glob("*_asr_in_*.wav")):
-        if p.name in pos_set:
-            continue
-        raw = load_wav_int16_f32(p)
-        for _ in range(6):
-            aug = augment_clip(raw, is_positive=False, rng=rng)
-            w = fe.extract_last_window(aug)
+    # Use labelled negatives and noise alone, not unlabelled ASR clips that may contain the wake phrase.
+    for background in backgrounds:
+        for _ in range(100):
+            noise = noise_sample(background, int(SR * 2.4), rng)
+            w = fe.extract_last_window(np.clip(noise * rng.uniform(300, 6000), -32768, 32767))
             if w is not None:
                 neg_train_wins.append(w)
-                real_neg_added += 1
 
     neg_val_wins: list[np.ndarray] = []
     for p in neg_va_files:
@@ -518,6 +514,8 @@ def build_feature_sets(
         np.stack(pos_val_wins).astype(np.float32),
         np.stack(neg_train_wins).astype(np.float32),
         np.stack(neg_val_wins).astype(np.float32),
+        slice(len(pos_train_wins) - real_pos_added, len(pos_train_wins)),
+        slice(real_neg_start, real_neg_start + real_neg_added),
     )
 
 
@@ -547,12 +545,58 @@ def sample_val_feature_windows(val_arr: np.ndarray, start_idx: int, end_idx: int
     return np.stack([val_arr[s : s + WINDOW_FRAMES] for s in starts]).astype(np.float32)
 
 
+def adapt_classifier(
+    model: WakeWordNet,
+    checkpoint: Path,
+    pos: np.ndarray,
+    neg: np.ndarray,
+    background: np.ndarray,
+    real_pos: slice,
+    real_neg: slice,
+) -> None:
+    """Update the existing detector gently, penalizing similar-sounding words most heavily."""
+    import onnx
+
+    original = {
+        w.name: torch.from_numpy(onnx.numpy_helper.to_array(w).copy())
+        for w in onnx.load(checkpoint).graph.initializer
+    }
+    model.load_state_dict(original)
+    device = next(model.parameters()).device
+    x = torch.from_numpy(np.concatenate([pos, neg, background])).to(device)
+    y = torch.full((len(x),), 0.01, device=device)
+    y[:len(pos)] = 0.97
+    weights = torch.ones_like(y)
+    weights[len(pos):len(pos) + len(neg)] = 8
+    weights[real_pos] = 3
+    weights[len(pos) + real_neg.start:len(pos) + real_neg.stop] = 24
+    opt = torch.optim.AdamW(model.parameters(), lr=4e-5, weight_decay=0.005)
+    model.train()
+    for _ in range(2):
+        for idx in torch.randperm(len(x), device=device).split(256):
+            opt.zero_grad()
+            pred = model(x[idx]).flatten().clamp(1e-6, 1 - 1e-6)
+            loss = nn.functional.binary_cross_entropy(pred, y[idx], weight=weights[idx])
+            loss.backward()
+            opt.step()
+
+    # Retain some of the original decision boundary when adapting to one short noise recording.
+    model.load_state_dict({
+        name: 0.25 * original[name] + 0.75 * weight.cpu()
+        for name, weight in model.state_dict().items()
+    })
+
+
 def train_and_export(
     fe: OwwFeatureExtractor,
     pos_tr: np.ndarray,
     pos_va: np.ndarray,
     neg_tr: np.ndarray,
     neg_va: np.ndarray,
+    real_pos: slice,
+    real_neg: slice,
+    output: Path = OUT_ONNX_PATH,
+    adapt_from: Path | None = None,
 ) -> None:
     rng = np.random.default_rng(SEED + 1)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -565,7 +609,6 @@ def train_and_export(
 
     # Initial negative pool: 3x adversarial hard negatives + 18,000 random windows from 8h real-world speech
     bg_neg_tr = sample_val_feature_windows(val_bg, 0, split_idx, 18_000, rng)
-    all_neg_tr = np.concatenate([neg_tr, neg_tr, neg_tr, bg_neg_tr], axis=0)
 
     model = WakeWordNet().to(device)
 
@@ -606,34 +649,31 @@ def train_and_export(
                     flush=True,
                 )
 
-    print("[train] Stage 1: Initial training...", flush=True)
-    run_stage(pos_tr, all_neg_tr, epochs=18, lr=1.0e-3, pos_weight=2.0, neg_weight=1.0)
-
-    # Stage 2: Hard-negative mining across the entire 8-hour training background speech + adversarial negatives!
-    print("[train] Stage 2: Hard-negative mining over 8 hours of real speech...", flush=True)
-    model.eval()
-    hard_starts: list[int] = []
-    stride = 2
-    batch_starts = list(range(0, split_idx - WINDOW_FRAMES, stride))
-    with torch.no_grad():
-        for i in range(0, len(batch_starts), 2048):
-            chunk = batch_starts[i : i + 2048]
-            wins = np.stack([val_bg[s : s + WINDOW_FRAMES] for s in chunk]).astype(np.float32)
-            scores = model(torch.from_numpy(wins).to(device)).squeeze(-1).cpu().numpy()
-            for s, sc in zip(chunk, scores):
-                if sc >= 0.10:
-                    hard_starts.append(s)
-    print(f"[train] Mined {len(hard_starts)} hard-negative windows (score >= 0.10)", flush=True)
-    if hard_starts:
-        rng.shuffle(hard_starts)
-        hard_starts = hard_starts[:12_000]
-        mined_wins = np.stack([val_bg[s : s + WINDOW_FRAMES] for s in hard_starts]).astype(np.float32)
-        all_neg_tr_2 = np.concatenate([all_neg_tr, mined_wins], axis=0)
+    if adapt_from:
+        print("[train] Fine-tuning the existing classifier for two epochs...", flush=True)
+        adapt_classifier(model, adapt_from, pos_tr, neg_tr, bg_neg_tr, real_pos, real_neg)
     else:
-        all_neg_tr_2 = all_neg_tr
+        all_neg_tr = np.concatenate([neg_tr, neg_tr, neg_tr, bg_neg_tr], axis=0)
+        print("[train] Stage 1: Initial training...", flush=True)
+        run_stage(pos_tr, all_neg_tr, epochs=18, lr=1.0e-3, pos_weight=2.0, neg_weight=1.0)
 
-    print("[train] Stage 2: Fine-tuning with strict negative penalty...", flush=True)
-    run_stage(pos_tr, all_neg_tr_2, epochs=14, lr=3.5e-4, pos_weight=1.5, neg_weight=2.5)
+        print("[train] Stage 2: Hard-negative mining over 8 hours of real speech...", flush=True)
+        model.eval()
+        hard_starts: list[int] = []
+        batch_starts = range(0, split_idx - WINDOW_FRAMES, 2)
+        with torch.no_grad():
+            for i in range(0, len(batch_starts), 2048):
+                chunk = batch_starts[i : i + 2048]
+                wins = np.stack([val_bg[s : s + WINDOW_FRAMES] for s in chunk]).astype(np.float32)
+                scores = model(torch.from_numpy(wins).to(device)).squeeze(-1).cpu().numpy()
+                hard_starts.extend(s for s, sc in zip(chunk, scores) if sc >= 0.10)
+        print(f"[train] Mined {len(hard_starts)} hard-negative windows (score >= 0.10)", flush=True)
+        if hard_starts:
+            rng.shuffle(hard_starts)
+            mined_wins = np.stack([val_bg[s : s + WINDOW_FRAMES] for s in hard_starts[:12_000]]).astype(np.float32)
+            all_neg_tr = np.concatenate([all_neg_tr, mined_wins], axis=0)
+        print("[train] Stage 2: Fine-tuning with strict negative penalty...", flush=True)
+        run_stage(pos_tr, all_neg_tr, epochs=14, lr=3.5e-4, pos_weight=1.5, neg_weight=2.5)
 
     # Evaluate on held-out sets + 2.7 hours of completely unseen real speech + untouched real user clips!
     model.eval()
@@ -651,12 +691,12 @@ def train_and_export(
 
     holdout_hours = holdout_len * 0.08 / 3600.0
     print(f"\n=== EVALUATION SUMMARY (holdout real speech = {holdout_hours:.2f} hours) ===", flush=True)
-    for thr in (0.3, 0.5, 0.65, 0.8):
-        # Count distinct false-positive events (with 1.5s / 19-frame refractory cooldown)
+    for thr in (0.3, 0.5, 0.65, 0.7, 0.8):
+        # Match the runtime's 1.2 s cooldown at 80 ms per frame.
         fp_events = 0
         last_fp = -999
         for idx_s, sc in enumerate(holdout_scores):
-            if sc >= thr and idx_s - last_fp >= 19:
+            if sc >= thr and idx_s - last_fp >= 15:
                 fp_events += 1
                 last_fp = idx_s
         print(
@@ -687,11 +727,11 @@ def train_and_export(
     # Export to ONNX (single self-contained file, opset 17, verified with onnxruntime)
     model_cpu = model.cpu().eval()
     dummy = torch.zeros(1, WINDOW_FRAMES, EMB_DIM, dtype=torch.float32)
-    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
         model_cpu,
         dummy,
-        str(OUT_ONNX_PATH),
+        str(output),
         input_names=["input"],
         output_names=["output"],
         dynamic_axes={"input": {0: "batch"}, "output": {0: "batch"}},
@@ -699,19 +739,44 @@ def train_and_export(
         dynamo=False,
     )
     # Verify exported ONNX matches PyTorch output
-    ort_sess = ort.InferenceSession(str(OUT_ONNX_PATH), providers=["CPUExecutionProvider"])
+    ort_sess = ort.InferenceSession(str(output), providers=["CPUExecutionProvider"])
     ort_out = ort_sess.run(None, {"input": pos_va[:8]})[0].squeeze(-1)
     with torch.no_grad():
         pt_out = model_cpu(torch.from_numpy(pos_va[:8])).squeeze(-1).numpy()
     max_diff = float(np.max(np.abs(ort_out - pt_out)))
-    print(f"\n[export] Saved {OUT_ONNX_PATH} ({OUT_ONNX_PATH.stat().st_size:,} bytes), max ONNX/PyTorch diff={max_diff:.2e}", flush=True)
+    np.testing.assert_allclose(ort_out, pt_out, atol=1e-5)
+    print(f"\n[export] Saved {output} ({output.stat().st_size:,} bytes), max ONNX/PyTorch diff={max_diff:.2e}", flush=True)
 
 
 def main() -> None:
-    pos_tr_files, pos_va_files, neg_tr_files, neg_va_files = asyncio.run(generate_tts_corpus())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--noise", type=Path, help="Background WAV; last 3.5 seconds reserved for evaluation")
+    parser.add_argument("--output", type=Path, default=OUT_ONNX_PATH)
+    parser.add_argument("--adapt-from", type=Path, help="Fine-tune a compatible Hey Teto ONNX instead of starting from scratch")
+    parser.add_argument("--cached-only", action="store_true", help="Use local TTS files only")
+    args = parser.parse_args()
+    if args.adapt_from and args.adapt_from.resolve() == args.output.resolve():
+        parser.error("Use a separate --output so the original model is preserved for comparison")
+    backgrounds = ()
+    if args.noise:
+        noise = load_wav_int16_f32(args.noise)[:-int(NOISE_HOLDOUT_S * SR)]
+        if len(noise) < 3 * SR or noise.std() < 1:
+            parser.error("Provide at least 6.5 seconds of non-silent background audio")
+        backgrounds = (noise,) + tuple(
+            scipy.signal.sosfilt(scipy.signal.butter(3, hz, "highpass", fs=SR, output="sos"), noise).astype(np.float32)
+            for hz in (120, 240)
+        )
+        print(f"[noise] train={len(noise)/SR:.2f}s, reserved={NOISE_HOLDOUT_S}s", flush=True)
+    if args.cached_only:
+        corpus = [sorted((TTS_CACHE_DIR / name).glob("*.wav")) for name in
+                  ("pos_train_v22", "pos_val_v22", "neg_train_v2", "neg_val_v2")]
+        if not all(corpus):
+            parser.error("Missing cached TTS training or validation files")
+    else:
+        corpus = asyncio.run(generate_tts_corpus())
     fe = OwwFeatureExtractor()
-    pos_tr, pos_va, neg_tr, neg_va = build_feature_sets(fe, pos_tr_files, pos_va_files, neg_tr_files, neg_va_files)
-    train_and_export(fe, pos_tr, pos_va, neg_tr, neg_va)
+    features = build_feature_sets(fe, *corpus, backgrounds=backgrounds)
+    train_and_export(fe, *features, output=args.output, adapt_from=args.adapt_from)
 
 
 if __name__ == "__main__":
