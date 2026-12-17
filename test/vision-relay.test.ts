@@ -536,4 +536,46 @@ describe("VisionRelayManager & VC vision integration", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("persists hashed session token across server reloads and revokes only once user leaves VC", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vision-persist-"));
+    const stateFilePath = path.join(tmpDir, "vision-session.json");
+    const relay1 = new VisionRelayManager({ host: "127.0.0.1", port: 0, stateFilePath });
+    const { url: url1 } = await relay1.start();
+
+    let relay2: VisionRelayManager | null = null;
+    try {
+      const p = relay1.issuePairingCode({
+        guildId: GUILD_ID,
+        userId: USER_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+      });
+      const pairRes = await fetch(`${url1}/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: p.code }),
+      });
+      assert.equal(pairRes.status, 200);
+      const cookie = extractCookiePair(pairRes.headers.get("set-cookie"));
+
+      // Graceful reload preserves session token hash on disk without revoking
+      await relay1.close({ preserveSession: true });
+
+      relay2 = new VisionRelayManager({ host: "127.0.0.1", port: 0, stateFilePath });
+      const { url: url2 } = await relay2.start();
+
+      // User still in VC -> token stays valid!
+      relay2.reconcileVoiceStates(GUILD_ID, [{ userId: USER_ID, channelId: VOICE_CHANNEL_ID }]);
+      const st = await fetch(`${url2}/status`, { headers: { cookie } });
+      assert.deepEqual(await st.json(), { paired: true, frame_count: 0 });
+
+      // User no longer in VC -> token is immediately revoked!
+      relay2.reconcileVoiceStates(GUILD_ID, []);
+      const stAfter = await fetch(`${url2}/status`, { headers: { cookie } });
+      assert.deepEqual(await stAfter.json(), { paired: false, frame_count: 0 });
+    } finally {
+      await relay2?.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

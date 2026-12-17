@@ -292,7 +292,9 @@ export async function startDiscordHttpServer(
       });
     },
     onLeave: (guildId) => {
-      visionRelay?.revokeGuild(guildId, "Left voice channel");
+      if (!closed) {
+        visionRelay?.revokeGuild(guildId, "Left voice channel");
+      }
     },
     onLog: log,
   });
@@ -307,6 +309,7 @@ export async function startDiscordHttpServer(
         host: config.copilotBridge.visionHost ?? "127.0.0.1",
         port: config.copilotBridge.visionPort ?? 3849,
         publicUrl: config.copilotBridge.visionPublicUrl ?? "https://teto.example.com",
+        stateFilePath: path.join(path.dirname(config.copilotBridge.sessionIdFilePath), "vision-session.json"),
         onPaired: (info) => {
           if (config.copilotBridge.voiceAuditToVcChat !== false) {
             void client
@@ -1016,7 +1019,7 @@ export async function startDiscordHttpServer(
     scheduler.stop();
     statusDashboard?.stop();
     visionTunnel?.stop();
-    await visionRelay?.close().catch(() => {});
+    await visionRelay?.close({ preserveSession: true }).catch(() => {});
     voiceManager.dispose();
     gateway.stop();
     await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });

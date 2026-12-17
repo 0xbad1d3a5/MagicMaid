@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { atomicWriteFileSync } from "../fs-utils.js";
 
 export const DEFAULT_VISION_HOST = "127.0.0.1";
 export const DEFAULT_VISION_PORT = 3849;
@@ -124,6 +126,8 @@ export interface VisionRelayOptions {
   publicUrl?: string;
   pairTtlMs?: number;
   maxPairFailures?: number;
+  /** Optional path to persist hashed session metadata across http.js reloads (never stores frames or raw tokens). */
+  stateFilePath?: string;
   onPaired?: (info: { guildId: string; userId: string; voiceChannelId: string }) => void;
   onDisconnected?: (info: { guildId: string; userId: string; voiceChannelId: string; reason: string }) => void;
   onAskFrame?: (info: {
@@ -743,9 +747,9 @@ export function renderVisionPageHtml(publicUrl: string): string {
     sse.onerror = () => {
       if (intentionalStop) return;
       fetch("/status", { credentials: "same-origin" })
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : null))
         .then((s) => {
-          if (!s.paired) {
+          if (s && s.paired === false) {
             showPairView("Session expired or revoked. Request a new code in VC.");
           } else {
             setStatus(false, "Reconnecting…");
@@ -877,6 +881,7 @@ export class VisionRelayManager {
   readonly publicUrl: string;
   private readonly pairTtlMs: number;
   private readonly maxPairFailures: number;
+  private readonly stateFilePath?: string;
   private readonly onPaired?: VisionRelayOptions["onPaired"];
   private readonly onDisconnected?: VisionRelayOptions["onDisconnected"];
   private readonly onAskFrame?: VisionRelayOptions["onAskFrame"];
@@ -896,10 +901,120 @@ export class VisionRelayManager {
     this.publicUrl = (options.publicUrl?.trim() || DEFAULT_VISION_PUBLIC_URL).replace(/\/+$/, "");
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
     this.maxPairFailures = Math.max(1, options.maxPairFailures ?? MAX_PAIR_FAILURES);
+    this.stateFilePath = options.stateFilePath;
     this.onPaired = options.onPaired;
     this.onDisconnected = options.onDisconnected;
     this.onAskFrame = options.onAskFrame;
     this.onLog = options.onLog;
+    this.restorePersistedSession();
+  }
+
+  private persistActiveSession(): void {
+    if (!this.stateFilePath) return;
+    const s = this.activeSession;
+    if (!s) {
+      try {
+        if (existsSync(this.stateFilePath)) {
+          unlinkSync(this.stateFilePath);
+        }
+      } catch {
+        // Ignore unlink errors
+      }
+      return;
+    }
+    try {
+      atomicWriteFileSync(
+        this.stateFilePath,
+        `${JSON.stringify(
+          {
+            id: s.id,
+            tokenHashHex: s.tokenHash.toString("hex"),
+            guildId: s.guildId,
+            userId: s.userId,
+            voiceChannelId: s.voiceChannelId,
+            connectedAtMs: s.connectedAtMs,
+            expiresAtMs: s.expiresAtMs,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } catch (err) {
+      this.log(`Failed to persist vision session: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private restorePersistedSession(): void {
+    if (!this.stateFilePath || !existsSync(this.stateFilePath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.stateFilePath, "utf8")) as {
+        id?: unknown;
+        tokenHashHex?: unknown;
+        guildId?: unknown;
+        userId?: unknown;
+        voiceChannelId?: unknown;
+        connectedAtMs?: unknown;
+        expiresAtMs?: unknown;
+      };
+      if (
+        typeof raw.id !== "string" ||
+        typeof raw.tokenHashHex !== "string" ||
+        !/^[0-9a-f]{64}$/i.test(raw.tokenHashHex) ||
+        typeof raw.guildId !== "string" ||
+        typeof raw.userId !== "string" ||
+        typeof raw.voiceChannelId !== "string" ||
+        typeof raw.connectedAtMs !== "number" ||
+        typeof raw.expiresAtMs !== "number"
+      ) {
+        return;
+      }
+      if (Date.now() >= raw.expiresAtMs) {
+        this.persistActiveSession();
+        return;
+      }
+      this.activeSession = {
+        id: raw.id,
+        tokenHash: Buffer.from(raw.tokenHashHex, "hex"),
+        guildId: raw.guildId,
+        userId: raw.userId,
+        voiceChannelId: raw.voiceChannelId,
+        connectedAtMs: raw.connectedAtMs,
+        expiresAtMs: raw.expiresAtMs,
+        lastFrameAtMs: 0,
+        frameCount: 0,
+        latestFrame: null,
+        feed: [],
+        liveActivity: null,
+        sseRes: null,
+        keepaliveTimer: null,
+        snapWaiters: new Map(),
+        inFlightSnap: null,
+      };
+      this.log(
+        `Restored active vision session for user ${raw.userId} in VC <#${raw.voiceChannelId}> across reload`,
+      );
+    } catch {
+      // Ignore corrupt state file
+    }
+  }
+
+  /**
+   * Reconciles any restored vision session against live Discord VC membership after Gateway reconnect.
+   * Keeps the camera token alive if the user is still in that VC; revokes immediately if they left.
+   */
+  reconcileVoiceStates(
+    guildId: string,
+    voiceStates: ReadonlyArray<{ userId: string; channelId: string }>,
+  ): void {
+    this.expireStaleRecords();
+    const s = this.activeSession;
+    if (!s || s.guildId !== guildId) return;
+    const stillInVc = voiceStates.some(
+      (vs) => vs.userId === s.userId && vs.channelId === s.voiceChannelId,
+    );
+    if (!stillInVc) {
+      this.destroyActiveSession("User no longer in voice channel");
+    }
   }
 
   private log(msg: string): void {
@@ -1189,9 +1304,34 @@ export class VisionRelayManager {
     return { host: this.host, port: this.boundPort, url: `http://${this.host}:${this.boundPort}` };
   }
 
-  async close(): Promise<void> {
+  async close(options: { preserveSession?: boolean } = {}): Promise<void> {
     this.disposed = true;
-    this.revokeAll("Server shutting down");
+    if (options.preserveSession && this.activeSession) {
+      // Graceful http.js reload: close SSE sockets WITHOUT sending "revoked" or wiping the persisted session
+      // so the browser reconnects seamlessly once http.js comes back ~2s later!
+      const s = this.activeSession;
+      if (s.keepaliveTimer) {
+        clearInterval(s.keepaliveTimer);
+        s.keepaliveTimer = null;
+      }
+      for (const waiter of s.snapWaiters.values()) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(null);
+      }
+      s.snapWaiters.clear();
+      s.inFlightSnap = null;
+      if (s.sseRes && !s.sseRes.writableEnded && !s.sseRes.destroyed) {
+        try {
+          s.sseRes.end();
+        } catch {
+          // Ignore
+        }
+      }
+      s.sseRes = null;
+      this.persistActiveSession();
+    } else {
+      this.revokeAll("Server shutting down");
+    }
     const srv = this.server;
     this.server = null;
     if (!srv) return;
@@ -1214,6 +1354,7 @@ export class VisionRelayManager {
     const s = this.activeSession;
     if (!s) return;
     this.activeSession = null;
+    this.persistActiveSession();
 
     if (s.keepaliveTimer) {
       clearInterval(s.keepaliveTimer);
@@ -1403,6 +1544,7 @@ export class VisionRelayManager {
         inFlightSnap: null,
       };
       this.activeSession = session;
+      this.persistActiveSession();
       this.log(`Camera paired for user ${session.userId} in VC <#${session.voiceChannelId}> (ip=${ip})`);
       try {
         this.onPaired?.({
