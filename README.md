@@ -188,7 +188,7 @@ COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl
 
 Per-user persistent session UUIDs are stored atomically in gitignored `.data/copilot-sessions.json` (auto-migrating legacy `.data/copilot-session-id` for the primary admin).
 
-In assistant replies, narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery.
+Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery.
 
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 

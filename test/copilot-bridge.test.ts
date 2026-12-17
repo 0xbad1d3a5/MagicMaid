@@ -38,6 +38,7 @@ interface RecordedDiscordCalls {
     replyToMessageId?: string;
     repliedUser?: boolean;
     silent?: boolean;
+    suppressEmbeds?: boolean;
     files?: Array<{ filename: string; size: number; contentType?: string }>;
   }>;
   edited: Array<{
@@ -73,6 +74,7 @@ function createFakeDiscordClient(options: { editDelayMs?: number } = {}): {
         replyToMessageId: sendOptions?.replyToMessageId,
         repliedUser: sendOptions?.repliedUser,
         silent: sendOptions?.silent,
+        suppressEmbeds: sendOptions?.suppressEmbeds,
         files: sendOptions?.files?.map((f) => ({
           filename: f.filename,
           size: f.data.byteLength,
@@ -3093,14 +3095,15 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-table-order-"));
     const { client, calls } = createFakeDiscordClient();
     const table = "| Product | Description |\n| --- | --- |\n| Monitor | A wide comparison of panel characteristics |";
-    const intro = "A".repeat(1900);
+    const intro = "https://example.org/intro\n" + "A".repeat(1900);
     const heading = "Panel specifications for each model:".repeat(4);
+    const source = "[Source](https://example.org/prices)";
     const bridge = new CopilotBridge({
       config: makeConfig(tmpDir, { progressIntervalMs: 0 }),
       client,
       tablePngRenderer: async (tables) => tables.map((_, i) => new Uint8Array(i + 1)),
       cliRunner: async () => ({
-        stdout: [intro, heading, table, "Prices:", table, table, "Conclusion."].join("\n\n"),
+        stdout: [intro, heading, table, "Prices:", table, table, source].join("\n\n"),
         stderr: "",
         exitCode: 0,
         timedOut: false,
@@ -3117,9 +3120,10 @@ describe("CopilotBridge behavior", () => {
           [heading, [1], undefined],
           ["Prices:", [2], undefined],
           ["", [3], undefined],
-          ["Conclusion.", undefined, undefined],
+          [source, undefined, undefined],
         ],
       );
+      assert.ok(calls.sent.every((m) => m.suppressEmbeds));
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

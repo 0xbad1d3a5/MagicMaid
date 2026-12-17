@@ -836,6 +836,7 @@ export class DiscordClient {
     return result;
   }
 
+  private static readonly SUPPRESS_EMBEDS_FLAG = 1 << 2;
   private static readonly SUPPRESS_NOTIFICATIONS_FLAG = 1 << 12; // Discord @silent flag (4096)
 
   async sendMessage(
@@ -845,6 +846,7 @@ export class DiscordClient {
       replyToMessageId?: string;
       repliedUser?: boolean;
       silent?: boolean;
+      suppressEmbeds?: boolean;
       embeds?: DiscordEmbed[];
       files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
     } = {},
@@ -885,9 +887,10 @@ export class DiscordClient {
         replied_user: true,
       };
     }
-    if (options.silent) {
-      payload.flags = DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG;
-    }
+    const flags =
+      (options.silent ? DiscordClient.SUPPRESS_NOTIFICATIONS_FLAG : 0) |
+      (options.suppressEmbeds ? DiscordClient.SUPPRESS_EMBEDS_FLAG : 0);
+    if (flags) payload.flags = flags;
 
     let created: DiscordMessage;
     if (hasFiles && options.files) {
@@ -1087,6 +1090,7 @@ export class DiscordClient {
     content?: string,
     options: {
       repliedUser?: boolean;
+      suppressEmbeds?: boolean;
       embeds?: DiscordEmbed[];
       files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
       replaceAttachments?: boolean;
@@ -1107,6 +1111,9 @@ export class DiscordClient {
     }
 
     const body: Record<string, unknown> = {};
+    if (options.suppressEmbeds) {
+      body.flags = DiscordClient.SUPPRESS_EMBEDS_FLAG;
+    }
     if (content !== undefined) {
       body.content = content;
     }

@@ -203,6 +203,12 @@ describe("DiscordClient", () => {
       },
     });
 
+    const link = "[Source](https://example.org/article)";
+    await client.sendMessage(CHANNEL_ID, link, { silent: true, suppressEmbeds: true });
+    assert.deepEqual(capturedBody, { content: link, flags: 4096 | 4 });
+    await client.editMessage(CHANNEL_ID, MESSAGE_ID, link, { suppressEmbeds: true });
+    assert.deepEqual(capturedBody, { content: link, flags: 4 });
+
     await assert.rejects(
       () => client.sendMessage(CHANNEL_ID, "a".repeat(2001)),
       /2000-character limit/,

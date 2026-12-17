@@ -739,7 +739,10 @@ export class VoiceCoordinator {
     const trimmed = content.trim();
     if (!trimmed) return;
     void this.deps.client
-      .sendMessage(voiceChannelId, trimmed.slice(0, MAX_MESSAGE_LENGTH), { silent: true })
+      .sendMessage(voiceChannelId, trimmed.slice(0, MAX_MESSAGE_LENGTH), {
+        silent: true,
+        suppressEmbeds: true,
+      })
       .catch((err) => {
         this.deps.log(
           `[voice] Failed to post audit log to VC chat <#${voiceChannelId}>: ${
@@ -1281,7 +1284,7 @@ export class VoiceCoordinator {
           pairPosted = true;
           void indicator.clear().finally(() => {
             void this.deps.client
-              .sendMessage(transcript.voiceChannelId, pairAudit, { silent: true })
+              .sendMessage(transcript.voiceChannelId, pairAudit, { silent: true, suppressEmbeds: true })
               .catch(() => {});
           });
         };

@@ -313,7 +313,7 @@ export class CopilotBridge {
         this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks),
       editMessage: async (channelId, messageId, content) => {
         try {
-          await this.client.editMessage(channelId, messageId, content);
+          await this.client.editMessage(channelId, messageId, content, { suppressEmbeds: true });
           return true;
         } catch (err) {
           this.log(`Failed to edit message ${messageId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -3523,7 +3523,7 @@ export class CopilotBridge {
       } else {
         content = `${header}\n${footer}`;
       }
-      await this.client.sendMessage(dm.channel_id, content);
+      await this.client.sendMessage(dm.channel_id, content, { suppressEmbeds: true });
     } catch (err) {
       this.log(
         `[user:${options.ownerUserId}] Failed to send scheduled DM notification for "${options.taskName}": ${
@@ -3585,7 +3585,11 @@ export class CopilotBridge {
             channelId,
             progressMessageId,
             chunks[0],
-            hasFiles && filesChunkIdx === 0 ? { files, replaceAttachments: true } : undefined,
+            {
+              suppressEmbeds: true,
+              files: hasFiles && filesChunkIdx === 0 ? files : undefined,
+              replaceAttachments: true,
+            },
           );
           edited = true;
           firstMessageId = progressMessageId;
@@ -3664,6 +3668,7 @@ export class CopilotBridge {
     try {
       const sent = await this.client.sendMessage(channelId, content, {
         replyToMessageId,
+        suppressEmbeds: true,
         files: files && files.length > 0 ? files : undefined,
       });
       return sent.id;
