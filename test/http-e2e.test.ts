@@ -487,6 +487,21 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       });
       assert.equal(badMsgRes.status, 400);
 
+      // Verify POST /bridge/handoff enforces local Origin and validates inputs
+      const badHandoffOrigin = await fetch(`${runningHttp.url}/bridge/handoff`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example", "content-type": "application/json" },
+        body: JSON.stringify({ thread_id: CHANNEL_ID, prompt: "hello" }),
+      });
+      assert.equal(badHandoffOrigin.status, 403);
+
+      const badHandoffThread = await fetch(`${runningHttp.url}/bridge/handoff`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ thread_id: "invalid", prompt: "hello" }),
+      });
+      assert.equal(badHandoffThread.status, 400);
+
       // Verify persistence flush writes events.json
       runningHttp.eventStore.flush();
       assert.equal(existsSync(eventStorePath), true);

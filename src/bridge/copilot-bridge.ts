@@ -1529,6 +1529,81 @@ export class CopilotBridge {
     });
   }
 
+  async handoffToThread(params: {
+    ownerUserId: string;
+    threadId: string;
+    prompt: string;
+    sourceLabel?: string;
+    summary?: string;
+  }): Promise<{ thread_id: string; anchor_message_id: string; queued: true }> {
+    if (this.disposed) {
+      throw new Error("CopilotBridge is disposed.");
+    }
+    const runtime = this.userRuntimes.get(params.ownerUserId);
+    if (!runtime) {
+      throw new Error(`Owner ${params.ownerUserId} is not configured in CopilotBridge.`);
+    }
+    const entry = this.threads.sessions.get(params.threadId);
+    if (!entry) {
+      throw new Error(`Unknown thread session: ${params.threadId}`);
+    }
+    if (entry.owner_user_id !== params.ownerUserId && runtime.role !== "admin") {
+      throw new Error(`User ${params.ownerUserId} cannot hand off to thread ${params.threadId}.`);
+    }
+    if (entry.archived && this.client.updateThread) {
+      await this.client.updateThread(params.threadId, { archived: false }).catch(() => {});
+      entry.archived = false;
+      this.threads.persistSessions();
+    }
+
+    const tr = this.threads.getOrCreateThreadRuntime(runtime, params.threadId);
+    if (tr.queue.length >= this.config.maxQueueSize) {
+      throw new Error(`Thread queue is full (${this.config.maxQueueSize} pending).`);
+    }
+
+    const sourceLabel = (params.sourceLabel ?? "main").trim() || "main";
+    const previewSource = (params.summary ?? params.prompt).trim().replace(/\s+/g, " ");
+    const preview =
+      previewSource.length > 300 ? `${previewSource.slice(0, 299)}…` : previewSource;
+    const anchor = await this.client.sendMessage(
+      params.threadId,
+      `↗️ *Handed off from ${sourceLabel}* for <@${params.ownerUserId}>\n> ${preview}`,
+      { silent: true },
+    );
+
+    const syntheticEvent: DiscordEventRecord = {
+      id: anchor.id,
+      guild_id: entry.guild_id ?? "",
+      channel_id: params.threadId,
+      author: {
+        id: params.ownerUserId,
+        username: `user_${params.ownerUserId}`,
+        global_name: null,
+        bot: false,
+      },
+      content: params.prompt,
+      timestamp: new Date().toISOString(),
+      reply_to_message_id: null,
+      mentions_bot: true,
+      attachments: [],
+      embed_count: 0,
+    };
+
+    const handoffPromptText = `[Handed off from ${sourceLabel} by user ${params.ownerUserId}]\n${params.prompt}`;
+    this.enqueueThread(runtime, tr, {
+      kind: "prompt",
+      event: syntheticEvent,
+      cleanedText: handoffPromptText,
+      threadId: params.threadId,
+    });
+
+    return {
+      thread_id: params.threadId,
+      anchor_message_id: anchor.id,
+      queued: true,
+    };
+  }
+
   private async handleSideQuestionCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,

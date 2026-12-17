@@ -721,6 +721,69 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname === "/bridge/handoff") {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      if ((req.method ?? "GET").toUpperCase() !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      (async () => {
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) {
+          sendJson(res, bodyResult.status, { error: bodyResult.message });
+          return;
+        }
+        const body = (bodyResult.value ?? {}) as Record<string, unknown>;
+        const threadId = typeof body.thread_id === "string" ? body.thread_id.trim() : "";
+        if (!/^\d{17,22}$/.test(threadId)) {
+          sendJson(res, 400, { error: "Valid thread_id is required." });
+          return;
+        }
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!prompt || prompt.length > 16000) {
+          sendJson(res, 400, { error: "Non-empty prompt (<= 16000 chars) is required." });
+          return;
+        }
+        const rawOwner = typeof body.owner_user_id === "string" ? body.owner_user_id.trim() : "";
+        const ownerUserId = rawOwner || copilotBridge.getPrimaryAdminUserId() || "";
+        if (!/^\d{17,22}$/.test(ownerUserId)) {
+          sendJson(res, 400, { error: "Valid owner_user_id is required." });
+          return;
+        }
+        const sourceLabel =
+          typeof body.source_label === "string" && body.source_label.trim()
+            ? body.source_label.trim().slice(0, 80)
+            : undefined;
+        const summary =
+          typeof body.summary === "string" && body.summary.trim()
+            ? body.summary.trim().slice(0, 400)
+            : undefined;
+        const result = await copilotBridge.handoffToThread({
+          ownerUserId,
+          threadId,
+          prompt,
+          sourceLabel,
+          summary,
+        });
+        sendJson(res, 200, result);
+      })().catch((err) => {
+        const msg = redactToken(err instanceof Error ? err.message : String(err));
+        const status = /Unknown thread session/i.test(msg)
+          ? 404
+          : /not configured|cannot hand off/i.test(msg)
+            ? 403
+            : /queue is full/i.test(msg)
+              ? 429
+              : 500;
+        sendJson(res, status, { error: msg });
+      });
+      return;
+    }
+
     if (pathname === "/admin/shutdown") {
       if (!isAllowedOrigin(req.headers.origin)) {
         sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
@@ -754,6 +817,7 @@ export async function startDiscordHttpServer(
         "/health",
         "/schedules",
         "/messages/send",
+        "/bridge/handoff",
         "/voice/status",
         "/voice/join",
         "/voice/leave",
