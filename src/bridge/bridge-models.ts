@@ -160,7 +160,8 @@ export interface ModelControllerDeps {
     triggerMessageId: string | undefined,
     progressMessageId: string | null,
     chunks: string[],
-  ): Promise<void>;
+  ): Promise<string | null>;
+  editMessage(channelId: string, messageId: string, content: string): Promise<boolean>;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
 }
@@ -683,9 +684,10 @@ export class ModelController {
 
     const lines = [
       `⚠️ **Favored model \`${outage.favoredModel}\` is still unavailable** — ${actionLabel}.`,
-      refreshedNow
-        ? `- Restarted Copilot ACP to refresh the model policy list, and \`${outage.favoredModel}\` is still missing.`
-        : `- Last error: \`${outage.reason.slice(0, 180)}\``,
+      `- Error: \`${outage.reason.slice(0, 180)}\``,
+      ...(refreshedNow
+        ? [`- Restarted Copilot ACP to refresh the model list, and \`${outage.favoredModel}\` is still missing.`]
+        : []),
       "",
       ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
     ];
@@ -702,6 +704,25 @@ export class ModelController {
     );
     // Callers split this across Discord messages; don't truncate the model list here.
     return lines.join("\n");
+  }
+
+  /** Replaces the "Refreshing…" status message in place with the final result (overflow chunks follow as replies). */
+  private async replaceStatusMessage(
+    channelId: string,
+    triggerMessageId: string,
+    statusMessageId: string | null,
+    text: string,
+  ): Promise<void> {
+    const chunks = splitDiscordMessage(text, MAX_MESSAGE_LENGTH);
+    let start = 0;
+    if (statusMessageId && chunks.length > 0) {
+      if (await this.deps.editMessage(channelId, statusMessageId, chunks[0])) {
+        start = 1;
+      }
+    }
+    for (let i = start; i < chunks.length; i++) {
+      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
+    }
   }
 
   /**
@@ -725,9 +746,14 @@ export class ModelController {
       `[user:${runtime.userId}/thread:${threadRuntime.threadId}] Model ${favoredModel} unavailable: ${cleanReason}`,
     );
 
-    await this.deps.postFinalChunks(channelId, triggerMessageId, params.progressMessageId, [
-      `⚠️ **Model \`${favoredModel}\` isn't available for this thread** (\`${cleanReason}\`).\nRefreshing the Copilot model list…`,
-    ]);
+    const statusMessageId = await this.deps.postFinalChunks(
+      channelId,
+      triggerMessageId,
+      params.progressMessageId,
+      [
+        `⚠️ **Model \`${favoredModel}\` isn't available for this thread** (\`${cleanReason}\`).\nRefreshing the Copilot model list…`,
+      ],
+    );
 
     const refresh = await this.attemptAcpPolicyRefresh(runtime, favoredModel, 1, {
       acp: threadRuntime.acpClient,
@@ -742,10 +768,11 @@ export class ModelController {
 
     if (refresh.recovered) {
       threadRuntime.lastError = null;
-      await this.deps.safeSendReply(
+      await this.replaceStatusMessage(
         channelId,
-        `✅ Refreshed the model list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is available again.** Please resend your message.`,
         triggerMessageId,
+        statusMessageId,
+        `✅ Refreshed the model list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is available again.** Please resend your message.`,
       );
       return "recovered";
     }
@@ -756,17 +783,15 @@ export class ModelController {
         : this.getAvailableModelCatalog(runtime, threadEntry);
     const modelLines = formatAvailableModelsList(catalog, null);
     const lines = [
-      `⚠️ **\`${favoredModel}\` is still unavailable after refreshing.**`,
+      `⚠️ **Model \`${favoredModel}\` isn't available for this thread** — still missing after refreshing the model list.`,
+      `- Error: \`${cleanReason.slice(0, 180)}\``,
       refresh.lastError ? `- Refresh error: \`${refresh.lastError.slice(0, 180)}\`` : null,
       "",
       ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
       "",
       "Switch this thread with `!model <name>` and resend your message.",
     ].filter((line): line is string => line !== null);
-    const chunks = splitDiscordMessage(lines.join("\n"), MAX_MESSAGE_LENGTH);
-    for (let i = 0; i < chunks.length; i++) {
-      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
-    }
+    await this.replaceStatusMessage(channelId, triggerMessageId, statusMessageId, lines.join("\n"));
     return "unavailable";
   }
 
@@ -789,7 +814,12 @@ export class ModelController {
     const initialMsg =
       `⚠️ **Favored model \`${favoredModel}\` stopped responding** (\`${cleanReason}\`).\n` +
       `Pausing normal chats and \`!nuke\` (nothing was executed) while I restart Copilot ACP to refresh the model policy list…`;
-    await this.deps.postFinalChunks(channelId, triggerMessageId, progressMessageId, [initialMsg]);
+    const statusMessageId = await this.deps.postFinalChunks(
+      channelId,
+      triggerMessageId,
+      progressMessageId,
+      [initialMsg],
+    );
 
     // 2. Attempt ACP process restart(s) to get a fresh server model policy list
     const refresh = await this.attemptAcpPolicyRefresh(
@@ -802,10 +832,11 @@ export class ModelController {
       runtime.modelOutage = null;
       runtime.lastError = null;
       const retryHint = actionKind === "nuke" ? "re-run `!nuke`" : "resend your message";
-      await this.deps.safeSendReply(
+      await this.replaceStatusMessage(
         channelId,
-        `✅ Restarted Copilot ACP (${refresh.attemptsMade} attempt${refresh.attemptsMade === 1 ? "" : "s"}) and refreshed the model policy list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is back online!** Please ${retryHint}.`,
         triggerMessageId,
+        statusMessageId,
+        `✅ Restarted Copilot ACP (${refresh.attemptsMade} attempt${refresh.attemptsMade === 1 ? "" : "s"}) and refreshed the model policy list (${refresh.availableModels.length} models) — **\`${favoredModel}\` is back online!** Please ${retryHint}.`,
       );
       return "recovered";
     }
@@ -833,10 +864,7 @@ export class ModelController {
     runtime.modelOutage = outageState;
 
     const report = this.formatPausedOutageReply(outageState, actionKind, true);
-    const chunks = splitDiscordMessage(report, MAX_MESSAGE_LENGTH);
-    for (let i = 0; i < chunks.length; i++) {
-      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
-    }
+    await this.replaceStatusMessage(channelId, triggerMessageId, statusMessageId, report);
     return "outage";
   }
 

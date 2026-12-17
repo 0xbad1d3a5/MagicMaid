@@ -308,8 +308,16 @@ export class CopilotBridge {
       persistThreadSessions: () => this.threads.persistSessions(),
       enqueueUser: (rt, item) => this.enqueue(rt, item),
       enqueueThread: (rt, tr, item) => this.enqueueThread(rt, tr, item),
-      postFinalChunks: async (channelId, triggerMessageId, progressMessageId, chunks) => {
-        await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks);
+      postFinalChunks: (channelId, triggerMessageId, progressMessageId, chunks) =>
+        this.postFinalChunks(channelId, triggerMessageId, progressMessageId, chunks),
+      editMessage: async (channelId, messageId, content) => {
+        try {
+          await this.client.editMessage(channelId, messageId, content);
+          return true;
+        } catch (err) {
+          this.log(`Failed to edit message ${messageId}: ${err instanceof Error ? err.message : String(err)}`);
+          return false;
+        }
       },
       safeSendReply: async (channelId, content, replyToMessageId) => {
         await this.safeSendReply(channelId, content, replyToMessageId);

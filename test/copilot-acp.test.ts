@@ -498,12 +498,20 @@ function handle(msg) {
   return scriptPath;
 }
 
+interface FakeSentMessage {
+  channelId: string;
+  content: string;
+  replyToMessageId?: string;
+  id?: string;
+  editedMessageId?: string;
+}
+
 function createFakeDiscordClient(): {
   client: CopilotBridgeDiscordClient;
-  sent: Array<{ channelId: string; content: string; replyToMessageId?: string }>;
+  sent: FakeSentMessage[];
   reactions: Array<{ emoji: string }>;
 } {
-  const sent: Array<{ channelId: string; content: string; replyToMessageId?: string }> = [];
+  const sent: FakeSentMessage[] = [];
   const reactions: Array<{ emoji: string }> = [];
   let seq = 1;
   return {
@@ -511,9 +519,10 @@ function createFakeDiscordClient(): {
     reactions,
     client: {
       async sendMessage(channelId, content, options) {
-        sent.push({ channelId, content, replyToMessageId: options?.replyToMessageId });
+        const id = `70000000000000000${seq++}`;
+        sent.push({ channelId, content, replyToMessageId: options?.replyToMessageId, id });
         return {
-          id: `70000000000000000${seq++}`,
+          id,
           channel_id: channelId,
           author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
           content,
@@ -527,7 +536,7 @@ function createFakeDiscordClient(): {
       },
       async editMessage(channelId, messageId, content) {
         const text = content ?? "";
-        sent.push({ channelId, content: text });
+        sent.push({ channelId, content: text, editedMessageId: messageId });
         return {
           id: messageId,
           channel_id: channelId,
@@ -1318,13 +1327,16 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(statusDuringOutage.users[0].model_outage?.favored_model, "gemini-4-neon");
         assert.equal(statusDuringOutage.users[0].model_outage?.diagnostic_model, "gpt-5.3-codex");
 
-        // Understandable initial error message posted BEFORE diagnostic
+        // Status message is posted first, then edited in place with the full report
         const replies601 = sent.filter((m) => m.replyToMessageId === "600000000000000601");
-        assert.ok(replies601.length >= 2);
+        assert.equal(replies601.length, 1);
         assert.match(replies601[0].content, /Favored model `gemini-4-neon` stopped responding/i);
-        assert.match(replies601[1].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
-        assert.match(replies601[1].content, /\*\*Available Models \(2\)\*\*/);
-        assert.match(replies601[1].content, /\*\*OpenAI:\*\* `gpt-5\.3-codex`/);
+        const edits601 = sent.filter((m) => m.editedMessageId === replies601[0].id);
+        assert.equal(edits601.length, 1);
+        assert.match(edits601[0].content, /Favored model `gemini-4-neon` is still unavailable/);
+        assert.match(edits601[0].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
+        assert.match(edits601[0].content, /\*\*Available Models \(2\)\*\*/);
+        assert.match(edits601[0].content, /\*\*OpenAI:\*\* `gpt-5\.3-codex`/);
 
         // Diagnostic CLI ran ONLY on best available model (gpt-5.3-codex) with zero tools and recent log excerpt
         assert.equal(diagnosticCalls.length, 1);
@@ -1489,9 +1501,13 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await bridge.waitForIdle();
 
         const replies = sent.filter((m) => m.replyToMessageId === "760000000000000002");
-        assert.ok(replies.length >= 2, JSON.stringify(replies));
+        assert.equal(replies.length, 1, JSON.stringify(replies));
         assert.match(replies[0].content, /Model `claude-sonnet-5\.5` isn't available for this thread/);
-        const report = replies.slice(1).map((m) => m.content).join("\n");
+        assert.match(replies[0].content, /Refreshing the Copilot model list/);
+        const edits = sent.filter((m) => m.editedMessageId === replies[0].id);
+        assert.equal(edits.length, 1);
+        const report = edits[0].content;
+        assert.match(report, /isn't available for this thread/);
         assert.match(report, /\*\*Available Models \(2\)\*\*/);
         assert.match(report, /`gpt-5\.3-codex`/);
         assert.match(report, /Switch this thread with `!model <name>`/);
