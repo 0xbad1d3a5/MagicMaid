@@ -480,10 +480,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <div id="feed" class="feed"><div class="feed-empty">Voice chat messages will appear here…</div></div>
       </div>
     </section>
-
-    <div class="privacy">
-      <strong>On-demand only:</strong> No video is recorded or stored on disk. Frames are captured in RAM only when you ask Teto to look in VC or tap <em>Send Frame</em>, and access auto-revokes the instant you leave VC.
-    </div>
   </main>
 
 <script>
