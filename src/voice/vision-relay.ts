@@ -334,6 +334,50 @@ export function buildUntrustedVisionPromptNotice(ageMs: number): string {
   );
 }
 
+export function renderVisionOfflineHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Teto Vision — Offline</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background: #0f1117;
+    color: #eef1f8;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .card {
+    width: 100%;
+    max-width: 420px;
+    background: #171a24;
+    border: 1px solid #2a2f42;
+    border-radius: 16px;
+    padding: 22px;
+    text-align: center;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  h1 { font-size: 1.15rem; margin: 0 0 10px; font-weight: 650; }
+  p { margin: 0; color: #98a1b8; font-size: 0.9rem; line-height: 1.45; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>✦ Teto Vision — Offline</h1>
+    <p>Teto is not connected to a voice channel right now. Join VC with Teto, then refresh this page.</p>
+  </main>
+</body>
+</html>`;
+}
+
 export function renderVisionPageHtml(publicUrl: string): string {
   const safeHostLabel = publicUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   return `<!doctype html>
@@ -1722,6 +1766,21 @@ export class VisionRelayManager {
     const method = (req.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
+
+    // Fail closed across the entire site whenever Teto is not connected to an active VC
+    const activeVcTarget = this.getActiveVcTarget?.() ?? null;
+    if (!activeVcTarget || activeVcTarget.allowedUserIds.length === 0) {
+      if (pathname === "/" && method === "GET") {
+        res.writeHead(503, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(renderVisionOfflineHtml());
+        return;
+      }
+      sendJson(res, 503, { error: "Teto is not connected to a voice channel." });
+      return;
+    }
 
     if (pathname === "/" && method === "GET") {
       const html = renderVisionPageHtml(this.publicUrl);

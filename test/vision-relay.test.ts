@@ -581,7 +581,16 @@ describe("VisionRelayManager & VC vision integration", () => {
       // Graceful reload preserves session token hash on disk without revoking
       await relay1.close({ preserveSession: true });
 
-      relay2 = new VisionRelayManager({ host: "127.0.0.1", port: 0, stateFilePath });
+      relay2 = new VisionRelayManager({
+        host: "127.0.0.1",
+        port: 0,
+        stateFilePath,
+        getActiveVcTarget: () => ({
+          guildId: GUILD_ID,
+          voiceChannelId: VOICE_CHANNEL_ID,
+          allowedUserIds: [USER_ID],
+        }),
+      });
       const { url: url2 } = await relay2.start();
 
       // User still in VC -> token stays valid!
@@ -628,13 +637,22 @@ describe("VisionRelayManager & VC vision integration", () => {
     const { url } = await relay.start();
 
     try {
-      // 1. Fail-closed when no allowlisted user is in VC
+      // 1. Entire site fails closed (503) when Teto is not connected to VC
+      const homeOffline = await fetch(`${url}/`);
+      assert.equal(homeOffline.status, 503);
+      const offlineHtml = await homeOffline.text();
+      assert.match(offlineHtml, /Teto Vision — Offline/);
+      assert.doesNotMatch(offlineHtml, /Connect Camera/);
+
+      const statusOffline = await fetch(`${url}/status`);
+      assert.equal(statusOffline.status, 503);
+
       const noVcRes = await fetch(`${url}/pair`, {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.50" },
         body: JSON.stringify({ mode: "confirm", code: "482915" }),
       });
-      assert.equal(noVcRes.status, 403);
+      assert.equal(noVcRes.status, 503);
       assert.equal(postedPrompts.length, 0);
 
       // 2. User joins VC -> browser generates code and requests emoji confirmation
