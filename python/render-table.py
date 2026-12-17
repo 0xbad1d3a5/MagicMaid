@@ -23,6 +23,15 @@ import io
 import json
 import os
 import sys
+import unicodedata
+
+# Pillow's Windows wheels bundle raqm/HarfBuzz but load FriBiDi at runtime; without it,
+# RTL text, Indic conjuncts, and ZWJ emoji are drawn unshaped.
+_FRIBIDI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "fribidi")
+if os.name == "nt" and os.path.isdir(_FRIBIDI_DIR):
+    os.environ["PATH"] = _FRIBIDI_DIR + os.pathsep + os.environ.get("PATH", "")
+    os.add_dll_directory(_FRIBIDI_DIR)
+
 from PIL import Image, ImageDraw, ImageFont
 
 SCALE = 2
@@ -89,11 +98,137 @@ FONT_CELL = load_font(
     14 * SCALE,
 )
 
+# Per-glyph fallback (path, face index, color emoji) for characters the body font lacks.
+_WIN_FONTS = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+FALLBACK_REGULAR = [
+    ("seguiemj.ttf", 0, True), ("segoeui.ttf", 0, False), ("seguisym.ttf", 0, False),
+    ("malgun.ttf", 0, False), ("msyh.ttc", 0, False), ("cambria.ttc", 1, False),
+    ("Nirmala.ttc", 0, False), ("LeelawUI.ttf", 0, False), ("arial.ttf", 0, False),
+]
+FALLBACK_BOLD = [
+    ("seguiemj.ttf", 0, True), ("segoeuib.ttf", 0, False), ("seguisym.ttf", 0, False),
+    ("malgunbd.ttf", 0, False), ("msyhbd.ttc", 0, False), ("cambria.ttc", 1, False),
+    ("Nirmala.ttc", 1, False), ("LeelaUIb.ttf", 0, False), ("arialbd.ttf", 0, False),
+]
+_NOTDEF_PROBE = "\U0010FFFD"
+_CLUSTER_JOINERS = {0x200C, 0x200D, 0xFE0E, 0xFE0F, 0x20E3}
+
+TextRun = tuple[str, "ImageFont.FreeTypeFont | ImageFont.ImageFont", bool]
+_chains: dict[int, list[tuple[ImageFont.FreeTypeFont, bool]]] = {}
+_notdef: dict[int, tuple] = {}
+_coverage: dict[tuple[int, str], bool] = {}
+_runs_cache: dict[tuple[int, str], list[TextRun]] = {}
+_bbox_cache: dict[tuple[int, str], tuple[int, int, int, int]] = {}
+
+
+def _register_fallbacks(primary, specs) -> None:
+    if not isinstance(primary, ImageFont.FreeTypeFont):
+        return
+    chain = [(primary, False)]
+    for name, index, color in specs:
+        path = os.path.join(_WIN_FONTS, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            chain.append((ImageFont.truetype(path, primary.size, index=index), color))
+        except Exception:
+            continue
+    _chains[id(primary)] = chain
+
+
+_register_fallbacks(FONT_HDR, FALLBACK_BOLD)
+_register_fallbacks(FONT_BOLD, FALLBACK_BOLD)
+_register_fallbacks(FONT_CELL, FALLBACK_REGULAR)
+
+
+def _mask_signature(font, text: str) -> tuple:
+    mask = font.getmask(text)
+    return mask.size, bytes(mask)
+
+
+def has_glyph(font, ch: str) -> bool:
+    # Pillow exposes no cmap lookup; a missing glyph renders identically to .notdef.
+    key = (id(font), ch)
+    covered = _coverage.get(key)
+    if covered is None:
+        if id(font) not in _notdef:
+            _notdef[id(font)] = _mask_signature(font, _NOTDEF_PROBE)
+        covered = _coverage[key] = _mask_signature(font, ch) != _notdef[id(font)]
+    return covered
+
+
+def _is_cluster_continuation(ch: str) -> bool:
+    cp = ord(ch)
+    return cp in _CLUSTER_JOINERS or 0x1F3FB <= cp <= 0x1F3FF or 0xE0020 <= cp <= 0xE007F \
+        or unicodedata.category(ch).startswith("M")
+
+
+def text_runs(text: str, font) -> list[TextRun]:
+    chain = _chains.get(id(font))
+    if not chain or not text:
+        return [(text, font, False)]
+    key = (id(font), text)
+    cached = _runs_cache.get(key)
+    if cached is not None:
+        return cached
+    runs: list[list] = []
+    for ch in text:
+        if runs and _is_cluster_continuation(ch):
+            if has_glyph(runs[-1][1], ch):
+                runs[-1][0] += ch
+            continue
+        if ch.isspace():
+            # Keep spaces inside text runs so RTL phrases are shaped as one unit.
+            pick = (runs[-1][1], False) if runs and not runs[-1][2] else (font, False)
+        else:
+            pick = next(((f, color) for f, color in chain if has_glyph(f, ch)), (font, False))
+        if runs and runs[-1][1] is pick[0]:
+            runs[-1][0] += ch
+        else:
+            runs.append([ch, pick[0], pick[1]])
+    result = [(s, f, color) for s, f, color in runs]
+    _runs_cache[key] = result
+    return result
+
+
+def text_bbox(text: str, font) -> tuple[int, int, int, int]:
+    """Bounding box of text drawn at (0, 0) with the default top-left anchor."""
+    key = (id(font), text)
+    cached = _bbox_cache.get(key)
+    if cached is not None:
+        return cached
+    if id(font) not in _chains:
+        bb = tuple(int(v) for v in font.getbbox(text))
+    else:
+        ascent = font.getmetrics()[0]
+        left = top = float("inf")
+        right = bottom = float("-inf")
+        advance = 0.0
+        for run, run_font, _ in text_runs(text, font):
+            rb = run_font.getbbox(run, anchor="ls")
+            left, top = min(left, advance + rb[0]), min(top, ascent + rb[1])
+            right, bottom = max(right, advance + rb[2]), max(bottom, ascent + rb[3])
+            advance += run_font.getlength(run)
+        bb = (0, 0, 0, 0) if left > right else (int(left), int(top), int(right), int(bottom))
+    _bbox_cache[key] = bb
+    return bb
+
+
+def draw_text(draw: ImageDraw.ImageDraw, xy: tuple[float, float], text: str, font, fill) -> None:
+    if id(font) not in _chains:
+        draw.text(xy, text, font=font, fill=fill)
+        return
+    x, y = xy
+    baseline = y + font.getmetrics()[0]
+    for run, run_font, color in text_runs(text, font):
+        draw.text((x, baseline), run, font=run_font, fill=fill, anchor="ls", embedded_color=color)
+        x += run_font.getlength(run)
+
 
 def measure_text(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int]:
     if not text:
         return 0, int(18 * SCALE)
-    bb = draw.textbbox((0, 0), text, font=font)
+    bb = text_bbox(text, font)
     return max(0, bb[2] - bb[0]), max(1, bb[3] - bb[1])
 
 
@@ -283,7 +418,7 @@ def render_single_table(table: dict) -> bytes:
         block_h = len(hls) * ref_hdr_h + (len(hls) - 1) * LINE_GAP
         ty = y0 + (hdr_h - block_h) // 2
         for line in hls:
-            bb = d.textbbox((0, 0), line, font=FONT_HDR)
+            bb = text_bbox(line, FONT_HDR)
             lw = bb[2] - bb[0]
             if align == "right":
                 tx = cx + cw - PAD_X - lw - bb[0]
@@ -291,7 +426,7 @@ def render_single_table(table: dict) -> bytes:
                 tx = cx + (cw - lw) // 2 - bb[0]
             else:
                 tx = cx + PAD_X - bb[0]
-            d.text((tx, ty - bb[1]), line, font=FONT_HDR, fill=TXT_HDR)
+            draw_text(d, (tx, ty - bb[1]), line, FONT_HDR, TXT_HDR)
             ty += ref_hdr_h + LINE_GAP
 
         # Draw body rows
@@ -303,7 +438,7 @@ def render_single_table(table: dict) -> bytes:
             block_h = len(ls) * ref_cell_h + (len(ls) - 1) * LINE_GAP
             ty = cur_y + (rh - block_h) // 2
             for li, line in enumerate(ls):
-                bb = d.textbbox((0, 0), line, font=f)
+                bb = text_bbox(line, f)
                 prefix = mark_width(ri, ci)
                 lw = bb[2] - bb[0] + prefix
                 if align == "right":
@@ -314,7 +449,7 @@ def render_single_table(table: dict) -> bytes:
                     tx = cx + PAD_X - bb[0]
                 if prefix and li == 0:
                     draw_status_mark(d, tx + bb[0], ty + (ref_cell_h - MARK_SIZE) // 2, marks[ri, ci])
-                d.text((tx + prefix, ty - bb[1]), line, font=f, fill=col)
+                draw_text(d, (tx + prefix, ty - bb[1]), line, f, col)
                 ty += ref_cell_h + LINE_GAP
             cur_y += rh
 

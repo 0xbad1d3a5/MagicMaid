@@ -190,6 +190,8 @@ Per-user persistent session UUIDs are stored atomically in gitignored `.data/cop
 
 Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery. The renderer draws leading checks and crosses directly so they remain distinct without an emoji font.
 
+Characters missing from Meiryo fall back per glyph to installed Windows fonts: Segoe UI Emoji (color), Segoe UI, Segoe UI Symbol, Malgun Gothic, Microsoft YaHei, Cambria Math, Nirmala UI, Leelawadee UI, then Arial. Pillow's Windows wheels include HarfBuzz shaping but load FriBiDi at runtime, so `python/vendor/fribidi/libfribidi-0.dll` (FriBiDi 1.0.18, LGPL-2.1+, license in the same folder) is shipped unmodified from MSYS2's `mingw-w64-ucrt-x86_64-fribidi-1.0.18-1` package. With it, Arabic and Hebrew render right-to-left with joined letters, Hindi conjuncts and ZWJ emoji sequences combine, and skin tones apply. Without it, tables still render, only unshaped. Mixing right-to-left text and emoji in one cell can still order them slightly wrong.
+
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
