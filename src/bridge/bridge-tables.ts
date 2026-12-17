@@ -27,8 +27,7 @@ export interface FormatDiscordTablesOptions {
 }
 
 export interface FormatDiscordTablesResult {
-  text: string;
-  files: RenderedTableFile[];
+  sections: Array<{ text: string; file?: RenderedTableFile }>;
   compactTableCount: number;
   pngTableCount: number;
 }
@@ -415,14 +414,14 @@ export async function formatDiscordTables(
   options: FormatDiscordTablesOptions = {},
 ): Promise<FormatDiscordTablesResult> {
   if (!markdown.includes("|")) {
-    return { text: markdown, files: [], compactTableCount: 0, pngTableCount: 0 };
+    return { sections: [{ text: markdown }], compactTableCount: 0, pngTableCount: 0 };
   }
 
   const maxMobileWidth = options.maxMobileWidth ?? DEFAULT_MAX_MOBILE_TABLE_WIDTH;
   const segments = parseSegments(markdown);
   const tableSegments = segments.filter((s): s is TableSegment => s.kind === "table");
   if (tableSegments.length === 0) {
-    return { text: markdown, files: [], compactTableCount: 0, pngTableCount: 0 };
+    return { sections: [{ text: markdown }], compactTableCount: 0, pngTableCount: 0 };
   }
 
   const wideIndices: number[] = [];
@@ -450,10 +449,17 @@ export async function formatDiscordTables(
     }
   }
 
-  const files: RenderedTableFile[] = [];
+  const sections: FormatDiscordTablesResult["sections"] = [];
   let compactTableCount = 0;
   let pngTableCount = 0;
   const outParts: string[] = [];
+
+  // Discord displays attachments below the message text and groups multiple images into a grid.
+  const finishSection = (file?: RenderedTableFile) => {
+    const text = outParts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (text || file) sections.push({ text, file });
+    outParts.length = 0;
+  };
 
   const wideMap = new Map<number, number>();
   wideIndices.forEach((segIdx, widePos) => wideMap.set(segIdx, widePos));
@@ -472,28 +478,16 @@ export async function formatDiscordTables(
     } else if (pngBuffers && pngBuffers[widePos]) {
       pngTableCount += 1;
       const filename = wideTables.length === 1 ? "table.png" : `table-${pngTableCount}.png`;
-      files.push({
+      finishSection({
         filename,
         data: pngBuffers[widePos],
         contentType: "image/png",
       });
-      if (wideTables.length > 1) {
-        outParts.push(`*(See \`${filename}\` below)*`);
-      }
     } else {
       outParts.push(renderFallbackBulletCards(seg.table));
     }
   }
 
-  const finalText = outParts
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return {
-    text: finalText,
-    files,
-    compactTableCount,
-    pngTableCount,
-  };
+  finishSection();
+  return { sections, compactTableCount, pngTableCount };
 }

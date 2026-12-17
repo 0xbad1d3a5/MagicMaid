@@ -3089,6 +3089,43 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("sends wide tables one per message in reading order, including consecutive tables and long text", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-table-order-"));
+    const { client, calls } = createFakeDiscordClient();
+    const table = "| Product | Description |\n| --- | --- |\n| Monitor | A wide comparison of panel characteristics |";
+    const intro = "A".repeat(1900);
+    const heading = "Panel specifications for each model:".repeat(4);
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir, { progressIntervalMs: 0 }),
+      client,
+      tablePngRenderer: async (tables) => tables.map((_, i) => new Uint8Array(i + 1)),
+      cliRunner: async () => ({
+        stdout: [intro, heading, table, "Prices:", table, table, "Conclusion."].join("\n\n"),
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+      }),
+    });
+    try {
+      const id = "600000000000001103";
+      bridge.handleEvent(makeEvent({ id }), BOT_ID);
+      await bridge.waitForIdle();
+      assert.deepEqual(
+        calls.sent.map((m) => [m.content, m.files?.map((file) => file.size), m.replyToMessageId]),
+        [
+          [intro, undefined, id],
+          [heading, [1], undefined],
+          ["Prices:", [2], undefined],
+          ["", [3], undefined],
+          ["Conclusion.", undefined, undefined],
+        ],
+      );
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("posts thread banners on creation (lock -> PNG + forwarded main video + lyrics -> webhook repost & delete -> unlock), thread !nuke, and main !nuke carry-over", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-banners-"));
     try {

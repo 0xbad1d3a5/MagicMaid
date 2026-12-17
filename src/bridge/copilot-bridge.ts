@@ -3035,7 +3035,7 @@ export class CopilotBridge {
     // Voice stays in voice: skip posting text unless voicePostToText is enabled or the answer
     // contains visual/written content (code blocks, links, or rendered table attachments).
     const hasVisualContent =
-      formatted.files.length > 0 ||
+      formatted.pngTableCount > 0 ||
       /```|https?:\/\//i.test(sanitizedOut);
     if (voiceOnlyTurn && !hasVisualContent) {
       if (progressMessageId) {
@@ -3047,18 +3047,17 @@ export class CopilotBridge {
       return;
     }
 
-    const chunks = formatted.text
-      ? splitDiscordMessage(formatted.text, MAX_MESSAGE_LENGTH)
-      : formatted.files.length > 0
-        ? [""]
-        : [];
-    const firstId = await this.postFinalChunks(
-      channelId,
-      voiceOnlyTurn ? undefined : triggerMessageId,
-      progressMessageId,
-      chunks,
-      formatted.files.length > 0 ? formatted.files : undefined,
-    );
+    let firstId: string | null = null;
+    for (const [index, { text, file }] of formatted.sections.entries()) {
+      const id = await this.postFinalChunks(
+        channelId,
+        index === 0 && !voiceOnlyTurn ? triggerMessageId : undefined,
+        index === 0 ? progressMessageId : null,
+        text ? splitDiscordMessage(text, MAX_MESSAGE_LENGTH) : [""],
+        file ? [file] : undefined,
+      );
+      if (index === 0) firstId = id;
+    }
     await notifyScheduledDm(firstId, sanitizedOut);
   }
 

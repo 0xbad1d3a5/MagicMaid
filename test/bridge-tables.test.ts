@@ -38,11 +38,13 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     assert.equal(pngCalls, 0);
     assert.equal(res.compactTableCount, 1);
     assert.equal(res.pngTableCount, 0);
-    assert.equal(res.files.length, 0);
-    assert.match(res.text, /^Status summary:\n\n```\n┌/);
-    assert.match(res.text, /│ V1\s+│  9-84   │    OK │/);
-    assert.match(res.text, /│ C1\s+│ 835-912 │  Done │/);
-    assert.match(res.text, /┘\n```\n\nAll set!$/);
+    assert.equal(res.sections.length, 1);
+    const { text, file } = res.sections[0];
+    assert.equal(file, undefined);
+    assert.match(text, /^Status summary:\n\n```\n┌/);
+    assert.match(text, /│ V1\s+│  9-84   │    OK │/);
+    assert.match(text, /│ C1\s+│ 835-912 │  Done │/);
+    assert.match(text, /┘\n```\n\nAll set!$/);
   });
 
   it("renders wide tables (>38 monospace cols) as PNG attachments while keeping compact tables inline", async () => {
@@ -72,11 +74,12 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     assert.equal(res.pngTableCount, 1);
     assert.equal(captured.length, 1);
     assert.equal(captured[0].headers[1], "Japanese");
-    assert.equal(res.files.length, 1);
-    assert.equal(res.files[0].filename, "table.png");
-    assert.equal(res.files[0].contentType, "image/png");
-    assert.match(res.text, /┌─────┬─────┐/);
-    assert.doesNotMatch(res.text, /\| Section \| Japanese \|/);
+    assert.equal(res.sections.length, 1);
+    const { text, file } = res.sections[0];
+    assert.equal(file?.filename, "table.png");
+    assert.equal(file?.contentType, "image/png");
+    assert.match(text, /┌─────┬─────┐/);
+    assert.doesNotMatch(text, /\| Section \| Japanese \|/);
   });
 
   it("ignores Markdown pipe tables inside fenced code blocks", async () => {
@@ -92,7 +95,7 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     const res = await formatDiscordTables(md);
     assert.equal(res.compactTableCount, 0);
     assert.equal(res.pngTableCount, 0);
-    assert.equal(res.text, md);
+    assert.deepEqual(res.sections, [{ text: md }]);
   });
 
   it("falls back cleanly to structured bullet cards when PNG rendering fails", async () => {
@@ -109,8 +112,8 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     });
 
     assert.equal(res.pngTableCount, 0);
-    assert.equal(res.files.length, 0);
-    assert.match(res.text, /• \*\*Verse 1\*\* — Japanese: 何も無いけど寂しくなった · English: Nothing is wrong/);
+    assert.equal(res.sections[0].file, undefined);
+    assert.match(res.sections[0].text, /• \*\*Verse 1\*\* — Japanese: 何も無いけど寂しくなった · English: Nothing is wrong/);
   });
 
   it("renders a real dark-mode PNG via python/render-table.py for wide CJK/English tables", async () => {
