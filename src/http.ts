@@ -329,6 +329,24 @@ export async function startDiscordHttpServer(
               .catch(() => {});
           }
         },
+        onAskFrame: (info) => {
+          const vcSession = voiceManager.getSessionStatus(info.guildId);
+          if (!vcSession) return;
+          void copilotBridge
+            .handleVoiceTranscript({
+              guildId: info.guildId,
+              voiceChannelId: info.voiceChannelId,
+              textChannelId: vcSession.text_channel_id,
+              userId: info.userId,
+              text: "Tell me about this picture.",
+              language: "English",
+              durationSeconds: 0.5,
+              wakeWordDetected: true,
+            })
+            .catch((err) => {
+              log(`Vision Ask routing error: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        },
         onLog: log,
       })
     : null;

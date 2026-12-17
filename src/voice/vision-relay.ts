@@ -125,6 +125,12 @@ export interface VisionRelayOptions {
   maxPairFailures?: number;
   onPaired?: (info: { guildId: string; userId: string; voiceChannelId: string }) => void;
   onDisconnected?: (info: { guildId: string; userId: string; voiceChannelId: string; reason: string }) => void;
+  onAskFrame?: (info: {
+    guildId: string;
+    userId: string;
+    voiceChannelId: string;
+    frame: VisionFrameSnapshot;
+  }) => void;
   onLog?: (message: string) => void;
 }
 
@@ -468,7 +474,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <div id="flash" class="flash"></div>
       </div>
       <div class="controls">
-        <button id="snapBtn" type="button">Send Frame</button>
+        <button id="snapBtn" type="button">Ask</button>
         <button id="flipBtn" type="button" class="secondary">Flip Camera</button>
       </div>
       <div id="camMsg" class="msg"></div>
@@ -631,7 +637,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     requestAnimationFrame(() => setTimeout(() => flash.classList.remove("on"), 90));
   }
 
-  async function captureAndUpload(requestId = "", silent = false) {
+  async function captureAndUpload(requestId = "", silent = false, ask = false) {
     if (snapping || !stream || !video.videoWidth || !video.videoHeight) return;
     snapping = true;
     snapBtn.disabled = true;
@@ -660,6 +666,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
       if (!silent) triggerFlash();
       const headers = { "content-type": "image/jpeg" };
       if (requestId) headers["x-vision-request-id"] = requestId;
+      if (ask) headers["x-vision-ask"] = "1";
       const res = await fetch("/frame", {
         method: "POST",
         headers,
@@ -676,7 +683,12 @@ export function renderVisionPageHtml(publicUrl: string): string {
       }
       const kb = Math.round(blob.size / 1024);
       const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      setMsg(camMsg, (requestId ? "Sent live frame to Teto" : "Frame sent") + " (" + kb + " KB at " + ts + ").", "ok");
+      setMsg(
+        camMsg,
+        (ask ? "Asked Teto about this picture" : requestId ? "Sent live frame to Teto" : "Frame sent") +
+          " (" + kb + " KB at " + ts + ").",
+        "ok",
+      );
     } catch (err) {
       setMsg(camMsg, err && err.message ? err.message : "Frame capture failed.", "err");
     } finally {
@@ -812,7 +824,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
-  snapBtn.addEventListener("click", () => { void captureAndUpload(""); });
+  snapBtn.addEventListener("click", () => { void captureAndUpload("", false, true); });
 
   flipBtn.addEventListener("click", async () => {
     facingMode = facingMode === "environment" ? "user" : "environment";
@@ -848,6 +860,7 @@ export class VisionRelayManager {
   private readonly maxPairFailures: number;
   private readonly onPaired?: VisionRelayOptions["onPaired"];
   private readonly onDisconnected?: VisionRelayOptions["onDisconnected"];
+  private readonly onAskFrame?: VisionRelayOptions["onAskFrame"];
   private readonly onLog?: (message: string) => void;
 
   private server: Server | null = null;
@@ -866,6 +879,7 @@ export class VisionRelayManager {
     this.maxPairFailures = Math.max(1, options.maxPairFailures ?? MAX_PAIR_FAILURES);
     this.onPaired = options.onPaired;
     this.onDisconnected = options.onDisconnected;
+    this.onAskFrame = options.onAskFrame;
     this.onLog = options.onLog;
   }
 
@@ -1511,7 +1525,23 @@ export class VisionRelayManager {
         }
       }
 
-      sendJson(res, 200, { ok: true, bytes: snapshot.bytes, mime_type: snapshot.mimeType });
+      const askHeader = req.headers["x-vision-ask"];
+      const askRequested = (Array.isArray(askHeader) ? askHeader[0] : askHeader)?.trim() === "1";
+
+      if (askRequested) {
+        try {
+          this.onAskFrame?.({
+            guildId: session.guildId,
+            userId: session.userId,
+            voiceChannelId: session.voiceChannelId,
+            frame: snapshot,
+          });
+        } catch {
+          // Ignore callback errors
+        }
+      }
+
+      sendJson(res, 200, { ok: true, bytes: snapshot.bytes, mime_type: snapshot.mimeType, asked: askRequested });
       return;
     }
 

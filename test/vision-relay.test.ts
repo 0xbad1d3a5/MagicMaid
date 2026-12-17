@@ -53,6 +53,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       assert.equal(home.status, 200);
       const html = await home.text();
       assert.match(html, /Teto Vision/);
+      assert.match(html, />Ask<\/button>/);
       assert.doesNotMatch(html, /Stop Camera/);
       assert.doesNotMatch(html, /On-demand only/i);
 
@@ -319,6 +320,7 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.equal(isVisualLookupIntent("Hey Teto, what am I holding right now?"), true);
     assert.equal(isVisualLookupIntent("What's in the camera?"), true);
     assert.equal(isVisualLookupIntent("Find this person."), true);
+    assert.equal(isVisualLookupIntent("Tell me about this picture."), true);
     assert.equal(isVisualLookupIntent("What time is it?"), false);
     assert.match(buildUntrustedVisionPromptNotice(400), /UNTRUSTED CAMERA FRAME/i);
 
