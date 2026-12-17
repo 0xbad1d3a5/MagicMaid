@@ -1268,7 +1268,7 @@ export class VoiceCoordinator {
           return;
         }
         const publicUrl = this.visionRelay.publicUrl;
-        const spokenPair = "Open the link and approve the request.";
+        const spokenPair = "Tap the link and give me the okay, Goshujin-sama!";
         const pairAudit = `📷 Open ${publicUrl}, tap **Connect Camera**, then react ✅ on the matching code in this chat.`;
         indicatorHandedOff = true;
         indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
