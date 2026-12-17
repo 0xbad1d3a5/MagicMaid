@@ -1268,8 +1268,7 @@ export class VoiceCoordinator {
           return;
         }
         const publicUrl = this.visionRelay.publicUrl;
-        const spokenDomain = publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
-        const spokenPair = `Open ${spokenDomain}, tap Connect Camera, and tap the checkmark in voice chat to confirm, Goshujin-sama.`;
+        const spokenPair = "Open the link and approve the request.";
         const pairAudit = `📷 Open ${publicUrl}, tap **Connect Camera**, then react ✅ on the matching code in this chat.`;
         indicatorHandedOff = true;
         indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
