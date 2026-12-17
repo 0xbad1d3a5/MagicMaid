@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-top-layout-v5";
+const VISION_UI_VERSION = "2026-12-16-no-scroll-v6";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -413,7 +413,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
     padding: 16px;
   }
   body.cam-active {
-    align-items: flex-start;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    align-items: stretch;
     padding: 10px 10px max(10px, env(safe-area-inset-bottom));
   }
   .card {
@@ -427,7 +430,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
   body.cam-active .card {
     max-width: 520px;
-    height: calc(100dvh - 20px);
+    height: 100%;
+    min-height: 0;
     padding: 14px;
     display: flex;
     flex-direction: column;
@@ -565,11 +569,13 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
   .feed {
     flex: 1 1 auto;
-    min-height: 120px;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
     padding: 8px;
     background: #0d1018;
     border: 1px solid var(--border);
@@ -577,6 +583,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     font-size: 0.84rem;
     line-height: 1.38;
   }
+  .feed::-webkit-scrollbar { display: none; }
   .feed-empty { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 10px 0; }
   .feed-item {
     padding: 6px 8px;
