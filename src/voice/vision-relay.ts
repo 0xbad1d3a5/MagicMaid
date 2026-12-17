@@ -20,7 +20,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-16-no-scroll-v6";
+const VISION_UI_VERSION = "2026-12-16-pill-status-v8";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -511,12 +511,14 @@ export function renderVisionPageHtml(publicUrl: string): string {
     width: 100%;
     flex: 0 0 auto;
     aspect-ratio: 4 / 3;
-    max-height: 40dvh;
+    max-height: 44dvh;
     background: #090b10;
     border-radius: 12px;
     overflow: hidden;
     border: 1px solid var(--border);
-    margin-bottom: 10px;
+    margin-bottom: 6px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
   }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .flash {
@@ -528,8 +530,22 @@ export function renderVisionPageHtml(publicUrl: string): string {
     transition: opacity 0.25s ease;
   }
   .flash.on { opacity: 1; transition: none; }
-  .controls { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 6px; }
-  .controls .full { grid-column: 1 / -1; }
+  .flip-overlay {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 2;
+    padding: 7px 11px;
+    border-radius: 999px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    background: rgba(15, 17, 23, 0.72);
+    color: #eef1f8;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+  .flip-overlay:hover:not(:disabled) { background: rgba(30, 34, 48, 0.88); }
   .msg {
     flex: 0 0 auto;
     min-height: 1.2em;
@@ -636,15 +652,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
     </section>
 
     <section id="camView" class="hidden">
-      <div class="stage">
+      <div id="stage" class="stage" role="button" tabindex="0" aria-label="Tap video to ask Teto about this picture">
         <video id="video" autoplay playsinline muted></video>
         <div id="flash" class="flash"></div>
+        <button id="flipBtn" type="button" class="flip-overlay" aria-label="Flip camera">🔄 Flip</button>
       </div>
-      <div class="controls">
-        <button id="snapBtn" type="button">Ask</button>
-        <button id="flipBtn" type="button" class="secondary">Flip Camera</button>
-      </div>
-      <div id="camMsg" class="msg"></div>
       <div class="feed-wrap">
         <div class="feed-head">
           <span>VC Live Feed</span>
@@ -664,12 +676,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const confirmCode = document.getElementById("confirmCode");
   const confirmHint = document.getElementById("confirmHint");
   const pairMsg = document.getElementById("pairMsg");
-  const camMsg = document.getElementById("camMsg");
   const pill = document.getElementById("pill");
   const pillText = document.getElementById("pillText");
+  const stage = document.getElementById("stage");
   const video = document.getElementById("video");
   const flash = document.getElementById("flash");
-  const snapBtn = document.getElementById("snapBtn");
   const flipBtn = document.getElementById("flipBtn");
   const feedEl = document.getElementById("feed");
   const activityEl = document.getElementById("activity");
@@ -679,14 +690,27 @@ export function renderVisionPageHtml(publicUrl: string): string {
   let wakeLock = null;
   let pairPollTimer = null;
   let activePairReq = null;
+  let pillRevertTimer = null;
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
   const feedItems = [];
 
   const setStatus = (live, label) => {
+    if (pillRevertTimer) { clearTimeout(pillRevertTimer); pillRevertTimer = null; }
     pill.classList.toggle("live", live);
     pillText.textContent = label;
+  };
+  const flashStatus = (live, label, revertMs = 2400) => {
+    setStatus(live, label);
+    if (revertMs > 0) {
+      pillRevertTimer = setTimeout(() => {
+        pillRevertTimer = null;
+        if (!camView.classList.contains("hidden") && !intentionalStop) {
+          setStatus(true, "LIVE · Connected");
+        }
+      }, revertMs);
+    }
   };
   const setMsg = (el, text, kind = "") => {
     el.textContent = text;
@@ -822,7 +846,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
   async function captureAndUpload(requestId = "", silent = false, ask = false) {
     if (snapping || !stream || !video.videoWidth || !video.videoHeight) return;
     snapping = true;
-    snapBtn.disabled = true;
     try {
       const maxDim = 1024;
       let w = video.videoWidth;
@@ -864,18 +887,13 @@ export function renderVisionPageHtml(publicUrl: string): string {
         throw new Error(err.error || ("Upload failed (" + res.status + ")"));
       }
       const kb = Math.round(blob.size / 1024);
-      const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      setMsg(
-        camMsg,
-        (ask ? "Asked Teto about this picture" : requestId ? "Sent live frame to Teto" : "Frame sent") +
-          " (" + kb + " KB at " + ts + ").",
-        "ok",
-      );
+      if (!silent) {
+        flashStatus(true, ask ? "LIVE · Asked (" + kb + " KB)" : "LIVE · Sent (" + kb + " KB)");
+      }
     } catch (err) {
-      setMsg(camMsg, err && err.message ? err.message : "Frame capture failed.", "err");
+      flashStatus(false, err && err.message ? err.message.slice(0, 36) : "Capture failed", 3500);
     } finally {
       snapping = false;
-      snapBtn.disabled = false;
     }
   }
 
@@ -884,7 +902,6 @@ export function renderVisionPageHtml(publicUrl: string): string {
     sse = new EventSource("/events");
     sse.addEventListener("ready", (ev) => {
       setStatus(true, "LIVE · Connected");
-      setMsg(camMsg, "Ready — tap Ask or ask Teto in VC to look.", "ok");
       try {
         const data = JSON.parse(ev.data) || {};
         if (data.uiVersion && data.uiVersion !== "${VISION_UI_VERSION}") {
@@ -913,7 +930,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
         reqId = d.requestId || "";
         silent = Boolean(d.silent);
       } catch {}
-      if (!silent) setMsg(camMsg, "Teto is taking a look…");
+      if (!silent) flashStatus(true, "LIVE · Looking…");
       void captureAndUpload(reqId, silent);
     });
     sse.addEventListener("revoked", (ev) => {
@@ -942,14 +959,12 @@ export function renderVisionPageHtml(publicUrl: string): string {
     pairView.classList.add("hidden");
     camView.classList.remove("hidden");
     setStatus(false, "Starting camera…");
-    setMsg(camMsg, "Requesting camera permission…");
     try {
       await startCamera();
       void acquireWakeLock();
       connectEvents();
-    } catch (err) {
-      setMsg(camMsg, err && err.message ? err.message : "Camera permission denied.", "err");
-      setStatus(false, "Camera Error");
+    } catch {
+      setStatus(false, "Camera Permission Denied");
     }
   }
 
@@ -973,10 +988,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
         resumeTimer = null;
         if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop) {
           void startCamera()
-            .then(() => { setMsg(camMsg, "Camera resumed.", "ok"); })
-            .catch((err) => {
-              setMsg(camMsg, err && err.message ? err.message : "Could not resume camera.", "err");
-            });
+            .then(() => { flashStatus(true, "LIVE · Resumed", 1800); })
+            .catch(() => { setStatus(false, "Camera Error"); });
         }
       }, 250);
     }
@@ -1072,15 +1085,22 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
-  snapBtn.addEventListener("click", () => { void captureAndUpload("", false, true); });
+  stage.addEventListener("click", () => { void captureAndUpload("", false, true); });
+  stage.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      void captureAndUpload("", false, true);
+    }
+  });
 
-  flipBtn.addEventListener("click", async () => {
+  flipBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
     facingMode = facingMode === "environment" ? "user" : "environment";
     try {
       await startCamera();
-      setMsg(camMsg, "Switched camera (" + (facingMode === "environment" ? "rear" : "front") + ").");
-    } catch (err) {
-      setMsg(camMsg, err && err.message ? err.message : "Could not switch camera.", "err");
+      flashStatus(true, "LIVE · " + (facingMode === "environment" ? "Rear" : "Front"), 1800);
+    } catch {
+      flashStatus(false, "Flip failed", 2500);
     }
   });
 

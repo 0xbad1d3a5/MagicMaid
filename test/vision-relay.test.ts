@@ -114,7 +114,10 @@ describe("VisionRelayManager & VC vision integration", () => {
       const html = await home.text();
       assert.match(html, /Teto Vision/);
       assert.match(html, /Connect Camera/);
-      assert.match(html, />Ask<\/button>/);
+      assert.match(html, /class="flip-overlay"/);
+      assert.match(html, /Tap video to ask Teto/);
+      assert.doesNotMatch(html, />Ask<\/button>/);
+      assert.doesNotMatch(html, /id="camMsg"/);
       assert.doesNotMatch(html, /Or enter a code from Teto/i);
       assert.doesNotMatch(html, /codeInput/);
       assert.doesNotMatch(html, /Stop Camera/);
