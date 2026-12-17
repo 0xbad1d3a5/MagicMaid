@@ -46,7 +46,7 @@ async function pairViaBrowserEmoji(
   code: string,
   ip = "203.0.113.10",
   https = false,
-): Promise<{ cookie: string; setCookie: string; requestId: string; claimToken: string }> {
+): Promise<{ cookie: string; setCookie: string; requestId: string; pendingCookie: string }> {
   const reqRes = await fetch(`${url}/pair`, {
     method: "POST",
     headers: {
@@ -57,7 +57,8 @@ async function pairViaBrowserEmoji(
     body: JSON.stringify({ mode: "confirm", code }),
   });
   assert.equal(reqRes.status, 200);
-  const reqData = (await reqRes.json()) as { requestId: string; claimToken: string };
+  const reqData = (await reqRes.json()) as { requestId: string };
+  const pendingCookie = extractCookiePair(reqRes.headers.get("set-cookie"));
   assert.equal(
     relay.handleReactionConfirm({
       guildId: GUILD_ID,
@@ -72,11 +73,12 @@ async function pairViaBrowserEmoji(
   const claimRes = await fetch(`${url}/pair`, {
     method: "POST",
     headers: {
+      cookie: pendingCookie,
       "content-type": "application/json",
       "cf-connecting-ip": ip,
       ...(https ? { "x-forwarded-proto": "https" } : {}),
     },
-    body: JSON.stringify({ mode: "claim", requestId: reqData.requestId, claimToken: reqData.claimToken }),
+    body: JSON.stringify({ mode: "claim", requestId: reqData.requestId }),
   });
   assert.equal(claimRes.status, 200);
   const setCookie = claimRes.headers.get("set-cookie") ?? "";
@@ -84,7 +86,7 @@ async function pairViaBrowserEmoji(
     cookie: extractCookiePair(setCookie),
     setCookie,
     requestId: reqData.requestId,
-    claimToken: reqData.claimToken,
+    pendingCookie,
   };
 }
 
@@ -148,11 +150,12 @@ describe("VisionRelayManager & VC vision integration", () => {
       assert.match(p1.setCookie, /Secure/i);
       assert.match(p1.setCookie, /SameSite=Strict/i);
 
-      // Single-use claim: replaying claimToken fails
+      // Claiming again with the old pending cookie fails.
       const replay = await fetch(`${url}/pair`, {
         method: "POST",
-        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.13" },
-        body: JSON.stringify({ mode: "claim", requestId: p1.requestId, claimToken: p1.claimToken }),
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.13",
+          "x-forwarded-proto": "https", cookie: p1.pendingCookie },
+        body: JSON.stringify({ mode: "claim", requestId: p1.requestId }),
       });
       assert.equal(replay.status, 403);
 
@@ -687,6 +690,7 @@ describe("VisionRelayManager & VC vision integration", () => {
         headers: {
           "content-type": "application/json",
           "cf-connecting-ip": "203.0.113.51",
+          "x-forwarded-proto": "https",
           "user-agent": "Mozilla/5.0 (Linux; Android 15) Chrome/130.0.0.0 Mobile",
         },
         body: JSON.stringify({ mode: "confirm", code: "482915" }),
@@ -694,25 +698,30 @@ describe("VisionRelayManager & VC vision integration", () => {
       assert.equal(reqRes.status, 200);
       const reqData = (await reqRes.json()) as {
         requestId: string;
-        claimToken: string;
         formattedCode: string;
       };
+      assert.equal("claimToken" in reqData, false);
+      const pendingHeader = reqRes.headers.get("set-cookie")!;
+      assert.match(pendingHeader, /^__Host-teto_vision_pending=[\w-]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=120; Secure/);
+      const browser = { cookie: extractCookiePair(pendingHeader), "x-forwarded-proto": "https" };
       assert.equal(reqData.formattedCode, "482-915");
       assert.equal(postedPrompts.length, 1);
       assert.equal(postedPrompts[0].deviceLabel, "Android · Chrome/Brave");
 
-      // Status is pending before emoji confirmation; claiming early fails
-      const stPending = await (
-        await fetch(`${url}/status?request_id=${encodeURIComponent(reqData.requestId)}`)
-      ).json();
-      assert.equal((stPending as { pending_status?: string }).pending_status, "pending");
+      // A reopened tab has only the cookie, not the original request ID or JS state.
+      const stPending = await (await fetch(`${url}/status`, { headers: browser })).json();
+      assert.deepEqual(stPending, {
+        paired: false, frame_count: 0, pending_status: "pending",
+        requestId: reqData.requestId, formattedCode: "482-915",
+      });
+      const otherBrowser = await (await fetch(`${url}/status`)).json();
+      assert.deepEqual(otherBrowser, { paired: false, frame_count: 0 });
       const earlyClaim = await fetch(`${url}/pair`, {
         method: "POST",
-        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.52" },
+        headers: { ...browser, "content-type": "application/json", "cf-connecting-ip": "203.0.113.52" },
         body: JSON.stringify({
           mode: "claim",
           requestId: reqData.requestId,
-          claimToken: reqData.claimToken,
         }),
       });
       assert.equal(earlyClaim.status, 403);
@@ -753,16 +762,17 @@ describe("VisionRelayManager & VC vision integration", () => {
         }),
         true,
       );
-      const stApproved = await (
-        await fetch(`${url}/status?request_id=${encodeURIComponent(reqData.requestId)}`)
-      ).json();
-      assert.equal((stApproved as { pending_status?: string }).pending_status, "approved");
+      const stApproved = await (await fetch(`${url}/status`, { headers: browser })).json() as {
+        pending_status: string; requestId: string;
+      };
+      assert.equal(stApproved.pending_status, "approved");
+      assert.equal(stApproved.requestId, reqData.requestId);
 
-      // Wrong claimToken is rejected; valid claimToken succeeds and issues Secure HttpOnly cookie
+      // Knowing the request ID alone does not authorize a different browser.
       const badClaim = await fetch(`${url}/pair`, {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.53" },
-        body: JSON.stringify({ mode: "claim", requestId: reqData.requestId, claimToken: "wrong-token" }),
+        body: JSON.stringify({ mode: "claim", requestId: reqData.requestId }),
       });
       assert.equal(badClaim.status, 403);
 
@@ -771,15 +781,15 @@ describe("VisionRelayManager & VC vision integration", () => {
         headers: {
           "content-type": "application/json",
           "cf-connecting-ip": "203.0.113.54",
-          "x-forwarded-proto": "https",
+          ...browser,
         },
         body: JSON.stringify({
           mode: "claim",
-          requestId: reqData.requestId,
-          claimToken: reqData.claimToken,
+          requestId: stApproved.requestId,
         }),
       });
       assert.equal(goodClaim.status, 200);
+      assert.ok(goodClaim.headers.getSetCookie().some((s) => /_pending=;.*Max-Age=0/.test(s)));
       const cookie = extractCookiePair(goodClaim.headers.get("set-cookie"));
       const stPaired = await (await fetch(`${url}/status`, { headers: { cookie } })).json();
       assert.equal((stPaired as { paired: boolean }).paired, true);
@@ -790,7 +800,7 @@ describe("VisionRelayManager & VC vision integration", () => {
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.55" },
         body: JSON.stringify({ mode: "confirm", code: "731042" }),
       });
-      const req2 = (await req2Res.json()) as { requestId: string };
+      const deniedCookie = extractCookiePair(req2Res.headers.get("set-cookie"));
       assert.equal(
         relay.handleReactionConfirm({
           guildId: GUILD_ID,
@@ -802,14 +812,58 @@ describe("VisionRelayManager & VC vision integration", () => {
         }),
         true,
       );
-      const stDenied = await (
-        await fetch(`${url}/status?request_id=${encodeURIComponent(req2.requestId)}`)
-      ).json();
+      const stDenied = await (await fetch(`${url}/status`, { headers: { cookie: deniedCookie } })).json();
       assert.equal((stDenied as { pending_status?: string }).pending_status, "denied");
       assert.deepEqual(resolvedEvents, [
         { status: "approved", userId: USER_ID },
         { status: "denied", userId: USER_ID },
       ]);
+    } finally {
+      await relay.close();
+    }
+  });
+
+  it("expires a reopened approval on the original deadline or when the approver leaves VC", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let allowedUserIds = [USER_ID];
+    const relay = new VisionRelayManager({
+      host: "127.0.0.1", port: 0,
+      getActiveVcTarget: () => ({ guildId: GUILD_ID, voiceChannelId: VOICE_CHANNEL_ID, allowedUserIds }),
+      onBrowserPairRequested: async () => ({ messageId: "test-approval" }),
+    });
+    const { url } = await relay.start();
+    const approve = async () => {
+      const res = await fetch(`${url}/pair`, {
+        method: "POST", body: JSON.stringify({ mode: "confirm", code: "932405" }),
+      });
+      assert.equal(res.status, 200);
+      const cookie = extractCookiePair(res.headers.get("set-cookie"));
+      const { requestId } = await res.json() as { requestId: string };
+      assert.ok(relay.handleReactionConfirm({
+        guildId: GUILD_ID, channelId: VOICE_CHANNEL_ID, messageId: "test-approval",
+        userId: USER_ID, emojiName: "✅", isBot: false,
+      }));
+      return {
+        status: () => fetch(`${url}/status`, { headers: { cookie } }),
+        claim: () => fetch(`${url}/pair`, {
+          method: "POST", headers: { cookie }, body: JSON.stringify({ mode: "claim", requestId }),
+        }),
+      };
+    };
+    try {
+      const first = await approve();
+      t.mock.timers.tick(119_000);
+      assert.match(await (await first.status()).text(), /"pending_status":"approved"/);
+      t.mock.timers.tick(1_001);
+      assert.equal((await first.claim()).status, 403);
+      const second = await approve();
+      allowedUserIds = ["111111111111111111"];
+      assert.equal((await second.claim()).status, 403);
+      allowedUserIds = [USER_ID];
+      const third = await approve();
+      relay.removePairApprover(GUILD_ID, USER_ID);
+      assert.equal((await third.claim()).status, 403);
+      assert.equal(relay.hasActiveCamera(GUILD_ID), false);
     } finally {
       await relay.close();
     }

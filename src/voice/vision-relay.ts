@@ -25,7 +25,7 @@ export const DEFAULT_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h safety cei
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/webp"]);
 const COOKIE_NAME_HTTPS = "__Host-teto_vision";
 const COOKIE_NAME_HTTP = "teto_vision";
-const VISION_UI_VERSION = "2026-12-17-webrtc-p2p-v11";
+const VISION_UI_VERSION = "2026-12-17-resume-pair-v12";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
 
@@ -537,6 +537,15 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .stage.screen video { object-fit: contain; }
+  #cameraError {
+    position: absolute;
+    inset: 0;
+    padding: 12px 14px 52px;
+    overflow: auto;
+    text-align: center;
+    background: #0d1018;
+  }
+  #cameraErrorText { font-size: 0.88rem; line-height: 1.45; overflow-wrap: anywhere; }
   .stage-placeholder {
     position: absolute;
     inset: 0;
@@ -654,7 +663,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <div id="confirmCode" class="confirm-code">---</div>
         <div id="confirmHint" class="confirm-hint">Tap <strong>✅</strong> on this code in Discord VC chat to approve…</div>
       </div>
-      <button id="reqPairBtn" type="button" class="full-btn">Connect Camera</button>
+      <button id="reqPairBtn" type="button" class="full-btn" disabled>Connect Camera</button>
       <div id="pairMsg" class="msg"></div>
     </section>
 
@@ -663,6 +672,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
         <video id="video" autoplay playsinline muted></video>
         <div id="stageHint" class="stage-placeholder hidden">Click <strong>🖥️ Screen</strong> to share your screen</div>
         <div id="flash" class="flash"></div>
+        <div id="cameraError" class="hidden">
+          <p id="cameraErrorText" role="alert"></p>
+          <button id="retryCamera" type="button">Retry Camera</button>
+        </div>
         <button id="sourceBtn" type="button" class="stage-overlay-btn source-overlay hidden" aria-label="Switch between camera and screen share">🖥️ Screen</button>
         <button id="flipBtn" type="button" class="stage-overlay-btn flip-overlay" aria-label="Flip camera">🔄 Flip</button>
       </div>
@@ -685,6 +698,9 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const pillText = document.getElementById("pillText");
   const stage = document.getElementById("stage");
   const stageHint = document.getElementById("stageHint");
+  const cameraError = document.getElementById("cameraError");
+  const cameraErrorText = document.getElementById("cameraErrorText");
+  const retryCamera = document.getElementById("retryCamera");
   const video = document.getElementById("video");
   const flash = document.getElementById("flash");
   const sourceBtn = document.getElementById("sourceBtn");
@@ -704,10 +720,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
   const rtcAckWaiters = new Map();
   let wakeLock = null;
   let pairPollTimer = null;
-  let activePairReq = null;
+  let pairGeneration = 0;
+  let cameraBusy = false;
   let pillRevertTimer = null;
   let currentActivity = "";
-  let captureSource = "camera";
+  let captureSource = "none";
   let facingMode = "environment";
   let snapping = false;
   let intentionalStop = false;
@@ -720,6 +737,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     return captureSource === "screen" ? "LIVE · " + modeTag + " Screen" : "LIVE · " + modeTag;
   };
   const syncSourceUi = () => {
+    if (stream) cameraError.classList.add("hidden");
     stage.classList.toggle("screen", captureSource === "screen");
     stageHint.classList.toggle("hidden", Boolean(stream) || !supportsScreen);
     flipBtn.classList.toggle("hidden", captureSource !== "camera" || !stream);
@@ -731,6 +749,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   };
   const setStatus = (live, label) => {
+    if (live && !stream) return;
     if (pillRevertTimer) { clearTimeout(pillRevertTimer); pillRevertTimer = null; }
     pill.classList.toggle("live", live);
     pillText.textContent = label;
@@ -838,11 +857,11 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
 
   function stopPairPolling() {
+    pairGeneration++;
     if (pairPollTimer) {
-      clearInterval(pairPollTimer);
+      clearTimeout(pairPollTimer);
       pairPollTimer = null;
     }
-    activePairReq = null;
   }
 
   function generateBrowserCode() {
@@ -852,10 +871,13 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
 
   function showPairView(notice = "", kind = "") {
+    intentionalStop = true;
     stopPairPolling();
     closeWebRtc();
     closeSse();
     stopTracks();
+    captureSource = "none";
+    cameraError.classList.add("hidden");
     void releaseWakeLock();
     feedItems.length = 0;
     setActivity("");
@@ -885,15 +907,60 @@ export function renderVisionPageHtml(publicUrl: string): string {
     let nextStream;
     try {
       nextStream = await navigator.mediaDevices.getUserMedia(constraints);
-    } catch {
+    } catch (err) {
+      if (err.name !== "OverconstrainedError" && err.name !== "ConstraintNotSatisfiedError") throw err;
       nextStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
+    if (intentionalStop || camView.classList.contains("hidden")) {
+      nextStream.getTracks().forEach((track) => track.stop());
+      return;
     }
     stopTracks();
     stream = nextStream;
     captureSource = "camera";
     video.srcObject = stream;
-    await video.play().catch(() => {});
+    await video.play();
     syncSourceUi();
+  }
+
+  function showCameraError(err) {
+    const hints = {
+      NotAllowedError: "Allow camera access for this site and for your browser in your phone or computer settings.",
+      SecurityError: "Camera access is blocked by browser or device policy.",
+      NotFoundError: "No camera was found. Check that a camera is connected and enabled.",
+      NotReadableError: "The camera could not start. Close other camera apps or turn off Discord video.",
+      AbortError: "Camera startup was interrupted. Bring this tab to the foreground and retry.",
+      OverconstrainedError: "The camera does not support the requested settings.",
+    };
+    const name = err.name || "Error";
+    const hint = hints[name] || "Could not start the camera. Check your browser and camera settings.";
+    cameraErrorText.textContent = hint + " (" + name + (err.message ? ": " + err.message : "") + ")";
+    cameraError.classList.remove("hidden");
+    setStatus(false, "Camera unavailable");
+  }
+
+  async function openCamera() {
+    if (cameraBusy || intentionalStop || document.hidden) return;
+    cameraBusy = true;
+    retryCamera.disabled = true;
+    sourceBtn.disabled = true;
+    flipBtn.disabled = true;
+    setStatus(false, "Starting…");
+    try {
+      await startCamera();
+      if (stream && !intentionalStop) setStatus(true, baseLiveLabel());
+    } catch (err) {
+      if (intentionalStop) return;
+      stopTracks();
+      captureSource = "none";
+      syncSourceUi();
+      showCameraError(err);
+    } finally {
+      cameraBusy = false;
+      retryCamera.disabled = false;
+      sourceBtn.disabled = false;
+      flipBtn.disabled = false;
+    }
   }
 
   async function startScreenShare() {
@@ -918,13 +985,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
         stopTracks();
         captureSource = "none";
         syncSourceUi();
-        void startCamera()
-          .then(() => { setStatus(true, baseLiveLabel()); })
-          .catch(() => {
-            captureSource = "none";
-            syncSourceUi();
-            setStatus(true, baseLiveLabel());
-          });
+        void openCamera();
       });
     }
     video.srcObject = stream;
@@ -1196,10 +1257,10 @@ export function renderVisionPageHtml(publicUrl: string): string {
     sse.onerror = () => {
       if (intentionalStop) return;
       fetch("/status", { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? r.json() : r.status === 503 ? { paired: false } : null))
         .then((s) => {
           if (s && s.paired === false) {
-            showPairView("Session expired or revoked. Request a new code in VC.");
+            showPairView("Session expired or revoked. Tap Connect Camera to pair again.");
           } else {
             setStatus(false, "Reconnecting…");
           }
@@ -1209,28 +1270,22 @@ export function renderVisionPageHtml(publicUrl: string): string {
   }
 
   async function enterCameraMode() {
+    stopPairPolling();
     intentionalStop = false;
+    wasHidden = document.hidden;
     document.body.classList.add("cam-active");
     pairView.classList.add("hidden");
     camView.classList.remove("hidden");
     setStatus(false, "Starting…");
     syncSourceUi();
-    try {
-      await startCamera();
-      void acquireWakeLock();
-      connectEvents();
-    } catch {
-      captureSource = "none";
-      syncSourceUi();
-      if (supportsScreen) {
-        void acquireWakeLock();
-        connectEvents();
-        setStatus(true, baseLiveLabel());
-      } else {
-        setStatus(false, "Camera Permission Denied");
-      }
-    }
+    void acquireWakeLock();
+    connectEvents();
+    await openCamera();
   }
+
+  cameraError.addEventListener("click", (e) => e.stopPropagation());
+  cameraError.addEventListener("keydown", (e) => e.stopPropagation());
+  retryCamera.addEventListener("click", () => { void openCamera(); });
 
   let resumeTimer = null;
   let wasHidden = false;
@@ -1243,17 +1298,17 @@ export function renderVisionPageHtml(publicUrl: string): string {
       return;
     }
     void acquireWakeLock();
-    if (wasHidden && captureSource === "camera") {
+    if (wasHidden && (captureSource === "camera" ||
+        (captureSource === "none" && cameraError.classList.contains("hidden")))) {
       wasHidden = false;
       if (resumeTimer) clearTimeout(resumeTimer);
       // Android Chromium/Brave often leaves track.readyState === "live" on a frozen Camera2 surface
       // after app switching; briefly delay then always re-open getUserMedia so the feed unfreezes.
       resumeTimer = setTimeout(() => {
         resumeTimer = null;
-        if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop && captureSource === "camera") {
-          void startCamera()
-            .then(() => { flashStatus(true, "LIVE · Resumed", 1800); })
-            .catch(() => { setStatus(false, "Camera Error"); });
+        if (!document.hidden && !camView.classList.contains("hidden") && !intentionalStop && !cameraBusy && captureSource !== "screen") {
+          if (captureSource === "camera") stopTracks();
+          void openCamera();
         }
       }, 250);
     } else {
@@ -1261,38 +1316,72 @@ export function renderVisionPageHtml(publicUrl: string): string {
     }
   });
 
-  async function claimApprovedPair(req) {
+  async function claimApprovedPair(requestId) {
     stopPairPolling();
+    reqPairBtn.disabled = true;
     confirmHint.textContent = "Approved! Starting camera…";
     try {
       const res = await fetch("/pair", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "claim", requestId: req.requestId, claimToken: req.claimToken }),
+        body: JSON.stringify({ mode: "claim", requestId }),
         credentials: "same-origin",
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        confirmBox.classList.add("hidden");
-        reqPairBtn.disabled = false;
-        reqPairBtn.textContent = "Connect Camera";
-        setMsg(pairMsg, data.error || ("Pairing failed (" + res.status + ")"), "err");
+        showPairView(data.error || ("Pairing failed (" + res.status + ")"), "err");
         return;
       }
       confirmBox.classList.add("hidden");
       await enterCameraMode();
     } catch {
-      confirmBox.classList.add("hidden");
-      reqPairBtn.disabled = false;
-      reqPairBtn.textContent = "Connect Camera";
-      setMsg(pairMsg, "Network error while completing pairing.", "err");
+      showPairView("Network error while completing pairing. Reload to resume.", "err");
     }
+  }
+
+  function displayPending(data) {
+    confirmCode.textContent = data.formattedCode;
+    confirmHint.textContent = "Tap ✅ on the matching Discord message, then reopen this link in the same browser before the code expires.";
+    confirmBox.classList.remove("hidden");
+    reqPairBtn.textContent = "Generate New Code";
+    reqPairBtn.disabled = false;
+    setStatus(false, "Waiting for ✅…");
+  }
+
+  async function checkPairing(requestId = "") {
+    const generation = pairGeneration;
+    try {
+      const url = requestId ? "/status?request_id=" + encodeURIComponent(requestId) : "/status";
+      const res = await fetch(url, { credentials: "same-origin" });
+      if (!res.ok) throw new Error("Status unavailable");
+      const data = await res.json();
+      if (generation !== pairGeneration) return;
+      if (data.paired) return enterCameraMode();
+      if (data.pending_status === "approved" && !document.hidden) {
+        return claimApprovedPair(data.requestId);
+      }
+      if (data.pending_status === "denied") return showPairView("Pairing denied in VC chat.", "err");
+      if (data.pending_status === "expired") return showPairView("Pairing expired or replaced. Tap Connect Camera to try again.", "err");
+      if (!data.requestId) {
+        reqPairBtn.disabled = false;
+        return;
+      }
+      requestId = data.requestId;
+      displayPending(data);
+    } catch {
+      if (generation !== pairGeneration) return;
+      if (!requestId) {
+        showPairView("Could not check pairing. Reload to resume or tap Connect Camera.", "err");
+        return;
+      }
+    }
+    pairPollTimer = setTimeout(() => void checkPairing(requestId), 1200);
   }
 
   reqPairBtn.addEventListener("click", async () => {
     stopPairPolling();
     const digits = generateBrowserCode();
-    const formatted = digits.slice(0, 3) + "-" + digits.slice(3);
+    confirmBox.classList.add("hidden");
     reqPairBtn.disabled = true;
     reqPairBtn.textContent = "Requesting…";
     setMsg(pairMsg, "");
@@ -1310,40 +1399,8 @@ export function renderVisionPageHtml(publicUrl: string): string {
         setMsg(pairMsg, data.error || ("Request failed (" + res.status + ")"), "err");
         return;
       }
-      activePairReq = { requestId: data.requestId, claimToken: data.claimToken };
-      confirmCode.textContent = data.formattedCode || formatted;
-      confirmHint.innerHTML = "Tap <strong>✅</strong> on this code in Discord VC chat to approve…";
-      confirmBox.classList.remove("hidden");
-      reqPairBtn.textContent = "Generate New Code";
-      reqPairBtn.disabled = false;
-      setStatus(false, "Waiting for ✅…");
-
-      const currentReq = activePairReq;
-      pairPollTimer = setInterval(async () => {
-        if (!activePairReq || activePairReq.requestId !== currentReq.requestId) return;
-        try {
-          const stRes = await fetch("/status?request_id=" + encodeURIComponent(currentReq.requestId), {
-            credentials: "same-origin",
-          });
-          if (!stRes.ok) return;
-          const st = await stRes.json().catch(() => ({}));
-          if (st.pending_status === "approved") {
-            void claimApprovedPair(currentReq);
-          } else if (st.pending_status === "denied") {
-            stopPairPolling();
-            confirmBox.classList.add("hidden");
-            reqPairBtn.textContent = "Connect Camera";
-            setStatus(false, "Not Paired");
-            setMsg(pairMsg, "Pairing denied in VC chat.", "err");
-          } else if (st.pending_status === "expired") {
-            stopPairPolling();
-            confirmBox.classList.add("hidden");
-            reqPairBtn.textContent = "Connect Camera";
-            setStatus(false, "Not Paired");
-            setMsg(pairMsg, "Code expired. Tap Connect Camera to generate a new one.", "err");
-          }
-        } catch {}
-      }, 1200);
+      displayPending(data);
+      pairPollTimer = setTimeout(() => void checkPairing(data.requestId), 1200);
     } catch {
       reqPairBtn.disabled = false;
       reqPairBtn.textContent = "Connect Camera";
@@ -1352,6 +1409,7 @@ export function renderVisionPageHtml(publicUrl: string): string {
   });
 
   stage.addEventListener("click", () => {
+    if (cameraBusy) return;
     if (!stream && supportsScreen) {
       void startScreenShare()
         .then(() => { flashStatus(true, "LIVE · Screen", 1800); })
@@ -1400,16 +1458,17 @@ export function renderVisionPageHtml(publicUrl: string): string {
   });
 
   window.addEventListener("pagehide", () => {
+    intentionalStop = true;
+    stopPairPolling();
     stopTracks();
     closeWebRtc();
     closeSse();
   });
 
-  // Check if this browser already has an active paired session cookie
-  fetch("/status", { credentials: "same-origin" })
-    .then((r) => r.json())
-    .then((s) => { if (s && s.paired) void enterCameraMode(); })
-    .catch(() => {});
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) window.location.reload();
+  });
+  void checkPairing();
 })();
 </script>
 </body>
@@ -1565,6 +1624,14 @@ export class VisionRelayManager {
     voiceStates: ReadonlyArray<{ userId: string; channelId: string }>,
   ): void {
     this.expireStaleRecords();
+    const pending = this.pendingBrowserPair;
+    if (pending?.guildId === guildId) {
+      for (const userId of pending.allowedUserIds) {
+        if (!voiceStates.some((vs) => vs.userId === userId && vs.channelId === pending.voiceChannelId)) {
+          this.removePairApprover(guildId, userId);
+        }
+      }
+    }
     const s = this.activeSession;
     if (!s || s.guildId !== guildId) return;
     const stillInVc = voiceStates.some(
@@ -1779,6 +1846,15 @@ export class VisionRelayManager {
     }
 
     return false;
+  }
+
+  removePairApprover(guildId: string, userId: string): void {
+    const pending = this.pendingBrowserPair;
+    if (!pending || pending.guildId !== guildId || !pending.allowedUserIds.delete(userId)) return;
+    if (pending.approvedByUserId === userId || !pending.allowedUserIds.size) {
+      pending.expiresAtMs = Date.now();
+      this.expireStaleRecords();
+    }
   }
 
   revokeGuild(guildId: string, reason = "Left voice channel"): boolean {
@@ -2178,14 +2254,26 @@ export class VisionRelayManager {
     return session;
   }
 
-  private buildSessionCookie(token: string, isHttps: boolean, clear = false): string {
-    const name = isHttps ? COOKIE_NAME_HTTPS : COOKIE_NAME_HTTP;
+  private pendingForBrowser(req: IncomingMessage): PendingBrowserPairRecord | null {
+    const pending = this.pendingBrowserPair;
+    if (!pending) return null;
+    const name = isHttpsRequest(req) ? COOKIE_NAME_HTTPS : COOKIE_NAME_HTTP;
+    const token = parseCookies(req.headers.cookie).get(`${name}_pending`);
+    if (!token || !timingSafeEqual(sha256Buf(token), pending.claimTokenHash)) return null;
+    return pending;
+  }
+
+  private buildCookie(req: IncomingMessage, kind: "session" | "pending", token: string): string {
+    const isHttps = isHttpsRequest(req);
+    const base = isHttps ? COOKIE_NAME_HTTPS : COOKIE_NAME_HTTP;
+    const name = kind === "pending" ? `${base}_pending` : base;
+    const lifetime = kind === "pending" ? this.pairTtlMs : DEFAULT_SESSION_MAX_AGE_MS;
     const parts = [
-      `${name}=${clear ? "" : token}`,
+      `${name}=${token}`,
       "Path=/",
       "HttpOnly",
       "SameSite=Strict",
-      `Max-Age=${clear ? 0 : Math.floor(DEFAULT_SESSION_MAX_AGE_MS / 1000)}`,
+      `Max-Age=${token ? Math.floor(lifetime / 1000) : 0}`,
     ];
     if (isHttps) {
       parts.push("Secure");
@@ -2241,7 +2329,7 @@ export class VisionRelayManager {
       res,
       200,
       { ok: true, paired: true },
-      { "set-cookie": this.buildSessionCookie(token, isHttpsRequest(req), false) },
+      { "set-cookie": [this.buildCookie(req, "session", token), this.buildCookie(req, "pending", "")] },
     );
   }
 
@@ -2278,16 +2366,20 @@ export class VisionRelayManager {
     if (pathname === "/status" && method === "GET") {
       const session = this.authenticateRequest(req);
       const reqId = parsedUrl.searchParams.get("request_id")?.trim() || "";
-      let pendingStatus: "pending" | "approved" | "denied" | "expired" | undefined;
-      if (reqId) {
-        const bp = this.pendingBrowserPair;
-        pendingStatus = bp && bp.requestId === reqId ? bp.status : "expired";
-      }
+      const pending = this.pendingForBrowser(req);
+      const matches = pending && (!reqId || pending.requestId === reqId) &&
+        pending.guildId === activeVcTarget.guildId && pending.voiceChannelId === activeVcTarget.voiceChannelId;
       sendJson(res, 200, {
         paired: Boolean(session),
         frame_count: session?.frameCount ?? 0,
-        ...(pendingStatus ? { pending_status: pendingStatus } : {}),
-      });
+        ...(matches ? {
+          pending_status: pending.status,
+          requestId: pending.requestId,
+          formattedCode: pending.formattedCode,
+        } : reqId ? { pending_status: "expired" } : {}),
+      }, matches && pending.status === "denied"
+        ? { "set-cookie": this.buildCookie(req, "pending", "") }
+        : undefined);
       return;
     }
 
@@ -2307,13 +2399,12 @@ export class VisionRelayManager {
         sendJson(res, bodyResult.status, { error: bodyResult.error });
         return;
       }
-      let parsedBody: { mode?: unknown; code?: unknown; requestId?: unknown; claimToken?: unknown };
+      let parsedBody: { mode?: unknown; code?: unknown; requestId?: unknown };
       try {
         parsedBody = JSON.parse(bodyResult.data.toString("utf8")) as {
           mode?: unknown;
           code?: unknown;
           requestId?: unknown;
-          claimToken?: unknown;
         };
       } catch {
         sendJson(res, 400, { error: "Invalid JSON body." });
@@ -2399,7 +2490,7 @@ export class VisionRelayManager {
             record.messageId = posted.messageId;
           }
         } catch (err) {
-          this.pendingBrowserPair = null;
+          if (this.pendingBrowserPair === record) this.pendingBrowserPair = null;
           this.log(
             `Failed to post browser pairing confirmation to VC <#${vcTarget.voiceChannelId}>: ${
               err instanceof Error ? err.message : String(err)
@@ -2409,25 +2500,26 @@ export class VisionRelayManager {
           return;
         }
 
-        this.log(
-          `Browser requested vision pairing (code=${formattedCode}, device=${deviceLabel}, ip=${ip}) in VC <#${vcTarget.voiceChannelId}>`,
-        );
+        this.expireStaleRecords();
+        if (this.pendingBrowserPair !== record) {
+          sendJson(res, 409, { error: "Pairing request expired or replaced." });
+          return;
+        }
+        this.log(`Browser requested vision pairing (device=${deviceLabel}, ip=${ip}) in VC <#${vcTarget.voiceChannelId}>`);
         sendJson(res, 200, {
           ok: true,
           requestId,
-          claimToken,
           code: rawCode,
           formattedCode,
           expiresInSeconds: ttlSeconds,
-        });
+        }, { "set-cookie": this.buildCookie(req, "pending", claimToken) });
         return;
       }
 
       // Mode 2: Browser claims its approved pairing request and receives the HttpOnly session cookie
       if (mode === "claim") {
         const requestId = typeof parsedBody.requestId === "string" ? parsedBody.requestId.trim() : "";
-        const claimToken = typeof parsedBody.claimToken === "string" ? parsedBody.claimToken.trim() : "";
-        const pending = this.pendingBrowserPair;
+        const pending = this.pendingForBrowser(req);
         if (!pending || pending.requestId !== requestId) {
           sendJson(res, 403, { error: "Pairing request expired or not found." });
           return;
@@ -2436,13 +2528,13 @@ export class VisionRelayManager {
           sendJson(res, 403, { error: "Pairing request has not been approved yet." });
           return;
         }
-        const tokenHash = sha256Buf(claimToken);
-        if (
-          !claimToken ||
-          tokenHash.length !== pending.claimTokenHash.length ||
-          !timingSafeEqual(tokenHash, pending.claimTokenHash)
-        ) {
-          sendJson(res, 403, { error: "Invalid pairing claim token." });
+        const target = this.getActiveVcTarget?.();
+        if (!target || target.guildId !== pending.guildId ||
+            target.voiceChannelId !== pending.voiceChannelId ||
+            !target.allowedUserIds.includes(pending.approvedByUserId)) {
+          this.pendingBrowserPair = null;
+          sendJson(res, 403, { error: "Approver left the voice channel." },
+            { "set-cookie": this.buildCookie(req, "pending", "") });
           return;
         }
         this.pendingBrowserPair = null;
@@ -2676,6 +2768,7 @@ export class VisionRelayManager {
         return;
       }
       const session = this.authenticateRequest(req);
+      if (this.pendingForBrowser(req)) this.pendingBrowserPair = null;
       if (session) {
         this.destroyActiveSession("Disconnected by user");
       }
@@ -2683,7 +2776,7 @@ export class VisionRelayManager {
         res,
         200,
         { ok: true, disconnected: Boolean(session) },
-        { "set-cookie": this.buildSessionCookie("", isHttpsRequest(req), true) },
+        { "set-cookie": [this.buildCookie(req, "session", ""), this.buildCookie(req, "pending", "")] },
       );
       return;
     }

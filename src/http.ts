@@ -419,18 +419,18 @@ export async function startDiscordHttpServer(
           if (!info.messageId) return;
           const updated =
             info.status === "approved"
-              ? `✅ **Camera Pairing Approved** (\`${info.formattedCode}\`)${info.userId ? ` by <@${info.userId}>` : ""}`
+              ? `✅ **Camera Pairing Approved** (\`${info.formattedCode}\`)${info.userId ? ` by <@${info.userId}>` : ""} — [Reopen Teto Vision](${visionRelay?.publicUrl}) in the same browser before the code expires.`
               : info.status === "denied"
                 ? `❌ **Camera Pairing Denied** (\`${info.formattedCode}\`)${info.userId ? ` by <@${info.userId}>` : ""}`
                 : `-# ⏱️ Camera pairing request (\`${info.formattedCode}\`) expired.`;
-          void client.editMessage(info.voiceChannelId, info.messageId, updated).catch(() => {});
+          void client.editMessage(info.voiceChannelId, info.messageId, updated, { suppressEmbeds: true }).catch(() => {});
         },
         onPaired: (info) => {
           if (config.copilotBridge.voiceAuditToVcChat !== false) {
             void client
               .sendMessage(
                 info.voiceChannelId,
-                `-# 📷 Camera connected for <@${info.userId}> (on-demand only — ask Teto to look anytime, or say "disconnect my camera" / leave VC to stop).`,
+                `-# 📷 Vision paired for <@${info.userId}>. Once the preview is live, ask Teto to look. Say "disconnect my camera" or leave VC to stop.`,
                 { silent: true, repliedUser: false },
               )
               .catch(() => {});

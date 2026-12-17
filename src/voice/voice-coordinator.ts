@@ -678,17 +678,12 @@ export class VoiceCoordinator {
 
     const isAllowedSpeaker = this.deps.userRuntimes.has(change.userId);
 
-    // If an allowlisted speaker who owns the active camera left the bot's VC, revoke immediately!
-    if (
-      activeSession &&
-      change.oldChannelId === activeSession.voice_channel_id &&
-      this.visionRelay?.hasActiveCamera(change.guildId, change.userId)
-    ) {
-      this.visionRelay.revokeGuild(change.guildId, "User left voice channel");
-    }
-
     // If someone left the bot's current channel, check if the channel is now empty
     if (activeSession && change.oldChannelId === activeSession.voice_channel_id) {
+      this.visionRelay?.removePairApprover(change.guildId, change.userId);
+      if (this.visionRelay?.hasActiveCamera(change.guildId, change.userId)) {
+        this.visionRelay.revokeGuild(change.guildId, "User left voice channel");
+      }
       const remaining = this.voiceGateway.getVoiceChannelMembers(
         change.guildId,
         activeSession.voice_channel_id,

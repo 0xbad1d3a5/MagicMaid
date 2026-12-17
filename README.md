@@ -207,6 +207,12 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
 
+### Teto Vision on mobile
+
+While in voice chat, open `https://teto.example.com`, tap **Connect Camera**, and wait for the code. You can close the tab, approve the matching code with ✅ in VC chat, and tap **Reopen Teto Vision** in the same browser within two minutes. A temporary HttpOnly cookie lets that browser resume the original request without another code. The browser must retain cookies; reopening does not extend the deadline. Leaving VC invalidates the approval.
+
+Browser camera permission is separate from pairing. If the camera cannot start, follow the displayed error guidance and tap **Retry Camera** without pairing again while the session is active.
+
 ---
 
 ## 4. Register Globally in GitHub Copilot
