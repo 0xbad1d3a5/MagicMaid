@@ -993,6 +993,8 @@ export class CopilotBridge {
       initialLowerCmd === "!commands" ||
       initialLowerCmd === "!model" ||
       initialLowerCmd.startsWith("!model ") ||
+      initialLowerCmd === "!models" ||
+      initialLowerCmd.startsWith("!models ") ||
       initialLowerCmd === "!reset" ||
       initialLowerCmd.startsWith("!reset ") ||
       initialLowerCmd === "!stop" ||
@@ -1114,7 +1116,12 @@ export class CopilotBridge {
       return;
     }
 
-    if (lowerCmd === "!model" || lowerCmd.startsWith("!model ")) {
+    if (
+      lowerCmd === "!model" ||
+      lowerCmd.startsWith("!model ") ||
+      lowerCmd === "!models" ||
+      lowerCmd.startsWith("!models ")
+    ) {
       this.modelController.handleModelCommand(effectiveEvent, runtime, cleanedText, threadEntry);
       return;
     }
