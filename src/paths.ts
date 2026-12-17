@@ -40,6 +40,11 @@ export function resolveAssetsPath(...segments: string[]): string {
   return path.join(getProjectRoot(), "assets", ...segments);
 }
 
+/** Pinned third-party binaries from vendor.lock.json, fetched by `npm run setup`. */
+export function resolveVendorPath(...segments: string[]): string {
+  return path.join(getProjectRoot(), ".data", "vendor", ...segments);
+}
+
 export function resolvePythonHelperPath(filename: string): string {
   return path.join(getProjectRoot(), "python", filename);
 }

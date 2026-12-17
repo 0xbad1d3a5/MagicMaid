@@ -46,23 +46,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$entrypoint = Join-Path $projectRoot "dist\http.js"
 $runnerScript = Join-Path $PSScriptRoot "run-service.ps1"
 $psCmd = Get-Command powershell.exe -ErrorAction Stop
 $psPath = $psCmd.Source
 
-if (-not (Test-Path -LiteralPath $entrypoint)) {
-    Write-Host "dist\http.js not found; running npm run build..." -ForegroundColor Yellow
-    Push-Location $projectRoot
-    try {
-        & npm run build
-        if ($LASTEXITCODE -ne 0) {
-            throw "npm run build failed with exit code $LASTEXITCODE."
-        }
-    } finally {
-        Pop-Location
-    }
-}
+& (Join-Path $PSScriptRoot "setup.ps1")
 
 $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)

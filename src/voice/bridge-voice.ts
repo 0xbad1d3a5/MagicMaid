@@ -1696,7 +1696,7 @@ export class DiscordVoiceManager {
       return this.wakeWordInitPromise;
     }
     if (!hasWakeWordModels()) {
-      this.log("Acoustic wake-word ONNX models not found under assets/wakeword; using ASR wake-word fallback.");
+      this.log("Wake-word ONNX models missing (.data/vendor/openwakeword or assets/wakeword/hey_teto.onnx; run `npm run setup`); using ASR wake-word fallback.");
       return Promise.resolve(null);
     }
     this.wakeWordInitPromise = OpenWakeWordEngine.create({

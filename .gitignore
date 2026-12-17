@@ -25,3 +25,11 @@ token.txt
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Native binaries and archives: pin them in vendor.lock.json (fetched into .data/vendor) instead
+*.dll
+*.exe
+*.so
+*.dylib
+*.pyd
+*.zst

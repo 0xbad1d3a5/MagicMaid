@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import * as ort from "onnxruntime-node";
-import { resolveAssetsPath } from "../paths.js";
+import { resolveAssetsPath, resolveVendorPath } from "../paths.js";
 
 const SAMPLE_RATE = 16_000;
 const CHUNK_SAMPLES = 1_280; // 80 ms @ 16 kHz (official openWakeWord step)
@@ -22,11 +22,11 @@ export interface WakeWordEnginePaths {
 }
 
 export function resolveDefaultWakeWordPaths(): WakeWordEnginePaths {
-  const dir = resolveAssetsPath("wakeword");
+  const featureDir = resolveVendorPath("openwakeword");
   return {
-    melModelPath: path.join(dir, "melspectrogram.onnx"),
-    embeddingModelPath: path.join(dir, "embedding_model.onnx"),
-    classifierModelPath: path.join(dir, "hey_teto.onnx"),
+    melModelPath: path.join(featureDir, "melspectrogram.onnx"),
+    embeddingModelPath: path.join(featureDir, "embedding_model.onnx"),
+    classifierModelPath: resolveAssetsPath("wakeword", "hey_teto.onnx"),
   };
 }
 

@@ -26,8 +26,8 @@ import sys
 import unicodedata
 
 # Pillow's Windows wheels bundle raqm/HarfBuzz but load FriBiDi at runtime; without it,
-# RTL text, Indic conjuncts, and ZWJ emoji are drawn unshaped.
-_FRIBIDI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "fribidi")
+# RTL text, Indic conjuncts, and ZWJ emoji are drawn unshaped. `npm run setup` fetches it.
+_FRIBIDI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".data", "vendor", "fribidi")
 if os.name == "nt" and os.path.isdir(_FRIBIDI_DIR):
     os.environ["PATH"] = _FRIBIDI_DIR + os.pathsep + os.environ.get("PATH", "")
     os.add_dll_directory(_FRIBIDI_DIR)

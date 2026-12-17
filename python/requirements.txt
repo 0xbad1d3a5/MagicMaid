@@ -1,1 +1,2 @@
-Pillow>=10.0.0
+# Runtime helpers (table/usage renderers) in .data/.venv. Installed by `npm run setup`.
+pillow==13.0.0

@@ -1,0 +1,55 @@
+{
+  "$comment": "Pinned third-party binaries fetched by `npm run setup` (python/fetch-vendor.py) into gitignored .data/vendor. Every download and extracted file is verified by SHA-256; never commit these files.",
+  "packages": [
+    {
+      "name": "fribidi",
+      "version": "1.0.18",
+      "license": "LGPL-2.1-or-later",
+      "purpose": "Enables the raqm/HarfBuzz text shaping bundled in Pillow's Windows wheels (table renderer).",
+      "platforms": ["win32"],
+      "urls": [
+        "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst",
+        "https://mirror.umd.edu/msys2/mingw/ucrt64/mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst",
+        "https://mirrors.dotsrc.org/msys2/mingw/ucrt64/mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst"
+      ],
+      "sha256": "4837d3626349c617aaa2db3d116f9b7ea208b11644f507a6a83eab36bb3ac920",
+      "archive": "tar.zst",
+      "files": {
+        "fribidi/libfribidi-0.dll": {
+          "member": "ucrt64/bin/libfribidi-0.dll",
+          "sha256": "4c775e98b38991c93affaf71f088306b37fd2c0d94ff8a90c4906db4669746c9"
+        },
+        "fribidi/COPYING": {
+          "member": "ucrt64/share/licenses/fribidi/COPYING",
+          "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+        }
+      }
+    },
+    {
+      "name": "openwakeword-melspectrogram",
+      "version": "0.5.1",
+      "license": "Apache-2.0",
+      "purpose": "Frozen openWakeWord audio feature model used by Hey Teto detection and training.",
+      "urls": ["https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx"],
+      "sha256": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
+      "files": {
+        "openwakeword/melspectrogram.onnx": {
+          "sha256": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f"
+        }
+      }
+    },
+    {
+      "name": "openwakeword-embedding",
+      "version": "0.5.1",
+      "license": "Apache-2.0",
+      "purpose": "Frozen openWakeWord speech embedding model used by Hey Teto detection and training.",
+      "urls": ["https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx"],
+      "sha256": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
+      "files": {
+        "openwakeword/embedding_model.onnx": {
+          "sha256": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"
+        }
+      }
+    }
+  ]
+}

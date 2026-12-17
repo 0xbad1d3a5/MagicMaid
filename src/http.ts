@@ -11,6 +11,7 @@ import { DiscordVoiceManager } from "./voice/bridge-voice.js";
 import { VisionRelayManager, type VisionFeedItem } from "./voice/vision-relay.js";
 import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
+import { getDependencyStatus } from "./dependencies.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
 import { DiscordClient } from "./discord/discord.js";
 import { EventRingBuffer } from "./discord/events.js";
@@ -640,6 +641,7 @@ export async function startDiscordHttpServer(
             }
           : { enabled: false, listening: false },
         scheduler: scheduler.getStatus(),
+        dependencies: getDependencyStatus(),
       });
       return;
     }
@@ -1027,6 +1029,11 @@ export async function startDiscordHttpServer(
   const actualPort = addr && typeof addr !== "string" ? addr.port : config.httpPort;
   const host = config.httpHost;
   const baseUrl = `http://${host}:${actualPort}`;
+
+  const dependencyStatus = getDependencyStatus();
+  if (!dependencyStatus.ok) {
+    log(`Dependencies incomplete (venv=${dependencyStatus.python_venv}, vendor=${JSON.stringify(dependencyStatus.vendor)}); run \`npm run setup\`.`);
+  }
 
   if (visionRelay) {
     try {

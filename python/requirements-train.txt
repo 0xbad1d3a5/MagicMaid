@@ -1,0 +1,8 @@
+# Wake-word training env (WSL ~/oww-train/venv, Python 3.12): ~/oww-train/venv/bin/pip install -r python/requirements-train.txt
+edge-tts==7.4.2
+numpy==2.5.5
+onnx==1.23.2
+onnxruntime==1.32.0
+scipy==1.18.1
+soundfile==0.14.0
+torch==2.15.0

@@ -1,0 +1,8 @@
+# Normalize text to LF in the repo; never diff or convert binaries.
+* text=auto
+*.onnx binary
+*.png binary
+*.gif binary
+*.mp4 binary
+*.dll binary
+*.zst binary

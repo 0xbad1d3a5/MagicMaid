@@ -40,8 +40,8 @@ WAKE_CAPTURE_DIR = REPO_ROOT / ".data" / "wake-capture"
 REAL_CAPTURE_POS_DIR = WAKE_CAPTURE_DIR / "split_013120"
 REAL_CAPTURE_NEG_DIR = WAKE_CAPTURE_DIR / "split_013249"
 
-MEL_ONNX_PATH = ASSETS_DIR / "melspectrogram.onnx"
-EMB_ONNX_PATH = ASSETS_DIR / "embedding_model.onnx"
+MEL_ONNX_PATH = REPO_ROOT / ".data" / "vendor" / "openwakeword" / "melspectrogram.onnx"
+EMB_ONNX_PATH = REPO_ROOT / ".data" / "vendor" / "openwakeword" / "embedding_model.onnx"
 OUT_ONNX_PATH = ASSETS_DIR / "hey_teto.onnx"
 
 SR = 16_000

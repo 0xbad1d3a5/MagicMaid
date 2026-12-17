@@ -18,6 +18,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 MagicMaid/
 ├── assets/
 │   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context)
+│   ├── wakeword/          # Tracked first-party hey_teto.onnx classifier
 │   └── local/             # Git-ignored persona media: banner/, prompts/, gifs/
 ├── src/
 │   ├── index.ts           # Entrypoint: stdio MCP server
@@ -32,12 +33,13 @@ MagicMaid/
 │   ├── bridge/            # Discord <-> Copilot bridge, nuke/banners, models, roles, tables, sandbox
 │   ├── voice/             # Discord VC audio, local ASR, ElvenReader TTS, wake-word coordinator
 │   └── dashboard/         # Optional locked #status channel, Copilot usage/quota, emoji badges
-├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer)
+├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer, vendor fetcher)
 ├── plugins/lol-tracker/   # Standalone out-of-process LoL minimap tracker plugin
 ├── docker/                # sandbox.Dockerfile and qwen3-asr container
 ├── scripts/               # Windows service supervisor, reload, and setup PowerShell scripts
 ├── test/                  # Automated Node test suite
-└── .data/                 # Git-ignored runtime state, logs, caches, and Python .venv
+├── vendor.lock.json       # Pinned URLs + SHA-256 for third-party binaries (never committed)
+└── .data/                 # Git-ignored runtime state, logs, caches, Python .venv, and vendor/ binaries
 ```
 
 ---
@@ -92,9 +94,18 @@ MagicMaid/
 
 ```powershell
 cd C:\MagicMaid
-npm install
-npm run build
+npm run setup
 ```
+
+`npm run setup` (`scripts/setup.ps1`) is idempotent and installs everything:
+
+| Layer | Source of truth | Installed to |
+|---|---|---|
+| Node packages | `package.json` + `package-lock.json` (`npm ci`), then `npm run build` | `node_modules/`, `dist/` |
+| Python 3.15 helpers | Pinned `python/requirements.txt` and `plugins/*/requirements.txt` | `.data/.venv` |
+| Third-party binaries | `vendor.lock.json` (URL mirrors + SHA-256 per download and per extracted file) via `python/fetch-vendor.py` | `.data/vendor/` |
+
+Vendored binaries are FriBiDi 1.0.18 (LGPL-2.1+, from MSYS2, with its license) for table text shaping, and openWakeWord 0.5.1's `melspectrogram.onnx` and `embedding_model.onnx` (Apache-2.0). Native binaries and archives are gitignored, and `test/dependencies.test.ts` fails if one is tracked or any tracked file exceeds 2 MiB. `GET /health` reports `dependencies` and suggests `npm run setup` when the venv or a pinned file is missing or doesn't match. The WSL wake-word training environment uses `python/requirements-train.txt`.
 
 Then store your Bot Token outside source control using **either** method:
 
@@ -190,7 +201,7 @@ Per-user persistent session UUIDs are stored atomically in gitignored `.data/cop
 
 Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery. The renderer draws leading checks and crosses directly so they remain distinct without an emoji font.
 
-Characters missing from Meiryo fall back per glyph to installed Windows fonts: Segoe UI Emoji (color), Segoe UI, Segoe UI Symbol, Malgun Gothic, Microsoft YaHei, Cambria Math, Nirmala UI, Leelawadee UI, then Arial. Pillow's Windows wheels include HarfBuzz shaping but load FriBiDi at runtime, so `python/vendor/fribidi/libfribidi-0.dll` (FriBiDi 1.0.18, LGPL-2.1+, license in the same folder) is shipped unmodified from MSYS2's `mingw-w64-ucrt-x86_64-fribidi-1.0.18-1` package. With it, Arabic and Hebrew render right-to-left with joined letters, Hindi conjuncts and ZWJ emoji sequences combine, and skin tones apply. Without it, tables still render, only unshaped. Mixing right-to-left text and emoji in one cell can still order them slightly wrong.
+Characters missing from Meiryo fall back per glyph to installed Windows fonts: Segoe UI Emoji (color), Segoe UI, Segoe UI Symbol, Malgun Gothic, Microsoft YaHei, Cambria Math, Nirmala UI, Leelawadee UI, then Arial. Pillow's Windows wheels include HarfBuzz shaping but load FriBiDi at runtime; `npm run setup` fetches the pinned DLL into `.data/vendor/fribidi/`. With it, Arabic and Hebrew render right-to-left with joined letters, Hindi conjuncts and ZWJ emoji sequences combine, and skin tones apply. Without it, tables still render, only unshaped. Mixing right-to-left text and emoji in one cell can still order them slightly wrong.
 
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
@@ -212,7 +223,7 @@ Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get
 
 ### Training “Hey Teto” with background noise
 
-Run `python/train-wakeword.py` in the WSL `~/oww-train/venv` with `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only 16 kHz mono WAV at least 6.5 seconds long. The trainer mixes raw and high-pass-filtered noise into both labels, retains clean and synthetic-noise examples, and adds noise alone as a negative. The last 3.5 seconds of noise and last four clips per labeled voice-memo folder are reserved for testing.
+Run `python/train-wakeword.py` in the WSL `~/oww-train/venv` (pinned in `python/requirements-train.txt`; it reads the openWakeWord feature models from `.data/vendor/openwakeword/`) with `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only 16 kHz mono WAV at least 6.5 seconds long. The trainer mixes raw and high-pass-filtered noise into both labels, retains clean and synthetic-noise examples, and adds noise alone as a negative. The last 3.5 seconds of noise and last four clips per labeled voice-memo folder are reserved for testing.
 
 Compare the candidate and current classifier on identical held-out mixes and clean recordings at the live 0.70 threshold before replacing `assets/wakeword/hey_teto.onnx`. Keep source recordings outside Git.
 
@@ -323,6 +334,7 @@ In any Copilot Project or chat, ask Copilot to:
 ## Development & Testing
 
 ```powershell
+npm run setup      # Install/repair Node, Python venv, and pinned vendor binaries
 npm run build      # Compile TypeScript (src/ -> dist/)
 npm run typecheck  # Type-check src/ and test/
 npm run start:http # Run shared Streamable HTTP + Gateway server

@@ -1,3 +1,4 @@
-Pillow>=10.0.0
-numpy>=1.26.0
-opencv-python-headless>=4.9.0
+# Shares .data/.venv with the bot. Installed by `npm run setup`.
+pillow==13.0.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
