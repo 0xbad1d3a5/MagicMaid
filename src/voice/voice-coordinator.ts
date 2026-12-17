@@ -1285,29 +1285,40 @@ export class VoiceCoordinator {
         });
         const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
         const spokenPair = `Your camera pairing code for ${spokenDomain} is ${pairInfo.spokenCode}. It expires in two minutes, Goshujin-sama.`;
-        const pairAudit = [
-          `📷 **Camera Pairing Code** *(expires in ${pairInfo.ttlSeconds}s, single-use)*`,
-          "```",
-          pairInfo.code,
-          "```",
-          `🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
-        ].join("\n");
+        const pairAudit = `📷 **Camera Pairing Code** *(expires in ${pairInfo.ttlSeconds}s, single-use)*\n🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`;
+        const postPairMessages = () => {
+          void this.deps.client
+            .sendMessage(transcript.voiceChannelId, pairAudit, { silent: true })
+            .then(() =>
+              this.deps.client.sendMessage(transcript.voiceChannelId, pairInfo.code, {
+                silent: true,
+              }),
+            )
+            .catch(() => {});
+        };
         indicatorHandedOff = true;
         indicator.set(`${emoji} **Generating voice…** (\`${ttsLabel}\`)`);
+        let pairPosted = false;
+        const postOnce = () => {
+          if (pairPosted) return;
+          pairPosted = true;
+          void indicator.clear().finally(() => {
+            postPairMessages();
+          });
+        };
         void this.voiceManager
           ?.speak(transcript.guildId, spokenPair, {
             onStage: (stage) => {
               if (stage === "speaking" || stage === "done") {
-                void indicator.clear().finally(() => {
-                  this.postVoiceAudit(transcript.voiceChannelId, pairAudit);
-                });
+                postOnce();
               }
             },
           })
           .catch(() => {
-            void indicator.clear().finally(() => {
-              this.postVoiceAudit(transcript.voiceChannelId, pairAudit);
-            });
+            postOnce();
+          })
+          .finally(() => {
+            postOnce();
           });
         return;
       }
@@ -1686,15 +1697,12 @@ export class VoiceCoordinator {
       });
       await this.deps.safeSendReply(
         event.channel_id,
-        [
-          `📷 **Camera Pairing Code** *(single-use, expires in ${pairInfo.ttlSeconds}s, auto-revokes when you leave VC)*`,
-          "```",
-          pairInfo.code,
-          "```",
-          `🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
-        ].join("\n"),
+        `📷 **Camera Pairing Code** *(single-use, expires in ${pairInfo.ttlSeconds}s, auto-revokes when you leave VC)*\n🔗 ${pairInfo.publicUrl}/#code=${pairInfo.code}`,
         event.id,
       );
+      await this.deps.client
+        .sendMessage(event.channel_id, pairInfo.code, { silent: true })
+        .catch(() => {});
       const spokenDomain = pairInfo.publicUrl.replace(/^https?:\/\//i, "").replace(/\./g, " dot ");
       void this.voiceManager
         .speak(

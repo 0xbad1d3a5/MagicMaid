@@ -478,11 +478,12 @@ describe("VisionRelayManager & VC vision integration", () => {
       await new Promise((r) => setTimeout(r, 30));
 
       const pairMsg = sentMessages.find((m) => /Camera Pairing Code/i.test(m.content));
-      assert.ok(pairMsg, "Expected !camera to reply with pairing code");
-      const codeMatch = /```\n(\d{6})\n```/.exec(pairMsg.content);
-      assert.ok(codeMatch, "Expected 6-digit pairing code in fenced code block");
+      assert.ok(pairMsg, "Expected !camera to reply with pairing info");
+      const codeOnlyMsg = sentMessages.find((m) => /^\d{6}$/.test(m.content.trim()));
+      assert.ok(codeOnlyMsg, "Expected 6-digit pairing code in its own standalone message");
+      const codeStr = codeOnlyMsg.content.trim();
       assert.ok(
-        pairMsg.content.includes(`https://teto.example.com/#code=${codeMatch[1]}`),
+        pairMsg.content.includes(`https://teto.example.com/#code=${codeStr}`),
         "Expected #code= auto-fill link",
       );
 
@@ -490,7 +491,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       const pairRes = await fetch(`${url}/pair`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: codeMatch[1] }),
+        body: JSON.stringify({ code: codeStr }),
       });
       assert.equal(pairRes.status, 200);
       const cookie = extractCookiePair(pairRes.headers.get("set-cookie"));
