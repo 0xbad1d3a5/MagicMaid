@@ -1177,6 +1177,21 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
       });
       assert.equal(spoofRes.status, 403);
 
+      // No actor header: rejected outright instead of acting as the admin
+      const anonymousRes = await fetch(`${server.url}/schedules`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Anonymous",
+          channel_id: CHANNEL_ID,
+          action_kind: "prompt",
+          payload: "bad",
+          schedule_kind: "once",
+          run_at: future,
+        }),
+      });
+      assert.equal(anonymousRes.status, 400);
+
       // /health exposes scheduler status
       const health = (await (await fetch(server.healthUrl)).json()) as {
         scheduler: { total_tasks: number; running: boolean };

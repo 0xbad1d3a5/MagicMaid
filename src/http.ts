@@ -746,9 +746,13 @@ export async function startDiscordHttpServer(
       const method = (req.method ?? "GET").toUpperCase();
       const rawActorHeader = req.headers["x-magic-maid-actor-user-id"];
       const headerActor = Array.isArray(rawActorHeader) ? rawActorHeader[0] : rawActorHeader;
-      const actorUserId = headerActor?.trim() || copilotBridge.getPrimaryAdminUserId() || "";
-      const actorRole = actorUserId ? copilotBridge.getUserRole(actorUserId) : null;
-      if (!actorUserId || !actorRole) {
+      const actorUserId = headerActor?.trim() ?? "";
+      if (!/^\d{17,22}$/.test(actorUserId)) {
+        sendJson(res, 400, { error: "x-magic-maid-actor-user-id header with the caller's Discord user ID is required." });
+        return;
+      }
+      const actorRole = copilotBridge.getUserRole(actorUserId);
+      if (!actorRole) {
         sendJson(res, 403, { error: "Actor user is not allowlisted for scheduling." });
         return;
       }
@@ -938,10 +942,9 @@ export async function startDiscordHttpServer(
           sendJson(res, 400, { error: "Non-empty prompt (<= 16000 chars) is required." });
           return;
         }
-        const rawOwner = typeof body.owner_user_id === "string" ? body.owner_user_id.trim() : "";
-        const ownerUserId = rawOwner || copilotBridge.getPrimaryAdminUserId() || "";
+        const ownerUserId = typeof body.owner_user_id === "string" ? body.owner_user_id.trim() : "";
         if (!/^\d{17,22}$/.test(ownerUserId)) {
-          sendJson(res, 400, { error: "Valid owner_user_id is required." });
+          sendJson(res, 400, { error: "owner_user_id (the thread owner's Discord user ID) is required." });
           return;
         }
         const sourceLabel =

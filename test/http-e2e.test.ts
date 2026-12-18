@@ -502,6 +502,14 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       });
       assert.equal(badHandoffThread.status, 400);
 
+      const missingHandoffOwner = await fetch(`${runningHttp.url}/bridge/handoff`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ thread_id: CHANNEL_ID, prompt: "hello" }),
+      });
+      assert.equal(missingHandoffOwner.status, 400);
+      assert.match(((await missingHandoffOwner.json()) as { error: string }).error, /owner_user_id/);
+
       // Verify persistence flush writes events.json
       runningHttp.eventStore.flush();
       assert.equal(existsSync(eventStorePath), true);
