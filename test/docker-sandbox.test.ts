@@ -215,7 +215,7 @@ describe("DockerSandbox helpers & container hardening", () => {
     assert.deepEqual(inv.args, [
       "-d",
       "Ubuntu",
-      "--",
+      "--exec",
       "docker",
       "-H",
       "unix:///run/discord-sandbox-docker.sock",

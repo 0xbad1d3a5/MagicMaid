@@ -111,9 +111,11 @@ export function resolveDockerInvocation(
   if (backend === "wsl") {
     const distro = options.wslDistro?.trim() || DEFAULT_SANDBOX_WSL_DISTRO;
     const host = options.dockerHost?.trim() || DEFAULT_SANDBOX_WSL_DOCKER_HOST;
+    // --exec runs docker directly. With "--", wsl.exe hands the joined command line to the WSL
+    // shell, which would expand $(...) and backticks from sandbox commands outside the container.
     return {
       command: "wsl.exe",
-      args: ["-d", distro, "--", "docker", "-H", host, ...dockerArgs],
+      args: ["-d", distro, "--exec", "docker", "-H", host, ...dockerArgs],
     };
   }
 
