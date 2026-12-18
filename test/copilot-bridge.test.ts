@@ -2174,6 +2174,88 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("treats a bare @bot right after the same user's unaddressed messages as those messages, within a one-minute gap", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-preceding-"));
+    try {
+      const { client, calls } = createFakeDiscordClient();
+      const prompts: string[] = [];
+      const at = (secondsBefore: number) => new Date(Date.parse("2026-12-18T02:14:00.000Z") - secondsBefore * 1000).toISOString();
+      const msg = (id: string, authorId: string, content: string, secondsBefore: number) => ({
+        id,
+        channel_id: CHANNEL_ID,
+        author: { id: authorId, username: "u", global_name: null, bot: authorId === BOT_ID },
+        content,
+        timestamp: at(secondsBefore),
+        edited_timestamp: null,
+        reply_to_message_id: null,
+        attachments: [],
+        embed_count: 0,
+        reactions: [],
+      });
+      // Newest first, as Discord returns them.
+      const history: Record<string, ReturnType<typeof msg>[]> = {
+        "600000000000000901": [
+          msg("600000000000000894", ALLOWED_USER, "And so on", 5),
+          msg("600000000000000893", ALLOWED_USER, "...", 15),
+          msg("600000000000000892", ALLOWED_USER, "Maybe I forgot on this line too", 40),
+          msg("600000000000000891", ALLOWED_USER, "I accidentally forgot to mention Teto", 70),
+          msg("600000000000000890", "777777777777777777", "unrelated chatter", 80),
+        ],
+        "600000000000000902": [msg("600000000000000895", ALLOWED_USER, "too old to count", 61)],
+        "600000000000000903": [msg("600000000000000896", BOT_ID, "previous answer", 3)],
+        "600000000000000904": [
+          msg("600000000000000898", ALLOWED_USER, "follow-up line", 2),
+          msg("600000000000000897", ALLOWED_USER, `<@${BOT_ID}> already handled`, 4),
+        ],
+      };
+      client.getMessages = async (channelId, opts) => {
+        const messages = history[opts?.before ?? ""] ?? [];
+        return { channel_id: channelId, count: messages.length, messages };
+      };
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        cliRunner: async (req) => {
+          prompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
+          return { stdout: "picked up", stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      const bare = async (id: string) => {
+        bridge.handleEvent(makeEvent({ id, content: `<@${BOT_ID}>`, timestamp: at(0) }), BOT_ID);
+        await new Promise((r) => setTimeout(r, 30));
+        await bridge.waitForIdle();
+      };
+
+      // 1. Consecutive messages from the same user, each under a minute apart, oldest first.
+      await bare("600000000000000901");
+      assert.equal(prompts.length, 1);
+      assert.match(
+        prompts[0],
+        /I accidentally forgot to mention Teto\nMaybe I forgot on this line too\n\.\.\.\nAnd so on/,
+      );
+      assert.doesNotMatch(prompts[0], /unrelated chatter/);
+      assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000000901" && m.content === "picked up"));
+
+      // 2. A gap of a minute or more, or another author directly above, falls back to the usage hint.
+      await bare("600000000000000902");
+      await bare("600000000000000903");
+      assert.equal(prompts.length, 1);
+      for (const id of ["600000000000000902", "600000000000000903"]) {
+        assert.ok(calls.sent.some((m) => m.replyToMessageId === id && /Mention me with a message/.test(m.content)));
+      }
+
+      // 3. Collection stops at a message that already mentioned the bot.
+      await bare("600000000000000904");
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[1], /follow-up line/);
+      assert.doesNotMatch(prompts[1], /already handled/);
+
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("manages Copilot sessions via Discord threads with single-owner enforcement, persistence, removed !session commands, and !nuke active carryover + archived summarization", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-threads-"));
     try {

@@ -14,9 +14,11 @@ import {
   resolveSideQuestionDisabledMcpServers,
 } from "./bridge-ask.js";
 import {
+  collectPrecedingUserMessages,
   extractConciseSentences,
   formatBridgePrompt,
   formatProgressMessage,
+  PRECEDING_MESSAGE_MAX_COUNT,
   splitDiscordMessage,
   stripBotMention,
   TurnProgressTracker,
@@ -1013,7 +1015,64 @@ export class CopilotBridge {
       return;
     }
 
+    // A bare @mention right after the same user's unaddressed messages acts on those messages.
+    if (
+      !initialCleanedText &&
+      !event.reply_to_message_id &&
+      event.attachments.length === 0 &&
+      this.client.getMessages
+    ) {
+      void this.collectPrecedingMessagesAndDispatch(event, runtime, botUserId, botRoleIds, threadEntry);
+      return;
+    }
+
     this.dispatchResolvedEvent(event, runtime, botUserId, botRoleIds, threadEntry);
+  }
+
+  private async collectPrecedingMessagesAndDispatch(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    botUserId?: string | null,
+    botRoleIds?: readonly string[],
+    threadEntry: PersistedThreadSession | null = null,
+  ): Promise<void> {
+    let enrichedEvent = event;
+    try {
+      const page = await this.client.getMessages!(event.channel_id, {
+        before: event.id,
+        limit: PRECEDING_MESSAGE_MAX_COUNT,
+      });
+      const picked = collectPrecedingUserMessages(
+        page.messages,
+        { authorId: event.author.id, timestamp: event.timestamp },
+        botUserId,
+        botRoleIds,
+      );
+      if (picked.length > 0) {
+        enrichedEvent = {
+          ...event,
+          content: picked.map((m) => m.content).filter((c) => c.trim()).join("\n"),
+          attachments: picked.flatMap((m) =>
+            (m.attachments ?? []).map((att) => ({
+              id: att.id,
+              filename: att.filename,
+              url: att.url,
+              content_type: att.content_type ?? null,
+              size: att.size,
+            })),
+          ),
+        };
+        this.log(`[user:${runtime.userId}] Bare mention picked up ${picked.length} preceding message(s)`);
+      }
+    } catch (err) {
+      this.log(
+        `Failed to fetch messages before bare mention ${event.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (this.disposed || !this.acceptingNewEvents) {
+      return;
+    }
+    this.dispatchResolvedEvent(enrichedEvent, runtime, botUserId, botRoleIds, threadEntry);
   }
 
   private async resolveReferencedMessageAndDispatch(

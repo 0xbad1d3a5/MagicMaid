@@ -47,6 +47,45 @@ export function stripBotMention(
   return result.replace(/[ \t]{2,}/g, " ").trim();
 }
 
+function mentionsBot(content: string, botUserId?: string | null, botRoleIds?: readonly string[]): boolean {
+  if (botUserId && (content.includes(`<@${botUserId}>`) || content.includes(`<@!${botUserId}>`))) {
+    return true;
+  }
+  return (botRoleIds ?? []).some((roleId) => Boolean(roleId) && content.includes(`<@&${roleId}>`));
+}
+
+export const PRECEDING_MESSAGE_MAX_GAP_MS = 60_000;
+export const PRECEDING_MESSAGE_MAX_COUNT = 20;
+
+/**
+ * For a bare `@Teto`, picks the same author's messages sent right before it (newest-first input,
+ * oldest-first output). Stops at another author, a message that already mentioned the bot, or a
+ * gap of a minute or more between consecutive messages.
+ */
+export function collectPrecedingUserMessages<
+  T extends { author: { id: string }; content: string; timestamp: string },
+>(
+  newestFirst: readonly T[],
+  anchor: { authorId: string; timestamp: string },
+  botUserId?: string | null,
+  botRoleIds?: readonly string[],
+): T[] {
+  const picked: T[] = [];
+  let laterMs = Date.parse(anchor.timestamp);
+  for (const message of newestFirst) {
+    if (picked.length >= PRECEDING_MESSAGE_MAX_COUNT) break;
+    if (message.author.id !== anchor.authorId) break;
+    const sentMs = Date.parse(message.timestamp);
+    if (!Number.isFinite(sentMs) || !Number.isFinite(laterMs) || laterMs - sentMs >= PRECEDING_MESSAGE_MAX_GAP_MS) {
+      break;
+    }
+    if (mentionsBot(message.content, botUserId, botRoleIds)) break;
+    picked.push(message);
+    laterMs = sentMs;
+  }
+  return picked.reverse();
+}
+
 export function formatBridgePrompt(
   event: DiscordEventRecord,
   cleanedText: string,
