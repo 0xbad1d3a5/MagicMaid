@@ -721,9 +721,8 @@ export class StatusDashboard {
       this.collectCopilotUsage(bridge, threads),
     ]);
 
-    const anyOutage = bridge.users.some((u) => Boolean(u.model_outage));
     const daemonDown = Boolean(this.acpDaemonUrl && !probes.daemon.ok);
-    const degraded = !gw.connected || anyOutage || daemonDown;
+    const degraded = !gw.connected || daemonDown;
     const mediaDegraded =
       Boolean(this.asrHealthUrl && !probes.asr.ok) ||
       Boolean(this.elvenreaderPingUrl && !probes.tts.ok) ||
@@ -826,8 +825,7 @@ export class StatusDashboard {
         userUsage && (userUsage.aiCredits > 0 || userUsage.apiCalls > 0)
           ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
           : "";
-      const outageSuffix = u.model_outage ? ` · ⚠️ outage` : "";
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${usageSuffix}${outageSuffix}`;
+      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${usageSuffix}`;
 
       const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
       const ownerDefaultModel = u.model ?? null;
@@ -939,7 +937,8 @@ export class StatusDashboard {
     const timestamp = new Date(nowSec * 1000).toISOString();
 
     const threadsBusy = activeThreads.some((t) => this.providers.getThreadRuntimeStatus(t.thread_id)?.busy);
-    const usersThreadsColor = anyOutage
+    const anyModelMissing = bridge.users.some((u) => Boolean(u.model_outage));
+    const usersThreadsColor = anyModelMissing
       ? COLOR_DEGRADED
       : bridge.users.some((u) => u.busy) || threadsBusy
         ? COLOR_ACTIVE
