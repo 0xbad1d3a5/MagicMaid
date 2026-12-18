@@ -576,6 +576,12 @@ describe("VisionRelayManager & VC vision integration", () => {
       });
       assert.equal(up.status, 200);
 
+      // Camera page holds its control channel open → Teto sees camera: LIVE
+      const pageSse = new AbortController();
+      const pageRes = await fetch(`${url}/events`, { headers: { cookie }, signal: pageSse.signal });
+      assert.equal(pageRes.status, 200);
+      assert.equal(relay.isCameraLive(GUILD_ID, USER_ID), true);
+
       // 3. Spoken visual question attaches the live frame + UNTRUSTED CAMERA FRAME notice
       await bridge.handleVoiceTranscript({
         guildId: GUILD_ID,
@@ -590,6 +596,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       await new Promise((r) => setTimeout(r, 40));
 
       assert.equal(fastCalls.length, 1);
+      assert.match(fastCalls[0].prompt, /camera: LIVE/);
       assert.match(fastCalls[0].prompt, /UNTRUSTED CAMERA FRAME/);
       assert.equal(fastCalls[0].images?.length, 1);
       assert.equal(fastCalls[0].images?.[0].mimeType, "image/jpeg");
@@ -604,6 +611,8 @@ describe("VisionRelayManager & VC vision integration", () => {
         isBot: false,
       });
       assert.equal(relay.hasActiveCamera(GUILD_ID), false);
+      assert.equal(relay.isCameraLive(GUILD_ID), false);
+      pageSse.abort();
     } finally {
       bridge.stop();
       await relay.close();

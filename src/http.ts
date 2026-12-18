@@ -431,7 +431,7 @@ export async function startDiscordHttpServer(
             void client
               .sendMessage(
                 info.voiceChannelId,
-                `-# 📷 Vision paired for <@${info.userId}>. Once the preview is live, ask Teto to look. Say "disconnect my camera" or leave VC to stop.`,
+                `-# 📷 Camera connected for <@${info.userId}>. Ask Teto to look anytime. Say "disconnect my camera" or leave VC to stop.`,
                 { silent: true, repliedUser: false },
               )
               .catch(() => {});
