@@ -1325,6 +1325,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         const turnsBefore = turnCount();
         const blocked = await ask("600000000000000604", "do something risky");
         assert.match(blocked[0]?.content ?? "", /`gemini-4-neon` isn't available in main chat/);
+        // The reason is code-formatted once, never with nested backticks.
+        assert.match(blocked[0]?.content ?? "", /- Error: `Model gemini-4-neon is missing from the Copilot model list\.`/);
         assert.match(blocked[0]?.content ?? "", /\*\*Available Models \(2\)\*\*/);
         assert.equal(turnCount(), turnsBefore);
         bridge.handleEvent(makeEvent("600000000000000605", `<@${BOT_ID}> !nuke`), BOT_ID);

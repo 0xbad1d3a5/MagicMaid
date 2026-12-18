@@ -724,7 +724,7 @@ export class ModelController {
     const text = [
       `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}**, so ${notRun}.`,
       "- Copilot isn't offering this model to this account right now (policy change or retirement).",
-      `- Error: \`${cleanReason.slice(0, 180)}\``,
+      `- Error: \`${cleanReason.replace(/`/g, "").slice(0, 180)}\``,
       "",
       ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
       "",
@@ -797,7 +797,7 @@ export class ModelController {
         event.channel_id,
         event.id,
         statusMessageId,
-        `⚠️ **Model refresh failed** for ${scopeLabel}: \`${(refresh.lastError ?? "no models reported").slice(0, 220)}\``,
+        `⚠️ **Model refresh failed** for ${scopeLabel}: \`${(refresh.lastError ?? "no models reported").replace(/`/g, "").slice(0, 220)}\``,
       );
       return;
     }
