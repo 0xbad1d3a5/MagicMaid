@@ -825,7 +825,8 @@ export class StatusDashboard {
         userUsage && (userUsage.aiCredits > 0 || userUsage.apiCalls > 0)
           ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
           : "";
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${usageSuffix}`;
+      const missingModelSuffix = u.model_outage ? " · ⚠️" : "";
+      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${usageSuffix}${missingModelSuffix}`;
 
       const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
       const ownerDefaultModel = u.model ?? null;
