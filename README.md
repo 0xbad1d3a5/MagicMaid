@@ -209,6 +209,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
 - `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
   - Ordinary thread messages check the thread's own model and worker. An unavailable main model does not block a thread configured with an available model, and switching a thread does not reset main's outage.
+  - Main chat and each thread handle an unavailable model the same way. Teto refreshes that chat's model list (up to 2 worker restarts), pauses only that chat, and lists the available models. Later messages get the saved notice and re-check at most every 30 seconds. Main chat's pause also blocks `!nuke`. Before each message, Teto confirms Copilot actually switched the chat to its model.
 - `@Bot !model refresh` — Restarts the Copilot ACP worker for the current chat (main or thread) to re-fetch the available model list, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it.
 - `@Bot !stop` (or `!cancel`) — Immediately cancels your in-flight turn and deletes its `⏳` progress message.
 - `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.

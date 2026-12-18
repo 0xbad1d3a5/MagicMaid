@@ -55,11 +55,8 @@ import {
   type UserRuntime,
 } from "./bridge-helpers.js";
 import {
-  buildModelDiagnosticPrompt,
-  collectRecentCopilotLogDiagnostics,
   isModelUnavailableError,
   isModelUnavailableReplyText,
-  pickBestAvailableModel,
   type ModelOutageState,
 } from "./bridge-model-health.js";
 import { ModelController } from "./bridge-models.js";
@@ -120,16 +117,13 @@ import {
 
 export {
   buildCopilotCliArgs,
-  buildModelDiagnosticPrompt,
   buildSanitizedChildEnv,
-  collectRecentCopilotLogDiagnostics,
   extractConciseSentences,
   formatBridgePrompt,
   formatFairNukeTranscript,
   formatProgressMessage,
   isModelUnavailableError,
   isModelUnavailableReplyText,
-  pickBestAvailableModel,
   resolveCopilotCliInvocation,
   resolveRolePermissions,
   resolveSandboxMcpScriptPath,
@@ -292,10 +286,7 @@ export class CopilotBridge {
 
     this.modelController = new ModelController({
       config: this.config,
-      cliRunner: this.cliRunner,
       tokenProvider: this.tokenProvider,
-      baseEnv: this.baseEnv,
-      copilotLogsDir: options.copilotLogsDir,
       modelRefreshCooldownMs,
       modelRestartAttempts,
       modelRestartDelayMs,
@@ -387,7 +378,8 @@ export class CopilotBridge {
       getUnavailableModel: (rt, threadEntry) => {
         const model = this.modelController.getEffectiveModelSettings(rt, threadEntry).model;
         if (!model || model.toLowerCase() === "auto") return null;
-        if (!threadEntry && rt.modelOutage?.favoredModel.toLowerCase() === model.toLowerCase()) {
+        const holder = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : rt;
+        if (holder?.modelOutage?.favoredModel.toLowerCase() === model.toLowerCase()) {
           return model;
         }
         const catalog = this.modelController.getAvailableModelCatalog(rt, threadEntry ?? null);
@@ -453,7 +445,7 @@ export class CopilotBridge {
         actionKind,
       ) =>
         this.modelController.handleModelOutage(
-          rt,
+          { runtime: rt },
           channelId,
           triggerMessageId,
           favoredModel,
@@ -593,7 +585,6 @@ export class CopilotBridge {
               favored_model: u.modelOutage.favoredModel,
               reason: u.modelOutage.reason,
               available_models: [...u.modelOutage.availableModels],
-              diagnostic_model: u.modelOutage.diagnosticModel,
             }
           : null,
       };
@@ -2627,10 +2618,10 @@ export class CopilotBridge {
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
-    // Only main chat is subject to the main worker's outage and recovery cooldown.
-    if (!scheduledContext && !threadRuntime) {
+    // Each chat (main or thread) answers from its own saved outage; scheduled runs have their own fallback.
+    if (!scheduledContext) {
       const gate = await this.modelController.guardModelHealthBeforeAction(
-        runtime, event.channel_id, event.id, "chat", null,
+        runtime, event.channel_id, event.id, "chat", null, threadRuntime,
       );
       if (!gate.ok) return;
     }
@@ -2732,8 +2723,9 @@ export class CopilotBridge {
       let rawOutput = "";
 
       if (useAcp && lane.acpClient) {
-        if (threadRuntime && !scheduledContext) {
-          await this.modelController.ensureThreadModel(lane.acpClient, threadEntry?.session_id ?? null, settings);
+        if (!scheduledContext) {
+          const preferredSessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
+          await this.modelController.ensureLaneModel(lane.acpClient, preferredSessionId, settings);
           abortController.signal.throwIfAborted();
         }
         const downloadedImages = await downloadDiscordImagesForAcp(
@@ -2945,28 +2937,15 @@ export class CopilotBridge {
     reason: string;
   }): Promise<void> {
     const { runtime, threadRuntime, channelId, triggerMessageId, progressMessageId, reason } = params;
-    if (threadRuntime) {
-      const threadEntry = this.threads.sessions.get(threadRuntime.threadId);
-      const favoredModel =
-        this.modelController.getEffectiveModelSettings(runtime, threadEntry).model ??
-        "configured default";
-      await this.modelController.handleThreadModelUnavailable({
-        runtime,
-        threadRuntime,
-        threadEntry,
-        channelId,
-        triggerMessageId,
-        favoredModel,
-        reason,
-        progressMessageId,
-      });
-      return;
-    }
+    const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
+    const favoredModel =
+      this.modelController.getEffectiveModelSettings(runtime, threadEntry).model ??
+      "configured default";
     await this.modelController.handleModelOutage(
-      runtime,
+      { runtime, threadRuntime },
       channelId,
       triggerMessageId,
-      runtime.activeModel ?? "configured default",
+      favoredModel,
       reason,
       progressMessageId,
       "chat",

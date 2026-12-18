@@ -619,6 +619,7 @@ export class ThreadController {
         activeTurn: null,
         idleTimer: null,
         lastError: null,
+        modelOutage: null,
       };
       this.runtimes.set(threadId, tr);
     }

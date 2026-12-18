@@ -16,7 +16,6 @@ import {
   CopilotBridge,
   isModelUnavailableError,
   isModelUnavailableReplyText,
-  pickBestAvailableModel,
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -1217,24 +1216,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       ),
       false,
     );
-    assert.equal(
-      pickBestAvailableModel(["auto", "gpt-5.3-codex", "gemini-4-neon"], ["gemini-4-neon"]),
-      "gpt-5.3-codex",
-    );
-    assert.equal(pickBestAvailableModel(["auto"], ["gemini-4-neon"]), "auto");
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-outage-"));
     try {
       const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
       const statePath = path.join(tmpDir, "fake-acp-state.json");
-      const fakeLogsDir = path.join(tmpDir, "copilot-logs");
-      mkdirSync(fakeLogsDir, { recursive: true });
-      writeFileSync(
-        path.join(fakeLogsDir, "process-test.log"),
-        "2026-12-10T17:03:31Z [WARNING] server policy fetch failed (Server returned 503)\n" +
-          "2026-12-10T17:26:35Z [WARNING] picker_models: 2\n",
-        "utf8",
-      );
 
       // Start with favored model gemini-4-neon present in catalog
       writeFileSync(
@@ -1262,7 +1248,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         };
       };
 
-      const diagnosticCalls: Array<{ model: string; prompt: string; args: string[] }> = [];
+      const cliCalls: string[][] = [];
       const config: CopilotBridgeConfig = {
         enabled: true,
         mode: "acp",
@@ -1286,21 +1272,13 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const bridge = new CopilotBridge({
         config,
         client,
-        copilotLogsDir: fakeLogsDir,
         modelRestartAttempts: 2,
         modelRestartDelayMs: 10,
         modelRefreshCooldownMs: 0,
         onLog: (m) => logs.push(m),
         cliRunner: async (req) => {
-          const model = req.args[req.args.indexOf("--model") + 1] ?? "";
-          const prompt = req.args[req.args.indexOf("-p") + 1] ?? "";
-          diagnosticCalls.push({ model, prompt, args: req.args });
-          return {
-            stdout: "- GitHub returned 503 during policy refresh, shrinking picker_models to 2.\n- gemini-4-neon is temporarily missing; wait for recovery.",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          };
+          cliCalls.push(req.args);
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
         },
       });
 
@@ -1334,26 +1312,22 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         );
         assert.ok(statusDuringOutage.users[0].model_outage);
         assert.equal(statusDuringOutage.users[0].model_outage?.favored_model, "gemini-4-neon");
-        assert.equal(statusDuringOutage.users[0].model_outage?.diagnostic_model, "gpt-5.3-codex");
 
         // Status message is posted first, then edited in place with the full report
         const replies601 = sent.filter((m) => m.replyToMessageId === "600000000000000601");
         assert.equal(replies601.length, 1);
-        assert.match(replies601[0].content, /Favored model `gemini-4-neon` stopped responding/i);
+        assert.match(replies601[0].content, /`gemini-4-neon` isn't available in main chat/);
+        assert.match(replies601[0].content, /Refreshing the Copilot model list/);
         const edits601 = sent.filter((m) => m.editedMessageId === replies601[0].id);
         assert.equal(edits601.length, 1);
-        assert.match(edits601[0].content, /Favored model `gemini-4-neon` is still unavailable/);
-        assert.match(edits601[0].content, /Diagnostic \(via `gpt-5\.3-codex`, read-only\)/i);
+        assert.match(edits601[0].content, /`gemini-4-neon` isn't available in main chat\*\*: main chat and `!nuke` are \*\*paused\*\*/);
+        assert.match(edits601[0].content, /policy change or retirement/);
+        assert.doesNotMatch(edits601[0].content, /Diagnostic/i);
         assert.match(edits601[0].content, /\*\*Available Models \(2\)\*\*/);
         assert.match(edits601[0].content, /\*\*OpenAI:\*\* `gpt-5\.3-codex`/);
 
-        // Diagnostic CLI ran ONLY on best available model (gpt-5.3-codex) with zero tools and recent log excerpt
-        assert.equal(diagnosticCalls.length, 1);
-        assert.equal(diagnosticCalls[0].model, "gpt-5.3-codex");
-        assert.equal(diagnosticCalls[0].args.includes("--disable-builtin-mcps"), true);
-        assert.equal(diagnosticCalls[0].args.includes("--deny-tool"), true);
-        assert.match(diagnosticCalls[0].prompt, /Server returned 503/);
-        assert.doesNotMatch(diagnosticCalls[0].prompt, /SIMULATE_MODEL_400/);
+        // No separate diagnostic model run
+        assert.equal(cliCalls.length, 0);
 
         // A thread with its own working model must not consult or clear main's outage.
         const threadId = "910000000000000078";
@@ -1417,7 +1391,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           bridge.getStatus().session_id!
         ].turns;
         assert.equal(turnsAfterBlocked, turnsBefore);
-        assert.equal(diagnosticCalls.length, 1);
+        assert.equal(cliCalls.length, 0);
 
         // 4. Simulate GitHub recovering (gemini-4-neon returns to catalog): next message refreshes ACP, clears outage, and runs!
         const recoveredState = JSON.parse(readFileSync(statePath, "utf8"));
@@ -1528,15 +1502,15 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         const replies = sent.filter((m) => m.replyToMessageId === "760000000000000002");
         assert.equal(replies.length, 1, JSON.stringify(replies));
-        assert.match(replies[0].content, /Model `claude-sonnet-5\.5` isn't available for this thread/);
+        assert.match(replies[0].content, /`claude-sonnet-5\.5` isn't available in this thread/);
         assert.match(replies[0].content, /Refreshing the Copilot model list/);
         const edits = sent.filter((m) => m.editedMessageId === replies[0].id);
         assert.equal(edits.length, 1);
         const report = edits[0].content;
-        assert.match(report, /isn't available for this thread/);
+        assert.match(report, /isn't available in this thread\*\*: this thread is \*\*paused\*\*/);
         assert.match(report, /\*\*Available Models \(2\)\*\*/);
         assert.match(report, /`gpt-5\.3-codex`/);
-        assert.match(report, /Switch this thread with `!model <name>`/);
+        assert.match(report, /switch with `!model <name>`/);
 
         // Only the thread worker restarted; main is untouched and not paused
         const threadPidAfter = bridge.getThreadRuntimeStatus(THREAD)?.pid;
@@ -1546,11 +1520,12 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(bridge.getStatus().users[0].model_outage, null);
         assert.equal(diagnosticCalls.length, 0);
 
-        // Main's cached catalog still has Sonnet, but the refreshed thread no longer does.
+        // The thread remembers its outage: the next message gets the saved notice without another restart.
         bridge.handleEvent(makeEv("760000000000000003", `<@${BOT_ID}> still unavailable`, THREAD), BOT_ID);
         await bridge.waitForIdle();
         const warning = sent.find((m) => m.replyToMessageId === "760000000000000003");
-        assert.match(warning?.content ?? "", /isn't available for this thread/);
+        assert.match(warning?.content ?? "", /isn't available in this thread/);
+        assert.equal(bridge.getThreadRuntimeStatus(THREAD)?.pid, threadPidAfter);
         assert.equal(bridge.getStatus().acp_pid, pidMain);
         assert.equal(bridge.getStatus().users[0].model_outage, null);
       } finally {

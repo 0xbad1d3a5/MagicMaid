@@ -709,7 +709,7 @@ export class NukeController {
           );
         } catch (err) {
           if (err instanceof ModelUnavailableError) {
-            // Abort !nuke BEFORE touching the channel and run recovery + model diagnostics
+            // Abort !nuke BEFORE touching the channel and refresh the model list
             if (ackMessageId && this.deps.client.deleteMessage) {
               await this.deps.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
               ackMessageId = undefined;
@@ -2370,8 +2370,6 @@ export class NukeController {
             lastRefreshAttemptAt: 0,
             restartAttempts: 0,
             availableModels: runtime.acpClient?.getAvailableModels?.() ?? [],
-            diagnosticModel: null,
-            diagnosticSummary: null,
           };
         }
         return `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${cleanReason}\`). Normal chats & \`!nuke\` are paused until model availability recovers.`;

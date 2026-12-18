@@ -77,7 +77,6 @@ export const MAX_NUKE_CARRY_OVER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB per at
 export const DEFAULT_MODEL_REFRESH_COOLDOWN_MS = 30_000;
 export const DEFAULT_MODEL_RESTART_ATTEMPTS = 2;
 export const DEFAULT_MODEL_RESTART_DELAY_MS = 2_000;
-export const MODEL_DIAGNOSTIC_TIMEOUT_MS = 30_000;
 export const DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes
 export const DEFAULT_THREAD_BANNER_OPENING_WAIT_MS = 2_000;
 export const REPOSTER_WEBHOOK_NAME = "Teto Thread Reposter";
@@ -141,7 +140,6 @@ export interface CopilotBridgeUserStatus {
     favored_model: string;
     reason: string;
     available_models: string[];
-    diagnostic_model: string | null;
   } | null;
 }
 
@@ -268,7 +266,6 @@ export interface CopilotBridgeOptions {
   modelRefreshCooldownMs?: number;
   modelRestartAttempts?: number;
   modelRestartDelayMs?: number;
-  copilotLogsDir?: string;
   baseEnv?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
   tablePngRenderer?: TablePngRenderer;
@@ -369,6 +366,7 @@ export interface ThreadRuntime extends ExecutionLane {
   userId: string;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastError: string | null;
+  modelOutage: ModelOutageState | null;
 }
 
 export interface UserRuntime extends ExecutionLane {
