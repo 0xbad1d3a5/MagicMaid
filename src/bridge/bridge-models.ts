@@ -9,7 +9,6 @@ import {
 import {
   isModelUnavailableError,
   isModelUnavailableReplyText,
-  type ModelOutageState,
 } from "./bridge-model-health.js";
 import type { PersistedThreadSession } from "./bridge-store.js";
 import {
@@ -142,9 +141,8 @@ export interface OutageScope {
 export interface ModelControllerDeps {
   readonly config: CopilotBridgeConfig;
   readonly tokenProvider?: () => string | undefined;
-  readonly modelRefreshCooldownMs: number;
-  readonly modelRestartAttempts: number;
-  readonly modelRestartDelayMs: number;
+  /** Deletes Copilot CLI's disposable on-disk caches before a model-list refresh. */
+  clearCopilotCaches?(): void;
   readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
   readonly threadSessions: ReadonlyMap<string, PersistedThreadSession>;
   readonly threadRuntimes: ReadonlyMap<string, ThreadRuntime>;
@@ -357,7 +355,6 @@ export class ModelController {
         threadEntry.context_tier = runtime.activeContextTier;
         this.deps.persistThreadSessions();
         const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
-        if (tr) tr.modelOutage = null;
         if (tr?.acpClient) {
           this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
         }
@@ -380,7 +377,6 @@ export class ModelController {
       runtime.activeReasoningEffort = this.deps.config.reasoningEffort ?? null;
       runtime.activeContextTier = this.deps.config.contextTier ?? null;
       runtime.hasCustomSettings = false;
-      runtime.modelOutage = null;
       this.deps.persistAllSettings();
       if (runtime.acpClient) {
         this.deps.enqueueUser(runtime, { kind: "apply_settings" });
@@ -481,7 +477,6 @@ export class ModelController {
       threadEntry.context_tier = nextContext;
       this.deps.persistThreadSessions();
       const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
-      if (tr) tr.modelOutage = null;
       if (tr?.acpClient) {
         this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
       }
@@ -503,7 +498,6 @@ export class ModelController {
     runtime.activeReasoningEffort = nextEffort;
     runtime.activeContextTier = nextContext;
     runtime.hasCustomSettings = true;
-    runtime.modelOutage = null;
     this.deps.persistAllSettings();
     if (runtime.acpClient) {
       this.deps.enqueueUser(runtime, { kind: "apply_settings" });
@@ -655,127 +649,93 @@ export class ModelController {
     }
   }
 
-  private async attemptAcpPolicyRefresh(
+  /** Restarts the chat's worker once so it fetches Copilot's model list live. */
+  private async refreshModelList(
     runtime: UserRuntime,
-    favoredModel: string,
-    maxAttempts: number,
     target?: {
       acp: AcpClientLike | null;
       sessionId: string | null;
       onSessionId: (sessionId: string) => void;
     },
-  ): Promise<{
-    recovered: boolean;
-    availableModels: string[];
-    attemptsMade: number;
-    lastError: string | null;
-  }> {
+  ): Promise<{ availableModels: string[]; lastError: string | null }> {
     const acp = target ? target.acp : runtime.acpClient;
     if (!acp || this.deps.config.mode !== "acp" || typeof acp.restart !== "function") {
-      return {
-        recovered: false,
-        availableModels: [],
-        attemptsMade: 0,
-        lastError: "ACP mode is not active; cannot restart ACP process.",
-      };
+      return { availableModels: [], lastError: "ACP mode is not active; cannot restart ACP process." };
     }
-
-    let attemptsMade = 0;
-    let availableModels: string[] = [];
-    let lastError: string | null = null;
-    const targetLower = favoredModel.trim().toLowerCase();
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (this.deps.isDisposed()) {
-        break;
-      }
-      attemptsMade = attempt;
-      try {
-        const currentSessionId = target ? target.sessionId : runtime.sessionId;
-        const res = await acp.restart(currentSessionId);
-        if (res.sessionId && res.sessionId !== currentSessionId) {
-          if (target) {
-            target.sessionId = res.sessionId;
-            target.onSessionId(res.sessionId);
-          } else {
-            runtime.sessionId = res.sessionId;
-            this.deps.persistAllSessions();
-          }
+    // Copilot CLI caches account info and enterprise settings on disk; drop them so nothing is stale.
+    this.deps.clearCopilotCaches?.();
+    try {
+      const currentSessionId = target ? target.sessionId : runtime.sessionId;
+      const res = await acp.restart(currentSessionId);
+      if (res.sessionId && res.sessionId !== currentSessionId) {
+        if (target) {
+          target.onSessionId(res.sessionId);
+        } else {
+          runtime.sessionId = res.sessionId;
+          this.deps.persistAllSessions();
         }
-        availableModels = res.availableModels;
-        lastError = null;
-        const found = availableModels.some((m) => m.trim().toLowerCase() === targetLower);
-        this.deps.log(
-          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts}: ${availableModels.length} model(s) visible, favored=${favoredModel} (${found ? "AVAILABLE" : "MISSING"})`,
-        );
-        if (found) {
-          return { recovered: true, availableModels, attemptsMade, lastError: null };
-        }
-      } catch (err) {
-        lastError = redactToken(
-          err instanceof Error ? err.message : String(err),
-          this.deps.tokenProvider?.(),
-        ).slice(0, 260);
-        this.deps.log(
-          `[user:${runtime.userId}] ACP policy-refresh restart ${attempt}/${maxAttempts} failed: ${lastError}`,
-        );
       }
-
-      if (attempt < maxAttempts && this.deps.modelRestartDelayMs > 0 && !this.deps.isDisposed()) {
-        await new Promise((r) => setTimeout(r, this.deps.modelRestartDelayMs));
-      }
+      this.deps.log(`[user:${runtime.userId}] Model list refreshed: ${res.availableModels.length} model(s) visible`);
+      return { availableModels: res.availableModels, lastError: null };
+    } catch (err) {
+      const lastError = redactToken(
+        err instanceof Error ? err.message : String(err),
+        this.deps.tokenProvider?.(),
+      ).slice(0, 260);
+      this.deps.log(`[user:${runtime.userId}] Model list refresh failed: ${lastError}`);
+      return { availableModels: [], lastError };
     }
-
-    return { recovered: false, availableModels, attemptsMade, lastError };
   }
 
-  /** Main chat's outage lives on the user runtime; each thread keeps its own. */
-  private outageHolder(scope: OutageScope): UserRuntime | ThreadRuntime {
-    return scope.threadRuntime ?? scope.runtime;
+  /** The chat's model when Copilot's current list for that chat doesn't include it. */
+  getUnavailableModel(runtime: UserRuntime, threadEntry?: PersistedThreadSession | null): string | null {
+    const model = this.getEffectiveModelSettings(runtime, threadEntry).model;
+    if (!model) return null;
+    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+    const listed = catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase());
+    return catalog.length > 0 && !listed ? model : null;
   }
 
-  private outageRefreshTarget(scope: OutageScope):
-    | { acp: AcpClientLike | null; sessionId: string | null; onSessionId: (sessionId: string) => void }
-    | undefined {
-    const tr = scope.threadRuntime;
-    if (!tr) return undefined;
-    const entry = this.deps.threadSessions.get(tr.threadId) ?? null;
-    return {
-      acp: tr.acpClient,
-      sessionId: entry?.session_id ?? null,
-      onSessionId: (sessionId) => {
-        if (entry) {
-          entry.session_id = sessionId;
-          this.deps.persistThreadSessions();
-        }
-      },
-    };
-  }
-
-  private formatOutageReply(
-    outage: ModelOutageState,
+  /** Explains why the chat's model can't run and what's available. Nothing is retried or remembered. */
+  async reportModelUnavailable(
+    scope: OutageScope,
+    channelId: string,
+    triggerMessageId: string,
+    favoredModel: string,
+    reason: string,
+    progressMessageId: string | null,
     actionKind: "chat" | "nuke",
-    refreshedNow: boolean,
-    isThread: boolean,
-  ): string {
-    const scopeLabel = isThread ? "this thread" : "main chat";
-    const paused =
-      actionKind === "nuke"
-        ? "`!nuke` was **not** run (channel untouched)"
-        : isThread
-          ? "this thread is **paused**"
-          : "main chat and `!nuke` are **paused**";
-    const modelLines = formatAvailableModelsList(outage.availableModels, null);
-    return [
-      `⚠️ **\`${outage.favoredModel}\` isn't available in ${scopeLabel}**: ${paused}.`,
+  ): Promise<void> {
+    const holder = scope.threadRuntime ?? scope.runtime;
+    const threadEntry = scope.threadRuntime
+      ? this.deps.threadSessions.get(scope.threadRuntime.threadId) ?? null
+      : null;
+    const scopeLabel = scope.threadRuntime ? "this thread" : "main chat";
+    const logLabel = scope.threadRuntime
+      ? `[user:${scope.runtime.userId}/thread:${scope.threadRuntime.threadId}]`
+      : `[user:${scope.runtime.userId}]`;
+    const cleanReason = redactToken(reason, this.deps.tokenProvider?.()).slice(0, 220);
+    holder.lastError = `Model unavailable (${favoredModel}): ${cleanReason}`;
+    this.deps.log(`${logLabel} Model ${favoredModel} unavailable: ${cleanReason}`);
+
+    const notRun =
+      actionKind === "nuke" ? "`!nuke` was **not** run (channel untouched)" : "nothing was run";
+    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null);
+    const text = [
+      `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}**, so ${notRun}.`,
       "- Copilot isn't offering this model to this account right now (policy change or retirement).",
-      `- Error: \`${outage.reason.slice(0, 180)}\``,
-      ...(refreshedNow ? ["- Refreshed the Copilot model list and it's still missing."] : []),
+      `- Error: \`${cleanReason.slice(0, 180)}\``,
       "",
       ...(modelLines.length > 0 ? modelLines : ["**Available Models:** _none reported_"]),
       "",
-      "I'll re-check on your next message here. To continue now, switch with `!model <name>` and resend.",
+      "Switch with `!model <name>` and resend, or run `!model refresh` to re-check the list.",
     ].join("\n");
+    await this.deps.postFinalChunks(
+      channelId,
+      triggerMessageId,
+      progressMessageId,
+      splitDiscordMessage(text, MAX_MESSAGE_LENGTH),
+    );
   }
 
   /** Replaces the "Refreshing…" status message in place with the final result (overflow chunks follow as replies). */
@@ -816,10 +776,8 @@ export class ModelController {
       `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
     ]);
 
-    const refresh = await this.attemptAcpPolicyRefresh(
+    const refresh = await this.refreshModelList(
       runtime,
-      current.model ?? "auto",
-      1,
       threadRuntime
         ? {
             acp: threadRuntime.acpClient,
@@ -848,11 +806,7 @@ export class ModelController {
     const isMissing = (model: string | null | undefined): model is string =>
       Boolean(model && model.trim() && !available.has(model.trim().toLowerCase()));
 
-    const outageHolder = threadRuntime ?? runtime;
-    if (outageHolder.modelOutage && !isMissing(outageHolder.modelOutage.favoredModel)) {
-      outageHolder.modelOutage = null;
-      outageHolder.lastError = null;
-    }
+    (threadRuntime ?? runtime).lastError = null;
 
     const lines = [
       `🔄 **Refreshed the Copilot model list** for ${scopeLabel}.`,
@@ -881,82 +835,7 @@ export class ModelController {
     await this.replaceStatusMessage(event.channel_id, event.id, statusMessageId, lines.join("\n"));
   }
 
-  async handleModelOutage(
-    scope: OutageScope,
-    channelId: string,
-    triggerMessageId: string,
-    favoredModel: string,
-    reason: string,
-    progressMessageId: string | null,
-    actionKind: "chat" | "nuke",
-  ): Promise<"recovered" | "outage"> {
-    const holder = this.outageHolder(scope);
-    const isThread = Boolean(scope.threadRuntime);
-    const scopeLabel = isThread ? "this thread" : "main chat";
-    const logLabel = isThread
-      ? `[user:${scope.runtime.userId}/thread:${scope.threadRuntime!.threadId}]`
-      : `[user:${scope.runtime.userId}]`;
-    const cleanReason = redactToken(reason, this.deps.tokenProvider?.()).slice(0, 220);
-    holder.lastError = `Model unavailable (${favoredModel}): ${cleanReason}`;
-    this.deps.log(`${logLabel} Model ${favoredModel} unavailable: ${cleanReason}`);
-
-    const statusMessageId = await this.deps.postFinalChunks(
-      channelId,
-      triggerMessageId,
-      progressMessageId,
-      [
-        `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}** (\`${cleanReason}\`).\nNothing was run. Refreshing the Copilot model list…`,
-      ],
-    );
-
-    const refresh = await this.attemptAcpPolicyRefresh(
-      scope.runtime,
-      favoredModel,
-      this.deps.modelRestartAttempts,
-      this.outageRefreshTarget(scope),
-    );
-
-    if (refresh.recovered) {
-      holder.modelOutage = null;
-      holder.lastError = null;
-      const retryHint = actionKind === "nuke" ? "re-run `!nuke`" : "resend your message";
-      await this.replaceStatusMessage(
-        channelId,
-        triggerMessageId,
-        statusMessageId,
-        `✅ Refreshed the Copilot model list (${refresh.availableModels.length} models): **\`${favoredModel}\` is available again.** Please ${retryHint}.`,
-      );
-      return "recovered";
-    }
-
-    const threadEntry = scope.threadRuntime
-      ? this.deps.threadSessions.get(scope.threadRuntime.threadId) ?? null
-      : null;
-    const outage: ModelOutageState = {
-      favoredModel,
-      reason: cleanReason,
-      detectedAt: new Date().toISOString(),
-      lastRefreshAttemptAt: Date.now(),
-      restartAttempts: refresh.attemptsMade,
-      availableModels:
-        refresh.availableModels.length > 0
-          ? refresh.availableModels
-          : this.getAvailableModelCatalog(scope.runtime, threadEntry),
-    };
-    holder.modelOutage = outage;
-    await this.replaceStatusMessage(
-      channelId,
-      triggerMessageId,
-      statusMessageId,
-      this.formatOutageReply(outage, actionKind, true, isThread),
-    );
-    return "outage";
-  }
-
-  /**
-   * Runs before every non-scheduled prompt (main chat or thread) and `!nuke`: answers from the saved
-   * outage while it's fresh, re-checks after the cooldown, and catches a model missing from the catalog.
-   */
+  /** Runs before every non-scheduled prompt (main chat or thread) and `!nuke`. */
   async guardModelHealthBeforeAction(
     runtime: UserRuntime,
     channelId: string,
@@ -966,90 +845,36 @@ export class ModelController {
     threadRuntime?: ThreadRuntime | null,
   ): Promise<{ ok: boolean }> {
     const scope: OutageScope = { runtime, threadRuntime };
-    const holder = this.outageHolder(scope);
-    const isThread = Boolean(threadRuntime);
-    const acp = threadRuntime ? threadRuntime.acpClient : runtime.acpClient;
-
-    if (holder.modelOutage) {
-      const outage = holder.modelOutage;
-      const elapsed = Date.now() - outage.lastRefreshAttemptAt;
-      if (elapsed >= this.deps.modelRefreshCooldownMs && acp && this.deps.config.mode === "acp") {
-        const refresh = await this.attemptAcpPolicyRefresh(
-          runtime,
-          outage.favoredModel,
-          1,
-          this.outageRefreshTarget(scope),
-        );
-        outage.lastRefreshAttemptAt = Date.now();
-        outage.restartAttempts += refresh.attemptsMade;
-        if (refresh.availableModels.length > 0 || !refresh.lastError) {
-          outage.availableModels = refresh.availableModels;
-        }
-        if (refresh.recovered) {
-          holder.modelOutage = null;
-          holder.lastError = null;
-          if (actionKind === "nuke") {
-            await this.deps.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
-              `✅ Refreshed the Copilot model list: **\`${outage.favoredModel}\` is available again.** Re-run \`!nuke\` to proceed.`,
-            ]);
-            return { ok: false };
-          }
-          return { ok: true };
-        }
-        await this.deps.postFinalChunks(
-          channelId,
-          triggerMessageId,
-          progressMessageId,
-          splitDiscordMessage(this.formatOutageReply(outage, actionKind, true, isThread), MAX_MESSAGE_LENGTH),
-        );
-        return { ok: false };
-      }
-
-      await this.deps.postFinalChunks(
+    const threadEntry = threadRuntime ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null : null;
+    const missing = this.getUnavailableModel(runtime, threadEntry);
+    if (missing) {
+      await this.reportModelUnavailable(
+        scope,
         channelId,
         triggerMessageId,
+        missing,
+        `Model \`${missing}\` is missing from the Copilot model list.`,
         progressMessageId,
-        splitDiscordMessage(this.formatOutageReply(outage, actionKind, false, isThread), MAX_MESSAGE_LENGTH),
+        actionKind,
       );
       return { ok: false };
     }
-
-    if (this.deps.config.mode === "acp" && acp?.connected) {
-      const available = acp.getAvailableModels?.() ?? [];
-      if (available.length > 0) {
-        const availLower = new Set(available.map((m) => m.toLowerCase()));
-        const threadEntry = threadRuntime ? this.deps.threadSessions.get(threadRuntime.threadId) : undefined;
-        const model = this.getEffectiveModelSettings(runtime, threadEntry).model;
-        if (model && !availLower.has(model.toLowerCase())) {
-          await this.handleModelOutage(
-            scope,
-            channelId,
-            triggerMessageId,
-            model,
-            `Model \`${model}\` is missing from the Copilot model catalog (${available.length} visible).`,
-            progressMessageId,
-            actionKind,
-          );
-          return { ok: false };
-        }
-        if (actionKind === "nuke" && this.deps.config.nukeSummaryEnabled) {
-          const summaryModel = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
-          if (!availLower.has(summaryModel.toLowerCase())) {
-            await this.handleModelOutage(
-              scope,
-              channelId,
-              triggerMessageId,
-              summaryModel,
-              `Summary model \`${summaryModel}\` is missing from the Copilot model catalog (${available.length} visible).`,
-              progressMessageId,
-              "nuke",
-            );
-            return { ok: false };
-          }
-        }
+    if (actionKind === "nuke" && this.deps.config.nukeSummaryEnabled) {
+      const summaryModel = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
+      const catalog = this.getAvailableModelCatalog(runtime);
+      if (catalog.length > 0 && !catalog.some((m) => m.toLowerCase() === summaryModel.toLowerCase())) {
+        await this.reportModelUnavailable(
+          scope,
+          channelId,
+          triggerMessageId,
+          summaryModel,
+          `Summary model \`${summaryModel}\` is missing from the Copilot model list.`,
+          progressMessageId,
+          "nuke",
+        );
+        return { ok: false };
       }
     }
-
     return { ok: true };
   }
 }

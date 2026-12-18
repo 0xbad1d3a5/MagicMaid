@@ -3,7 +3,6 @@ import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
 import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
 import type { TurnProgressTracker } from "./bridge-format.js";
-import type { ModelOutageState } from "./bridge-model-health.js";
 import {
   appendCopilotPolicyAndModelArgs,
   type RolePermissionProfile,
@@ -74,9 +73,6 @@ export const NUKE_SUMMARY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const NUKE_SUMMARY_TIMEOUT_MS = 45_000;
 export const MAX_NUKE_CARRY_OVER_FILES = 8;
 export const MAX_NUKE_CARRY_OVER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB per attachment
-export const DEFAULT_MODEL_REFRESH_COOLDOWN_MS = 30_000;
-export const DEFAULT_MODEL_RESTART_ATTEMPTS = 2;
-export const DEFAULT_MODEL_RESTART_DELAY_MS = 2_000;
 export const DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes
 export const DEFAULT_THREAD_BANNER_OPENING_WAIT_MS = 2_000;
 export const REPOSTER_WEBHOOK_NAME = "Teto Thread Reposter";
@@ -263,9 +259,8 @@ export interface CopilotBridgeOptions {
   clearNoticeAutoDeleteMs?: number;
   threadBannerOpeningWaitMs?: number;
   threadAcpIdleTimeoutMs?: number;
-  modelRefreshCooldownMs?: number;
-  modelRestartAttempts?: number;
-  modelRestartDelayMs?: number;
+  /** Copilot CLI cache dir cleared by `!model refresh` (null disables clearing). */
+  copilotCacheDir?: string | null;
   baseEnv?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
   tablePngRenderer?: TablePngRenderer;
@@ -366,7 +361,6 @@ export interface ThreadRuntime extends ExecutionLane {
   userId: string;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastError: string | null;
-  modelOutage: ModelOutageState | null;
 }
 
 export interface UserRuntime extends ExecutionLane {
@@ -394,7 +388,6 @@ export interface UserRuntime extends ExecutionLane {
   processedCount: number;
   lastRunAt: string | null;
   lastError: string | null;
-  modelOutage: ModelOutageState | null;
 }
 
 export interface PendingThreadBannerInit {

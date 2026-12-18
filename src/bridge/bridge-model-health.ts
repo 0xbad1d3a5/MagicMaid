@@ -1,10 +1,43 @@
-export interface ModelOutageState {
-  favoredModel: string;
-  reason: string;
-  detectedAt: string;
-  lastRefreshAttemptAt: number;
-  restartAttempts: number;
-  availableModels: string[];
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** Copilot CLI's disposable cache directory (account info, enterprise settings, experiments). */
+export function resolveCopilotCacheDir(): string {
+  if (process.platform === "win32") {
+    return path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "copilot");
+  }
+  return path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache"), "copilot");
+}
+
+/**
+ * Deletes the cached Copilot account response and enterprise managed settings so the next worker
+ * start fetches them live. Both files are documented by the CLI as safe to delete. Never throws.
+ */
+export function clearCopilotCliCaches(cacheDir: string = resolveCopilotCacheDir()): number {
+  const targets = [path.join(cacheDir, "copilot-user-cache.json")];
+  const managedDir = path.join(cacheDir, "managed-settings");
+  try {
+    if (existsSync(managedDir)) {
+      for (const name of readdirSync(managedDir)) {
+        if (name.endsWith(".json")) targets.push(path.join(managedDir, name));
+      }
+    }
+  } catch {
+    // Unreadable directory: nothing to clear.
+  }
+  let removed = 0;
+  for (const file of targets) {
+    try {
+      if (existsSync(file)) {
+        rmSync(file, { force: true });
+        removed += 1;
+      }
+    } catch {
+      // A concurrent CLI may hold the file; it will simply be refreshed on its own schedule.
+    }
+  }
+  return removed;
 }
 
 const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [

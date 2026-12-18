@@ -87,7 +87,7 @@ export interface NukeControllerDeps {
     actionKind: "chat" | "nuke",
     progressMessageId: string | null,
   ): Promise<{ ok: boolean }>;
-  handleModelOutage(
+  reportModelUnavailable(
     runtime: UserRuntime,
     channelId: string,
     triggerMessageId: string,
@@ -95,7 +95,7 @@ export interface NukeControllerDeps {
     reason: string,
     progressMessageId: string | null,
     actionKind: "chat" | "nuke",
-  ): Promise<"recovered" | "outage">;
+  ): Promise<void>;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
 }
@@ -709,12 +709,12 @@ export class NukeController {
           );
         } catch (err) {
           if (err instanceof ModelUnavailableError) {
-            // Abort !nuke BEFORE touching the channel and refresh the model list
+            // Abort !nuke BEFORE touching the channel and report the unavailable model
             if (ackMessageId && this.deps.client.deleteMessage) {
               await this.deps.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
               ackMessageId = undefined;
             }
-            await this.deps.handleModelOutage(
+            await this.deps.reportModelUnavailable(
               runtime,
               event.channel_id,
               event.id,
@@ -1003,7 +1003,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript, runtime);
+          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
           await this.deps.client.editMessage(
             result.new_channel_id,
             summaryPlaceholderId,
@@ -1167,7 +1167,7 @@ export class NukeController {
               await this.deps.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
               ackMessageId = undefined;
             }
-            await this.deps.handleModelOutage(
+            await this.deps.reportModelUnavailable(
               runtime,
               event.channel_id,
               event.id,
@@ -1347,7 +1347,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript, runtime);
+          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
           await this.deps.client.editMessage(created.id, summaryPlaceholderId, summaryMessage);
         } catch (err) {
           this.deps.log(
@@ -2279,10 +2279,7 @@ export class NukeController {
     return posts;
   }
 
-  private async buildNukeSummaryMessage(
-    transcript: string,
-    runtime?: UserRuntime,
-  ): Promise<string> {
+  private async buildNukeSummaryMessage(transcript: string): Promise<string> {
     if (!transcript.trim()) {
       return `${NUKE_SUMMARY_HEADER}\nWelcome back, Goshujin-sama! All clean and fresh—nothing much happened since the last tidy-up, so I just kept the parlor spotless and the tea warm for you. 🫖✨`;
     }
@@ -2362,17 +2359,7 @@ export class NukeController {
         isModelUnavailableReplyText(rawSummary)
       ) {
         const cleanReason = combinedErr.split(/\r?\n/)[0]?.slice(0, 220) || rawSummary;
-        if (runtime) {
-          runtime.modelOutage = {
-            favoredModel: runtime.activeModel ?? model,
-            reason: cleanReason,
-            detectedAt: new Date().toISOString(),
-            lastRefreshAttemptAt: 0,
-            restartAttempts: 0,
-            availableModels: runtime.acpClient?.getAvailableModels?.() ?? [],
-          };
-        }
-        return `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${cleanReason}\`). Normal chats & \`!nuke\` are paused until model availability recovers.`;
+        return `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${cleanReason}\`). Switch the summary model or run \`!model refresh\` to re-check the list.`;
       }
 
       if (!res.timedOut && res.exitCode === 0 && rawSummary.length > 0) {

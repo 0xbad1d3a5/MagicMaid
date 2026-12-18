@@ -25,9 +25,6 @@ import {
 } from "./bridge-format.js";
 import {
   buildCopilotCliArgs,
-  DEFAULT_MODEL_REFRESH_COOLDOWN_MS,
-  DEFAULT_MODEL_RESTART_ATTEMPTS,
-  DEFAULT_MODEL_RESTART_DELAY_MS,
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
   DEFAULT_TYPING_INTERVAL_MS,
@@ -55,9 +52,9 @@ import {
   type UserRuntime,
 } from "./bridge-helpers.js";
 import {
+  clearCopilotCliCaches,
   isModelUnavailableError,
   isModelUnavailableReplyText,
-  type ModelOutageState,
 } from "./bridge-model-health.js";
 import { ModelController } from "./bridge-models.js";
 import { NukeController } from "./bridge-nuke.js";
@@ -140,7 +137,6 @@ export {
   type CopilotCliRunner,
   type CopilotCliRunRequest,
   type CopilotCliRunResult,
-  type ModelOutageState,
   type NukeSnapshotMessage,
   type PersistedProgressEntry,
   type ProgressState,
@@ -217,16 +213,6 @@ export class CopilotBridge {
       0,
       options.threadAcpIdleTimeoutMs ?? DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
     );
-    const modelRefreshCooldownMs =
-      options.modelRefreshCooldownMs ?? DEFAULT_MODEL_REFRESH_COOLDOWN_MS;
-    const modelRestartAttempts = Math.max(
-      1,
-      options.modelRestartAttempts ?? DEFAULT_MODEL_RESTART_ATTEMPTS,
-    );
-    const modelRestartDelayMs = Math.max(
-      0,
-      options.modelRestartDelayMs ?? DEFAULT_MODEL_RESTART_DELAY_MS,
-    );
     this.baseEnv = options.baseEnv ?? process.env;
     this.fetchFn = options.fetchFn ?? fetch;
     this.acpDaemonClient =
@@ -287,9 +273,9 @@ export class CopilotBridge {
     this.modelController = new ModelController({
       config: this.config,
       tokenProvider: this.tokenProvider,
-      modelRefreshCooldownMs,
-      modelRestartAttempts,
-      modelRestartDelayMs,
+      clearCopilotCaches: () => {
+        if (options.copilotCacheDir !== null) clearCopilotCliCaches(options.copilotCacheDir);
+      },
       userRuntimes: this.userRuntimes,
       threadSessions: this.threads.sessions,
       threadRuntimes: this.threads.runtimes,
@@ -375,17 +361,8 @@ export class CopilotBridge {
       },
       getEffectiveModelName: (rt, threadEntry) =>
         this.modelController.getEffectiveModelSettings(rt, threadEntry).model,
-      getUnavailableModel: (rt, threadEntry) => {
-        const model = this.modelController.getEffectiveModelSettings(rt, threadEntry).model;
-        if (!model || model.toLowerCase() === "auto") return null;
-        const holder = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : rt;
-        if (holder?.modelOutage?.favoredModel.toLowerCase() === model.toLowerCase()) {
-          return model;
-        }
-        const catalog = this.modelController.getAvailableModelCatalog(rt, threadEntry ?? null);
-        const listed = catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase());
-        return catalog.length > 0 && !listed ? model : null;
-      },
+      getUnavailableModel: (rt, threadEntry) =>
+        this.modelController.getUnavailableModel(rt, threadEntry),
       safeSendReply: async (channelId, content, replyToMessageId) => {
         await this.safeSendReply(channelId, content, replyToMessageId);
       },
@@ -435,7 +412,7 @@ export class CopilotBridge {
           actionKind,
           progressId,
         ),
-      handleModelOutage: (
+      reportModelUnavailable: (
         rt,
         channelId,
         triggerMessageId,
@@ -444,7 +421,7 @@ export class CopilotBridge {
         progressId,
         actionKind,
       ) =>
-        this.modelController.handleModelOutage(
+        this.modelController.reportModelUnavailable(
           { runtime: rt },
           channelId,
           triggerMessageId,
@@ -527,7 +504,6 @@ export class CopilotBridge {
           lastRunAt: null,
           lastError: null,
           activeTurn: null,
-          modelOutage: null,
         };
 
         if (this.config.mode === "acp") {
@@ -556,6 +532,17 @@ export class CopilotBridge {
     }
   }
 
+  /** Live check of main chat's model against its current Copilot model list. */
+  private describeUnavailableModel(u: UserRuntime): CopilotBridgeUserStatus["model_outage"] {
+    const model = this.modelController.getUnavailableModel(u);
+    if (!model) return null;
+    return {
+      favored_model: model,
+      reason: `Model \`${model}\` is missing from the Copilot model list.`,
+      available_models: this.modelController.getAvailableModelCatalog(u),
+    };
+  }
+
   getStatus(): CopilotBridgeStatus {
     const users: CopilotBridgeUserStatus[] = Array.from(this.userRuntimes.values()).map((u) => {
       let threadBusy = false;
@@ -580,13 +567,7 @@ export class CopilotBridge {
         processed_count: u.processedCount,
         last_run_at: u.lastRunAt,
         last_error: u.lastError,
-        model_outage: u.modelOutage
-          ? {
-              favored_model: u.modelOutage.favoredModel,
-              reason: u.modelOutage.reason,
-              available_models: [...u.modelOutage.availableModels],
-            }
-          : null,
+        model_outage: this.describeUnavailableModel(u),
       };
     });
 
@@ -2941,7 +2922,7 @@ export class CopilotBridge {
     const favoredModel =
       this.modelController.getEffectiveModelSettings(runtime, threadEntry).model ??
       "configured default";
-    await this.modelController.handleModelOutage(
+    await this.modelController.reportModelUnavailable(
       { runtime, threadRuntime },
       channelId,
       triggerMessageId,
@@ -3082,7 +3063,7 @@ export class CopilotBridge {
     }
 
     if (params.threadRuntime) params.threadRuntime.lastError = null;
-    else if (!scheduledContext || !runtime.modelOutage) runtime.lastError = null;
+    else runtime.lastError = null;
     if (!sanitizedOut) {
       const emptyMsg = "(Copilot completed with no text output.)";
       await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [

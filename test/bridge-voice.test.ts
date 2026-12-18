@@ -927,14 +927,12 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         return { stdout: "ran", stderr: "", exitCode: 0, timedOut: false };
       },
     });
-    const runtimes = (bridge as unknown as { userRuntimes: Map<string, { modelOutage: unknown }> }).userRuntimes;
-    runtimes.get(USER_ID)!.modelOutage = {
-      favoredModel: "gemini-4-neon",
-      reason: "missing from catalog",
-      detectedAt: new Date().toISOString(),
-      lastRefreshAttemptAt: Date.now(),
-      restartAttempts: 2,
-      availableModels: ["auto", "claude-opus-5.5"],
+    // Main chat's worker no longer lists the configured model.
+    const runtimes = (bridge as unknown as { userRuntimes: Map<string, { acpClient: unknown }> }).userRuntimes;
+    runtimes.get(USER_ID)!.acpClient = {
+      connected: false,
+      getAvailableModels: () => ["auto", "claude-opus-5.5"],
+      stop: () => {},
     };
 
     try {

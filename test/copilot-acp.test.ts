@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -1192,7 +1192,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     }
   });
 
-  it("pauses chats and !nuke on favored model outage, restarts ACP to refresh policy list, runs diagnostic-only on best available model, and auto-recovers", async () => {
+  it("reports an unavailable main-chat model without retrying, blocks chats and !nuke while it is missing, and recovers via !model refresh", async () => {
     // Helper unit assertions
     assert.equal(
       isModelUnavailableError("400 The requested model is not supported."),
@@ -1268,68 +1268,73 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         maxQueueSize: 10,
       };
 
-      const logs: string[] = [];
+      const cacheDir = path.join(tmpDir, "copilot-cache");
+      mkdirSync(path.join(cacheDir, "managed-settings"), { recursive: true });
+      for (const f of ["copilot-user-cache.json", "exp-cache.json", "managed-settings/abc.json", "managed-settings.abc.lock"]) {
+        writeFileSync(path.join(cacheDir, f), "{}");
+      }
       const bridge = new CopilotBridge({
         config,
         client,
-        modelRestartAttempts: 2,
-        modelRestartDelayMs: 10,
-        modelRefreshCooldownMs: 0,
-        onLog: (m) => logs.push(m),
+        copilotCacheDir: cacheDir,
         cliRunner: async (req) => {
           cliCalls.push(req.args);
           return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
         },
       });
+      const ask = async (id: string, text: string) => {
+        bridge.handleEvent(makeEvent(id, `<@${BOT_ID}> ${text}`), BOT_ID);
+        await bridge.waitForIdle();
+        return sent.filter((m) => m.replyToMessageId === id);
+      };
+      const turnCount = () =>
+        JSON.parse(readFileSync(statePath, "utf8")).sessions[bridge.getStatus().session_id!].turns;
 
       try {
         await bridge.warmUp();
-        const pidBeforeOutage = bridge.getStatus().acp_pid!;
+        const pidBefore = bridge.getStatus().acp_pid!;
 
-        // 1. Trigger a 400 model-not-supported error on favored model (also shrinks fake catalog to ["auto", "gpt-5.3-codex"])
-        bridge.handleEvent(
-          {
-            guild_id: GUILD_ID,
-            channel_id: CHANNEL_ID,
-            id: "600000000000000601",
-            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
-            content: `<@${BOT_ID}> SIMULATE_MODEL_400`,
-            timestamp: "2026-12-10T17:27:40.000Z",
-            reply_to_message_id: null,
-            mentions_bot: true,
-            attachments: [],
-            embed_count: 0,
-          },
-          BOT_ID,
-        );
-        await bridge.waitForIdle();
-
-        // ACP restarted (new PID!) to refresh policy list
-        const statusDuringOutage = bridge.getStatus();
-        assert.ok(
-          statusDuringOutage.acp_pid && statusDuringOutage.acp_pid !== pidBeforeOutage,
-          `pidBefore=${pidBeforeOutage}, status=${JSON.stringify(statusDuringOutage)}, logs=${logs.join(" | ")}`,
-        );
-        assert.ok(statusDuringOutage.users[0].model_outage);
-        assert.equal(statusDuringOutage.users[0].model_outage?.favored_model, "gemini-4-neon");
-
-        // Status message is posted first, then edited in place with the full report
-        const replies601 = sent.filter((m) => m.replyToMessageId === "600000000000000601");
-        assert.equal(replies601.length, 1);
-        assert.match(replies601[0].content, /`gemini-4-neon` isn't available in main chat/);
-        assert.match(replies601[0].content, /Refreshing the Copilot model list/);
-        const edits601 = sent.filter((m) => m.editedMessageId === replies601[0].id);
-        assert.equal(edits601.length, 1);
-        assert.match(edits601[0].content, /`gemini-4-neon` isn't available in main chat\*\*: main chat and `!nuke` are \*\*paused\*\*/);
-        assert.match(edits601[0].content, /policy change or retirement/);
-        assert.doesNotMatch(edits601[0].content, /Diagnostic/i);
-        assert.match(edits601[0].content, /\*\*Available Models \(2\)\*\*/);
-        assert.match(edits601[0].content, /\*\*OpenAI:\*\* `gpt-5\.3-codex`/);
-
-        // No separate diagnostic model run
+        // 1. Copilot rejects the model: one plain report, no restart, nothing remembered.
+        const rejected = await ask("600000000000000601", "SIMULATE_MODEL_400");
+        assert.equal(rejected.length, 1);
+        assert.match(rejected[0].content, /`gemini-4-neon` isn't available in main chat\*\*, so nothing was run/);
+        assert.match(rejected[0].content, /policy change or retirement/);
+        assert.match(rejected[0].content, /`!model refresh`/);
+        assert.doesNotMatch(rejected[0].content, /Diagnostic/i);
+        assert.equal(sent.filter((m) => m.editedMessageId === rejected[0].id).length, 0);
+        assert.equal(bridge.getStatus().acp_pid, pidBefore);
         assert.equal(cliCalls.length, 0);
 
-        // A thread with its own working model must not consult or clear main's outage.
+        // 2. The worker's list still offers the model, so the next message simply runs.
+        assert.match((await ask("600000000000000602", "try again"))[0]?.content ?? "", /PID=/);
+
+        // 3. !model refresh restarts the worker and picks up the new list without the model.
+        const refresh = await ask("600000000000000603", "!model refresh");
+        const refreshReport = sent.filter((m) => m.editedMessageId === refresh[0]?.id).at(-1)?.content ?? "";
+        assert.match(refreshReport, /Current model `gemini-4-neon` is \*\*not available\*\*/);
+        // Refresh drops Copilot's cached account and enterprise settings so they're fetched live.
+        assert.equal(existsSync(path.join(cacheDir, "copilot-user-cache.json")), false);
+        assert.equal(existsSync(path.join(cacheDir, "managed-settings", "abc.json")), false);
+        assert.equal(existsSync(path.join(cacheDir, "exp-cache.json")), true);
+        assert.equal(existsSync(path.join(cacheDir, "managed-settings.abc.lock")), true);
+        const pidAfterRefresh = bridge.getStatus().acp_pid;
+        assert.notEqual(pidAfterRefresh, pidBefore);
+        assert.equal(bridge.getStatus().users[0].model_outage?.favored_model, "gemini-4-neon");
+
+        // 4. Chats and !nuke now stop before running, every time, with no restarts.
+        const turnsBefore = turnCount();
+        const blocked = await ask("600000000000000604", "do something risky");
+        assert.match(blocked[0]?.content ?? "", /`gemini-4-neon` isn't available in main chat/);
+        assert.match(blocked[0]?.content ?? "", /\*\*Available Models \(2\)\*\*/);
+        assert.equal(turnCount(), turnsBefore);
+        bridge.handleEvent(makeEvent("600000000000000605", `<@${BOT_ID}> !nuke`), BOT_ID);
+        await new Promise((r) => setTimeout(r, 180));
+        assert.equal(nukeCalls, 0);
+        const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000605");
+        assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
+        assert.equal(bridge.getStatus().acp_pid, pidAfterRefresh);
+
+        // A thread with its own working model is unaffected by main's model.
         const threadId = "910000000000000078";
         bridge.handleThreadCreate({
           id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
@@ -1340,84 +1345,18 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           await bridge.waitForIdle();
           return sent.find((m) => m.replyToMessageId === id)?.content ?? "";
         };
-        await inThread("600000000000000605", "!model gpt-5.3-codex");
-        assert.match(await inThread("600000000000000606", "check status"), /MODEL=gpt-5\.3-codex\//);
-        assert.equal(bridge.getStatus().acp_pid, statusDuringOutage.acp_pid);
-        assert.deepEqual(bridge.getStatus().users[0].model_outage, statusDuringOutage.users[0].model_outage);
-        assert.equal(bridge.getStatus().users[0].last_error, statusDuringOutage.users[0].last_error);
+        await inThread("600000000000000606", "!model gpt-5.3-codex");
+        assert.match(await inThread("600000000000000607", "check status"), /MODEL=gpt-5\.3-codex\//);
+        assert.equal(bridge.getStatus().acp_pid, pidAfterRefresh);
 
-        // 2. While in outage, !nuke MUST NOT run (channel untouched!)
-        bridge.handleEvent(
-          {
-            guild_id: GUILD_ID,
-            channel_id: CHANNEL_ID,
-            id: "600000000000000602",
-            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
-            content: `<@${BOT_ID}> !nuke`,
-            timestamp: "2026-12-10T17:28:00.000Z",
-            reply_to_message_id: null,
-            mentions_bot: true,
-            attachments: [],
-            embed_count: 0,
-          },
-          BOT_ID,
-        );
-        await new Promise((r) => setTimeout(r, 180));
-        assert.equal(nukeCalls, 0);
-        const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000602");
-        assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
-
-        // 3. While still in outage, normal chat MUST NOT execute on ACP or fallback model
-        const turnsBefore = JSON.parse(readFileSync(statePath, "utf8")).sessions[
-          statusDuringOutage.session_id!
-        ].turns;
-        bridge.handleEvent(
-          {
-            guild_id: GUILD_ID,
-            channel_id: CHANNEL_ID,
-            id: "600000000000000603",
-            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
-            content: `<@${BOT_ID}> do something risky`,
-            timestamp: "2026-12-10T17:28:10.000Z",
-            reply_to_message_id: null,
-            mentions_bot: true,
-            attachments: [],
-            embed_count: 0,
-          },
-          BOT_ID,
-        );
-        await bridge.waitForIdle();
-        const turnsAfterBlocked = JSON.parse(readFileSync(statePath, "utf8")).sessions[
-          bridge.getStatus().session_id!
-        ].turns;
-        assert.equal(turnsAfterBlocked, turnsBefore);
-        assert.equal(cliCalls.length, 0);
-
-        // 4. Simulate GitHub recovering (gemini-4-neon returns to catalog): next message refreshes ACP, clears outage, and runs!
+        // 5. The model comes back: !model refresh picks it up and chats run again.
         const recoveredState = JSON.parse(readFileSync(statePath, "utf8"));
         recoveredState.availableModels = ["gemini-4-neon", "claude-haiku-4.5", "gpt-5.3-codex", "auto"];
         writeFileSync(statePath, JSON.stringify(recoveredState), "utf8");
-
-        bridge.handleEvent(
-          {
-            guild_id: GUILD_ID,
-            channel_id: CHANNEL_ID,
-            id: "600000000000000604",
-            author: { id: ALLOWED_USER, username: "admin", global_name: "Admin", bot: false },
-            content: `<@${BOT_ID}> back online?`,
-            timestamp: "2026-12-10T17:38:00.000Z",
-            reply_to_message_id: null,
-            mentions_bot: true,
-            attachments: [],
-            embed_count: 0,
-          },
-          BOT_ID,
-        );
-        await bridge.waitForIdle();
-
+        await ask("600000000000000608", "!model refresh");
         assert.equal(bridge.getStatus().users[0].model_outage, null);
-        const recoveredReply = sent.find((m) => m.replyToMessageId === "600000000000000604");
-        assert.ok(recoveredReply?.content.includes("PID="));
+        assert.match((await ask("600000000000000609", "back online?"))[0]?.content ?? "", /PID=/);
+        assert.equal(cliCalls.length, 0);
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
@@ -1427,7 +1366,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     }
   });
 
-  it("refreshes only the thread's ACP worker and lists available models when a thread's model is unavailable, without pausing main", async () => {
+  it("reports an unavailable thread model the same way as main chat, and !model refresh restarts only the thread worker", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-thread-outage-"));
     try {
       const fakeAcpScript = writeFakeAcpServerScript(tmpDir);
@@ -1451,17 +1390,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         progressIntervalMs: 0,
         maxQueueSize: 10,
       };
-      const diagnosticCalls: string[] = [];
-      const bridge = new CopilotBridge({
-        config,
-        client,
-        modelRestartAttempts: 1,
-        modelRestartDelayMs: 0,
-        cliRunner: async (req) => {
-          diagnosticCalls.push(req.args.join(" "));
-          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
-        },
-      });
+      const bridge = new CopilotBridge({ config, client, copilotCacheDir: null });
       const makeEv = (id: string, content: string, channelId: string): DiscordEventRecord => ({
         guild_id: GUILD_ID,
         channel_id: channelId,
@@ -1474,6 +1403,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         attachments: [],
         embed_count: 0,
       });
+      const inThread = async (id: string, text: string) => {
+        bridge.handleEvent(makeEv(id, `<@${BOT_ID}> ${text}`, THREAD), BOT_ID);
+        await bridge.waitForIdle();
+        return sent.filter((m) => m.replyToMessageId === id);
+      };
 
       try {
         await bridge.warmUp();
@@ -1489,43 +1423,28 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           locked: false,
           autoArchiveDuration: 1440,
         });
-        bridge.handleEvent(makeEv("760000000000000001", `<@${BOT_ID}> hello thread`, THREAD), BOT_ID);
-        await bridge.waitForIdle();
-        const threadPidBefore = bridge.getThreadRuntimeStatus(THREAD)?.pid;
-        assert.ok(threadPidBefore);
+        await inThread("760000000000000001", "hello thread");
+        const threadPid = bridge.getThreadRuntimeStatus(THREAD)?.pid;
+        assert.ok(threadPid);
 
-        bridge.handleEvent(
-          makeEv("760000000000000002", `<@${BOT_ID}> SIMULATE_MODEL_400`, THREAD),
-          BOT_ID,
-        );
-        await bridge.waitForIdle();
-
-        const replies = sent.filter((m) => m.replyToMessageId === "760000000000000002");
+        // Same report as main chat, scoped to the thread; no restart.
+        const replies = await inThread("760000000000000002", "SIMULATE_MODEL_400");
         assert.equal(replies.length, 1, JSON.stringify(replies));
-        assert.match(replies[0].content, /`claude-sonnet-5\.5` isn't available in this thread/);
-        assert.match(replies[0].content, /Refreshing the Copilot model list/);
-        const edits = sent.filter((m) => m.editedMessageId === replies[0].id);
-        assert.equal(edits.length, 1);
-        const report = edits[0].content;
-        assert.match(report, /isn't available in this thread\*\*: this thread is \*\*paused\*\*/);
-        assert.match(report, /\*\*Available Models \(2\)\*\*/);
-        assert.match(report, /`gpt-5\.3-codex`/);
-        assert.match(report, /switch with `!model <name>`/);
+        assert.match(replies[0].content, /`claude-sonnet-5\.5` isn't available in this thread\*\*, so nothing was run/);
+        assert.match(replies[0].content, /`!model refresh`/);
+        assert.equal(bridge.getThreadRuntimeStatus(THREAD)?.pid, threadPid);
 
-        // Only the thread worker restarted; main is untouched and not paused
-        const threadPidAfter = bridge.getThreadRuntimeStatus(THREAD)?.pid;
-        assert.ok(threadPidAfter);
-        assert.notEqual(threadPidAfter, threadPidBefore);
+        // !model refresh in the thread restarts only the thread's worker.
+        await inThread("760000000000000003", "!model refresh");
+        const refreshedPid = bridge.getThreadRuntimeStatus(THREAD)?.pid;
+        assert.notEqual(refreshedPid, threadPid);
         assert.equal(bridge.getStatus().acp_pid, pidMain);
-        assert.equal(bridge.getStatus().users[0].model_outage, null);
-        assert.equal(diagnosticCalls.length, 0);
 
-        // The thread remembers its outage: the next message gets the saved notice without another restart.
-        bridge.handleEvent(makeEv("760000000000000003", `<@${BOT_ID}> still unavailable`, THREAD), BOT_ID);
-        await bridge.waitForIdle();
-        const warning = sent.find((m) => m.replyToMessageId === "760000000000000003");
-        assert.match(warning?.content ?? "", /isn't available in this thread/);
-        assert.equal(bridge.getThreadRuntimeStatus(THREAD)?.pid, threadPidAfter);
+        // The thread's fresh list lacks the model, so it stops before running; main is unaffected.
+        const blocked = await inThread("760000000000000004", "still unavailable");
+        assert.match(blocked[0]?.content ?? "", /isn't available in this thread/);
+        assert.match(blocked[0]?.content ?? "", /\*\*Available Models \(2\)\*\*/);
+        assert.equal(bridge.getThreadRuntimeStatus(THREAD)?.pid, refreshedPid);
         assert.equal(bridge.getStatus().acp_pid, pidMain);
         assert.equal(bridge.getStatus().users[0].model_outage, null);
       } finally {
@@ -1614,7 +1533,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.doesNotMatch(stopped[0], /Used `auto`/);
       assert.equal(scheduler.getTask(afterTool.id)?.run_count, 0);
       assert.equal(bridge.getStatus().acp_pid, mainPid);
-      assert.equal(bridge.getStatus().users[0].model_outage, null);
+      // Status reflects main chat's live model list; the scheduled fallback never changes the preference.
+      assert.equal(bridge.getStatus().users[0].model_outage?.favored_model, "gemini-4-neon");
       assert.equal(bridge.getStatus().model, "gemini-4-neon");
 
       const delayed = await scheduler.createTask({ ...input, payload: "REJECT_PRIMARY DELAY_180MS" }, actor);
