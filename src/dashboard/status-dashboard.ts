@@ -812,6 +812,9 @@ export class StatusDashboard {
     }
 
     const userThreadBlocks: string[] = [];
+    const listedModels = new Set((bridge.available_models ?? []).map((m) => m.toLowerCase()));
+    const missingMark = (model: string | null | undefined) =>
+      model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";
     for (const u of bridge.users) {
       const stateIcon = u.model_outage ? "🔴" : u.busy ? "⚡" : u.acp_connected ? "🟢" : "⚪";
       const modelBadge = formatModelBadge({
@@ -825,8 +828,8 @@ export class StatusDashboard {
         userUsage && (userUsage.aiCredits > 0 || userUsage.apiCalls > 0)
           ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
           : "";
-      const missingModelSuffix = u.model_outage ? " · ⚠️" : "";
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${usageSuffix}${missingModelSuffix}`;
+      const userMissing = u.model_outage ? " ⚠️" : missingMark(u.model);
+      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}`;
 
       const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
       const ownerDefaultModel = u.model ?? null;
@@ -849,7 +852,7 @@ export class StatusDashboard {
               reasoningEffort: tEffort,
               contextTier: tContext,
               emojiMap: this.modelEmojiMap,
-            })}`
+            })}${missingMark(tModel)}`
           : "";
         const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;
         const schedTag =

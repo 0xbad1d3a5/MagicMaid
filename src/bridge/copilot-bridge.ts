@@ -605,6 +605,7 @@ export class CopilotBridge {
         : (this.config.reasoningEffort ?? null),
       context_tier: primary ? primary.activeContextTier : (this.config.contextTier ?? null),
       allow_all: this.config.allowAll,
+      available_models: primary ? this.modelController.getAvailableModelCatalog(primary) : [],
       busy: anyBusy,
       queue_length: totalQueue,
       processed_count: totalProcessed,

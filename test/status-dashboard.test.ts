@@ -321,6 +321,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             reasoning_effort: "high",
             context_tier: "long_context",
             allow_all: true,
+            available_models: ["claude-opus-5.5", "auto"],
             busy,
             queue_length: 0,
             processed_count: 5,
@@ -405,6 +406,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.match(embeds[0].fields?.[2]?.value ?? "", /GPU server:/);
       assert.equal(embeds[1].title, "Users & Threads");
       assert.match(embeds[1].description ?? "", /82\.0k AIC/);
+      // The configured model isn't in Copilot's list: warning sits right after the model badge.
+      assert.match(embeds[1].description ?? "", / ⚠️ · `82\.0k AIC`/);
+      assert.doesNotMatch(embeds[1].description ?? "", /outage/);
       assert.match(embeds[1].description ?? "", /<#1581926000000000087>/);
       assert.doesNotMatch(embeds[1].description ?? "", /aaaaaaaa/);
       assert.doesNotMatch(embeds[1].description ?? "", /\(ElvenReader/);

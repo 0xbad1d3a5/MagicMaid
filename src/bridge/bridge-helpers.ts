@@ -142,6 +142,8 @@ export interface CopilotBridgeUserStatus {
 export interface CopilotBridgeStatus {
   enabled: boolean;
   mode: CopilotBridgeMode;
+  /** Copilot's current model list as seen by the running workers (empty when unknown). */
+  available_models?: string[];
   acp_daemon: {
     enabled: boolean;
     url: string | null;
