@@ -2174,7 +2174,7 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("treats a bare @bot right after the same user's unaddressed messages as those messages, within a one-minute gap", async () => {
+  it("treats a bare @bot right after the same user's unaddressed messages as those messages, paging back until another author or an hour-long pause", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-preceding-"));
     try {
       const { client, calls } = createFakeDiscordClient();
@@ -2198,14 +2198,23 @@ describe("CopilotBridge behavior", () => {
           msg("600000000000000894", ALLOWED_USER, "And so on", 5),
           msg("600000000000000893", ALLOWED_USER, "...", 15),
           msg("600000000000000892", ALLOWED_USER, "Maybe I forgot on this line too", 40),
-          msg("600000000000000891", ALLOWED_USER, "I accidentally forgot to mention Teto", 70),
-          msg("600000000000000890", "777777777777777777", "unrelated chatter", 80),
+          msg("600000000000000891", ALLOWED_USER, "I accidentally forgot to mention Teto", 40 * 60),
+          msg("600000000000000889", ALLOWED_USER, "yesterday's thought", 3 * 60 * 60),
+          msg("600000000000000890", "777777777777777777", "unrelated chatter", 4 * 60 * 60),
         ],
         "600000000000000902": [msg("600000000000000895", ALLOWED_USER, "too old to count", 61)],
         "600000000000000903": [msg("600000000000000896", BOT_ID, "previous answer", 3)],
         "600000000000000904": [
           msg("600000000000000898", ALLOWED_USER, "follow-up line", 2),
           msg("600000000000000897", ALLOWED_USER, `<@${BOT_ID}> already handled`, 4),
+        ],
+        // 100 messages fill a page, so the next page is fetched from the oldest one.
+        "600000000000000905": Array.from({ length: 100 }, (_, i) =>
+          msg(String(600000000000001100n - BigInt(i)), ALLOWED_USER, `line ${100 - i}`, 10 + i * 30),
+        ),
+        "600000000000001001": [
+          msg("600000000000001000", ALLOWED_USER, "line 0", 10 + 100 * 30),
+          msg("600000000000000999", "777777777777777777", "someone else", 10 + 101 * 30),
         ],
       };
       client.getMessages = async (channelId, opts) => {
@@ -2226,17 +2235,17 @@ describe("CopilotBridge behavior", () => {
         await bridge.waitForIdle();
       };
 
-      // 1. Consecutive messages from the same user, each under a minute apart, oldest first.
+      // 1. The last message is under a minute old; earlier ones keep counting across gaps shorter than an hour.
       await bare("600000000000000901");
       assert.equal(prompts.length, 1);
       assert.match(
         prompts[0],
         /I accidentally forgot to mention Teto\nMaybe I forgot on this line too\n\.\.\.\nAnd so on/,
       );
-      assert.doesNotMatch(prompts[0], /unrelated chatter/);
+      assert.doesNotMatch(prompts[0], /yesterday's thought|unrelated chatter/);
       assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000000901" && m.content === "picked up"));
 
-      // 2. A gap of a minute or more, or another author directly above, falls back to the usage hint.
+      // 2. A last message a minute or older, or another author directly above, falls back to the usage hint.
       await bare("600000000000000902");
       await bare("600000000000000903");
       assert.equal(prompts.length, 1);
@@ -2249,6 +2258,12 @@ describe("CopilotBridge behavior", () => {
       assert.equal(prompts.length, 2);
       assert.match(prompts[1], /follow-up line/);
       assert.doesNotMatch(prompts[1], /already handled/);
+
+      // 4. No message cap: history is paged back until another author.
+      await bare("600000000000000905");
+      assert.equal(prompts.length, 3);
+      assert.match(prompts[2], /line 0\nline 1\n[\s\S]*line 99\nline 100/);
+      assert.doesNotMatch(prompts[2], /someone else/);
 
       bridge.stop();
     } finally {

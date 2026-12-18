@@ -54,13 +54,16 @@ function mentionsBot(content: string, botUserId?: string | null, botRoleIds?: re
   return (botRoleIds ?? []).some((roleId) => Boolean(roleId) && content.includes(`<@&${roleId}>`));
 }
 
-export const PRECEDING_MESSAGE_MAX_GAP_MS = 60_000;
-export const PRECEDING_MESSAGE_MAX_COUNT = 20;
+/** The message right before a bare @mention must be this recent to count as part of it. */
+export const PRECEDING_LAST_MESSAGE_MAX_GAP_MS = 60_000;
+/** Earlier messages keep being collected until a pause this long between two of them. */
+export const PRECEDING_MESSAGE_MAX_GAP_MS = 60 * 60_000;
 
 /**
  * For a bare `@Teto`, picks the same author's messages sent right before it (newest-first input,
- * oldest-first output). Stops at another author, a message that already mentioned the bot, or a
- * gap of a minute or more between consecutive messages.
+ * oldest-first output). The last message must be under a minute old; collection then continues
+ * until another author, a message that already mentioned the bot, or a pause of an hour or more.
+ * `complete` is false when the input ran out first and older history may still qualify.
  */
 export function collectPrecedingUserMessages<
   T extends { author: { id: string }; content: string; timestamp: string },
@@ -69,21 +72,25 @@ export function collectPrecedingUserMessages<
   anchor: { authorId: string; timestamp: string },
   botUserId?: string | null,
   botRoleIds?: readonly string[],
-): T[] {
+): { messages: T[]; complete: boolean } {
   const picked: T[] = [];
   let laterMs = Date.parse(anchor.timestamp);
   for (const message of newestFirst) {
-    if (picked.length >= PRECEDING_MESSAGE_MAX_COUNT) break;
-    if (message.author.id !== anchor.authorId) break;
+    const maxGap = picked.length === 0 ? PRECEDING_LAST_MESSAGE_MAX_GAP_MS : PRECEDING_MESSAGE_MAX_GAP_MS;
     const sentMs = Date.parse(message.timestamp);
-    if (!Number.isFinite(sentMs) || !Number.isFinite(laterMs) || laterMs - sentMs >= PRECEDING_MESSAGE_MAX_GAP_MS) {
-      break;
+    if (
+      message.author.id !== anchor.authorId ||
+      !Number.isFinite(sentMs) ||
+      !Number.isFinite(laterMs) ||
+      laterMs - sentMs >= maxGap ||
+      mentionsBot(message.content, botUserId, botRoleIds)
+    ) {
+      return { messages: picked.reverse(), complete: true };
     }
-    if (mentionsBot(message.content, botUserId, botRoleIds)) break;
     picked.push(message);
     laterMs = sentMs;
   }
-  return picked.reverse();
+  return { messages: picked.reverse(), complete: false };
 }
 
 export function formatBridgePrompt(

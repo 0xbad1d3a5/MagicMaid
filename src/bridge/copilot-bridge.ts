@@ -18,7 +18,6 @@ import {
   extractConciseSentences,
   formatBridgePrompt,
   formatProgressMessage,
-  PRECEDING_MESSAGE_MAX_COUNT,
   splitDiscordMessage,
   stripBotMention,
   TurnProgressTracker,
@@ -94,6 +93,7 @@ import { CopilotAcpClient } from "../acp/copilot-acp.js";
 import {
   isThreadChannelType,
   MAX_MESSAGE_LENGTH,
+  type MessageSummary,
 } from "../discord/discord.js";
 import { DockerSandbox } from "./docker-sandbox.js";
 import type { DiscordEventRecord } from "../discord/events.js";
@@ -1038,16 +1038,19 @@ export class CopilotBridge {
   ): Promise<void> {
     let enrichedEvent = event;
     try {
-      const page = await this.client.getMessages!(event.channel_id, {
-        before: event.id,
-        limit: PRECEDING_MESSAGE_MAX_COUNT,
-      });
-      const picked = collectPrecedingUserMessages(
-        page.messages,
-        { authorId: event.author.id, timestamp: event.timestamp },
-        botUserId,
-        botRoleIds,
-      );
+      // Page back through history until the collection hits a stop condition or the channel's start.
+      const anchor = { authorId: event.author.id, timestamp: event.timestamp };
+      const history: MessageSummary[] = [];
+      let collected: { messages: MessageSummary[]; complete: boolean } = { messages: [], complete: false };
+      let before = event.id;
+      while (!this.disposed) {
+        const page = await this.client.getMessages!(event.channel_id, { before, limit: 100 });
+        history.push(...page.messages);
+        collected = collectPrecedingUserMessages(history, anchor, botUserId, botRoleIds);
+        if (collected.complete || page.messages.length < 100) break;
+        before = page.messages[page.messages.length - 1].id;
+      }
+      const picked = collected.messages;
       if (picked.length > 0) {
         enrichedEvent = {
           ...event,

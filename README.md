@@ -206,7 +206,7 @@ Characters missing from Meiryo fall back per glyph to installed Windows fonts: S
 ### Built-in Discord Control Commands (Allowlisted Users Only)
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
-- A bare `@Bot` reply uses the replied-to message as the request. A bare `@Bot` that isn't a reply uses your own messages directly above it: Teto collects them upward until another author, a message that already mentioned the bot, a gap of a minute or more, or 20 messages, then treats them (oldest first) as if they had included the mention. If none qualify, it shows the usage hint.
+- A bare `@Bot` reply uses the replied-to message as the request. A bare `@Bot` that isn't a reply uses your own messages directly above it: the last one must be under a minute old, then Teto keeps collecting upward (paging through history as needed) until another author, a message that already mentioned the bot, or a pause of an hour or more, and treats them (oldest first) as if they had included the mention. If none qualify, it shows the usage hint.
 - `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
 - `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
   - Ordinary thread messages check the thread's own model and worker. An unavailable main model does not block a thread configured with an available model.
