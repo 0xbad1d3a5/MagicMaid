@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
+import { AcpDaemonClient } from "../dist/acp/remote-acp-client.js";
 import type { CopilotBridgeConfig } from "../dist/config.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -465,5 +466,54 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       await daemon.close();
       rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
+  });
+
+  it("resumes a turn stream from the last event after the connection drops mid-turn", async () => {
+    const requested: string[] = [];
+    const ndjson = (lines: object[], failAfter = false) => {
+      const queue = lines.map((line) => new TextEncoder().encode(`${JSON.stringify(line)}\n`));
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = queue.shift();
+          if (next) controller.enqueue(next);
+          else if (failAfter) controller.error(new TypeError("terminated"));
+          else controller.close();
+        },
+      });
+    };
+    const fakeFetch = (async (url: string) => {
+      requested.push(new URL(url).search);
+      const body = requested.length === 1
+        ? ndjson([{ type: "progress", index: 0, update: { kind: "thought", text: "a" } }, { type: "heartbeat" }], true)
+        : ndjson([
+            { type: "progress", index: 1, update: { kind: "thought", text: "b" } },
+            { type: "done", result: { text: "finished", stopReason: "end_turn", timedOut: false }, sessionId: "s1" },
+          ]);
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const progress: string[] = [];
+    const reconnects: string[] = [];
+    const client = new AcpDaemonClient("http://daemon", fakeFetch);
+    const outcome = await client.streamTurn("turn-1", {
+      onProgress: (u) => progress.push((u as { text: string }).text),
+      onReconnect: (reason) => reconnects.push(reason),
+    });
+
+    assert.equal(outcome.result.text, "finished");
+    assert.deepEqual(requested, ["?from=0", "?from=1"]);
+    assert.deepEqual(progress, ["a", "b"]);
+    assert.deepEqual(reconnects, ["terminated"]);
+  });
+
+  it("does not retry when the daemon reports the turn itself failed", async () => {
+    let calls = 0;
+    const fakeFetch = (async () => {
+      calls += 1;
+      return new Response(`${JSON.stringify({ type: "error", error: "model rejected", sessionId: null })}\n`, { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new AcpDaemonClient("http://daemon", fakeFetch);
+    await assert.rejects(client.streamTurn("turn-2"), /model rejected/);
+    assert.equal(calls, 1);
   });
 });

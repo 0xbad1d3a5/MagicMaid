@@ -23,6 +23,16 @@ export class AcpClientDetachedError extends Error {
   }
 }
 
+/** The daemon reported the turn itself failed (or no longer exists); reconnecting can't help. */
+export class AcpTurnStreamFailure extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AcpTurnStreamFailure";
+  }
+}
+
+const MAX_STREAM_RECONNECTS = 5;
+
 export class AcpDaemonClient {
   readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
@@ -136,9 +146,47 @@ export class AcpDaemonClient {
       onProgress?: (update: AcpProgressUpdate) => void;
       streamSignal?: AbortSignal;
       isDetached?: () => boolean;
+      onReconnect?: (reason: string) => void;
     } = {},
   ): Promise<{ result: AcpPromptResult; sessionId: string | null }> {
-    const from = Math.max(0, options.fromIndex ?? 0);
+    let nextIndex = Math.max(0, options.fromIndex ?? 0);
+    let failures = 0;
+    while (true) {
+      let receivedData = false;
+      try {
+        return await this.streamTurnOnce(turnId, nextIndex, options, (index) => {
+          nextIndex = index + 1;
+        }, () => {
+          receivedData = true;
+        });
+      } catch (err) {
+        if (options.isDetached?.()) {
+          throw new AcpClientDetachedError();
+        }
+        if (err instanceof AcpTurnStreamFailure || options.streamSignal?.aborted) {
+          throw err;
+        }
+        // The turn keeps running in the daemon; a dropped stream (e.g. fetch's idle body timeout) is resumable.
+        failures = receivedData ? 1 : failures + 1;
+        if (failures > MAX_STREAM_RECONNECTS) {
+          throw err;
+        }
+        options.onReconnect?.(err instanceof Error ? err.message : String(err));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5_000, 500 * failures)));
+      }
+    }
+  }
+
+  private async streamTurnOnce(
+    turnId: string,
+    from: number,
+    options: {
+      onProgress?: (update: AcpProgressUpdate) => void;
+      streamSignal?: AbortSignal;
+    },
+    onIndex: (index: number) => void,
+    onData: () => void,
+  ): Promise<{ result: AcpPromptResult; sessionId: string | null }> {
     const res = await this.fetchFn(
       `${this.baseUrl}/turns/${encodeURIComponent(turnId)}/stream?from=${from}`,
       {
@@ -149,7 +197,8 @@ export class AcpDaemonClient {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`ACP daemon stream HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const message = `ACP daemon stream HTTP ${res.status}: ${errText.slice(0, 200)}`;
+      throw res.status === 404 ? new AcpTurnStreamFailure(message) : new Error(message);
     }
     if (!res.body) {
       throw new Error("ACP daemon stream returned no response body.");
@@ -159,12 +208,31 @@ export class AcpDaemonClient {
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
 
+    const handle = (line: string): { result: AcpPromptResult; sessionId: string | null } | null => {
+      let evt: AcpTurnStreamEvent;
+      try {
+        evt = JSON.parse(line) as AcpTurnStreamEvent;
+      } catch {
+        return null;
+      }
+      if (evt.type === "progress") {
+        onIndex(evt.index);
+        options.onProgress?.(evt.update);
+      } else if (evt.type === "done") {
+        return { result: evt.result, sessionId: evt.sessionId };
+      } else if (evt.type === "error") {
+        throw new AcpTurnStreamFailure(evt.error);
+      }
+      return null;
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
           break;
         }
+        onData();
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
         while (nl !== -1) {
@@ -172,42 +240,17 @@ export class AcpDaemonClient {
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
           if (!line) continue;
-
-          let evt: AcpTurnStreamEvent;
-          try {
-            evt = JSON.parse(line) as AcpTurnStreamEvent;
-          } catch {
-            continue;
-          }
-          if (evt.type === "progress") {
-            options.onProgress?.(evt.update);
-          } else if (evt.type === "done") {
-            return { result: evt.result, sessionId: evt.sessionId };
-          } else if (evt.type === "error") {
-            throw new Error(evt.error);
-          }
+          const outcome = handle(line);
+          if (outcome) return outcome;
         }
       }
 
       const trailing = buffer.trim();
       if (trailing) {
-        const evt = JSON.parse(trailing) as AcpTurnStreamEvent;
-        if (evt.type === "done") {
-          return { result: evt.result, sessionId: evt.sessionId };
-        }
-        if (evt.type === "error") {
-          throw new Error(evt.error);
-        }
-      }
-      if (options.isDetached?.()) {
-        throw new AcpClientDetachedError();
+        const outcome = handle(trailing);
+        if (outcome) return outcome;
       }
       throw new Error("ACP daemon stream ended before delivering turn result.");
-    } catch (err) {
-      if (options.isDetached?.()) {
-        throw new AcpClientDetachedError();
-      }
-      throw err;
     } finally {
       try {
         reader.releaseLock();
@@ -434,6 +477,7 @@ export class RemoteAcpClient implements AcpClientLike {
         onProgress: options.onProgress,
         streamSignal: streamController.signal,
         isDetached: () => this.detached,
+        onReconnect: (reason) => this.onLog?.(`Reattaching to daemon turn ${turnId} after stream drop: ${reason}`),
       });
       if (outcome.sessionId && outcome.sessionId !== this._sessionId) {
         this._sessionId = outcome.sessionId;

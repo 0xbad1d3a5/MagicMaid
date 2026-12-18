@@ -27,6 +27,7 @@ const DEFAULT_ACP_DAEMON_PORT = 3848;
 const MAX_DAEMON_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB (accommodates base64 image attachments)
 const ACKED_TURN_RETENTION_MS = 60_000;
 const UNACKED_TURN_MAX_AGE_MS = 30 * 60 * 1000;
+const STREAM_HEARTBEAT_MS = 30_000;
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export interface StartAcpDaemonOptions {
@@ -383,7 +384,11 @@ export async function startAcpDaemonServer(
       }
 
       turn.subscribers.add(res);
+      // Node's fetch aborts a response body after 5 idle minutes; long silent tool calls must not look idle.
+      const heartbeat = setInterval(() => writeNdjson(res, { type: "heartbeat" }), STREAM_HEARTBEAT_MS);
+      heartbeat.unref();
       const detach = () => {
+        clearInterval(heartbeat);
         turn.subscribers.delete(res);
       };
       req.once("close", detach);

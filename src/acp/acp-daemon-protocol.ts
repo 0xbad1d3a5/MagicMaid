@@ -124,6 +124,7 @@ export interface AcpTurnSummary {
 
 export type AcpTurnStreamEvent =
   | { type: "progress"; index: number; update: AcpProgressUpdate }
+  | { type: "heartbeat" }
   | { type: "done"; result: AcpPromptResult; sessionId: string | null }
   | { type: "error"; error: string; sessionId: string | null };
 
