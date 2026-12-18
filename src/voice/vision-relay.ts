@@ -1684,6 +1684,12 @@ export class VisionRelayManager {
     return true;
   }
 
+  /** True when paired AND the browser page currently holds an open P2P or SSE control channel. */
+  isCameraLive(guildId: string, userId?: string): boolean {
+    if (!this.hasActiveCamera(guildId, userId)) return false;
+    return this.activeSession ? this.hasControlChannel(this.activeSession) : false;
+  }
+
   private matchSessionTarget(target: { guildId?: string; voiceChannelId?: string }): ActiveVisionSession | null {
     this.expireStaleRecords();
     const s = this.activeSession;

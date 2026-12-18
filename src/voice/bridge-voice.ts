@@ -660,8 +660,18 @@ export interface VoiceDirectiveResult {
 export function isVisualLookupIntent(text: string): boolean {
   const s = text.trim().toLowerCase();
   if (!s) return false;
-  return /\b(?:look at|take a look|have a look|can you see|do you see|what am i holding|what's this|what is this|what's that|what is that|who's this|who is this|who's that|who is that|find this|identify this|what's on my|what is on my|what's in the|what is in the|read this|translate this|what does this say|this picture|this photo|this image|the camera|my camera|on camera|in front of me|show you|showing you|see this|see what|exact product|what brand|what color)\b/i.test(
-    s,
+  if (
+    /\b(?:look at|take a look|have a look|can you see|do you see|what am i holding|what's this|what is this|what's that|what is that|who's this|who is this|who's that|who is that|find this|identify this|what's on my|what is on my|what's in the|what is in the|read this|translate this|what does this say|this picture|this photo|this image|the camera|my camera|on camera|in front of me|show you|showing you|see this|see what|exact product|what brand|what color|calories|nutrition|ingredients)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  // Deictic questions about a physical object ("How many calories is this?", "Is this ripe?", "What are these?")
+  return (
+    /\b(?:is|are|was|were|does|do|did|can|could|should|would|will)\s+(?:this|these|those)\b/i.test(s) ||
+    /\b(?:this|these|those)(?:\s+(?:one|thing|stuff|item|here))?\s*\?\s*$/i.test(s) ||
+    /\bhow\s+(?:many|much|old|big|heavy|long)\b[^.?!]*\b(?:this|these|those)\b/i.test(s)
   );
 }
 

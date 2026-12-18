@@ -365,6 +365,11 @@ describe("VisionRelayManager & VC vision integration", () => {
     assert.equal(isVisualLookupIntent("Find this person."), true);
     assert.equal(isVisualLookupIntent("Tell me about this picture."), true);
     assert.equal(isVisualLookupIntent("What time is it?"), false);
+    assert.equal(isVisualLookupIntent("How many calories is this?"), true);
+    assert.equal(isVisualLookupIntent("So is this ripe?"), true);
+    assert.equal(isVisualLookupIntent("What are these?"), true);
+    assert.equal(isVisualLookupIntent("Fix this bug in ElvenReader."), false);
+    assert.equal(isVisualLookupIntent("So tell me about yourself."), false);
     assert.equal(isCameraLinkRequest("Hey Teto, please reconnect my camera."), true);
     assert.equal(isCameraLinkRequest("Disconnect the camera."), false);
     assert.equal(isCameraLinkRequest("Why won't my phone connect to the camera?"), false);
@@ -1022,6 +1027,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(relay.getStatus().active_session?.rtc_connected, true);
       assert.equal(relay.getStatus().active_session?.sse_connected, false);
+      assert.equal(relay.isCameraLive(GUILD_ID), true);
 
       // Push feed & activity over P2P
       relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, "Thinking…");
