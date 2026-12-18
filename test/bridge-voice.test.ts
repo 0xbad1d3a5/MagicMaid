@@ -836,6 +836,129 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     }
   });
 
+  it("refuses aloud instead of handing off to a chat whose model is unavailable", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-blocked-"));
+    const spokenReplies: string[] = [];
+    const mainPrompts: string[] = [];
+    const vcAudits: string[] = [];
+    const sentToText: string[] = [];
+    const message = (channelId: string, content: string) => ({
+      id: `m-${Math.random().toString(36).slice(2, 8)}`,
+      channel_id: channelId,
+      author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
+      content,
+      timestamp: new Date().toISOString(),
+      edited_timestamp: null,
+      reply_to_message_id: null,
+      attachments: [],
+      embed_count: 0,
+      reactions: [],
+    });
+    const fakeClient: CopilotBridgeDiscordClient = {
+      sendMessage: async (channelId, content) => {
+        (channelId === VOICE_CHANNEL_ID ? vcAudits : sentToText).push(content ?? "");
+        return message(channelId, content ?? "");
+      },
+      editMessage: async (channelId, _messageId, content) => message(channelId, content ?? ""),
+      deleteMessage: async (channelId, messageId) => ({ deleted: true, channel_id: channelId, message_id: messageId }),
+      addReaction: async (channelId, messageId, emoji) => ({ added: true, channel_id: channelId, message_id: messageId, emoji }),
+      triggerTyping: async () => {},
+    };
+    const fakeVoiceManager: BridgeVoiceController = {
+      join: async () => { throw new Error("not used"); },
+      leave: () => true,
+      speak: async (_guildId, rawText) => {
+        spokenReplies.push(rawText);
+        return true;
+      },
+      stopSpeaking: () => {},
+      setSpeakReplies: () => true,
+      getSessionStatus: () => null,
+      dispose: () => {},
+    };
+    const fakeVoiceGateway: BridgeVoiceGateway = {
+      getUserVoiceChannelId: () => VOICE_CHANNEL_ID,
+      getVoiceChannelMembers: () => [USER_ID],
+      getKnownUserLabel: () => ({ username: "friend_user", global_name: "friend_user" }),
+      getVoiceAdapterCreator: () => () => ({ sendPayload: () => true, destroy: () => {} }),
+    };
+    const fakeFastAcp = {
+      connected: true,
+      pid: 1234,
+      currentSessionId: "voice-sess-1",
+      ensureReady: async () => "voice-sess-1",
+      prompt: async () => ({
+        text: "Right away, Goshujin-sama.\n[[DELEGATE: Look up the lab uptime]]",
+        stopReason: "end_turn",
+        timedOut: false,
+      }),
+      stop: () => {},
+    } as unknown as CopilotAcpClient;
+
+    const bridge = new CopilotBridge({
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [USER_ID],
+        userRoles: { [USER_ID]: "admin" },
+        channelIds: [TEXT_CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        allowAll: true,
+        allowAllTools: true,
+        timeoutMs: 10_000,
+        progressIntervalMs: 10,
+        maxQueueSize: 5,
+        model: "gemini-4-neon",
+        voiceEnabled: true,
+        voiceCoalesceMs: 0,
+        voiceWakeWordEnabled: false,
+        voiceModel: "claude-haiku-5.5",
+        voiceReasoningEffort: "low",
+      },
+      client: fakeClient,
+      voiceManager: fakeVoiceManager,
+      voiceGateway: fakeVoiceGateway,
+      voiceAcpClientFactory: () => fakeFastAcp,
+      cliRunner: async (req) => {
+        mainPrompts.push(req.args.join(" "));
+        return { stdout: "ran", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    const runtimes = (bridge as unknown as { userRuntimes: Map<string, { modelOutage: unknown }> }).userRuntimes;
+    runtimes.get(USER_ID)!.modelOutage = {
+      favoredModel: "gemini-4-neon",
+      reason: "missing from catalog",
+      detectedAt: new Date().toISOString(),
+      lastRefreshAttemptAt: Date.now(),
+      restartAttempts: 2,
+      availableModels: ["auto", "claude-opus-5.5"],
+    };
+
+    try {
+      await bridge.handleVoiceTranscript({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        userId: USER_ID,
+        text: "Check the lab uptime",
+        language: "English",
+        durationSeconds: 2.0,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(mainPrompts.length, 0, "must not hand off to a paused chat");
+      assert.equal(sentToText.filter((m) => /handed off/i.test(m)).length, 0);
+      assert.equal(spokenReplies.length, 1);
+      assert.match(spokenReplies[0], /gemini 4 neon, isn't available/);
+      assert.ok(vcAudits.some((m) => /Not routed: main uses `gemini-4-neon`/.test(m)));
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces wake-word gating, coalesces rapid fragments, serializes fast turns, handles cancel, and audits to VC chat", async () => {
     // 1. Unit-check wake-word & cancel phrase helpers
     assert.deepEqual(matchWakeWord("Hey Teto, what time is it?"), {

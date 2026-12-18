@@ -384,6 +384,16 @@ export class CopilotBridge {
       },
       getEffectiveModelName: (rt, threadEntry) =>
         this.modelController.getEffectiveModelSettings(rt, threadEntry).model,
+      getUnavailableModel: (rt, threadEntry) => {
+        const model = this.modelController.getEffectiveModelSettings(rt, threadEntry).model;
+        if (!model || model.toLowerCase() === "auto") return null;
+        if (!threadEntry && rt.modelOutage?.favoredModel.toLowerCase() === model.toLowerCase()) {
+          return model;
+        }
+        const catalog = this.modelController.getAvailableModelCatalog(rt, threadEntry ?? null);
+        const listed = catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase());
+        return catalog.length > 0 && !listed ? model : null;
+      },
       safeSendReply: async (channelId, content, replyToMessageId) => {
         await this.safeSendReply(channelId, content, replyToMessageId);
       },
