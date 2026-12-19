@@ -339,6 +339,8 @@ export interface DiscordVoiceManagerOptions {
   fetchFn?: typeof fetch;
   onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
+  /** When true for a user, acoustic mode transcribes their speech without requiring "Hey Teto". */
+  isFollowupActive?: (guildId: string, userId: string) => boolean;
   onTranscript?: (event: VoiceTranscriptEvent) => void;
   onLeave?: (guildId: string) => void;
   onLog?: (message: string) => void;
@@ -1178,6 +1180,7 @@ export class DiscordVoiceManager {
   private readonly fetchFn: typeof fetch;
   private readonly onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   private readonly onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
+  private readonly isFollowupActive?: (guildId: string, userId: string) => boolean;
   private readonly onTranscript?: (event: VoiceTranscriptEvent) => void;
   private readonly onLeave?: (guildId: string) => void;
   private readonly onLog?: (message: string) => void;
@@ -1242,6 +1245,7 @@ export class DiscordVoiceManager {
     this.fetchFn = options.fetchFn ?? fetch;
     this.onTranscribeState = options.onTranscribeState;
     this.onNoWakeAudio = options.onNoWakeAudio;
+    this.isFollowupActive = options.isFollowupActive;
     this.onTranscript = options.onTranscript;
     this.onLeave = options.onLeave;
     this.onLog = options.onLog;
@@ -2296,6 +2300,7 @@ export class DiscordVoiceManager {
       let wwStream: OpenWakeWordStream | null = null;
       let wwMode: "idle" | "wake_armed" | "capturing_command" = "idle";
       let wakeInterruptedSpeaking = false;
+      let captureIsFollowup = false;
       let postWakeTail: Buffer[] = [];
       let postWakeTailBytes = 0;
       let wwDebugRing: Buffer[] = [];
@@ -2371,8 +2376,10 @@ export class DiscordVoiceManager {
         const capturedChunks = pcmChunks;
         const capturedBytes = totalPcmBytes;
         const interruptedSpeaking = wakeInterruptedSpeaking;
+        const followup = captureIsFollowup;
         wwMode = "idle";
         wakeInterruptedSpeaking = false;
+        captureIsFollowup = false;
         pcmChunks = [];
         totalPcmBytes = 0;
         postWakeTail = [];
@@ -2384,20 +2391,21 @@ export class DiscordVoiceManager {
           return;
         }
         const durationSeconds = capturedBytes / bytesPerSecond;
-        if (capturedBytes === 0 || durationSeconds * 1000 < MIN_TRIMMED_COMMAND_MS) {
-          emitWakeOnlyEvent();
+        const minCaptureMs = followup ? MIN_UTTERANCE_MS : MIN_TRIMMED_COMMAND_MS;
+        if (capturedBytes === 0 || durationSeconds * 1000 < minCaptureMs) {
+          if (!followup) emitWakeOnlyEvent();
           return;
         }
         const pcm48kStereo = Buffer.concat(capturedChunks, capturedBytes);
         const pcm16kMono = downsampleStereo48kToMono16k(pcm48kStereo);
         const rms = computePcm16Rms(pcm16kMono);
         if (rms < MIN_SPEECH_RMS) {
-          emitWakeOnlyEvent();
+          if (!followup) emitWakeOnlyEvent();
           return;
         }
         const wav = encodePcm16ToWav(pcm16kMono, ASR_SAMPLE_RATE, 1);
         void this.transcribeAndEmit(session, userId, wav, durationSeconds, {
-          wakeWordDetected: true,
+          wakeWordDetected: !followup,
           interruptedSpeaking,
         });
       };
@@ -2525,6 +2533,40 @@ export class DiscordVoiceManager {
           // Only "Hey Teto" (above) or an explicit "stop" (checked below while speaking) interrupts TTS.
           if (wwStream) {
             if (wwMode === "idle") {
+              // Follow-up window: the user was just talking with Teto, so capture this utterance
+              // without requiring "Hey Teto" (never while Teto is speaking — barge-in still needs the wake phrase).
+              if (
+                frameRms >= ONSET_SPEECH_RMS &&
+                !session.speakingNow &&
+                this.isFollowupActive?.(session.guildId, userId)
+              ) {
+                if (wwGapFlushTimer) {
+                  clearTimeout(wwGapFlushTimer);
+                  wwGapFlushTimer = null;
+                }
+                if (wwIdleResetTimer) {
+                  clearTimeout(wwIdleResetTimer);
+                  wwIdleResetTimer = null;
+                }
+                captureIsFollowup = true;
+                wakeInterruptedSpeaking = false;
+                wwMode = "capturing_command";
+                pcmChunks = postWakeTail;
+                totalPcmBytes = postWakeTailBytes;
+                pcmChunks.push(decoded);
+                totalPcmBytes += decoded.length;
+                postWakeTail = [];
+                postWakeTailBytes = 0;
+                idleVoicedMs = 0;
+                idlePeakScore = 0;
+                speakingCheckChunks = [];
+                speakingCheckBytes = 0;
+                wwDebugRing = [];
+                wwDebugRingBytes = 0;
+                armSilenceTimer(flushAcousticCommand);
+                return;
+              }
+
               postWakeTail.push(decoded);
               postWakeTailBytes += decoded.length;
               while (postWakeTailBytes > postWakeTailMaxBytes && postWakeTail.length > 1) {

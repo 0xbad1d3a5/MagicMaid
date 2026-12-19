@@ -1151,6 +1151,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       assert.equal(fastPrompts.length, 0);
       assert.equal(mainTextMessages.length, 0);
       assert.ok(vcAuditMessages.some((m) => m.includes("ignored — no wake word")));
+      assert.equal(bridge.isVoiceFollowupActive(USER_ID), false);
 
       // B. Rapid split sentence ("Hey Teto..." + "...what is two plus two?") coalesces into ONE prompt
       await bridge.handleVoiceTranscript({
@@ -1175,6 +1176,8 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       await new Promise((r) => setTimeout(r, 75));
       assert.equal(fastPrompts.length, 1);
       assert.match(fastPrompts[0], /Hey Teto, what is two plus two\?/);
+      // Accepted speech opens the follow-up window so acoustic mode transcribes without "Hey Teto"
+      assert.equal(bridge.isVoiceFollowupActive(USER_ID), true);
 
       // C. New utterance arriving while turn #1 is busy queues cleanly (no abort storm!)
       await bridge.handleVoiceTranscript({

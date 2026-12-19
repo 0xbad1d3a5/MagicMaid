@@ -1956,6 +1956,10 @@ export class CopilotBridge {
     this.voiceCoordinator.handleVoiceTranscribeState(event);
   }
 
+  isVoiceFollowupActive(userId: string): boolean {
+    return this.voiceCoordinator.isVoiceFollowupActive(userId);
+  }
+
   async handleVoiceTranscript(transcript: VoiceTranscriptEvent): Promise<void> {
     return this.voiceCoordinator.handleVoiceTranscript(transcript);
   }

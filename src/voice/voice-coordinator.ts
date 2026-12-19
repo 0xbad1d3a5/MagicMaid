@@ -770,6 +770,13 @@ export class VoiceCoordinator {
     runtime.voicePendingBatch = null;
   }
 
+  /** True while a user may keep talking to Teto without repeating the wake phrase. */
+  isVoiceFollowupActive(userId: string): boolean {
+    if (this.voiceFollowupWindowMs <= 0) return false;
+    const runtime = this.deps.userRuntimes.get(userId);
+    return Boolean(runtime && Date.now() <= runtime.voiceActiveUntilMs);
+  }
+
   async handleVoiceTranscript(transcript: VoiceTranscriptEvent): Promise<void> {
     if (
       !this.deps.config.enabled ||

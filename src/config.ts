@@ -866,7 +866,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     })(),
     voiceFollowupWindowMs: parseNonNegativeInt(
       readSetting("COPILOT_BRIDGE_VOICE_FOLLOWUP_WINDOW_MS"),
-      0,
+      60_000,
     ),
     voiceCoalesceMs: parseNonNegativeInt(readSetting("COPILOT_BRIDGE_VOICE_COALESCE_MS"), 150),
     voiceAutoJoin: parseBoolean(readSetting("COPILOT_BRIDGE_VOICE_AUTO_JOIN"), true),

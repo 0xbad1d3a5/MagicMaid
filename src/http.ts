@@ -341,6 +341,7 @@ export async function startDiscordHttpServer(
     onTranscribeState: (stateEvent) => {
       copilotBridge.handleVoiceTranscribeState(stateEvent);
     },
+    isFollowupActive: (_guildId, userId) => copilotBridge.isVoiceFollowupActive(userId),
     onNoWakeAudio: (ev) => {
       if (config.copilotBridge.voiceAuditToVcChat === false) return;
       const label = gateway.getKnownUserLabel(ev.userId);
