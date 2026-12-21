@@ -642,7 +642,14 @@ export class ThreadController {
     }
     tr.idleTimer = setTimeout(() => {
       tr.idleTimer = null;
-      if (this.deps.isDisposed() || tr.busy || tr.draining || tr.queue.length > 0 || tr.activeTurn) {
+      if (
+        this.deps.isDisposed() ||
+        tr.busy ||
+        tr.draining ||
+        tr.queue.length > 0 ||
+        (tr.deferred?.length ?? 0) > 0 ||
+        tr.activeTurn
+      ) {
         return;
       }
       this.disposeThreadRuntime(tr.threadId, "idle timeout");

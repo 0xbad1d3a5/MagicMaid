@@ -72,7 +72,7 @@ export interface VoiceCoordinatorDeps {
   interruptTarget?(
     runtime: UserRuntime,
     targetThreadId: string | null,
-  ): { hadActive: boolean; dropped: number };
+  ): boolean;
   getBusyThreadIds?(runtime: UserRuntime): string[];
   getEffectiveModelName?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
   /** The target chat's model when Copilot can't currently serve it (outage or missing from the catalog). */
@@ -1017,16 +1017,6 @@ export class VoiceCoordinator {
 
     runtime.lastVoiceDelegatedThreadId = targetThread ? targetThread.thread_id : null;
 
-    if (shouldInterrupt && this.deps.interruptTarget) {
-      const { hadActive, dropped } = this.deps.interruptTarget(
-        runtime,
-        targetThread ? targetThread.thread_id : null,
-      );
-      this.deps.log(
-        `[user:${runtime.userId}/voice] Interrupted ${targetLabel} (hadActive=${hadActive}, dropped=${dropped}) for replacement voice task`,
-      );
-    }
-
     // When a voice session hands off a task to a receiving session (main or a thread), print the
     // incoming message in that channel so live "working" progress and the final reply attach to it.
     if (delegated && (targetThread || this.deps.config.voicePostToText !== true)) {
@@ -1081,6 +1071,7 @@ export class VoiceCoordinator {
       kind: "prompt",
       event: syntheticEvent,
       cleanedText: voiceNote,
+      queueMode: shouldInterrupt ? "interrupt" : undefined,
       ...(targetThread ? { threadId: targetThread.thread_id } : {}),
       ...(options.images && options.images.length > 0 ? { images: options.images } : {}),
       voiceContext: {
@@ -1098,8 +1089,8 @@ export class VoiceCoordinator {
       return;
     }
 
-    // Never cancel an already-running main-session build/task when delegating from voice — queue cleanly behind it!
     if (runtime.queue.length >= this.deps.config.maxQueueSize) {
+      await this.deps.safeSendReply(targetChannelId, "Main queue is full. Voice task not queued.", effectiveTriggerId);
       return;
     }
     this.deps.enqueueUser(runtime, queueItem);
@@ -1400,12 +1391,12 @@ export class VoiceCoordinator {
             : "");
 
       if (stopOnly && this.deps.interruptTarget) {
-        const { hadActive, dropped } = this.deps.interruptTarget(
+        const hadActive = this.deps.interruptTarget(
           runtime,
           matchedThread ? matchedThread.thread_id : null,
         );
         this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms (stopped ${routeTargetLabel}, hadActive=${hadActive}, dropped=${dropped})`,
+          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms (stopped ${routeTargetLabel}, hadActive=${hadActive})`,
         );
       } else {
         this.deps.log(

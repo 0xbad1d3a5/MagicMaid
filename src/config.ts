@@ -91,6 +91,12 @@ export interface CopilotBridgeConfig {
   activeProgressFilePath?: string;
   pendingNukesFilePath?: string;
   schedulesFilePath?: string;
+  /** Background jobs: requests stay open while tracked work runs (default on). */
+  jobsEnabled?: boolean;
+  jobsFilePath?: string;
+  /** "augment" adds Teto's tracked run_command next to the built-in shell; "replace" also denies the built-in shell. */
+  jobsAdminShell?: "augment" | "replace";
+  jobsPowershellPath?: string;
   httpBaseUrl?: string;
   sandboxRootDir?: string;
   sandboxMode?: SandboxMode;
@@ -688,6 +694,15 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     activeProgressFilePath,
     pendingNukesFilePath,
     schedulesFilePath,
+    jobsEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_JOBS_ENABLED"), true),
+    jobsFilePath: (() => {
+      const raw = readSetting("COPILOT_BRIDGE_JOBS_FILE")?.trim();
+      if (!raw) return path.join(getProjectRoot(), ".data", "jobs.json");
+      return path.isAbsolute(raw) ? raw : path.resolve(getProjectRoot(), raw);
+    })(),
+    jobsAdminShell:
+      readSetting("COPILOT_BRIDGE_JOBS_ADMIN_SHELL")?.trim().toLowerCase() === "replace" ? "replace" : "augment",
+    jobsPowershellPath: readSetting("COPILOT_BRIDGE_JOBS_POWERSHELL")?.trim() || undefined,
     httpBaseUrl: `http://${httpHost}:${httpPort}`,
     sandboxRootDir,
     sandboxMode: parseSandboxMode(readSetting("COPILOT_BRIDGE_SANDBOX_MODE")),

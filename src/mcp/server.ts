@@ -621,12 +621,6 @@ export function createDiscordMcpServer(
             .string()
             .optional()
             .describe("IANA timezone for 'cron' schedules (e.g. 'America/Los_Angeles')."),
-          session_mode: z
-            .enum(["current", "fresh_thread"])
-            .optional()
-            .describe(
-              "For 'prompt' tasks: 'current' uses the target channel/thread session (default); 'fresh_thread' spins up a fresh thread per run.",
-            ),
           misfire_policy: z
             .enum(["skip", "run_once"])
             .optional()
@@ -637,7 +631,7 @@ export function createDiscordMcpServer(
             .boolean()
             .optional()
             .describe(
-              "Also send a Direct Message to the schedule owner with a link to the channel/thread when triggered (default: true).",
+              "Also DM the owner when a message, result or failure is posted (default: true).",
             ),
           owner_user_id: snowflakeSchema
             .optional()
@@ -662,7 +656,6 @@ export function createDiscordMcpServer(
         every_ms,
         cron,
         timezone,
-        session_mode,
         misfire_policy,
         dm_owner,
         owner_user_id,
@@ -685,7 +678,6 @@ export function createDiscordMcpServer(
                     : undefined,
               cron,
               timezone,
-              session_mode,
               misfire_policy,
               dm_owner,
               owner_user_id,

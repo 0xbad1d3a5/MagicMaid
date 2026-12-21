@@ -110,6 +110,15 @@ describe("DockerSandbox helpers & container hardening", () => {
       assert.equal(execRes.stdout, "hello from linux\n");
       assert.equal(calls.some((c) => c.args[0] === "run"), true);
 
+      const request = JSON.stringify({ path: "status.log", ssh: null });
+      await sandbox.collectScheduledText("print('ok')", request, new AbortController().signal);
+      const collector = calls.at(-1)!;
+      assert.equal(collector.input, request);
+      assert.deepEqual(collector.args.slice(0, 7),
+        ["exec", "-i", "-u", "1000:1000", "-w", "/workspace", sandbox.containerName]);
+      assert.ok(collector.args.includes("python3"));
+      assert.ok(!collector.args.includes("bash"));
+
       const writeRes = await sandbox.writeFile("notes/test.txt", "hello world");
       assert.equal(writeRes.path, "/workspace/notes/test.txt");
       assert.equal(writeRes.bytes, 11);

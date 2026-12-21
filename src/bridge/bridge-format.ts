@@ -2,6 +2,7 @@ import { redactToken, type SandboxMode, type UserRole } from "../config.js";
 import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
 import { MAX_MESSAGE_LENGTH, type DiscordClient } from "../discord/discord.js";
 import type { DiscordEventRecord } from "../discord/events.js";
+import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 
 export interface ProgressState {
   latestMessageText: string;
@@ -98,6 +99,7 @@ export function formatBridgePrompt(
   cleanedText: string,
   role?: UserRole,
   sandboxMode?: SandboxMode,
+  scheduled = false,
 ): string {
   const authorLabel = event.author.global_name
     ? `${event.author.global_name} (@${event.author.username})`
@@ -105,7 +107,9 @@ export function formatBridgePrompt(
 
   const roleTag = role ? `, role=${role}` : "";
   const lines = [
-    `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}${roleTag}), message_id=${event.id}]`,
+    scheduled
+      ? `[Scheduled run in Discord channel ${event.channel_id} for ${authorLabel} (${event.author.id}${roleTag})]`
+      : `[Discord message in channel ${event.channel_id} from ${authorLabel} (${event.author.id}${roleTag}), message_id=${event.id}]`,
   ];
 
   if (event.referenced_message) {
@@ -146,7 +150,9 @@ export function formatBridgePrompt(
 
   lines.push(
     "",
-    "(Note: Your final text output will automatically be posted back as a Discord reply to this message; do not duplicate the same reply using send_message.)",
+    scheduled
+      ? `(Your final text is posted automatically. Do not use send_message. If the request implies polling and notifying only on change, and the check succeeded with nothing to report, return exactly ${SCHEDULE_NO_REPLY} instead of an empty response. Otherwise report the result. Always report failures, even repeated ones.)`
+      : "(Note: Your final text output will automatically be posted back as a Discord reply to this message; do not duplicate the same reply using send_message.)",
   );
 
   return lines.join("\n");
@@ -302,6 +308,7 @@ export class TurnProgressTracker {
   private readonly idleText?: string;
   private readonly tokenProvider?: () => string | undefined;
   private readonly onMessageCreated?: (messageId: string) => void;
+  private readonly footer?: () => string | null;
   private readonly onLog: (message: string) => void;
 
   private readonly startedAtMs: number;
@@ -333,6 +340,8 @@ export class TurnProgressTracker {
     startedAtMs?: number;
     tokenProvider?: () => string | undefined;
     onMessageCreated?: (messageId: string) => void;
+    /** Optional extra line (e.g. other background jobs still running in this conversation). */
+    footer?: () => string | null;
     onLog: (message: string) => void;
   }) {
     this.client = options.client;
@@ -359,6 +368,7 @@ export class TurnProgressTracker {
     );
     this.tokenProvider = options.tokenProvider;
     this.onMessageCreated = options.onMessageCreated;
+    this.footer = options.footer;
     this.onLog = options.onLog;
   }
 
@@ -465,13 +475,20 @@ export class TurnProgressTracker {
       ? 0
       : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
     const activeEmoji = this.inIntro && this.introEmoji ? this.introEmoji : this.emoji;
-    const text = formatProgressMessage(
+    const baseText = formatProgressMessage(
       this.state,
       elapsedSeconds,
       this.tokenProvider?.(),
       activeEmoji,
       this.idleText,
     );
+    let footerText: string | null = null;
+    try {
+      footerText = this.footer?.() ?? null;
+    } catch {
+      footerText = null;
+    }
+    const text = footerText ? `${baseText}\n-# ${footerText}` : baseText;
 
     const op = (async () => {
       try {

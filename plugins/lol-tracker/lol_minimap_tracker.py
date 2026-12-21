@@ -792,17 +792,9 @@ def run_tracker(args: argparse.Namespace) -> None:
         run_discovery = (len(stacked_tracker.roster) < 10) or (frame_count % 30 == 0)
         cands: list[tuple[str, int, int, int]] = []
         if run_discovery:
-            # High-recall full-res single-icon ring blobs + legacy 0.5x/Hough fallback
-            tm_masks, ring_blobs = stacked.find_ring_blobs(mm_bgr, stacked_tracker.rad)
-            max_single_dim = int(round(stacked_tracker.rad * 3.1))
-            for bx, by, bw, bh, present in ring_blobs:
-                if bw <= max_single_dim and bh <= max_single_dim and 0.70 <= (bw / float(bh)) <= 1.42:
-                    # Pick dominant team ring color around perimeter (avoids portrait hair/skin bias)
-                    team = max(present, key=lambda t: float(tm_masks[t][by : by + bh, bx : bx + bw].sum()))
-                    cx = bx + bw // 2
-                    cy = by + bh // 2
-                    rad = max(8, int(round((bw + bh) * 0.25)) - 1)
-                    cands.append((team, cx, cy, rad))
+            # High-recall per-team single-icon ring blobs (keeps adjacent opposing laners separate!)
+            tm_masks = stacked.extract_team_ring_masks(mm_bgr)
+            cands.extend(stacked.find_per_team_single_blobs(tm_masks, stacked_tracker.rad))
             # Merge legacy detector (especially Hough every 15th frame for white-ringed SELF icons)
             min_sep2 = max(12, int(round(sz * 0.055))) ** 2
             for team, cx, cy, rad in detect_champion_circles(mm_bgr, cached_ref_resized, run_hough=(frame_count % 15 == 0)):
@@ -836,7 +828,7 @@ def run_tracker(args: argparse.Namespace) -> None:
                     continue
                 seen_disc.add(name)
                 prev_seen = tracked.get(name, {}).get("seen_count", 0)
-                should_lock = (name in stacked_tracker.roster) or (prev_seen >= 1 and score >= 0.68) or (score >= 0.80)
+                should_lock = (name in stacked_tracker.roster) or (prev_seen >= 2 and score >= 0.72) or (score >= 0.82)
                 if should_lock and name not in stacked_tracker.roster:
                     if stacked_tracker.register_champion(name, cid, team, observed_rad=rad, cx=cx, cy=cy, t_sec=now_ts):
                         log(f"ROSTER_LOCK {name} ({team}, rad={rad}, score={score:.3f}, locked={len(stacked_tracker.roster)}/10)")

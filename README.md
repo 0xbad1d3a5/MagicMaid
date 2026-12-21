@@ -25,12 +25,14 @@ MagicMaid/
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
 │   ├── acp-daemon.ts      # Entrypoint: persistent detached Copilot ACP daemon (:3848)
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
+│   ├── jobs-mcp.ts        # Entrypoint: per-chat background jobs MCP (token-bound to one chat)
 │   ├── config.ts          # Environment & configuration parser
 │   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
 │   ├── mcp/               # MCP tool definitions & server registration
 │   ├── acp/               # Copilot ACP protocol, remote daemon client, session pruner
 │   ├── bridge/            # Discord <-> Copilot bridge, nuke/banners, models, roles, tables, sandbox
+│   ├── jobs/              # Background jobs: request ledger, wake timing, Docker/PowerShell executors
 │   ├── voice/             # Discord VC audio, local ASR, ElvenReader TTS, wake-word coordinator
 │   └── dashboard/         # Optional locked #status channel, Copilot usage/quota, emoji badges
 ├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer, vendor fetcher)
@@ -199,7 +201,9 @@ COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl
 
 Per-user persistent session UUIDs are stored atomically in gitignored `.data/copilot-sessions.json` (auto-migrating legacy `.data/copilot-session-id` for the primary admin).
 
-Links in assistant replies remain clickable without Discord's automatic URL previews. Narrow tables stay inline as text. Wide tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery. The renderer draws leading checks and crosses directly so they remain distinct without an emoji font.
+The optional status dashboard reads local Copilot usage in a dedicated read-only SQLite worker. Each refresh has one 2.5-second collection deadline, including the GPU probe and chart rendering. Timed-out or inconclusive checks show as unknown, not offline. Results that miss the deadline are discarded and retried next refresh. The Usage & Quota dot reflects both sources; when both are available, it warns at 60% and 85% consumption. Current quota figures and per-user totals can appear independently. Successful GitHub quota reads remain valid for five minutes, and unchanged charts are reused. Usage failures do not affect service health. An Available Models card above Usage & Quota lists every model the Copilot API offers this account: model-picker chat models (what `!model` can switch to) grouped by provider, then API-only models grouped by type (chat, image, embeddings, decisions, ...). It reads the list from the Copilot API with the signed-in CLI credential (no model runs, so no credits) at most every five minutes; if the read fails, the card shows unknown and retries on the next refresh.
+
+Links in assistant replies remain clickable without Discord's automatic URL previews. Tables stay inline with box-drawing borders only when they fit in 38 columns and all visible header and cell text is printable ASCII. Other tables appear as PNGs in reading order, one image per Discord message, so Discord doesn't crop them into a gallery. If PNG rendering fails, Teto uses bullet cards. The renderer draws leading checks and crosses directly so they remain distinct without an emoji font.
 
 Characters missing from Meiryo fall back per glyph to installed Windows fonts: Segoe UI Emoji (color), Segoe UI, Segoe UI Symbol, Malgun Gothic, Microsoft YaHei, Cambria Math, Nirmala UI, Leelawadee UI, then Arial. Pillow's Windows wheels include HarfBuzz shaping but load FriBiDi at runtime; `npm run setup` fetches the pinned DLL into `.data/vendor/fribidi/`. With it, Arabic and Hebrew render right-to-left with joined letters, Hindi conjuncts and ZWJ emoji sequences combine, and skin tones apply. Without it, tables still render, only unshaped. Mixing right-to-left text and emoji in one cell can still order them slightly wrong.
 
@@ -207,21 +211,41 @@ Characters missing from Meiryo fall back per glyph to installed Windows fonts: S
 
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
 - A bare `@Bot` reply uses the replied-to message as the request. A bare `@Bot` that isn't a reply uses your own messages directly above it: the last one must be under a minute old, then Teto keeps collecting upward (paging through history as needed) until another author, a message that already mentioned the bot, or a pause of an hour or more, and treats them (oldest first) as if they had included the mention. If none qualify, it shows the usage hint.
+- If Discord history or a quoted message can't be loaded, Teto reports the failure and stops instead of acting on incomplete context. Resend the full request and mention the bot in the same message.
 - `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
 - `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
   - Ordinary thread messages check the thread's own model and worker. An unavailable main model does not block a thread configured with an available model.
   - Before each message (and `!nuke`), Teto checks that chat's current Copilot model list. If the chat's model isn't on it, or Copilot rejects it, Teto replies once with the available models and runs nothing. There are no automatic retries or saved pauses; switch with `!model <name>` or re-check with `!model refresh`. Teto also confirms Copilot actually switched the chat to its model.
 - `@Bot !model refresh` — Deletes Copilot CLI's disposable account and enterprise-settings caches, restarts the current chat's (main or thread) Copilot ACP worker so the model list is fetched live, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it. Running workers also re-pull account settings hourly on their own.
-- `@Bot !stop` (or `!cancel`) — Immediately cancels your in-flight turn and deletes its `⏳` progress message.
-- `@Bot !queue <message>` — Queues a message behind your active turn without interrupting it.
-- `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session.
+- `@Bot !stop` (or `!cancel`) — Cancels only your active turn and removes its `⏳` progress message. Pending messages continue in order. With no active turn, it stops waiting on the background request you replied to (or the most recent one); its processes keep running.
+- `@Bot !queue <message>` — Appends a message without interrupting. It runs only after every request that was still open when you sent it is fully answered, including requests waiting on background jobs. Use whitespace (a space, tab, or newline) after `!queue`. Punctuation immediately after `!queue` makes it a normal message. By default a normal message interrupts the active turn and runs before pending messages, preserving their order. Queues are in memory and do not survive a restart or session reset.
+- `@Bot !queue list` — Shows your pending messages in this channel or thread, in order.
+- `@Bot !queue clear` — Removes those pending messages without stopping the active turn or cancelling scheduled tasks.
+- `@Bot !jobs` — Lists background jobs in this chat (running, plus finished in the last 24 hours). `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it.
+- `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
-- `@Bot !schedule [list|delete <id>|run <id>]` — Lists, deletes, or triggers active scheduled tasks (create tasks via natural language; scheduled threads auto-pin until all their schedules finish or are deleted).
+- `@Bot !schedule [list|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
   - Scheduled prompts use the target chat's model. If it is missing or rejected, MagicMaid tries `auto` once for that run only. It does not replay a timed-out or cancelled prompt, or one that has already reported tool activity. Normal chat preferences are unchanged.
-  - Replies and owner DMs (unless `dm_owner: false`) indicate fallback or failure. For recurring prompts, `!schedule list` shows pending or failed runs. Only delivered replies count as successes. Failed runs keep their normal next run time; `!schedule run <id>` retries manually.
+  - Scheduled prompts run in their original channel or thread without a trigger message, typing indicator, or progress updates. When a successful check returns `NO_REPLY`, Teto posts a short completion message with the run's start time in each viewer's local time zone. Mentions and notifications are disabled, and no result DM is sent. Empty output is a failure.
+  - Results and every failure are posted as standalone messages, with an owner DM unless `dm_owner: false`. For recurring prompts, `!schedule list` shows pending or failed runs. Failed runs keep their normal next run time; `!schedule run <id>` retries manually.
+  - On the third consecutive successful run, Copilot can propose a read-only program as part of that same turn. Existing schedules use prior successes if the last run did not fail. The bridge validates the proposal and samples the source before activating it without approval. Unsupported requests stay model-driven. One-shot tasks and static messages are not optimized.
+  - **Script** runs check the owner's Copilot catalog (refreshing only the target ACP worker) or a named workspace text file. **Hybrid** runs pass observations to the thread's model when interpretation is needed. File checks support change detection, literal matches and unconditional collection. Sandboxed owners can also summarize a named remote log using an explicit noninteractive SSH target in the task. The collector reads at most 48 KiB and passes at most the last 6,000 characters for analysis.
+  - The current program, state hash, usage totals and three recent outcomes live in the schedule record. Deleting the schedule removes them. Programs select trusted operations, not arbitrary model-generated shell commands. The Python reader runs in the owner's Docker sandbox or the authorized admin workspace, never on the host for sandbox users.
+  - Model reviews run in the same session after three more intervals, then six, twelve, etc., capped at one week and evaluated at the next scheduled run. Collector failures trigger diagnosis in that run, reset backoff and are reported even if repaired. The owner receives a DM on activation, repair or mode change even with result DMs disabled. These notices are silent when the check has nothing to report.
+  - `!schedule inspect <id>` in the target chat shows mode, review time, recent execution durations, measured AI credits and estimated savings. Costs use local session usage for the run window; missing data is marked unavailable. `!schedule optimize <id>` runs a recurring prompt with immediate review without shifting the normal schedule.
 - `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
+
+### Background Jobs
+
+A Discord request isn't finished just because a Copilot turn ended. When tracked work is still running, the request stays open, Teto waits without calling the model, then resumes the model and posts **one** final answer as a reply to the original message.
+
+- **Tracked commands.** Sandbox `run_command` and the admin `jobs-run_command` (Windows PowerShell) return output normally. If the command is still running after `wait_seconds` (max 120), it is never killed: it becomes a background job with an ID. Sandbox jobs run under `docker exec -d` in the user's container (`/workspace/.teto-jobs/<id>`); admin jobs run under a detached runner (`.data/jobs/runs/<id>`). Both record the real exit code, so they survive `http.js` restarts.
+- **Checks and timed check-ins.** `background_job_wait` accepts job IDs, check commands, and/or `wake_after_seconds`. A check prints `TETO_DONE exit=<n>` when the work has finished or `TETO_PENDING <progress>` while it hasn't; anything else means "couldn't check" and is retried. This covers work Teto can't see directly, such as a `nohup` run on a remote GPU host over SSH. Checks run in the owner's environment (inside the sandbox for `user` roles) with the agreed backoff: 1s for the first 15s, then 3s, 5s, 15s, 1m, 2m, 5m, 10m, 15m, 20m, and 30m after 8 hours. Failures wake the model early; a check that keeps failing for 15 minutes wakes it to decide. The default 12-hour deadline only prompts a reassessment and never stops anything.
+- **Discord.** While a request waits, one `⏳` indicator per chat shows its status, the number of running jobs, and queued messages. Text the model wrote before suspending is posted as a `-# ⏳ Progress update`. Other messages are answered immediately with a footer such as `-# ⏳ 2 background jobs still running`, and their prompt includes a short summary of the pending work. After 20 automatic check-ins Teto pauses the request and asks the user.
+- **Tools.** Every worker gets a `jobs` MCP server bound to its chat by an HMAC token: `background_job_wait`, `background_job_list`, `background_job_status`, `background_job_release`, `background_job_stop`, and `background_request_cancel`. Releasing a service (server, tunnel, VPN) stops waiting without stopping it.
+- **State.** Requests and jobs persist in `.data/jobs.json`. `!nuke` remaps them to the new channel or thread, `!reset` and thread deletion cancel them, and finished jobs are kept for 7 days.
 
 ### Training “Hey Teto” with background noise
 
@@ -330,6 +354,10 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
 | `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Sends an immediate `⏳ Working…` reply and edits it every N ms with a 1–2 sentence progress update (`0` disables). |
 | `COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE` | No | `true` | Interrupts a user's in-flight turn when they send a new message and deletes the interrupted progress message (`!queue <msg>` queues without interrupting; `!stop` cancels). |
+| `COPILOT_BRIDGE_JOBS_ENABLED` | No | `true` | Background jobs: keep requests open while tracked work runs and resume them automatically. |
+| `COPILOT_BRIDGE_JOBS_FILE` | No | `.data/jobs.json` | Durable background request/job ledger. |
+| `COPILOT_BRIDGE_JOBS_ADMIN_SHELL` | No | `augment` | `augment` adds the tracked `jobs-run_command` next to Copilot's built-in shell for admins; `replace` also denies the built-in shell. |
+| `COPILOT_BRIDGE_JOBS_POWERSHELL` | No | `powershell.exe` | PowerShell executable for admin background jobs and checks. |
 
 ---
 

@@ -404,10 +404,13 @@ function parseSegments(markdown: string): Segment[] {
   return segments;
 }
 
+function isPrintableAsciiRow(cells: string[]): boolean {
+  return cells.every((cell) => /^[\x20-\x7e]*$/.test(cell));
+}
+
 /**
- * Scans an assistant reply for Markdown pipe tables (outside fenced code blocks):
- * - Tables fitting within `maxMobileWidth` (default 38 monospace cols) render inline as compact Unicode box tables.
- * - Wider tables render as crisp dark-mode PNG attachments (falling back to bullet cards if PNG rendering fails).
+ * Only narrow tables with printable ASCII content use inline boxes: Discord's
+ * fallback fonts can break alignment. Other tables use PNGs or fallback cards.
  */
 export async function formatDiscordTables(
   markdown: string,
@@ -424,23 +427,27 @@ export async function formatDiscordTables(
     return { sections: [{ text: markdown }], compactTableCount: 0, pngTableCount: 0 };
   }
 
-  const wideIndices: number[] = [];
-  const wideTables: ParsedMarkdownTable[] = [];
+  const pngIndices = new Map<number, number>();
+  const pngTables: ParsedMarkdownTable[] = [];
 
   segments.forEach((seg, idx) => {
     if (seg.kind !== "table") return;
-    const { totalWidth } = measureCompactTableWidth(seg.table);
-    if (totalWidth > maxMobileWidth) {
-      wideIndices.push(idx);
-      wideTables.push(seg.table);
+    const { table } = seg;
+    if (
+      !isPrintableAsciiRow(table.headers) ||
+      !table.rows.every(isPrintableAsciiRow) ||
+      measureCompactTableWidth(table).totalWidth > maxMobileWidth
+    ) {
+      pngIndices.set(idx, pngTables.length);
+      pngTables.push(table);
     }
   });
 
   let pngBuffers: Uint8Array[] | null = null;
-  if (wideTables.length > 0) {
+  if (pngTables.length > 0) {
     const renderer = options.renderPng ?? renderTablesToPngs;
     try {
-      pngBuffers = await renderer(wideTables);
+      pngBuffers = await renderer(pngTables);
     } catch (err) {
       options.onLog?.(
         `Table PNG render failed; falling back to bullet cards: ${err instanceof Error ? err.message : String(err)}`,
@@ -461,9 +468,6 @@ export async function formatDiscordTables(
     outParts.length = 0;
   };
 
-  const wideMap = new Map<number, number>();
-  wideIndices.forEach((segIdx, widePos) => wideMap.set(segIdx, widePos));
-
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
     if (seg.kind === "text") {
@@ -471,16 +475,16 @@ export async function formatDiscordTables(
       continue;
     }
 
-    const widePos = wideMap.get(idx);
-    if (widePos === undefined) {
+    const pngIndex = pngIndices.get(idx);
+    if (pngIndex === undefined) {
       compactTableCount += 1;
       outParts.push(renderCompactBoxTable(seg.table));
-    } else if (pngBuffers && pngBuffers[widePos]) {
+    } else if (pngBuffers && pngBuffers[pngIndex]) {
       pngTableCount += 1;
-      const filename = wideTables.length === 1 ? "table.png" : `table-${pngTableCount}.png`;
+      const filename = pngTables.length === 1 ? "table.png" : `table-${pngTableCount}.png`;
       finishSection({
         filename,
-        data: pngBuffers[widePos],
+        data: pngBuffers[pngIndex],
         contentType: "image/png",
       });
     } else {

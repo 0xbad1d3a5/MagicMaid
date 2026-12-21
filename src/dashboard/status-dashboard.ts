@@ -1,18 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { AcpDaemonHealth } from "../acp/acp-daemon-protocol.js";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { z } from "zod";
 import type { PersistedThreadSession } from "../bridge/bridge-store.js";
+import { formatAvailableModelsList } from "../bridge/bridge-models.js";
 import { atomicWriteFileSync } from "../fs-utils.js";
 import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
 import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {
   computeMonthlyProjection,
   fetchGitHubCopilotQuota,
+  fetchCopilotModels,
   formatCompactNumber,
-  readLocalCopilotUsage,
+  CopilotUsageWorker,
   renderCopilotUsageChart,
   renderUsageBar,
   type CopilotUsageSnapshot,
+  type CopilotModel,
   type GitHubCopilotQuota,
   type MonthlyUsageProjection,
 } from "./copilot-usage.js";
@@ -20,14 +24,13 @@ import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../disco
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { formatModelBadge, syncModelApplicationEmojis } from "./model-badges.js";
+import { RefreshWindow } from "./refresh-window.js";
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const HEARTBEAT_REFRESH_MS = 5 * 60 * 1000; // Refresh timestamp at least every 5m even if unchanged
 const QUOTA_CACHE_TTL_MS = 5 * 60 * 1000; // Poll GitHub account quota at most every 5m
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000; // Re-list Copilot's models at most every 5m
 const CHART_CDN_REFRESH_MS = 6 * 60 * 60 * 1000; // Re-upload chart PNG well before Discord's 24h CDN expiry
-const PROBE_TIMEOUT_MS = 2_500;
-const REMOTE_PROBE_TIMEOUT_MS = 5_000;
-const REMOTE_OFFLINE_THRESHOLD = 2; // Require 2 consecutive misses before flipping remote GPU server offline
 const STATUS_CHANNEL_TOPIC =
   "Read-only live status page for MagicMaid. New messages posted here are automatically deleted.";
 
@@ -60,6 +63,7 @@ const COLOR_OK = 0x2ecc71; // Green — healthy / operational
 const COLOR_ACTIVE = 0x3498db; // Blue — healthy & actively working
 const COLOR_WARN = 0xf1c40f; // Yellow — warning / partial degradation
 const COLOR_DEGRADED = 0xe74c3c; // Red — outage / critical
+const COLOR_UNKNOWN = 0x95a5a6;
 
 export interface StatusDashboardDiscordClient {
   getChannel: DiscordClient["getChannel"];
@@ -105,16 +109,67 @@ export interface StatusDashboardOptions {
   bannerTextFilePath?: string | null;
   emojiDir?: string;
   usageProvider?: (userSessionIds: Record<string, readonly string[]>) => Promise<CopilotUsageSnapshot>;
+  quotaProvider?: typeof fetchGitHubCopilotQuota;
+  modelsProvider?: typeof fetchCopilotModels;
   usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<Buffer | null>;
   fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
 }
 
-interface ProbeSummary {
-  daemon: { ok: boolean; data?: AcpDaemonHealth };
-  asr: { ok: boolean; model?: string; vramMb?: number };
-  tts: { ok: boolean; version?: string };
-  gpuServer: { ok: boolean; runningModels: string[]; queued: number; activeJobs: number };
+const daemonHealth = z.object({
+  status: z.literal("ok"),
+  uptime_seconds: z.number(),
+  connected_workers: z.number(),
+  worker_count: z.number(),
+  running_turns: z.number(),
+});
+const asrHealth = z.object({
+  status: z.literal("ok"),
+  model: z.string().optional(),
+  vram_allocated_mb: z.number().optional(),
+});
+const ttsHealth = z.object({ service: z.string().min(1), version: z.string().optional() });
+const gpuHealth = z.object({
+  upstream_running: z.array(z.object({ model: z.string().optional() })).nullable(),
+  scheduler: z.object({ queued: z.array(z.unknown()).nullable() }),
+});
+
+const MODEL_TYPE_LABELS: Record<string, string> = {
+  chat: "Chat",
+  image: "Image",
+  embeddings: "Embeddings",
+  completion: "Completion",
+  decisions: "Decisions",
+};
+
+function buildModelsCard(models: readonly CopilotModel[] | null): DiscordEmbed {
+  if (!models || models.length === 0) {
+    return {
+      title: "Available Models",
+      description: "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)",
+      color: COLOR_UNKNOWN,
+    };
+  }
+  const unique = [...new Map(models.map((m) => [m.id.toLowerCase(), m])).values()];
+  const pickerModels = unique.filter((m) => m.picker && m.type === "chat").map((m) => m.id);
+  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels, null);
+  const apiOnly = new Map<string, string[]>();
+  for (const m of unique) {
+    if (m.picker && m.type === "chat") continue;
+    const label = MODEL_TYPE_LABELS[m.type] ?? m.type;
+    apiOnly.set(label, [...(apiOnly.get(label) ?? []), `\`${m.id}\``]);
+  }
+  const lines: string[] = [];
+  if (pickerGroups.length > 0) lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
+  if (apiOnly.size > 0) {
+    const count = unique.length - pickerModels.length;
+    lines.push(`**API only (${count})**`, ...[...apiOnly].map(([label, ids]) => `- **${label}:** ${ids.join(" · ")}`));
+  }
+  return {
+    title: `Available Models (${unique.length})`,
+    description: lines.join("\n").slice(0, 4096),
+    color: COLOR_OK,
+  };
 }
 
 function formatDuration(seconds: number): string {
@@ -220,6 +275,8 @@ export class StatusDashboard {
     userSessionIds: Record<string, readonly string[]>,
   ) => Promise<CopilotUsageSnapshot>;
   private readonly usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<Buffer | null>;
+  private readonly quotaProvider: typeof fetchGitHubCopilotQuota;
+  private readonly modelsProvider: typeof fetchCopilotModels;
   private readonly fetchFn: typeof fetch;
   private readonly onLog?: (message: string) => void;
 
@@ -229,13 +286,16 @@ export class StatusDashboard {
   private postingOwnMessages = false;
   private cachedQuota: GitHubCopilotQuota | null = null;
   private cachedQuotaAtMs = 0;
+  private cachedModels: CopilotModel[] | null = null;
+  private cachedModelsAtMs = 0;
   private cachedChartKey: string | null = null;
   private cachedChartPng: Buffer | null = null;
   private uploadedChartKey: string | null = null;
   private uploadedChartUrl: string | null = null;
   private uploadedChartAtMs = 0;
-  private lastGoodGpuServer: ProbeSummary["gpuServer"] | null = null;
-  private gpuServerConsecutiveMisses = 0;
+  private readonly usageWorker = new CopilotUsageWorker((message) => this.log(message));
+  private readonly loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  private activeWindow: RefreshWindow | null = null;
   private lastFingerprint: string | null = null;
   private lastPublishedAtMs = 0;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -259,6 +319,8 @@ export class StatusDashboard {
     this.bannerTextFilePath = options.bannerTextFilePath?.trim() || null;
     this.emojiDir = options.emojiDir;
     this.usageProvider = options.usageProvider;
+    this.quotaProvider = options.quotaProvider ?? fetchGitHubCopilotQuota;
+    this.modelsProvider = options.modelsProvider ?? fetchCopilotModels;
     this.usageChartRenderer = options.usageChartRenderer;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onLog = options.onLog;
@@ -412,6 +474,7 @@ export class StatusDashboard {
       return;
     }
     this.started = true;
+    this.loopDelay.enable();
 
     await this.syncModelEmojis();
     await this.lockdownChannel();
@@ -428,6 +491,9 @@ export class StatusDashboard {
 
   stop(): void {
     this.disposed = true;
+    this.loopDelay.disable();
+    this.activeWindow?.close();
+    this.usageWorker.stop();
     if (this.refreshTimer !== null) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
@@ -588,81 +654,8 @@ export class StatusDashboard {
     }
   }
 
-  private async fetchJsonWithTimeout<T>(url: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<T | null> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref();
-    try {
-      const res = await this.fetchFn(url, { method: "GET", signal: controller.signal });
-      if (!res.ok) return null;
-      return (await res.json()) as T;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async probeServices(): Promise<ProbeSummary> {
-    const [daemonData, asrData, ttsData, gpuData] = await Promise.all([
-      this.acpDaemonUrl
-        ? this.fetchJsonWithTimeout<AcpDaemonHealth>(`${this.acpDaemonUrl}/health`)
-        : Promise.resolve(null),
-      this.asrHealthUrl
-        ? this.fetchJsonWithTimeout<{ status?: string; model?: string; vram_allocated_mb?: number }>(
-            this.asrHealthUrl,
-          )
-        : Promise.resolve(null),
-      this.elvenreaderPingUrl
-        ? this.fetchJsonWithTimeout<{ service?: string; version?: string }>(this.elvenreaderPingUrl)
-        : Promise.resolve(null),
-      this.gpuQueueStatusUrl
-        ? this.fetchJsonWithTimeout<{
-            upstream_running?: Array<{ model?: string }>;
-            scheduler?: { active?: unknown[]; queued?: unknown[] };
-          }>(this.gpuQueueStatusUrl, REMOTE_PROBE_TIMEOUT_MS)
-        : Promise.resolve(null),
-    ]);
-
-    let gpuServer: ProbeSummary["gpuServer"];
-    if (gpuData) {
-      this.gpuServerConsecutiveMisses = 0;
-      gpuServer = {
-        ok: true,
-        runningModels: (gpuData.upstream_running ?? [])
-          .map((m) => m.model)
-          .filter((x): x is string => Boolean(x)),
-        activeJobs: gpuData.scheduler?.active?.length ?? 0,
-        queued: gpuData.scheduler?.queued?.length ?? 0,
-      };
-      this.lastGoodGpuServer = gpuServer;
-    } else if (
-      this.gpuQueueStatusUrl &&
-      this.lastGoodGpuServer &&
-      ++this.gpuServerConsecutiveMisses < REMOTE_OFFLINE_THRESHOLD
-    ) {
-      // Absorb single dropped packet on remote tunnel without flapping status
-      gpuServer = this.lastGoodGpuServer;
-    } else {
-      gpuServer = { ok: false, runningModels: [], activeJobs: 0, queued: 0 };
-    }
-
-    return {
-      daemon: { ok: Boolean(daemonData && daemonData.status === "ok"), data: daemonData ?? undefined },
-      asr: {
-        ok: Boolean(asrData && asrData.status === "ok"),
-        model: asrData?.model,
-        vramMb: asrData?.vram_allocated_mb,
-      },
-      tts: {
-        ok: Boolean(ttsData && ttsData.service),
-        version: ttsData?.version,
-      },
-      gpuServer,
-    };
-  }
-
   private async collectCopilotUsage(
+    window: RefreshWindow,
     bridge: CopilotBridgeStatus,
     threads: PersistedThreadSession[],
   ): Promise<CopilotUsageSnapshot> {
@@ -679,26 +672,85 @@ export class StatusDashboard {
     }
 
     if (this.usageProvider) {
-      try {
-        return await this.usageProvider(userSessionIds);
-      } catch {
-        return { local: null, quota: null };
-      }
+      const provider = this.usageProvider;
+      const result = await window.read("Usage", () => provider(userSessionIds));
+      return result.data ?? { local: null, quota: null };
     }
 
-    const now = Date.now();
-    const needQuotaRefresh = now - this.cachedQuotaAtMs >= QUOTA_CACHE_TTL_MS || !this.cachedQuota;
-    const [local, quotaFresh] = await Promise.all([
-      readLocalCopilotUsage({ userSessionIds }).catch(() => null),
-      needQuotaRefresh ? fetchGitHubCopilotQuota().catch(() => null) : Promise.resolve(null),
+    const [local, quota] = await Promise.all([
+      window.read("SQLite", (signal) => this.usageWorker.read({ userSessionIds }, signal)),
+      this.collectQuota(window),
     ]);
-    if (needQuotaRefresh) {
-      this.cachedQuotaAtMs = now;
-      if (quotaFresh) {
-        this.cachedQuota = quotaFresh;
-      }
+    return { local: local.data, quota };
+  }
+
+  private async collectQuota(window: RefreshWindow): Promise<GitHubCopilotQuota | null> {
+    if (this.cachedQuota && Date.now() - this.cachedQuotaAtMs < QUOTA_CACHE_TTL_MS) {
+      return this.cachedQuota;
     }
-    return { local, quota: this.cachedQuota };
+    const result = await window.read("GitHub quota", (_, timeoutMs) => this.quotaProvider({ timeoutMs }));
+    this.cachedQuota = result.data;
+    if (result.data) this.cachedQuotaAtMs = Date.now();
+    return result.data;
+  }
+
+  private async collectModels(window: RefreshWindow): Promise<CopilotModel[] | null> {
+    if (this.cachedModels && Date.now() - this.cachedModelsAtMs < MODELS_CACHE_TTL_MS) {
+      return this.cachedModels;
+    }
+    const result = await window.read("Copilot models", (_, timeoutMs) => this.modelsProvider({ timeoutMs }));
+    this.cachedModels = result.data;
+    if (result.data) this.cachedModelsAtMs = Date.now();
+    return result.data;
+  }
+
+  private async collectChart(window: RefreshWindow, usage: CopilotUsageSnapshot) {
+    const projection = usage.local && usage.quota && computeMonthlyProjection(usage);
+    if (!projection) return null;
+    // Bucket to the chart's visible granularity (1k AIC / 6h) so unchanged charts never re-upload.
+    const key = JSON.stringify({
+      s: projection.cycleStartIso.slice(0, 10),
+      e: projection.cycleEndIso.slice(0, 10),
+      t: Math.floor(projection.elapsedDays * 4),
+      u: Math.round(projection.currentUsed / 1000),
+      r: Math.round(projection.projectedEndRecent / 1000),
+      q: projection.entitlement ?? 0,
+      d: projection.dailyBars.length,
+    });
+    if (key === this.cachedChartKey && this.cachedChartPng) return { key, png: this.cachedChartPng };
+    const result = await window.read("Usage chart", async (_, timeoutMs) => {
+      const png = await (this.usageChartRenderer ?? renderCopilotUsageChart)(projection, { timeoutMs });
+      return png?.length ? png : null;
+    });
+    if (!result.data) return null;
+    this.cachedChartPng = result.data;
+    this.cachedChartKey = key;
+    return { key, png: result.data };
+  }
+
+  private async collectSources(bridge: CopilotBridgeStatus, threads: PersistedThreadSession[]) {
+    const window = new RefreshWindow((message) => this.log(message));
+    this.activeWindow = window;
+    try {
+      const [daemon, asr, tts, gpu, models, { usage, chart }] = await Promise.all([
+        window.probe("ACP daemon", this.acpDaemonUrl && `${this.acpDaemonUrl}/health`, daemonHealth, this.fetchFn),
+        window.probe("ASR", this.asrHealthUrl, asrHealth, this.fetchFn),
+        window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
+        window.probe("GPU server", this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
+        this.collectModels(window),
+        this.collectCopilotUsage(window, bridge, threads).then(async (usage) => ({
+          usage,
+          chart: await this.collectChart(window, usage),
+        })),
+      ]);
+      return { daemon, asr, tts, gpu, models, usage, chart };
+    } finally {
+      window.close();
+      this.activeWindow = null;
+      const delayMs = this.loopDelay.max / 1e6;
+      this.loopDelay.reset();
+      if (delayMs > 250) this.log(`Main event-loop delay: ${Math.round(delayMs)}ms`);
+    }
   }
 
   async buildEmbed(): Promise<{
@@ -716,19 +768,12 @@ export class StatusDashboard {
     const httpUptime = this.providers.getHttpUptimeSeconds();
     const mcpSessions = this.providers.getActiveMcpSessions();
 
-    const [probes, usage] = await Promise.all([
-      this.probeServices(),
-      this.collectCopilotUsage(bridge, threads),
-    ]);
-
-    const daemonDown = Boolean(this.acpDaemonUrl && !probes.daemon.ok);
-    const degraded = !gw.connected || daemonDown;
-    const mediaDegraded =
-      Boolean(this.asrHealthUrl && !probes.asr.ok) ||
-      Boolean(this.elvenreaderPingUrl && !probes.tts.ok) ||
-      Boolean(this.gpuQueueStatusUrl && !probes.gpuServer.ok);
+    const { daemon, asr, tts, gpu, models, usage, chart } = await this.collectSources(bridge, threads);
+    const degraded = !gw.connected || daemon.state === "offline";
+    const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
+    const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
     const activeTurnCount =
-      probes.daemon.data?.running_turns ??
+      daemon.data?.running_turns ??
       (bridge.busy ? bridge.users.filter((u) => u.busy).length : 0);
 
     const activeSuffix =
@@ -739,11 +784,13 @@ export class StatusDashboard {
       ? "🔴 Degraded"
       : mediaDegraded
         ? `🟡 Partial Degradation${activeSuffix}`
-        : activeTurnCount > 0
-          ? `🟢 Operational${activeSuffix}`
-          : "🟢 All Systems Operational";
+        : unknown
+          ? `⚪ Some checks unknown${activeSuffix}`
+          : activeTurnCount > 0
+            ? `🟢 Operational${activeSuffix}`
+            : "🟢 All Systems Operational";
 
-    const color = degraded ? COLOR_DEGRADED : mediaDegraded ? COLOR_WARN : COLOR_OK;
+    const color = degraded ? COLOR_DEGRADED : mediaDegraded ? COLOR_WARN : unknown ? COLOR_UNKNOWN : COLOR_OK;
 
     const nowSec = Math.floor(Date.now() / 1000);
 
@@ -752,11 +799,13 @@ export class StatusDashboard {
       `${gw.connected ? "🟢" : "🔴"} **HTTP / Gateway:** \`${gw.state}\` · up \`${formatDuration(httpUptime)}\` · MCP \`${mcpSessions}\` · reconnects \`${gw.reconnect_count}\``,
     ];
     if (this.acpDaemonUrl) {
-      if (probes.daemon.ok && probes.daemon.data) {
-        const d = probes.daemon.data;
+      if (daemon.data) {
+        const d = daemon.data;
         coreLines.push(
           `🟢 **ACP Daemon:** up \`${formatDuration(d.uptime_seconds)}\` · workers \`${d.connected_workers}/${d.worker_count}\` · active turns \`${d.running_turns}\``,
         );
+      } else if (daemon.state === "unknown") {
+        coreLines.push("⚪ **ACP Daemon:** unknown");
       } else {
         coreLines.push(`🔴 **ACP Daemon:** unreachable (\`${this.acpDaemonUrl}\`)`);
       }
@@ -770,23 +819,25 @@ export class StatusDashboard {
         ? `🔊 **Voice Channel:** <#${voice.sessions[0].voice_channel_id}> (\`${voice.sessions[0].speaking ? "speaking" : voice.sessions[0].state}\`, \`${voice.sessions[0].utterances_transcribed}\` heard)`
         : `⚪ **Voice Channel:** idle (\`auto-join ready\`)`;
     const asrLine = this.asrHealthUrl
-      ? probes.asr.ok
-        ? `🟢 **Local ASR:** \`${probes.asr.model ?? voice.asr_model}\`${probes.asr.vramMb ? ` · \`${(probes.asr.vramMb / 1024).toFixed(1)} GB\` VRAM` : ""}`
-        : `🔴 **Local ASR:** offline (\`${voice.asr_model}\`)`
+      ? asr.data
+        ? `🟢 **Local ASR:** \`${asr.data.model ?? voice.asr_model}\`${asr.data.vram_allocated_mb ? ` · \`${(asr.data.vram_allocated_mb / 1024).toFixed(1)} GB\` VRAM` : ""}`
+        : asr.state === "unknown" ? "⚪ **Local ASR:** unknown" : `🔴 **Local ASR:** offline (\`${voice.asr_model}\`)`
       : null;
     const ttsLine = this.elvenreaderPingUrl
-      ? probes.tts.ok
-        ? `🟢 **Local TTS:** ElvenReader VoxCPM2${probes.tts.version ? ` \`v${probes.tts.version}\`` : ""} · \`48 kHz streaming\``
-        : `🔴 **Local TTS:** ElvenReader offline`
+      ? tts.data
+        ? `🟢 **Local TTS:** ElvenReader VoxCPM2${tts.data.version ? ` \`v${tts.data.version}\`` : ""} · \`48 kHz streaming\``
+        : tts.state === "unknown" ? "⚪ **Local TTS:** unknown" : "🔴 **Local TTS:** ElvenReader offline"
       : null;
     const voiceLines = [vcLine, asrLine, ttsLine].filter((x): x is string => Boolean(x));
 
+    const runningModels = gpu.data?.upstream_running?.map((m) => m.model).filter(Boolean).join(", ");
+    const queued = gpu.data?.scheduler.queued?.length ?? 0;
     const gpuLine = this.gpuQueueStatusUrl
-      ? probes.gpuServer.ok
-        ? probes.gpuServer.runningModels.length > 0
-          ? `🔵 **GPU server:** \`${probes.gpuServer.runningModels.join(", ")}\` · queued \`${probes.gpuServer.queued}\``
-          : `🟢 **GPU server:** idle · queued \`${probes.gpuServer.queued}\``
-        : `🔴 **GPU server:** unreachable`
+      ? gpu.data
+        ? runningModels
+          ? `🔵 **GPU server:** \`${runningModels}\` · queued \`${queued}\``
+          : `🟢 **GPU server:** idle · queued \`${queued}\``
+        : gpu.state === "unknown" ? "⚪ **GPU server:** unknown" : "🔴 **GPU server:** unreachable"
       : null;
     const gpuLines = [gpuLine].filter((x): x is string => Boolean(x));
 
@@ -869,6 +920,18 @@ export class StatusDashboard {
 
     // 3. Usage & Quota card
     const usageLines: string[] = [];
+    const quotaPctUsed =
+      usage.quota && !usage.quota.unlimited
+        ? Math.min(100, Math.max(0, 100 - usage.quota.percentRemaining))
+        : 0;
+    const usageKnown = Boolean(usage.local && usage.quota);
+    const [dot, quotaColor]: [string, number] = !usageKnown
+      ? ["⚪", COLOR_UNKNOWN]
+      : quotaPctUsed >= 85
+        ? ["🔴", COLOR_DEGRADED]
+        : quotaPctUsed >= 60
+          ? ["🟡", COLOR_WARN]
+          : ["🟢", COLOR_OK];
     if (usage.quota) {
       const q = usage.quota;
       const unit = q.tokenBasedBilling ? "AIC" : "reqs";
@@ -879,50 +942,22 @@ export class StatusDashboard {
           ? ` · resets \`${q.resetDate}\``
           : "";
       if (q.unlimited) {
-        usageLines.push(`🟢 **Account Quota:** \`unlimited\`${resetSuffix}`);
+        usageLines.push(`${dot} **Account Quota:** \`unlimited\`${resetSuffix}`);
       } else {
-        const pctUsed = Math.min(100, Math.max(0, 100 - q.percentRemaining));
-        const dot = pctUsed >= 85 ? "🔴" : pctUsed >= 60 ? "🟡" : "🟢";
-        const bar = renderUsageBar(pctUsed, 10);
+        const bar = renderUsageBar(quotaPctUsed, 10);
         const overageSuffix =
           q.overageCount > 0 ? ` · overage \`+${formatCompactNumber(q.overageCount)}\`` : "";
         usageLines.push(
-          `${dot} **Account Quota:** \`${bar}\` **${pctUsed.toFixed(1)}%** (\`${formatCompactNumber(q.creditsUsed)} / ${formatCompactNumber(q.entitlement)} ${unit}\` · \`${formatCompactNumber(q.remaining)}\` left${overageSuffix})${resetSuffix}`,
+          `${dot} **Account Quota:** \`${bar}\` **${quotaPctUsed.toFixed(1)}%** (\`${formatCompactNumber(q.creditsUsed)} / ${formatCompactNumber(q.entitlement)} ${unit}\` · \`${formatCompactNumber(q.remaining)}\` left${overageSuffix})${resetSuffix}`,
         );
       }
+    } else {
+      usageLines.push("⚪ **Account Quota:** unknown");
     }
+    if (usageKnown && !chart) usageLines[0] += " · Chart unknown";
 
-    let chartPng: Buffer | null = null;
-    let chartKey: string | null = null;
-    const projection = computeMonthlyProjection(usage);
-    if (projection) {
-      // Bucket to the chart's visible granularity (1k AIC / 6h) so unchanged charts never re-upload
-      chartKey = JSON.stringify({
-        s: projection.cycleStartIso.slice(0, 10),
-        e: projection.cycleEndIso.slice(0, 10),
-        t: Math.floor(projection.elapsedDays * 4),
-        u: Math.round(projection.currentUsed / 1000),
-        r: Math.round(projection.projectedEndRecent / 1000),
-        q: projection.entitlement ?? 0,
-        d: projection.dailyBars.length,
-      });
-      if (chartKey !== this.cachedChartKey || !this.cachedChartPng) {
-        const renderer = this.usageChartRenderer ?? renderCopilotUsageChart;
-        try {
-          const rendered = await renderer(projection);
-          if (rendered && rendered.length > 0) {
-            this.cachedChartPng = rendered;
-            this.cachedChartKey = chartKey;
-          }
-        } catch (err) {
-          this.log(
-            `Failed to render usage chart: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-      chartPng = this.cachedChartPng;
-    }
-
+    const chartPng = chart?.png ?? null;
+    const chartKey = chart?.key ?? null;
     const canReuseUploadedChart = Boolean(
       chartPng &&
         chartKey &&
@@ -947,13 +982,6 @@ export class StatusDashboard {
       : bridge.users.some((u) => u.busy) || threadsBusy
         ? COLOR_ACTIVE
         : COLOR_OK;
-
-    const quotaPctUsed =
-      usage.quota && !usage.quota.unlimited
-        ? Math.min(100, Math.max(0, 100 - usage.quota.percentRemaining))
-        : 0;
-    const quotaColor =
-      quotaPctUsed >= 85 ? COLOR_DEGRADED : quotaPctUsed >= 60 ? COLOR_WARN : COLOR_OK;
 
     const statusFields = [
       {
@@ -991,14 +1019,14 @@ export class StatusDashboard {
       },
     ];
 
-    if (usageLines.length > 0 || chartImageUrl) {
-      embeds.push({
-        title: "Usage & Quota",
-        ...(usageLines.length > 0 ? { description: usageLines.join("\n").slice(0, 4096) } : {}),
-        color: quotaColor,
-        ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
-      });
-    }
+    embeds.push(buildModelsCard(models));
+
+    embeds.push({
+      title: "Usage & Quota",
+      description: usageLines.join("\n").slice(0, 4096),
+      color: quotaColor,
+      ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
+    });
 
     // Place footer & timestamp on the last card so the whole stack ends cleanly
     const lastEmbed = embeds[embeds.length - 1];
@@ -1107,7 +1135,12 @@ export class StatusDashboard {
       }
 
       const captureUploadedChartUrl = (msg: { embed_image_urls?: string[] }): void => {
-        if (!needChartUpload || !chartKey) return;
+        if (!chartKey) {
+          this.uploadedChartUrl = null;
+          this.uploadedChartKey = null;
+          return;
+        }
+        if (!needChartUpload) return;
         const url = msg.embed_image_urls?.find((u) => /^https?:\/\//i.test(u)) ?? null;
         if (url) {
           this.uploadedChartUrl = url;
@@ -1130,7 +1163,8 @@ export class StatusDashboard {
         try {
           const updated = await this.client.editMessage(this.channelId, this.statusMessageId, "", {
             embeds,
-            ...(editChartFiles ? { files: editChartFiles, replaceAttachments: true } : {}),
+            files: editChartFiles,
+            replaceAttachments: !chartPng || needChartUpload,
             repliedUser: false,
           });
           captureUploadedChartUrl(updated);
@@ -1164,7 +1198,8 @@ export class StatusDashboard {
             try {
               const updated = await this.client.editMessage(this.channelId, this.statusMessageId, "", {
                 embeds: repostEmbeds,
-                ...(postChartFiles ? { files: postChartFiles, replaceAttachments: true } : {}),
+                files: postChartFiles,
+                replaceAttachments: true,
                 repliedUser: false,
               });
               if (chartKey) {

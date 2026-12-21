@@ -1131,11 +1131,11 @@ export class DiscordClient {
       };
     }
 
+    if (options.replaceAttachments ?? hasFiles) {
+      body.attachments = [];
+    }
     let updated: DiscordMessage;
     if (hasFiles && options.files) {
-      if (options.replaceAttachments !== false) {
-        body.attachments = [];
-      }
       const formData = new FormData();
       formData.append("payload_json", JSON.stringify(body));
       options.files.forEach((file, idx) => {

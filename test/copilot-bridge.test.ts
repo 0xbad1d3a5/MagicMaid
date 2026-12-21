@@ -1233,6 +1233,209 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("queues multiline and tab-separated !queue messages without interrupting or forwarding the prefix", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-queue-"));
+    const { client, calls } = createFakeDiscordClient();
+    const prompts: string[] = [];
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir, { interruptOnNewMessage: true }),
+      client,
+      cliRunner: async (req) => {
+        prompts.push(req.args[req.args.indexOf("-p") + 1]);
+        return { stdout: `Reply ${prompts.length}`, stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    try {
+      bridge.handleEvent(makeEvent({ id: "600000000000000091" }), BOT_ID);
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000092", content: `<@${BOT_ID}> !queue\nFirst line\nSecond line` }),
+        BOT_ID,
+      );
+      bridge.handleEvent(
+        makeEvent({ id: "600000000000000093", content: `<@${BOT_ID}> !queue\tNext task` }),
+        BOT_ID,
+      );
+      await bridge.waitForIdle();
+
+      assert.deepEqual(calls.sent.map((m) => m.content), ["Reply 1", "Reply 2", "Reply 3"]);
+      assert.match(prompts[1], /\nFirst line\nSecond line\n/);
+      assert.match(prompts[2], /\nNext task\n/);
+      assert.doesNotMatch(prompts.join("\n"), /!queue/i);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats punctuation immediately after !queue as ordinary message text", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-queue-punctuation-"));
+    const { client } = createFakeDiscordClient();
+    const prompts: string[] = [];
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir),
+      client,
+      cliRunner: async (req) => {
+        prompts.push(req.args[req.args.indexOf("-p") + 1]);
+        return { stdout: "Done", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    try {
+      const messages = ["!queue, run tests", "!queue: clear", "!queue. list"];
+      for (const [i, text] of messages.entries()) {
+        bridge.handleEvent(makeEvent({ id: `60000000000000013${i}`, content: `<@${BOT_ID}> ${text}` }), BOT_ID);
+        await bridge.waitForIdle();
+      }
+      assert.deepEqual(prompts.map((p) => p.split("\n")[1]), messages);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("queues replies in a busy thread without interrupting or losing quoted context", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-queue-reply-"));
+    const { client, calls } = createFakeDiscordClient();
+    const threadId = "700000000000000301";
+    const prompts: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let interrupted = false;
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir),
+      client,
+      cliRunner: async (req) => {
+        prompts.push(req.args[req.args.indexOf("-p") + 1]);
+        req.signal?.addEventListener("abort", () => { interrupted = true; });
+        await gate;
+        return { stdout: "Done", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    try {
+      bridge.handleThreadCreate({
+        id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
+        name: "Work", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      bridge.handleEvent(makeEvent({ id: "600000000000000120", channel_id: threadId }), BOT_ID);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const quote = {
+        id: "600000000000000119",
+        author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
+        content: "Benchmark plan",
+        attachments: [],
+      };
+      for (const [id, content] of [
+        ["600000000000000121", `<@${BOT_ID}> !queue let's run some benches`],
+        ["600000000000000122", "!QUEUE\r\nCompare results"],
+      ]) {
+        bridge.handleEvent(makeEvent({
+          id, content, channel_id: threadId, reply_to_message_id: quote.id, referenced_message: quote,
+        }), BOT_ID);
+      }
+      assert.equal(interrupted, false);
+      assert.equal(bridge.getThreadRuntimeStatus(threadId)?.queue_length, 2);
+      release();
+      await bridge.waitForIdle();
+      assert.match(prompts[1], /Benchmark plan\n\[\/Replying to\]\nlet's run some benches\n/);
+      assert.match(prompts[2], /\[\/Replying to\]\nCompare results\n/);
+      assert.deepEqual(calls.sent.map((m) => m.replyToMessageId), [
+        "600000000000000120", "600000000000000121", "600000000000000122",
+      ]);
+    } finally {
+      release();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const inThread of [false, true]) {
+    it(`preserves FIFO !queue messages across interruptions and !stop in ${inThread ? "threads" : "main chat"}`, async () => {
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-queue-priority-"));
+      const { client, calls } = createFakeDiscordClient();
+      const started: string[] = [];
+      const threadId = "700000000000000300";
+      const channelId = inThread ? threadId : CHANNEL_ID;
+      const send = (id: string, text: string, channel = channelId) =>
+        bridge.handleEvent(makeEvent({ id, content: `<@${BOT_ID}> ${text}`, channel_id: channel }), BOT_ID);
+      const bridge = new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client,
+        cliRunner: async (req) => {
+          const prompt = req.args[req.args.indexOf("-p") + 1];
+          const task = prompt.split("\n")[1];
+          started.push(task);
+          if (task === "initial" || task === "urgent") {
+            await new Promise<void>((resolve) => req.signal!.addEventListener("abort", () => resolve(), { once: true }));
+            return { stdout: "", stderr: "aborted", exitCode: 1, timedOut: false };
+          }
+          return { stdout: `Done: ${task}`, stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      try {
+        bridge.handleThreadCreate({
+          id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
+          name: "Work", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
+        });
+        send("600000000000000101", "initial");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        send("600000000000000102", "!queue\nfirst");
+        send("600000000000000103", "!queue second");
+        send("600000000000000104", "!queue list");
+        const list = calls.sent.find((m) => m.replyToMessageId === "600000000000000104");
+        assert.match(list?.content ?? "", /first[\s\S]*second/);
+        assert.doesNotMatch(list!.content, /initial/);
+        send("600000000000000105", "!queue clear", inThread ? CHANNEL_ID : threadId);
+        assert.deepEqual(started, ["initial"]);
+        send("600000000000000106", "urgent");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(started, ["initial", "urgent"]);
+        send("600000000000000107", "!stop");
+        await bridge.waitForIdle();
+        assert.deepEqual(started, ["initial", "urgent", "first", "second"]);
+        assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000000102" && m.content === "Done: first"));
+        assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000000103" && m.content === "Done: second"));
+      } finally {
+        bridge.stop();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("clears only pending messages without cancelling active work, even at the queue limit", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-queue-clear-"));
+    const { client, calls } = createFakeDiscordClient();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir, { maxQueueSize: 1 }),
+      client,
+      cliRunner: async (req) => {
+        await gate;
+        return { stdout: req.args[req.args.indexOf("-p") + 1].split("\n")[1], stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    const send = (id: string, text: string) =>
+      bridge.handleEvent(makeEvent({ id, content: `<@${BOT_ID}> ${text}` }), BOT_ID);
+    try {
+      send("600000000000000111", "active");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      send("600000000000000112", "!queue clear the cache");
+      send("600000000000000113", "!queue\tlist");
+      assert.match(calls.sent.at(-1)!.content, /clear the cache/);
+      send("600000000000000114", "!queue\nCLEAR");
+      assert.match(calls.sent.at(-1)!.content, /Cleared 1/);
+      send("600000000000000115", "!queue list");
+      assert.match(calls.sent.at(-1)!.content, /empty/i);
+      release();
+      await bridge.waitForIdle();
+      assert.equal(calls.sent.at(-1)!.content, "active");
+      assert.equal(calls.sent.length, 4);
+    } finally {
+      release();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("persists active progress messages, unregisters on completion, and cleans up stranded progress messages on startup", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-stranded-"));
     try {
@@ -2170,6 +2373,47 @@ describe("CopilotBridge behavior", () => {
 
       bridge.stop();
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports failed history and missing quotes instead of dispatching incomplete requests", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-lookup-"));
+    const { client, calls } = createFakeDiscordClient();
+    let runs = 0;
+    client.getMessages = async (channelId, opts) => {
+      if (opts?.around === "600000000000000800") {
+        return { channel_id: channelId, count: 0, messages: [] };
+      }
+      throw new Error("private network diagnostic");
+    };
+    const bridge = new CopilotBridge({
+      config: makeConfig(tmpDir), client,
+      cliRunner: async () => {
+        runs++;
+        return { stdout: "unexpected", stderr: "", exitCode: 0, timedOut: false };
+      },
+    });
+    try {
+      const cases = [
+        { id: "600000000000000811", content: `<@${BOT_ID}>`, reply_to_message_id: null },
+        { id: "600000000000000812", content: `<@${BOT_ID}>`, reply_to_message_id: "600000000000000800" },
+        { id: "600000000000000813", content: `<@${BOT_ID}> explain this`, reply_to_message_id: "600000000000000801" },
+      ];
+      for (const input of cases) bridge.handleEvent(makeEvent(input), BOT_ID);
+      await new Promise((resolve) => setImmediate(resolve));
+      await bridge.waitForIdle();
+      assert.equal(runs, 0);
+      assert.equal(calls.sent.length, cases.length);
+      for (const input of cases) {
+        const reply = calls.sent.find((m) => m.replyToMessageId === input.id);
+        assert.ok(reply);
+        assert.match(reply.content, input.reply_to_message_id ? /message you replied to/ : /messages before your mention/);
+        assert.match(reply.content, /Nothing ran.*resend/i);
+        assert.doesNotMatch(reply.content, /Mention me with a message|private network diagnostic/);
+      }
+    } finally {
+      bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

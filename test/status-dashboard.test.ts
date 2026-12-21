@@ -9,8 +9,10 @@ import {
   shortenModelName,
 } from "../dist/bridge/bridge-models.js";
 import {
+  CopilotUsageWorker,
   computeMonthlyProjection,
   renderCopilotUsageChart,
+  type CopilotModel,
 } from "../dist/dashboard/copilot-usage.js";
 import { DiscordApiError, type DiscordEmbed } from "../dist/discord/discord.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -22,6 +24,7 @@ import {
   computeLockdownOverwrites,
   StatusDashboard,
   type StatusDashboardDiscordClient,
+  type StatusDashboardOptions,
 } from "../dist/dashboard/status-dashboard.js";
 
 const GUILD_ID = "300000000000000001";
@@ -59,7 +62,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     assert.equal(bot.deny, "0");
   });
 
-  it("locks down channel, sweeps stray messages, posts & edits live status embed in place, and auto-deletes new messages & threads", async () => {
+  it("locks down channel, sweeps stray messages, posts & edits live status embed in place, and auto-deletes new messages & threads", async (t) => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-status-"));
     try {
       const bannerImg = path.join(tmpDir, "banner.png");
@@ -76,7 +79,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         files?: string[];
         silent?: boolean;
       }> = [];
-      const edited: Array<{ id: string; embeds?: DiscordEmbed[]; files?: string[] }> = [];
+      const edited: Array<{ id: string; embeds?: DiscordEmbed[]; files?: string[]; replaceAttachments?: boolean }> = [];
       const deletedMsgs: string[] = [];
       const deletedChannels: string[] = [];
       let updatedOverwritesCount = 0;
@@ -173,6 +176,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             id: messageId,
             embeds: opts?.embeds,
             files: opts?.files?.map((f) => f.filename),
+            replaceAttachments: opts?.replaceAttachments,
           });
           return {
             id: messageId,
@@ -234,7 +238,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         );
       }) as typeof fetch;
 
-      const dash = new StatusDashboard({
+      let modelCalls = 0;
+      const options: StatusDashboardOptions = {
         channelId: STATUS_CH,
         stateFilePath: path.join(tmpDir, "status-dashboard.json"),
         refreshIntervalMs: 60_000,
@@ -262,26 +267,6 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             overagePermitted: true,
           },
           local: {
-            today: {
-              apiCalls: 1200,
-              userTurns: 150,
-              aiCredits: 13_000,
-              premiumRequests: 250,
-              inputTokens: 100_000_000,
-              cacheReadTokens: 94_000_000,
-              outputTokens: 1_000_000,
-              cacheHitPercent: 94,
-            },
-            month: {
-              apiCalls: 9400,
-              userTurns: 1500,
-              aiCredits: 157_300,
-              premiumRequests: 4200,
-              inputTokens: 3_000_000_000,
-              cacheReadTokens: 2_700_000_000,
-              outputTokens: 11_000_000,
-              cacheHitPercent: 90,
-            },
             dailyMonth: [
               { date: "2026-12-10", aiCredits: 38_000, apiCalls: 1700 },
               { date: "2026-12-11", aiCredits: 26_000, apiCalls: 1400 },
@@ -295,6 +280,15 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           },
         }),
         usageChartRenderer: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        modelsProvider: async () => {
+          modelCalls++;
+          return [
+            { id: "claude-opus-5.5", type: "chat", picker: true },
+            { id: "grok-4.7", type: "chat", picker: true },
+            { id: "gpt-4o", type: "chat", picker: false },
+            { id: "gpt-image-2.5-flare", type: "image", picker: false },
+          ];
+        },
         fetchFn: mockFetch,
         providers: {
           getHttpUptimeSeconds: () => 95,
@@ -376,7 +370,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             sessions: [],
           }),
         },
-      });
+      };
+      const dash = new StatusDashboard(options);
       dashRef = dash;
 
       await dash.start();
@@ -392,7 +387,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       const statusMsg = sent[2];
       assert.equal(statusMsg.silent, true);
       const embeds = statusMsg.embeds ?? [];
-      assert.equal(embeds.length, 3);
+      assert.equal(embeds.length, 4);
       assert.equal(embeds[0].title, "✦ MagicMaid Status");
       assert.match(embeds[0].description ?? "", /All Systems Operational/);
       assert.match(embeds[0].fields?.[0]?.value ?? "", /up `1m 35s`/);
@@ -413,7 +408,12 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(embeds[1].description ?? "", /aaaaaaaa/);
       assert.doesNotMatch(embeds[1].description ?? "", /\(ElvenReader/);
       assert.doesNotMatch(embeds[1].description ?? "", /cccccccc/);
-      const quotaCard = embeds[2];
+      assert.equal(embeds[2].title, "Available Models (4)");
+      assert.equal(
+        embeds[2].description,
+        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+      );
+      const quotaCard = embeds[3];
       assert.equal(quotaCard.title, "Usage & Quota");
       assert.match(quotaCard.description ?? "", /Account Quota:/);
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
@@ -428,6 +428,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       // 2. Unchanged refresh skips redundant PATCH
       await dash.refresh(false);
       assert.equal(edited.length, 0);
+      assert.equal(modelCalls, 1);
 
       // 3. State change triggers JSON-only in-place edit reusing CDN image URL (no PNG re-upload / no flash!)
       busy = true;
@@ -435,7 +436,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(edited.length, 1);
       assert.equal(edited[0].id, statusMsg.id);
       assert.equal(edited[0].files, undefined);
-      assert.equal(edited[0].embeds?.[2]?.image?.url, "attachment://copilot-usage.png");
+      assert.equal(edited[0].embeds?.[3]?.image?.url, "attachment://copilot-usage.png");
       assert.match(edited[0].embeds?.[0]?.description ?? "", /🟢 Operational · ⚡ 1 active turn/);
       assert.equal(edited[0].embeds?.[0]?.color, 0x2ecc71);
       assert.equal(edited[0].embeds?.[1]?.color, 0x3498db);
@@ -487,6 +488,145 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.deepEqual(deletedChannels, ["1582160000000000000"]);
 
       dash.stop();
+
+      await t.test("drops timed-out GPU and chart results but publishes current health and quota", async (ctx) => {
+        ctx.mock.timers.enable({ apis: ["setTimeout"] });
+        const logs: string[] = [];
+        const sample = await options.usageProvider!({});
+        let slow = false;
+        let finishLate!: (png: Buffer) => void;
+        let chartStarted!: () => void;
+        const started = new Promise<void>((resolve) => { chartStarted = resolve; });
+        const dashboard = new StatusDashboard({
+          ...options,
+          onLog: (msg) => logs.push(msg),
+          fetchFn: async (url, init) => {
+            if (slow && String(url).includes(":7777/")) return new Promise<Response>(() => {});
+            return mockFetch(url, init);
+          },
+          usageProvider: async () => {
+            if (slow) await new Promise((resolve) => setTimeout(resolve, 2_000));
+            return sample;
+          },
+          usageChartRenderer: async () => {
+            if (!slow) return Buffer.from("fresh");
+            chartStarted();
+            return new Promise<Buffer>((resolve) => { finishLate = resolve; });
+          },
+        });
+        ctx.after(() => dashboard.stop());
+        await dashboard.refresh(true);
+        assert.ok(edited.at(-1)?.embeds?.[3].image);
+        slow = true;
+        sample.quota = { ...sample.quota!, percentRemaining: 12, creditsUsed: 880_000 };
+        const pending = dashboard.refresh(true);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        ctx.mock.timers.tick(2_000);
+        await started;
+        ctx.mock.timers.tick(500);
+        await pending;
+        const update = edited.at(-1)!;
+        const current = update.embeds!;
+        assert.match(current[0].fields![0].value, /🟢 \*\*ACP Daemon/);
+        assert.match(current[0].fields![2].value, /⚪ \*\*GPU server:\*\* unknown/);
+        assert.doesNotMatch(current[0].description!, /Degraded|All Systems Operational/);
+        assert.match(current[3].description!, /^🔴 .*88\.0%.*Chart unknown/);
+        assert.equal(current[3].image, undefined);
+        assert.equal(update.replaceAttachments, true);
+        assert.ok(logs.some((msg) => /GPU server.*deadline/.test(msg)));
+        assert.ok(logs.some((msg) => /Usage chart.*deadline/.test(msg)));
+        finishLate(Buffer.from("late"));
+        slow = false;
+        const recovered = await dashboard.buildEmbed();
+        assert.equal(recovered.chartPng?.toString(), "fresh");
+        assert.ok(recovered.needChartUpload);
+        assert.match(recovered.embed.fields![2].value, /idle/);
+      });
+
+      await t.test("combines usage health without hiding independent data or changing the service headline", async (ctx) => {
+        ctx.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+        const { quota, local } = await options.usageProvider!({});
+        let calls = 0;
+        let slowRead = false;
+        ctx.mock.method(CopilotUsageWorker.prototype, "read", async () => {
+          if (slowRead) return new Promise<never>(() => {});
+          return local;
+        });
+        const dashboard = new StatusDashboard({
+          ...options,
+          usageProvider: undefined,
+          quotaProvider: async () => {
+            calls++;
+            if (calls === 2) return new Promise<never>(() => {});
+            return { ...quota!, percentRemaining: 35 };
+          },
+        });
+        ctx.after(() => dashboard.stop());
+        const initial = await dashboard.buildEmbed();
+        assert.match(initial.embeds[3].description!, /^🟡 .*65\.0%/);
+        slowRead = true;
+        const sqlWait = dashboard.buildEmbed();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        ctx.mock.timers.tick(2_500);
+        const sqlMiss = await sqlWait;
+        assert.match(sqlMiss.embeds[3].description!, /^⚪ .*65\.0%/);
+        assert.doesNotMatch(sqlMiss.embeds[1].description!, /82\.0k AIC/);
+        assert.equal(sqlMiss.chartPng, null);
+        assert.equal(sqlMiss.embed.color, initial.embed.color);
+        assert.equal(calls, 1);
+        slowRead = false;
+        ctx.mock.timers.tick(300_000);
+        const quotaWait = dashboard.buildEmbed();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        ctx.mock.timers.tick(2_500);
+        const quotaMiss = await quotaWait;
+        assert.match(quotaMiss.embeds[1].description!, /82\.0k AIC/);
+        assert.equal(quotaMiss.embeds[3].description, "⚪ **Account Quota:** unknown");
+        assert.equal(quotaMiss.chartPng, null);
+        assert.match((await dashboard.buildEmbed()).embeds[3].description!, /^🟡 .*65\.0%/);
+        assert.equal(calls, 3);
+      });
+
+      await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {
+        const dashboard = new StatusDashboard({
+          ...options,
+          fetchFn: async (url, init) => {
+            if (String(url).includes(":3848/")) return new Response(null, { status: 503 });
+            if (String(url).includes(":8765/")) return Response.json({});
+            return mockFetch(url, init);
+          },
+        });
+        const { embed } = await dashboard.buildEmbed();
+        assert.match(embed.description!, /🔴 Degraded/);
+        assert.match(embed.fields![0].value, /🔴 \*\*ACP Daemon/);
+        assert.match(embed.fields![1].value, /⚪ \*\*Local ASR:\*\* unknown/);
+        assert.match(embed.fields![1].value, /🟢 \*\*Local TTS/);
+        dashboard.stop();
+      });
+
+      await t.test("re-lists models every 5 minutes and shows unknown when Copilot can't be read", async (ctx) => {
+        ctx.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+        let models: CopilotModel[] | null = [{ id: "claude-opus-5.5", type: "chat", picker: true }];
+        let calls = 0;
+        const dashboard = new StatusDashboard({
+          ...options,
+          modelsProvider: async () => {
+            calls++;
+            return models;
+          },
+        });
+        assert.equal((await dashboard.buildEmbed()).embeds[2].title, "Available Models (1)");
+        models = null;
+        ctx.mock.timers.tick(299_000);
+        assert.equal((await dashboard.buildEmbed()).embeds[2].title, "Available Models (1)");
+        assert.equal(calls, 1);
+        ctx.mock.timers.tick(1_000);
+        const { embeds } = await dashboard.buildEmbed();
+        assert.equal(calls, 2);
+        assert.equal(embeds[2].title, "Available Models");
+        assert.equal(embeds[2].description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
+        dashboard.stop();
+      });
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -729,6 +869,38 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     dash2.stop();
   });
 
+  it("recovers from a cancelled SQLite read without returning the previous request's usage", async (t) => {
+    const sqlite = process.getBuiltinModule?.("node:sqlite");
+    if (!sqlite) return t.skip("node:sqlite unavailable");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dashboard-sqlite-"));
+    const dbPath = path.join(tmpDir, "usage.db");
+    const reader = new CopilotUsageWorker((msg) => t.diagnostic(msg));
+    try {
+      const db = new sqlite.DatabaseSync(dbPath);
+      try {
+        db.exec(`
+          CREATE TABLE assistant_usage_events (session_id TEXT, created_at TEXT, total_nano_aiu INTEGER);
+          INSERT INTO assistant_usage_events VALUES ('a', '2026-12-01', 1000000000), ('b', '2026-12-02', 3000000000);
+        `);
+      } finally {
+        db.close();
+      }
+      const opts = { dbPath, now: new Date("2026-12-15") };
+      const abort = new AbortController();
+      const pending = reader.read({ ...opts, userSessionIds: { user: ["a"] } }, abort.signal);
+      abort.abort();
+      await assert.rejects(pending, /stopped/);
+      const signal = new AbortController().signal;
+      const next = await reader.read({ ...opts, userSessionIds: { user: ["b"] } }, signal);
+      assert.deepEqual(next?.byUserMonth.user, { aiCredits: 3, apiCalls: 1 });
+      const following = await reader.read({ ...opts, userSessionIds: { user: ["a"] } }, signal);
+      assert.deepEqual(following?.byUserMonth.user, { aiCredits: 1, apiCalls: 1 });
+    } finally {
+      reader.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("computes monthly projection to reset date and renders a real dark-mode PNG via render-usage-chart.py", async () => {
     const now = new Date("2026-12-15T00:00:00.000Z");
     const projection = computeMonthlyProjection(
@@ -749,26 +921,6 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           overagePermitted: true,
         },
         local: {
-          today: {
-            apiCalls: 0,
-            userTurns: 0,
-            aiCredits: 0,
-            premiumRequests: 0,
-            inputTokens: 0,
-            cacheReadTokens: 0,
-            outputTokens: 0,
-            cacheHitPercent: 0,
-          },
-          month: {
-            apiCalls: 8000,
-            userTurns: 1200,
-            aiCredits: 160_000,
-            premiumRequests: 0,
-            inputTokens: 0,
-            cacheReadTokens: 0,
-            outputTokens: 0,
-            cacheHitPercent: 90,
-          },
           dailyMonth: [
             { date: "2026-12-08", aiCredits: 20_000, apiCalls: 1000 },
             { date: "2026-12-09", aiCredits: 30_000, apiCalls: 1500 },

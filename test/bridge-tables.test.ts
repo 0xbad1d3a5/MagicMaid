@@ -47,6 +47,22 @@ describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
     assert.match(text, /┘\n```\n\nAll set!$/);
   });
 
+  it("renders narrow tables with non-ASCII headers or cells as PNGs after stripping Markdown", async () => {
+    const md = [
+      "| Key | Value |\n| --- | --- |\n| CPU | [OK](https://example.com/表演) |",
+      "| Assistance | Display |\n| --- | --- |\n| Unaided | 表演 |\n| Hint | b… |\n| Answer | biǎo yǎn |",
+      "| **État** | Value |\n| --- | --- |\n| CPU | OK |",
+    ].join("\n\n");
+
+    const res = await formatDiscordTables(md, {
+      renderPng: async (tables) => tables.map(() => new Uint8Array([1])),
+    });
+
+    assert.match(res.sections[0].text, /│ CPU │ OK\s+│/);
+    assert.doesNotMatch(res.sections[0].text, /Assistance/);
+    assert.deepEqual(res.sections.map((s) => s.file?.filename), ["table-1.png", "table-2.png"]);
+  });
+
   it("renders wide tables (>38 monospace cols) as PNG attachments while keeping compact tables inline", async () => {
     const md = [
       "Compact:",

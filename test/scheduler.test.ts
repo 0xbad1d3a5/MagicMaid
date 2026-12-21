@@ -12,6 +12,10 @@ import {
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { startDiscordHttpServer } from "../dist/http.js";
+import { automationFor, parseReview, recordRun, reviewDue } from "../dist/scheduler/automation.js";
+import { runCollector } from "../dist/scheduler/collectors.js";
+import { resolveRolePermissions } from "../dist/bridge/bridge-roles.js";
+import { readTurnCredits } from "../dist/dashboard/copilot-usage.js";
 import {
   computeNextRunIso,
   Scheduler,
@@ -88,6 +92,99 @@ function createBridgeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConf
 }
 
 describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permissions)", () => {
+  it("meters only this session and time window and never treats missing usage as free", async (t) => {
+    const sqlite = process.getBuiltinModule?.("node:sqlite");
+    if (!sqlite) return t.skip("node:sqlite unavailable");
+    const tmpDir = makeTempDir("magic-maid-cost-");
+    const file = path.join(tmpDir, "usage.db");
+    const db = new sqlite.DatabaseSync(file);
+    try {
+      const start = Date.parse("2026-12-18T21:00:00Z");
+      db.exec(`CREATE TABLE assistant_usage_events (session_id TEXT, created_at TEXT, total_nano_aiu INTEGER);
+        INSERT INTO assistant_usage_events VALUES
+          ('a','2026-12-18T20:59:59.000Z',6000000000),
+          ('a','2026-12-18T21:00:01.000Z',1250000000),
+          ('a','2026-12-18T21:00:02.000Z',2000000000),
+          ('b','2026-12-18T21:00:02.000Z',9000000000);`);
+      assert.equal(await readTurnCredits("a", start, start + 3000, file), 3.25);
+      assert.equal(await readTurnCredits("c", start, start + 3000, file), null);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reviews after three consecutive successes, doubles to one week, and resets on failure or edits", async () => {
+    const tmpDir = makeTempDir("magic-maid-review-");
+    const hour = 3600000;
+    const scheduler = new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"), getUserRole: () => "admin",
+      isChannelAllowed: () => true, executeMessage: async () => {}, executePrompt: async () => {},
+    });
+    try {
+      const task = await scheduler.createTask({
+        name: "Catalog", channel_id: CHANNEL_ID, action_kind: "prompt",
+        payload: "Check Copilot for Gemini 4 Neon", schedule_kind: "interval", every_ms: hour,
+      }, { userId: ADMIN_ID, role: "admin" });
+      let now = Date.now();
+      const finish = (failed = false) => {
+        task.automation = recordRun(task, {
+          started: now, scheduledAt: now, recurring: true, mode: "model", review: reviewDue(task, now),
+          decision: "model",
+        }, { mode: "model", outcome: failed ? "failed" : "silent", durationMs: 12, credits: 1 }, hour).automation;
+      };
+      finish();
+      finish(true);
+      finish();
+      assert.equal(reviewDue(task, now), false);
+      finish();
+      for (const hours of [3, 6, 12, 24, 48, 96, 168, 168]) {
+        assert.ok(reviewDue(task, now));
+        finish();
+        now += hours * hour;
+        assert.equal(reviewDue(task, now - 1), false);
+      }
+      task.payload = "New task";
+      assert.equal(automationFor(task).streak, 0);
+      assert.equal(reviewDue(task, now), false);
+      delete task.automation;
+      task.run_count = 5;
+      assert.ok(reviewDue(task, now));
+      task.last_error = "failed";
+      assert.equal(reviewDue(task, now), false);
+    } finally {
+      scheduler.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects arbitrary programs, unbound sources and host fallback for restricted owners", async () => {
+    assert.throws(() => parseReview('NO_REPLY\nTETO_PLAN: {"source":"shell","command":"test"}'), /Unsupported/);
+    assert.throws(() => parseReview('NO_REPLY\nTETO_PLAN: {"source":"catalog","model":"abc","action":"notify","channel":"other"}'), /Unsupported/);
+    const tmpDir = makeTempDir("magic-maid-scope-");
+    const scheduler = new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"), getUserRole: () => "user",
+      isChannelAllowed: () => true, executeMessage: async () => {}, executePrompt: async () => {},
+    });
+    try {
+      const task = await scheduler.createTask({
+        name: "watch", channel_id: CHANNEL_ID, action_kind: "prompt",
+        payload: "Check status.log", schedule_kind: "interval", every_ms: 3600000,
+      }, { userId: USER_ID, role: "user" });
+      const ctx = {
+        permissions: resolveRolePermissions("user", createBridgeConfig(tmpDir), USER_ID),
+        signal: new AbortController().signal, catalog: async () => ["auto"],
+      };
+      const file = { source: "file", path: "status.log", when: "changed", action: "notify" } as const;
+      await assert.rejects(runCollector(task, file, ctx), /Sandbox collector/);
+      await assert.rejects(runCollector(task, { ...file, path: "../status.log" }, ctx), /explicit workspace/);
+      await assert.rejects(runCollector(task, { source: "catalog", model: "neon", action: "notify" }, ctx), /original task/);
+    } finally {
+      scheduler.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("validates cron + IANA timezone and enforces minimum recurring interval", () => {
     const baseMs = Date.parse("2026-12-16T08:00:00.000Z");
     const nextIso = computeNextRunIso(
@@ -209,7 +306,6 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         thread_id: null,
         parent_channel_id: null,
         action_kind: "message",
-        session_mode: "current",
         dm_owner: true,
         payload: "Catch up!",
         schedule_kind: "once",
@@ -234,7 +330,6 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         thread_id: null,
         parent_channel_id: null,
         action_kind: "message",
-        session_mode: "current",
         dm_owner: true,
         payload: "Too late!",
         schedule_kind: "once",
@@ -259,7 +354,6 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
         thread_id: null,
         parent_channel_id: null,
         action_kind: "message",
-        session_mode: "current",
         dm_owner: true,
         payload: "Periodic",
         schedule_kind: "interval",
@@ -773,6 +867,15 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
 
       // Must NOT have interrupted the active turn
       assert.equal(abortedFirst, false);
+      assert.equal(sent.length, 0);
+
+      bridge.handleEvent(makeEvent("710000000000000002", `<@${BOT_ID}> !queue Another message`), BOT_ID);
+      bridge.handleEvent(makeEvent("710000000000000003", `<@${BOT_ID}> !queue list`), BOT_ID);
+      assert.match(sent.at(-1)!.content, /Another message/);
+      assert.doesNotMatch(sent.at(-1)!.content, /Summarize repo status/);
+      bridge.handleEvent(makeEvent("710000000000000004", `<@${BOT_ID}> !queue clear`), BOT_ID);
+      assert.match(sent.at(-1)!.content, /Cleared 1/);
+      assert.equal(abortedFirst, false);
 
       // Now let the first turn finish; scheduled prompt should run second
       releaseFirstTurn();
@@ -780,6 +883,9 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
 
       assert.equal(seenPrompts.length, 2);
       assert.ok(seenPrompts[1].includes("Summarize repo status"));
+      assert.match(seenPrompts[1], /NO_REPLY/);
+      assert.doesNotMatch(seenPrompts[1], /message_id=/);
+      assert.doesNotMatch(seenPrompts[0], /NO_REPLY/);
       assert.ok(sent.some((m) => m.content.includes("First manual reply")));
       assert.ok(sent.some((m) => m.content.includes("Scheduled prompt reply")));
     } finally {
@@ -887,8 +993,11 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
   it("DMs the task owner with a thread jump link for scheduled messages and prompts, supports dm_owner=false, and tolerates DM failures", async () => {
     const tmpDir = makeTempDir("magic-maid-sched-dm-");
     const DM_CHANNEL_ID = "666666666666666666";
-    const sent: Array<{ id: string; channelId: string; content: string }> = [];
+    const sent: Array<{ id: string; channelId: string; content: string; silent?: boolean; repliedUser?: boolean }> = [];
     const openedDms: string[] = [];
+    const replyTargets: string[] = [];
+    let typingCount = 0;
+    let reactionCount = 0;
     let failDm = false;
     let msgSeq = 1;
 
@@ -905,9 +1014,10 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
           recipient: { id: userId, username: "admin", global_name: "Admin" },
         };
       },
-      async sendMessage(channelId, content) {
+      async sendMessage(channelId, content, options) {
+        if (options?.replyToMessageId) replyTargets.push(options.replyToMessageId);
         const id = `82000000000000000${msgSeq++}`;
-        sent.push({ id, channelId, content: content ?? "" });
+        sent.push({ id, channelId, content: content ?? "", silent: options?.silent, repliedUser: options?.repliedUser });
         return {
           id,
           channel_id: channelId,
@@ -939,9 +1049,10 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
         return { deleted: true as const, channel_id: channelId, message_id: messageId };
       },
       async addReaction(channelId, messageId, emoji) {
+        reactionCount++;
         return { added: true as const, channel_id: channelId, message_id: messageId, emoji };
       },
-      async triggerTyping() {},
+      async triggerTyping() { typingCount++; },
       async getChannel(channelId) {
         if (channelId === THREAD_ID) {
           return {
@@ -960,17 +1071,20 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
 
     const attempts: string[] = [];
     let unavailable = false;
+    let output = "All services are healthy!";
+    const prompts: string[] = [];
     const bridge = new CopilotBridge({
-      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false, model: "gemini-4-neon" }),
+      config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false, model: "gemini-4-neon", progressIntervalMs: 10 }),
       client: fakeClient,
       cliRunner: async ({ args }) => {
+        prompts.push(args[args.indexOf("-p") + 1]);
         const model = args[args.indexOf("--model") + 1];
         if (unavailable) {
           attempts.push(model);
           if (model === "auto") throw new Error('Model "auto" is not available.');
           return { stdout: "", stderr: `Model "${model}" is not available.`, exitCode: 1, timedOut: false };
         }
-        return { stdout: "All services are healthy!", stderr: "", exitCode: 0, timedOut: false };
+        return { stdout: output, stderr: "", exitCode: 0, timedOut: false };
       },
     });
 
@@ -1027,6 +1141,7 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       );
       await scheduler.runTaskNow(promptTask.id, { userId: ADMIN_ID, role: "admin" });
       await bridge.waitForIdle();
+      assert.deepEqual(sent.map((m) => m.channelId), [THREAD_ID, DM_CHANNEL_ID, THREAD_ID, DM_CHANNEL_ID]);
 
       const replyMsg = sent.find((m) => m.channelId === THREAD_ID && m.content.includes("All services are healthy!"));
       assert.ok(replyMsg, "expected scheduled prompt reply in thread");
@@ -1086,10 +1201,82 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       await bridge.waitForIdle();
       assert.equal(sent.filter((m) => m.channelId === DM_CHANNEL_ID).length, dmCountBefore + 1);
       unavailable = false;
+      const beforeSilent = sent.length;
+      const dmsBeforeSilent = openedDms.length;
+      output = "  NO_REPLY\n";
+      const earliestRun = Math.floor(Date.now() / 1000);
       await scheduler.runTaskNow(daily.id, actor);
       await bridge.waitForIdle();
       assert.equal(scheduler.getTask(daily.id)?.last_error, null);
       assert.equal(scheduler.getTask(daily.id)?.run_count, 1);
+      assert.equal(scheduler.getTask(daily.id)?.pending_prompt_id, undefined);
+      assert.equal(sent.length, beforeSilent + 1);
+      const receipt = sent[beforeSilent];
+      assert.equal(receipt.channelId, THREAD_ID);
+      const ranAt = Number(/<t:(\d+):f> · Daily summary ran\. Nothing to report/.exec(receipt.content)?.[1]);
+      assert.ok(ranAt >= earliestRun && ranAt <= Math.floor(Date.now() / 1000));
+      assert.equal(receipt.silent, true);
+      assert.equal(receipt.repliedUser, false);
+      assert.equal(scheduler.getTask(daily.id)?.automation?.recent.at(-1)?.outcome, "silent");
+      assert.equal(openedDms.length, dmsBeforeSilent);
+
+      for (const failedOutput of ["", "Error: No response was returned. Send your message again to retry."]) {
+        output = failedOutput;
+        const beforeFailure = sent.length;
+        await scheduler.runTaskNow(daily.id, actor);
+        await bridge.waitForIdle();
+        assert.equal(scheduler.getTask(daily.id)?.run_count, 1);
+        assert.equal(scheduler.getTask(daily.id)?.last_error, output || "Copilot returned no output.");
+        assert.deepEqual(sent.slice(beforeFailure).map((m) => m.channelId), [THREAD_ID, DM_CHANNEL_ID]);
+      }
+      output = "NO_REPLY is not the entire message";
+      await scheduler.runTaskNow(daily.id, actor);
+      await bridge.waitForIdle();
+      assert.equal(sent.at(-2)?.content, output);
+      assert.equal(scheduler.getTask(daily.id)?.run_count, 2);
+      assert.equal(typingCount, 0);
+      assert.equal(reactionCount, 0);
+      assert.deepEqual(replyTargets, []);
+
+      const watch = await scheduler.createTask({
+        ...recurring, name: "Status", payload: "Analyze status.log or backup.log only when it changes.",
+      }, actor);
+      const check = async (optimize = false) => {
+        await scheduler.runTaskNow(watch.id, actor, optimize);
+        await bridge.waitForIdle();
+        return scheduler.getTask(watch.id)!;
+      };
+      const plan = (file: string) =>
+        `TETO_PLAN: {"source":"file","path":"${file}","when":"changed","action":"analyze"}`;
+      const status = path.join(tmpDir, "status.log");
+      writeFileSync(status, "healthy");
+      output = `NO_REPLY\n${plan("status.log")}`;
+      const activated = await check(true);
+      assert.equal(activated.automation?.program?.source, "file");
+      assert.match(sent.at(-1)!.content, /Optimized: hybrid/);
+      assert.equal(sent.at(-1)?.silent, true);
+      const before = prompts.length;
+      const deliveries = sent.length;
+      await check();
+      assert.equal(prompts.length, before);
+      assert.equal(sent.length, deliveries + 1);
+      assert.equal(sent[deliveries].channelId, THREAD_ID);
+      assert.equal(sent[deliveries].silent, true);
+      assert.equal(sent[deliveries].repliedUser, false);
+      writeFileSync(status, "warning");
+      output = "Check the warning.";
+      await check();
+      assert.match(prompts.at(-1)!, /warning/);
+      assert.match(sent.at(-1)!.content, /Execution: hybrid/);
+      assert.equal(sent.at(-2)?.content, output);
+      rmSync(status);
+      writeFileSync(path.join(tmpDir, "backup.log"), "recovered");
+      output = `Source missing\n${plan("backup.log")}`;
+      const repaired = await check();
+      assert.match(repaired.last_error!, /file check failed/);
+      assert.match(prompts.at(-1)!, /Diagnose/);
+      assert.match(sent.at(-1)!.content, /Repaired: hybrid/);
+      assert.equal((await check()).last_error, null);
 
       // DM failure (e.g. Discord 50007) does NOT fail thread delivery
       failDm = true;
@@ -1108,6 +1295,14 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       assert.equal(ran.last_error, null);
       assert.ok(sent.some((m) => m.channelId === THREAD_ID && m.content === "Still lands in thread!"));
       assert.ok(openedDms.includes(ADMIN_ID));
+
+      output = "NO_REPLY";
+      bridge.handleEvent(makeEvent("720000000000000006", `<@${BOT_ID}> repeat NO_REPLY`, {
+        channel_id: THREAD_ID,
+      }), BOT_ID);
+      await bridge.waitForIdle();
+      assert.equal(sent.at(-1)?.content, "NO_REPLY");
+      assert.equal(replyTargets.at(-1), "720000000000000006");
     } finally {
       scheduler.stop();
       bridge.stop();

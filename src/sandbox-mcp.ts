@@ -19,6 +19,11 @@ import {
   type SandboxDockerBackendType,
   type SandboxWorkspaceModeType,
 } from "./bridge/docker-sandbox.js";
+import {
+  RUN_COMMAND_GUIDANCE,
+  createJobsApiClient,
+  runManagedCommand,
+} from "./jobs/job-tools.js";
 
 export const SANDBOX_MCP_SERVER_NAME = "sandbox";
 
@@ -36,6 +41,8 @@ export const SANDBOX_MCP_TOOL_NAMES = [
 export interface SandboxMcpScheduleOptions {
   userId?: string;
   magicMaidApiUrl?: string;
+  /** Lane-bound token for Teto's tracked command API (enables background promotion). */
+  jobsToken?: string;
   fetchFn?: typeof fetch;
 }
 
@@ -74,29 +81,62 @@ export function createSandboxMcpServer(
     version: "1.0.0",
   });
 
-  server.registerTool(
-    "run_command",
-    {
-      title: "Run Sandbox Command",
-      description:
-        "Execute a bash command inside your isolated Linux Docker sandbox container (non-root, /workspace persistent directory, no host access).",
-      inputSchema: {
-        command: z.string().min(1).describe("Bash command to execute inside the sandbox container."),
-        workdir: z
-          .string()
-          .optional()
-          .describe("Working directory inside the container (defaults to /workspace)."),
-        timeout_seconds: z
-          .number()
-          .min(1)
-          .max(120)
-          .optional()
-          .describe("Command timeout in seconds (1-120, default 30)."),
+  const jobsApi = createJobsApiClient({
+    apiUrl: options.magicMaidApiUrl,
+    token: options.jobsToken,
+    fetchFn: options.fetchFn,
+  });
+
+  if (jobsApi.enabled) {
+    server.registerTool(
+      "run_command",
+      {
+        title: "Run Sandbox Command",
+        description:
+          "Execute a bash command inside your isolated Linux Docker sandbox container (non-root, /workspace persistent directory, no host access). " +
+          RUN_COMMAND_GUIDANCE,
+        inputSchema: {
+          command: z.string().min(1).describe("Bash command to execute inside the sandbox container (stdin is empty)."),
+          workdir: z
+            .string()
+            .optional()
+            .describe("Working directory inside the container (defaults to /workspace)."),
+          wait_seconds: z
+            .number()
+            .min(1)
+            .max(120)
+            .optional()
+            .describe("How long to wait for it to finish before it becomes a background job (default/max 120)."),
+          label: z.string().max(80).optional().describe("Short label shown on Discord (e.g. 'Glimmer benchmark')."),
+        },
       },
-    },
-    async ({ command, workdir, timeout_seconds }) =>
-      runTool(() => sandbox.exec(command, { workdir, timeoutSeconds: timeout_seconds })),
-  );
+      async (input) => runManagedCommand(jobsApi, input),
+    );
+  } else {
+    server.registerTool(
+      "run_command",
+      {
+        title: "Run Sandbox Command",
+        description:
+          "Execute a bash command inside your isolated Linux Docker sandbox container (non-root, /workspace persistent directory, no host access).",
+        inputSchema: {
+          command: z.string().min(1).describe("Bash command to execute inside the sandbox container."),
+          workdir: z
+            .string()
+            .optional()
+            .describe("Working directory inside the container (defaults to /workspace)."),
+          timeout_seconds: z
+            .number()
+            .min(1)
+            .max(120)
+            .optional()
+            .describe("Command timeout in seconds (1-120, default 30)."),
+        },
+      },
+      async ({ command, workdir, timeout_seconds }) =>
+        runTool(() => sandbox.exec(command, { workdir, timeoutSeconds: timeout_seconds })),
+    );
+  }
 
   server.registerTool(
     "read_file",
@@ -229,14 +269,10 @@ export function createSandboxMcpServer(
           .string()
           .optional()
           .describe("IANA timezone for 'cron' schedules (e.g. 'America/Los_Angeles')."),
-        session_mode: z
-          .enum(["current", "fresh_thread"])
-          .optional()
-          .describe("For 'prompt' tasks: 'current' runs in the target channel/thread session (default); 'fresh_thread' creates a new thread per run."),
         dm_owner: z
           .boolean()
           .optional()
-          .describe("Also DM you with a link to the channel/thread when triggered (default: true)."),
+          .describe("Also DM you when a message, result or failure is posted (default: true)."),
       },
     },
     async ({
@@ -249,7 +285,6 @@ export function createSandboxMcpServer(
       every_minutes,
       cron,
       timezone,
-      session_mode,
       dm_owner,
     }) =>
       runTool(() =>
@@ -263,7 +298,6 @@ export function createSandboxMcpServer(
           every_ms: every_minutes !== undefined ? every_minutes * 60_000 : undefined,
           cron,
           timezone,
-          session_mode,
           dm_owner,
         }),
       ),
@@ -359,6 +393,7 @@ async function main(): Promise<void> {
   const server = createSandboxMcpServer(sandbox, {
     userId,
     magicMaidApiUrl: process.env.MAGIC_MAID_API_URL?.trim() || undefined,
+    jobsToken: process.env.MAGIC_MAID_JOBS_TOKEN?.trim() || undefined,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -107,12 +107,28 @@ import {
   RemoteAcpClient,
 } from "../acp/remote-acp-client.js";
 import { VoiceCoordinator } from "../voice/voice-coordinator.js";
+import { readTurnCredits, resolveSessionStoreDbPath } from "../dashboard/copilot-usage.js";
+import {
+  describeAutomation, formatMetric, parseReview, PLAN_MARKER,
+  SCHEDULE_NO_REPLY, type RunMetric,
+} from "../scheduler/automation.js";
+import { prepareRun, validateReview } from "../scheduler/collectors.js";
 import {
   formatSchedulesListForDiscord,
   Scheduler,
+  type PromptDispatch,
   type ScheduleChannelResolution,
   type ScheduledTask,
 } from "../scheduler/scheduler.js";
+import { JobApiError, JobManager } from "../jobs/job-manager.js";
+import { laneKeyForMain, laneKeyForThread, type JobRequestRecord } from "../jobs/job-types.js";
+import {
+  JOBS_ADMIN_RUN_TOOL_NAME,
+  JOBS_MCP_SERVER_NAME,
+  JOBS_MCP_TOOL_NAMES,
+} from "../jobs/job-tools.js";
+import { resolveDistEntrypoint } from "../paths.js";
+import type { AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
 export {
   buildCopilotCliArgs,
@@ -145,6 +161,16 @@ export {
   type RolePermissionProfile,
   type RoleSandboxConfig,
 };
+
+const QUIET_SCHEDULE_POST = { silent: true, repliedUser: false, suppressEmbeds: true } as const;
+
+function parseQueueCommand(text: string) {
+  const prefix = /^!queue(?:\s|$)/i.exec(text);
+  if (!prefix) return null;
+  const message = text.slice(prefix[0].length).trim();
+  const action = message.toLowerCase();
+  return { message, control: action === "list" || action === "clear" ? action : null };
+}
 
 function isScheduleCreateRequest(argsText: string): { requestText: string } | null {
   const match = /^create(?:\s+([\s\S]*))?$/i.exec(argsText.trim());
@@ -192,6 +218,7 @@ export class CopilotBridge {
   private readonly voiceCoordinator: VoiceCoordinator;
   private readonly nukeController: NukeController;
   private scheduler: Scheduler | null = null;
+  private readonly jobs: JobManager | null;
 
   private acceptingNewEvents = true;
   private disposed = false;
@@ -260,6 +287,7 @@ export class CopilotBridge {
       hasActiveScheduleForThread: (tid) => this.scheduler?.hasActiveScheduleForThread(tid) ?? false,
       onThreadDeleted: (tid) => {
         this.scheduler?.handleThreadDeleted(tid);
+        this.jobs?.cancelLane(laneKeyForThread(tid), "The thread was deleted.");
       },
       isDisposed: () => this.disposed,
       isCarryingOverParent: (parentId) => this.nukeController.isCarryingOverParent(parentId),
@@ -336,21 +364,16 @@ export class CopilotBridge {
       enqueueThreadPrompt: (rt, threadId, item) => {
         const tr = this.threads.getOrCreateThreadRuntime(rt, threadId);
         if (tr.queue.length >= this.config.maxQueueSize) {
+          if (item.kind === "prompt") {
+            void this.safeSendReply(threadId, "Thread queue is full. Voice task not queued.", item.event.id);
+          }
           return;
         }
         this.enqueueThread(rt, tr, item);
       },
       interruptTarget: (rt, targetThreadId) => {
-        if (targetThreadId) {
-          const tr = this.threads.runtimes.get(targetThreadId);
-          if (!tr) return { hadActive: false, dropped: 0 };
-          const hadActive = this.interruptActiveTurn(tr);
-          const dropped = this.dropQueuedPrompts(tr);
-          return { hadActive, dropped };
-        }
-        const hadActive = this.interruptActiveTurn(rt);
-        const dropped = this.dropQueuedPrompts(rt);
-        return { hadActive, dropped };
+        const lane = targetThreadId ? this.threads.runtimes.get(targetThreadId) : rt;
+        return lane ? this.interruptActiveTurn(lane) : false;
       },
       getBusyThreadIds: (rt) => {
         const busy: string[] = [];
@@ -388,9 +411,11 @@ export class CopilotBridge {
       hasActiveScheduleForThread: (tid) => this.scheduler?.hasActiveScheduleForThread(tid) ?? false,
       onChannelNuked: (oldChannelId, newChannelId) => {
         this.scheduler?.remapChannel(oldChannelId, newChannelId);
+        this.jobs?.remapChannel(oldChannelId, newChannelId);
       },
       onThreadRemapped: (oldThreadId, newThreadId, newParentChannelId) => {
         this.scheduler?.remapThread(oldThreadId, newThreadId, newParentChannelId);
+        this.jobs?.remapThread(oldThreadId, newThreadId);
       },
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
@@ -437,6 +462,42 @@ export class CopilotBridge {
       },
       log: (m) => this.log(m),
     });
+
+    this.jobs =
+      this.config.enabled && this.config.jobsEnabled === true
+        ? new JobManager({
+            dataDir: path.dirname(this.config.jobsFilePath ?? this.config.sessionIdFilePath),
+            storeFilePath:
+              this.config.jobsFilePath ?? path.join(path.dirname(this.config.sessionIdFilePath), "jobs.json"),
+            client: {
+              sendMessage: (channelId, content, opts) => this.client.sendMessage(channelId, content, opts),
+              editMessage: (channelId, messageId, content, opts) =>
+                this.client.editMessage(channelId, messageId, content, opts),
+              deleteMessage: this.client.deleteMessage
+                ? (channelId, messageId) => this.client.deleteMessage!(channelId, messageId)
+                : undefined,
+            },
+            tokenProvider: this.tokenProvider,
+            getOwner: (userId) => {
+              const rt = this.userRuntimes.get(userId);
+              return rt ? { role: rt.role, permissions: rt.permissions } : null;
+            },
+            laneBelongsTo: (laneKey, ownerUserId) => this.laneBelongsTo(laneKey, ownerUserId),
+            enqueueContinuation: (request) => this.enqueueJobContinuation(request),
+            onRequestClosed: (laneKey) => this.releaseDeferredPrompts(laneKey),
+            isLaneBusy: (laneKey) => Boolean(this.laneForKey(laneKey)?.lane.activeTurn),
+            laneQueuedCount: (laneKey) => {
+              const lane = this.laneForKey(laneKey)?.lane;
+              if (!lane) return 0;
+              const queued = lane.queue.filter((i) => i.kind === "prompt" && i.queueMode === "queued").length;
+              return queued + (lane.deferred?.length ?? 0);
+            },
+            powershellPath: this.config.jobsPowershellPath,
+            executorFactory: options.jobExecutorFactory,
+            tickIntervalMs: options.jobTickIntervalMs,
+            log: (m) => this.log(m),
+          })
+        : null;
 
     if (this.config.enabled) {
       const persistedSettings = this.store.loadSettingsMap();
@@ -616,6 +677,7 @@ export class CopilotBridge {
       mentions_only: this.config.mentionsOnly,
       allowed_user_count: this.userRuntimes.size,
       users,
+      ...(this.jobs ? { background_jobs: this.jobs.getStats() } : {}),
     };
   }
 
@@ -711,6 +773,9 @@ export class CopilotBridge {
         );
       });
     }
+
+    // After daemon turns are rebound to their requests, resume background job supervision.
+    this.startJobs();
 
     if (this.userRuntimes.size === 0 || this.config.mode !== "acp") {
       return;
@@ -984,6 +1049,9 @@ export class CopilotBridge {
       initialLowerCmd.startsWith("!reset ") ||
       initialLowerCmd === "!stop" ||
       initialLowerCmd === "!cancel" ||
+      initialLowerCmd === "!jobs" ||
+      initialLowerCmd.startsWith("!jobs ") ||
+      parseQueueCommand(initialCleanedText)?.control ||
       initialLowerCmd === "!mute" ||
       initialLowerCmd === "!unmute" ||
       initialLowerCmd === "!say" ||
@@ -1029,6 +1097,21 @@ export class CopilotBridge {
     this.dispatchResolvedEvent(event, runtime, botUserId, botRoleIds, threadEntry);
   }
 
+  private async reportMessageLookupFailure(event: DiscordEventRecord, error: unknown): Promise<void> {
+    const detail = redactToken(error instanceof Error ? error.message : String(error), this.tokenProvider?.());
+    const replyId = event.reply_to_message_id;
+    this.log(replyId
+      ? `Failed to fetch referenced message ${replyId}: ${detail}`
+      : `Failed to fetch messages before bare mention ${event.id}: ${detail}`);
+    if (this.disposed || !this.acceptingNewEvents) return;
+    const source = replyId ? "the message you replied to" : "the messages before your mention";
+    await this.safeSendReply(
+      event.channel_id,
+      `⚠️ I couldn't load ${source} from Discord. Nothing ran. Please resend your request and mention me in the same message.`,
+      event.id,
+    );
+  }
+
   private async collectPrecedingMessagesAndDispatch(
     event: DiscordEventRecord,
     runtime: UserRuntime,
@@ -1068,9 +1151,7 @@ export class CopilotBridge {
         this.log(`[user:${runtime.userId}] Bare mention picked up ${picked.length} preceding message(s)`);
       }
     } catch (err) {
-      this.log(
-        `Failed to fetch messages before bare mention ${event.id}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      return this.reportMessageLookupFailure(event, err);
     }
     if (this.disposed || !this.acceptingNewEvents) {
       return;
@@ -1094,32 +1175,31 @@ export class CopilotBridge {
           limit: 3,
         });
         const match = page.messages.find((m) => m.id === replyId);
-        if (match) {
-          enrichedEvent = {
-            ...event,
-            referenced_message: {
-              id: match.id,
-              author: {
-                id: match.author.id,
-                username: match.author.username,
-                global_name: match.author.global_name ?? null,
-                bot: Boolean(match.author.bot),
-              },
-              content: match.content ?? "",
-              attachments: (match.attachments ?? []).map((att) => ({
-                id: att.id,
-                filename: att.filename,
-                url: att.url,
-                content_type: att.content_type ?? null,
-                size: att.size,
-              })),
-            },
-          };
+        if (!match) {
+          return this.reportMessageLookupFailure(event, "Referenced message not found in Discord history.");
         }
+        enrichedEvent = {
+          ...event,
+          referenced_message: {
+            id: match.id,
+            author: {
+              id: match.author.id,
+              username: match.author.username,
+              global_name: match.author.global_name ?? null,
+              bot: Boolean(match.author.bot),
+            },
+            content: match.content ?? "",
+            attachments: (match.attachments ?? []).map((att) => ({
+              id: att.id,
+              filename: att.filename,
+              url: att.url,
+              content_type: att.content_type ?? null,
+              size: att.size,
+            })),
+          },
+        };
       } catch (err) {
-        this.log(
-          `Failed to fetch referenced message ${replyId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        return this.reportMessageLookupFailure(event, err);
       }
     }
     if (this.disposed || !this.acceptingNewEvents) {
@@ -1177,6 +1257,15 @@ export class CopilotBridge {
     }
 
     if (lowerCmd === "!reset" || lowerCmd.startsWith("!reset ")) {
+      const resetLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
+      const stillRunning = this.jobs?.cancelLane(resetLaneKey, "The conversation was reset with !reset.") ?? [];
+      if (stillRunning.length > 0) {
+        void this.safeSendReply(
+          effectiveEvent.channel_id,
+          `-# ⏳ Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
+          effectiveEvent.id,
+        );
+      }
       if (threadEntry) {
         const tr = this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
         this.interruptActiveTurn(tr);
@@ -1198,21 +1287,58 @@ export class CopilotBridge {
     }
 
     if (lowerCmd === "!stop" || lowerCmd === "!cancel") {
-      if (threadEntry) {
-        const tr = this.threads.runtimes.get(threadEntry.thread_id);
-        const hadActive = tr ? this.interruptActiveTurn(tr) : false;
-        const dropped = tr ? this.dropQueuedPrompts(tr) : 0;
-        const replyText =
-          hadActive || dropped > 0 ? "⏹ Stopped." : "Nothing is currently running in this thread.";
-        void this.safeSendReply(effectiveEvent.channel_id, replyText, effectiveEvent.id);
+      const lane = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : runtime;
+      if (!threadEntry) this.voiceCoordinator.stopSpeaking(effectiveEvent.guild_id);
+      const idle = threadEntry ? "Nothing is currently running in this thread." : "Nothing is currently running.";
+      const stopLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
+      const activeRequestId = lane?.activeTurn?.jobRequestId ?? null;
+      const runningNote = (ids: string[] | undefined) =>
+        ids && ids.length > 0
+          ? ` ${ids.length} background job${ids.length === 1 ? " is" : "s are"} still running (${ids.map((id) => `\`${id}\``).join(", ")}); \`!jobs stop <id>\` ends one.`
+          : "";
+      let reply: string;
+      if (lane && this.interruptActiveTurn(lane)) {
+        const cancelled = activeRequestId ? this.jobs?.cancelRequest(activeRequestId, "Stopped with !stop.") : null;
+        reply = `⏹ Stopped.${runningNote(cancelled?.runningJobIds)}`;
       } else {
-        this.voiceCoordinator.stopSpeaking(effectiveEvent.guild_id);
-        const hadActive = this.interruptActiveTurn(runtime);
-        const dropped = this.dropQueuedPrompts(runtime);
-        const replyText =
-          hadActive || dropped > 0 ? "⏹ Stopped." : "Nothing is currently running.";
-        void this.safeSendReply(effectiveEvent.channel_id, replyText, effectiveEvent.id);
+        const target = this.jobs?.findStopTarget(stopLaneKey, effectiveEvent.reply_to_message_id);
+        const cancelled = target ? this.jobs?.cancelRequest(target.id, "Stopped with !stop.") : null;
+        reply = cancelled ? `⏹ Stopped waiting on that request.${runningNote(cancelled.runningJobIds)}` : idle;
       }
+      void this.safeSendReply(effectiveEvent.channel_id, reply, effectiveEvent.id);
+      return;
+    }
+
+    if (lowerCmd === "!jobs" || lowerCmd.startsWith("!jobs ")) {
+      const jobsLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
+      if (!this.jobs) {
+        void this.safeSendReply(effectiveEvent.channel_id, "Background jobs are disabled on this MagicMaid instance.", effectiveEvent.id);
+        return;
+      }
+      const jobs = this.jobs;
+      void (async () => {
+        const text = await jobs
+          .handleJobsCommand({
+            laneKey: jobsLaneKey,
+            ownerUserId: runtime.userId,
+            isAdmin: runtime.role === "admin",
+            args: cleanedText.slice("!jobs".length),
+          })
+          .catch((err) => `⚠️ ${redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.())}`);
+        await this.postFinalChunks(
+          effectiveEvent.channel_id,
+          effectiveEvent.id,
+          null,
+          splitDiscordMessage(text, MAX_MESSAGE_LENGTH),
+        );
+      })();
+      return;
+    }
+
+    const queueCommand = parseQueueCommand(cleanedText);
+    if (queueCommand?.control) {
+      const lane = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : runtime;
+      void this.manageQueuedMessages(effectiveEvent, lane, queueCommand.control === "clear");
       return;
     }
 
@@ -1252,7 +1378,6 @@ export class CopilotBridge {
     }
 
     let promptText = cleanedText;
-    let forceQueue = false;
 
     if (
       lowerCmd === "!schedule" ||
@@ -1297,13 +1422,12 @@ export class CopilotBridge {
         threadEntry,
       );
       return;
-    } else if (lowerCmd === "!queue" || lowerCmd.startsWith("!queue ")) {
-      forceQueue = true;
-      promptText = cleanedText.slice("!queue".length).trim();
+    } else if (queueCommand) {
+      promptText = queueCommand.message;
       if (!promptText && effectiveEvent.attachments.length === 0) {
         void this.safeSendReply(
           effectiveEvent.channel_id,
-          "Usage: `!queue <message>` to queue a turn behind the current one without interrupting.",
+          "Usage: `!queue <message>` to queue without interrupting, `!queue list` to view pending messages, or `!queue clear` to remove them.",
           effectiveEvent.id,
         );
         return;
@@ -1319,62 +1443,31 @@ export class CopilotBridge {
       return;
     }
 
-    const interruptByDefault = this.config.interruptOnNewMessage !== false;
-
-    if (threadEntry) {
-      const tr = this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
-      if (!forceQueue && interruptByDefault) {
-        const hadActive = this.interruptActiveTurn(tr);
-        const dropped = this.dropQueuedPrompts(tr);
-        if (hadActive || dropped > 0) {
-          this.log(
-            `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Interrupted in-flight thread turn (dropped=${dropped}) with new message ${effectiveEvent.id}`,
-          );
-        }
-      }
-
-      if (tr.queue.length >= this.config.maxQueueSize) {
-        void this.safeSendReply(
-          effectiveEvent.channel_id,
-          `Thread queue is full (${this.config.maxQueueSize} pending). Please wait for current tasks in this thread to finish.`,
-          effectiveEvent.id,
-        );
-        return;
-      }
-
-      this.enqueueThread(runtime, tr, {
-        kind: "prompt",
-        event: effectiveEvent,
-        cleanedText: promptText,
-        threadId: threadEntry.thread_id,
-      });
-      return;
-    }
-
-    if (!forceQueue && interruptByDefault) {
-      const hadActive = this.interruptActiveTurn(runtime);
-      const dropped = this.dropQueuedPrompts(runtime);
-      if (hadActive || dropped > 0) {
-        this.log(
-          `[user:${runtime.userId}] Interrupted in-flight turn (dropped=${dropped}) with new message ${effectiveEvent.id}`,
-        );
-      }
-    }
-
-    if (runtime.queue.length >= this.config.maxQueueSize) {
+    const tr = threadEntry ? this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id) : null;
+    if ((tr ?? runtime).queue.length + ((tr ?? runtime).deferred?.length ?? 0) >= this.config.maxQueueSize) {
       void this.safeSendReply(
         effectiveEvent.channel_id,
-        `Bridge queue is full (${this.config.maxQueueSize} pending). Please wait for current tasks to finish.`,
+        `${tr ? "Thread" : "Bridge"} queue is full (${this.config.maxQueueSize} pending). Wait for a slot or use \`!queue clear\`.`,
         effectiveEvent.id,
       );
       return;
     }
 
-    this.enqueue(runtime, {
+    const queueMode = queueCommand || this.config.interruptOnNewMessage === false ? "queued" : "interrupt";
+    const waitForRequests =
+      queueMode === "queued" && this.jobs
+        ? this.jobs.openRequestIds(this.laneKeyOf(runtime, tr))
+        : [];
+    const item: QueueItem = {
       kind: "prompt",
       event: effectiveEvent,
       cleanedText: promptText,
-    });
+      threadId: threadEntry?.thread_id,
+      queueMode,
+      ...(waitForRequests.length > 0 ? { waitForRequests } : {}),
+    };
+    if (tr) this.enqueueThread(runtime, tr, item);
+    else this.enqueue(runtime, item);
   }
 
   attachVoice(voiceManager: BridgeVoiceController, voiceGateway: BridgeVoiceGateway): void {
@@ -1387,6 +1480,39 @@ export class CopilotBridge {
 
   attachScheduler(scheduler: Scheduler): void {
     this.scheduler = scheduler;
+  }
+
+  /** Starts background job supervision (after daemon turns are reattached). Idempotent. */
+  startJobs(): void {
+    this.jobs?.start();
+  }
+
+  get jobsEnabled(): boolean {
+    return Boolean(this.jobs);
+  }
+
+  /** Lane-bound token the `jobs`/`sandbox` MCP servers use (also used by tests). */
+  jobsTokenFor(laneKey: string, ownerUserId: string): string | null {
+    return this.jobs?.tokenFor(laneKey, ownerUserId) ?? null;
+  }
+
+  async settleJobIndicators(): Promise<void> {
+    await this.jobs?.settleIndicators();
+  }
+
+  /** Token-authenticated tool API used by the `jobs` and `sandbox` MCP servers. */
+  async handleJobsApi(
+    token: string | undefined,
+    action: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: unknown }> {
+    if (!this.jobs) return { status: 404, body: { error: "Background jobs are disabled." } };
+    try {
+      return { status: 200, body: await this.jobs.handleApi(token, action, body) };
+    } catch (err) {
+      const message = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.());
+      return { status: err instanceof JobApiError ? err.status : 500, body: { error: message } };
+    }
   }
 
   getUserRole(userId: string): UserRole | null {
@@ -1468,18 +1594,24 @@ export class CopilotBridge {
     await this.threads.syncThreadPinState(threadId);
   }
 
+  private async prepareScheduledDelivery(channelId: string): Promise<void> {
+    const entry = this.threads.sessions.get(channelId);
+    if (!entry?.archived || !this.client.updateThread) return;
+    try {
+      await this.client.updateThread(channelId, { archived: false });
+    } catch (err) {
+      this.log(`Failed to unarchive scheduled thread ${channelId} before delivery: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    entry.archived = false;
+    this.threads.persistSessions();
+  }
+
   async executeScheduledMessage(task: ScheduledTask): Promise<void> {
     if (this.disposed) {
       return;
     }
-    if (task.thread_id && this.client.updateThread) {
-      const entry = this.threads.sessions.get(task.thread_id);
-      if (entry?.archived) {
-        await this.client.updateThread(task.thread_id, { archived: false }).catch(() => {});
-        entry.archived = false;
-        this.threads.persistSessions();
-      }
-    }
+    if (task.thread_id) await this.prepareScheduledDelivery(task.thread_id);
     const sent = await this.client.sendMessage(task.channel_id, task.payload);
     if (task.dm_owner !== false) {
       await this.sendScheduledDmNotification({
@@ -1493,10 +1625,10 @@ export class CopilotBridge {
     }
   }
 
-  async executeScheduledPrompt(task: ScheduledTask): Promise<{ queuedMessageId: string }> {
+  async executeScheduledPrompt(task: PromptDispatch): Promise<{ queuedPromptId: string }> {
     if (this.disposed) throw new Error("CopilotBridge is stopped.");
     try {
-      return await this.queueScheduledPrompt(task);
+      return this.queueScheduledPrompt(task);
     } catch (err) {
       const reason = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.()).slice(0, 300);
       await this.reportScheduledFailure({
@@ -1510,68 +1642,28 @@ export class CopilotBridge {
     }
   }
 
-  private async queueScheduledPrompt(task: ScheduledTask): Promise<{ queuedMessageId: string }> {
+  private queueScheduledPrompt(task: PromptDispatch): { queuedPromptId: string } {
     const runtime = this.userRuntimes.get(task.owner_user_id);
     if (!runtime) {
       throw new Error(`Owner ${task.owner_user_id} is not configured in CopilotBridge.`);
     }
 
-    let targetChannelId = task.channel_id;
-    let targetThreadId: string | null = task.thread_id;
-
-    if (task.session_mode === "fresh_thread" && this.client.createThread) {
-      const parentForThread = task.parent_channel_id ?? task.channel_id;
-      const threadName = `⏰ ${task.name}`.slice(0, 100);
-      const created = await this.client.createThread(parentForThread, {
-        name: threadName,
-        type: 11,
-        autoArchiveDuration: 1440,
-      });
-      targetChannelId = created.id;
-      targetThreadId = created.id;
+    const targetThreadId = task.thread_id;
+    if (targetThreadId && !this.threads.sessions.has(targetThreadId)) {
       this.threads.ensureThreadSession(
-        created.id,
+        targetThreadId,
         task.guild_id ?? "",
-        parentForThread,
+        task.parent_channel_id ?? targetThreadId,
         task.owner_user_id,
-        {
-          name: created.name || threadName,
-          type: 11,
-          autoArchiveDuration: 1440,
-          archived: false,
-        },
+        { name: task.name, type: 11, archived: false },
       );
-      if (this.client.addThreadMember) {
-        await this.client.addThreadMember(created.id, task.owner_user_id).catch(() => {});
-      }
-    } else if (targetThreadId) {
-      const entry = this.threads.sessions.get(targetThreadId);
-      if (entry?.archived && this.client.updateThread) {
-        await this.client.updateThread(targetThreadId, { archived: false }).catch(() => {});
-        entry.archived = false;
-        this.threads.persistSessions();
-      } else if (!entry) {
-        this.threads.ensureThreadSession(
-          targetThreadId,
-          task.guild_id ?? "",
-          task.parent_channel_id ?? targetThreadId,
-          task.owner_user_id,
-          { name: task.name, type: 11, archived: false },
-        );
-      }
     }
 
-    // Post a real silent Discord anchor message so TurnProgressTracker, replies, and daemon reattach use a valid snowflake
-    const anchor = await this.client.sendMessage(
-      targetChannelId,
-      `⏰ *Scheduled task* **${task.name}** (\`${task.id}\`) triggered for <@${task.owner_user_id}>`,
-      { silent: true },
-    );
-
+    // Correlate the queue, scheduler and daemon without creating a Discord message.
     const syntheticEvent: DiscordEventRecord = {
-      id: anchor.id,
+      id: randomUUID(),
       guild_id: task.guild_id ?? "",
-      channel_id: targetChannelId,
+      channel_id: task.channel_id,
       author: {
         id: task.owner_user_id,
         username: `user_${task.owner_user_id}`,
@@ -1593,6 +1685,10 @@ export class CopilotBridge {
       ownerUserId: task.owner_user_id,
       guildId: task.guild_id,
       dmOwner: task.dm_owner !== false,
+      run: {
+        started: Date.now(), scheduledAt: task.scheduledAt ?? Date.now(), mode: "model",
+        review: Boolean(task.review), recurring: task.schedule_kind !== "once",
+      },
     };
 
     if (targetThreadId) {
@@ -1608,7 +1704,7 @@ export class CopilotBridge {
         threadId: targetThreadId,
         scheduledContext,
       });
-      return { queuedMessageId: anchor.id };
+      return { queuedPromptId: syntheticEvent.id };
     }
 
     if (runtime.queue.length >= this.config.maxQueueSize) {
@@ -1621,7 +1717,7 @@ export class CopilotBridge {
       cleanedText: scheduledPromptText,
       scheduledContext,
     });
-    return { queuedMessageId: anchor.id };
+    return { queuedPromptId: syntheticEvent.id };
   }
 
   async handoffToThread(params: {
@@ -1860,6 +1956,8 @@ export class CopilotBridge {
             "• `!schedule create <request>` — Create a schedule in natural language (e.g. `!schedule create ping me in 1 minute`, `!schedule create every weekday at 8am check server status`)",
             "• `!schedule delete <id>` *(aliases: `cancel`, `rm`)* — Delete a schedule (auto-unpins thread when last schedule is removed)",
             "• `!schedule run <id>` — Trigger a schedule immediately",
+            "• `!schedule inspect <id>` — Show automation, recent runs and inference cost",
+            "• `!schedule optimize <id>` — Run and review a recurring prompt now",
           ].join("\n"),
           event.id,
         );
@@ -1908,17 +2006,27 @@ export class CopilotBridge {
         return;
       }
 
-      if (sub === "run") {
+      if (sub === "inspect") {
+        const task = this.scheduler.listTasks(actor, { channel_id: event.channel_id })
+          .find((t) => t.id === tokens[1]);
+        if (!task) throw new Error("Use `!schedule inspect <id>` in the schedule's channel or thread.");
+        await this.safeSendReply(event.channel_id,
+          task.action_kind === "prompt" && task.schedule_kind !== "once"
+            ? describeAutomation(task) : "This task does not use recurring prompt optimization.", event.id);
+        return;
+      }
+
+      if (sub === "run" || sub === "optimize") {
         const id = tokens[1];
         if (!id) {
           await this.safeSendReply(
             event.channel_id,
-            "Usage: `!schedule run <schedule_id>` (run `!schedule list` to see IDs).",
+            `Usage: \`!schedule ${sub} <schedule_id>\` (run \`!schedule list\` to see IDs).`,
             event.id,
           );
           return;
         }
-        const task = await this.scheduler.runTaskNow(id, actor);
+        const task = await this.scheduler.runTaskNow(id, actor, sub === "optimize");
         await this.safeSendReply(
           event.channel_id,
           `▶️ Triggered schedule **${task.name}** (\`${task.id}\`).`,
@@ -1929,7 +2037,7 @@ export class CopilotBridge {
 
       await this.safeSendReply(
         event.channel_id,
-        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule list\`, \`!schedule create <request>\`, \`!schedule delete <id>\`, or \`!schedule run <id>\`.`,
+        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule help\` for available commands.`,
         event.id,
       );
     } catch (err) {
@@ -2028,6 +2136,7 @@ export class CopilotBridge {
     this.acceptingNewEvents = false;
     this.disposed = true;
     const detachOnly = Boolean(this.acpDaemonClient);
+    this.jobs?.stop();
     this.voiceCoordinator.dispose();
     for (const timer of this.noticeTimers) {
       clearTimeout(timer);
@@ -2054,13 +2163,47 @@ export class CopilotBridge {
     this.resolveIdleWaiters();
   }
 
+  private async manageQueuedMessages(
+    event: DiscordEventRecord,
+    lane: ExecutionLane | undefined,
+    clear: boolean,
+  ): Promise<void> {
+    const isPendingQueued = (item: QueueItem): item is Extract<QueueItem, { kind: "prompt" }> =>
+      item.kind === "prompt" && item.queueMode === "queued" && item.event.channel_id === event.channel_id;
+    const pending = lane ? [...(lane.deferred ?? []), ...lane.queue].filter(isPendingQueued) : [];
+    if (!lane || !pending.length) {
+      await this.safeSendReply(event.channel_id, "Your queue is empty in this chat.", event.id);
+      return;
+    }
+    if (clear) {
+      const remove = new Set<QueueItem>(pending);
+      lane.queue = lane.queue.filter((item) => !remove.has(item));
+      if (lane.deferred) lane.deferred = lane.deferred.filter((item) => !remove.has(item));
+      await this.safeSendReply(
+        event.channel_id,
+        `Cleared ${pending.length} queued message${pending.length === 1 ? "" : "s"}.`,
+        event.id,
+      );
+      return;
+    }
+    const lines = pending.map((item, i) => {
+      const text = item.cleanedText || item.event.attachments.map((a) => a.filename).join(", ");
+      const preview = redactToken(text, this.tokenProvider?.()).replace(/\s+/g, " ").replace(/`/g, "'");
+      const waiting = this.isPromptBlocked(item) ? " *(waits for the current request to finish)*" : "";
+      return `${i + 1}. \`${preview.length > 100 ? preview.slice(0, 99) + "…" : preview}\`${waiting}`;
+    });
+    const content = `**Queued messages (${pending.length})**\n${lines.join("\n")}`;
+    await this.postFinalChunks(event.channel_id, event.id, null, splitDiscordMessage(content, MAX_MESSAGE_LENGTH));
+  }
+
   private dropQueuedPrompts(lane: ExecutionLane): number {
-    let dropped = 0;
+    let dropped = lane.deferred?.length ?? 0;
+    if (lane.deferred) lane.deferred = [];
     for (let i = lane.queue.length - 1; i >= 0; i--) {
       const item = lane.queue[i];
-      if (item.kind === "prompt") {
+      if (item.kind === "prompt" || item.kind === "continuation") {
         lane.queue.splice(i, 1);
-        if (item.scheduledContext) {
+        if (item.kind === "prompt" && item.scheduledContext) {
           void this.reportScheduledFailure(
             item.scheduledContext, item.event.channel_id, item.event.id, null, "Cancelled while queued.",
           );
@@ -2203,6 +2346,10 @@ export class CopilotBridge {
       }
     }
     const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime, threadEntry);
+    const policy = this.lanePolicy(
+      runtime,
+      threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId),
+    );
     return {
       command: invocation.command,
       prefixArgs: invocation.prefixArgs,
@@ -2211,7 +2358,7 @@ export class CopilotBridge {
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
       autoApprovePermissions: runtime.permissions.autoApprovePermissions,
-      mcpServers: runtime.permissions.mcpServers ? [...runtime.permissions.mcpServers] : undefined,
+      mcpServers: runtime.permissions.mcpServers ? policy.mcpServers : undefined,
       restricted: runtime.permissions.restricted,
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
@@ -2219,16 +2366,71 @@ export class CopilotBridge {
       disableMcpServers: runtime.permissions.disableMcpServers
         ? [...runtime.permissions.disableMcpServers]
         : undefined,
-      availableTools: runtime.permissions.availableTools
-        ? [...runtime.permissions.availableTools]
-        : undefined,
-      allowTools: runtime.permissions.allowTools ? [...runtime.permissions.allowTools] : undefined,
-      denyTools: runtime.permissions.denyTools ? [...runtime.permissions.denyTools] : undefined,
+      availableTools: policy.availableTools,
+      allowTools: policy.allowTools,
+      denyTools: policy.denyTools,
       initialModel: effectiveSettings.model,
       initialReasoningEffort: effectiveSettings.reasoningEffort,
       initialContextTier: effectiveSettings.contextTier,
       logLabel,
     };
+  }
+
+  /**
+   * Per-conversation MCP servers and tool policy. With background jobs enabled, every worker gets
+   * the `jobs` server bound (by token) to its own conversation, and sandbox commands become tracked.
+   */
+  private lanePolicy(
+    runtime: UserRuntime,
+    laneKey: string,
+  ): {
+    mcpServers: AcpMcpServerSpec[];
+    availableTools: string[] | undefined;
+    allowTools: string[] | undefined;
+    denyTools: string[] | undefined;
+  } {
+    const perms = runtime.permissions;
+    const mcpServers = (perms.mcpServers ?? []).map((s) => ({ ...s, args: [...s.args], env: [...s.env] }));
+    let availableTools = perms.availableTools ? [...perms.availableTools] : undefined;
+    let allowTools = perms.allowTools ? [...perms.allowTools] : undefined;
+    let denyTools = perms.denyTools ? [...perms.denyTools] : undefined;
+    if (!this.jobs || !this.config.httpBaseUrl?.trim()) {
+      return { mcpServers, availableTools, allowTools, denyTools };
+    }
+    const token = this.jobs.tokenFor(laneKey, runtime.userId);
+    const apiUrl = this.config.httpBaseUrl.trim();
+    for (const server of mcpServers) {
+      if (server.name === "sandbox") {
+        server.env = server.env.filter((e) => e.name !== "MAGIC_MAID_JOBS_TOKEN" && e.name !== "MAGIC_MAID_API_URL");
+        server.env.push({ name: "MAGIC_MAID_API_URL", value: apiUrl }, { name: "MAGIC_MAID_JOBS_TOKEN", value: token });
+      }
+    }
+    const isAdmin = runtime.role === "admin";
+    const canRunJobs = isAdmin || (perms.sandboxMode === "docker" && Boolean(perms.sandbox));
+    if (canRunJobs) {
+      mcpServers.push({
+        name: JOBS_MCP_SERVER_NAME,
+        command: process.execPath,
+        args: [resolveDistEntrypoint("jobs-mcp.js")],
+        env: [
+          { name: "MAGIC_MAID_API_URL", value: apiUrl },
+          { name: "MAGIC_MAID_JOBS_TOKEN", value: token },
+          { name: "MAGIC_MAID_JOBS_ROLE", value: isAdmin ? "admin" : "user" },
+        ],
+      });
+      if (availableTools && availableTools.length > 0) {
+        availableTools = Array.from(
+          new Set([...availableTools, ...JOBS_MCP_TOOL_NAMES, ...(isAdmin ? [JOBS_ADMIN_RUN_TOOL_NAME] : [])]),
+        );
+      }
+      if (allowTools && (allowTools.length > 0 || perms.restricted)) {
+        allowTools = Array.from(new Set([...allowTools, JOBS_MCP_SERVER_NAME]));
+      }
+      if (isAdmin && this.config.jobsAdminShell === "replace") {
+        denyTools = Array.from(new Set([...(denyTools ?? []), "shell"]));
+      }
+    }
+    return { mcpServers, availableTools, allowTools, denyTools };
   }
 
   private createAcpClientForUser(runtime: UserRuntime): AcpClientLike {
@@ -2259,6 +2461,7 @@ export class CopilotBridge {
       this.baseEnv,
     );
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
+    const policy = this.lanePolicy(runtime, laneKeyForMain(runtime.userId));
 
     return new CopilotAcpClient({
       command: invocation.command,
@@ -2270,15 +2473,15 @@ export class CopilotBridge {
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
       autoApprovePermissions: runtime.permissions.autoApprovePermissions,
-      mcpServers: runtime.permissions.mcpServers,
+      mcpServers: policy.mcpServers,
       restricted: runtime.permissions.restricted,
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
       disableMcpServers: runtime.permissions.disableMcpServers,
-      availableTools: runtime.permissions.availableTools,
-      allowTools: runtime.permissions.allowTools,
-      denyTools: runtime.permissions.denyTools,
+      availableTools: policy.availableTools,
+      allowTools: policy.allowTools,
+      denyTools: policy.denyTools,
       initialModel: runtime.activeModel,
       initialReasoningEffort: runtime.activeReasoningEffort,
       initialContextTier: runtime.activeContextTier,
@@ -2321,6 +2524,7 @@ export class CopilotBridge {
       this.baseEnv,
     );
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
+    const policy = this.lanePolicy(runtime, laneKeyForThread(threadId));
 
     return new CopilotAcpClient({
       command: invocation.command,
@@ -2332,15 +2536,15 @@ export class CopilotBridge {
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
       autoApprovePermissions: runtime.permissions.autoApprovePermissions,
-      mcpServers: runtime.permissions.mcpServers,
+      mcpServers: policy.mcpServers,
       restricted: runtime.permissions.restricted,
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
       disableMcpServers: runtime.permissions.disableMcpServers,
-      availableTools: runtime.permissions.availableTools,
-      allowTools: runtime.permissions.allowTools,
-      denyTools: runtime.permissions.denyTools,
+      availableTools: policy.availableTools,
+      allowTools: policy.allowTools,
+      denyTools: policy.denyTools,
       initialModel: effectiveSettings.model,
       initialReasoningEffort: effectiveSettings.reasoningEffort,
       initialContextTier: effectiveSettings.contextTier,
@@ -2366,6 +2570,98 @@ export class CopilotBridge {
       }
     }
     return !this.threads.hasBusyRuntimes();
+  }
+
+  private laneKeyOf(runtime: UserRuntime, threadRuntime?: ThreadRuntime | null): string {
+    return threadRuntime ? laneKeyForThread(threadRuntime.threadId) : laneKeyForMain(runtime.userId);
+  }
+
+  /** Resolves a lane key to its runtime(s); creates the thread runtime if the thread session still exists. */
+  private laneForKey(
+    laneKey: string,
+    create = false,
+  ): { runtime: UserRuntime; threadRuntime?: ThreadRuntime; lane: ExecutionLane } | null {
+    if (laneKey.startsWith("main:")) {
+      const runtime = this.userRuntimes.get(laneKey.slice("main:".length));
+      return runtime ? { runtime, lane: runtime } : null;
+    }
+    if (laneKey.startsWith("thread:")) {
+      const threadId = laneKey.slice("thread:".length);
+      const entry = this.threads.sessions.get(threadId);
+      const runtime = entry ? this.userRuntimes.get(entry.owner_user_id) : undefined;
+      if (!entry || !runtime) return null;
+      const existing = this.threads.runtimes.get(threadId);
+      if (existing) return { runtime, threadRuntime: existing, lane: existing };
+      if (!create) return null;
+      const tr = this.threads.getOrCreateThreadRuntime(runtime, threadId);
+      return { runtime, threadRuntime: tr, lane: tr };
+    }
+    return null;
+  }
+
+  private laneBelongsTo(laneKey: string, ownerUserId: string): boolean {
+    if (laneKey.startsWith("main:")) {
+      return laneKey === laneKeyForMain(ownerUserId) && this.userRuntimes.has(ownerUserId);
+    }
+    if (laneKey.startsWith("thread:")) {
+      const entry = this.threads.sessions.get(laneKey.slice("thread:".length));
+      return Boolean(entry && entry.owner_user_id === ownerUserId && this.userRuntimes.has(ownerUserId));
+    }
+    return false;
+  }
+
+  /** Queues a non-interrupting continuation for a background request (idempotent per request). */
+  private enqueueJobContinuation(request: JobRequestRecord): boolean {
+    if (this.disposed) return false;
+    const target = this.laneForKey(request.laneKey, true);
+    if (!target) return false;
+    const { runtime, threadRuntime, lane } = target;
+    if (lane.queue.some((item) => item.kind === "continuation" && item.requestId === request.id)) {
+      return true;
+    }
+    const item: QueueItem = { kind: "continuation", requestId: request.id, threadId: threadRuntime?.threadId };
+    // Ahead of `!queue` items, behind user messages and other wake-ups; never interrupts the active turn.
+    const firstQueued = lane.queue.findIndex((p) => p.kind === "prompt" && p.queueMode === "queued");
+    if (firstQueued === -1) lane.queue.push(item);
+    else lane.queue.splice(firstQueued, 0, item);
+    this.kickLane(runtime, threadRuntime);
+    return true;
+  }
+
+  private kickLane(runtime: UserRuntime, threadRuntime?: ThreadRuntime): void {
+    if (threadRuntime) {
+      if (threadRuntime.idleTimer) {
+        clearTimeout(threadRuntime.idleTimer);
+        threadRuntime.idleTimer = null;
+      }
+      if (!threadRuntime.draining) void this.drainThreadQueue(runtime, threadRuntime);
+    } else if (!runtime.draining) {
+      void this.drainUserQueue(runtime);
+    }
+  }
+
+  private isPromptBlocked(item: QueueItem): boolean {
+    return (
+      item.kind === "prompt" &&
+      Boolean(this.jobs) &&
+      Boolean(item.waitForRequests?.some((id) => this.jobs!.isOpen(id)))
+    );
+  }
+
+  /** Moves `!queue` items whose awaited requests are now answered back into the queue, in order. */
+  private releaseDeferredPrompts(laneKey: string): void {
+    const target = this.laneForKey(laneKey);
+    if (!target) return;
+    const { runtime, threadRuntime, lane } = target;
+    if (!lane.deferred?.length) return;
+    const ready = lane.deferred.filter((item) => !this.isPromptBlocked(item));
+    if (ready.length === 0) return;
+    lane.deferred = lane.deferred.filter((item) => !ready.includes(item));
+    const firstQueued = lane.queue.findIndex((p) => p.kind === "prompt" && p.queueMode === "queued");
+    if (firstQueued === -1) lane.queue.push(...ready);
+    else lane.queue.splice(firstQueued, 0, ...ready);
+    this.kickLane(runtime, threadRuntime);
+    this.jobs?.refreshIndicator(laneKey);
   }
 
   private log(message: string): void {
@@ -2404,8 +2700,10 @@ export class CopilotBridge {
       "**Chat & Sessions**",
       "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
       "  *Examples:* `!model neon high default` · `!model opus` · `!model reset` · `!model refresh` *(re-fetch available models)*",
-      "• `!stop` *(or `!cancel`)* — Cancel the current in-flight turn in this chat",
-      "• `!queue <msg>` — Queue a message behind the active turn without interrupting",
+      "• `!stop` *(or `!cancel`)* — Stop the active turn or background wait; keep the queue",
+      "• `!queue <msg>` — Run after the current request is fully answered",
+      "• `!queue list` / `!queue clear` — View or clear your pending messages in this chat",
+      "• `!jobs [log|release|stop <id>]` — Background jobs: list, output, stop waiting, terminate",
       "• `!ask <question>` *(alias: `!btw`)* — Ask a quick tool-free side question using this chat's context without interrupting or adding to session history",
       "• `!reset` — Start a fresh Copilot session in this chat",
       "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",
@@ -2413,7 +2711,7 @@ export class CopilotBridge {
       "**Threads & Cleanup**",
       "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
       "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`; scheduled threads auto-pin until done)",
-      "• `!schedule list | create <request> | delete <id> | run <id>` — Manage or schedule reminders & recurring tasks in natural language",
+      "• `!schedule list | create <request> | delete <id> | run <id> | inspect <id> | optimize <id>` — Manage reminders and recurring tasks",
       "  *Examples:* `!schedule create ping me in 1 minute` · `!schedule list` · `!schedule delete sch_1234` · `!schedule run sch_1234`",
       "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
       "  *Example:* `!nuke keep the final config screenshot`",
@@ -2426,8 +2724,25 @@ export class CopilotBridge {
     ].join("\n");
   }
 
+  private insertQueueItem(lane: ExecutionLane, item: QueueItem): void {
+    if (item.kind === "prompt" && item.queueMode === "interrupt") {
+      if (this.interruptActiveTurn(lane)) {
+        this.log(`[user:${item.event.author.id}] Interrupted turn in ${item.event.channel_id} with message ${item.event.id}`);
+      }
+      // Keep leading reset/model operations ahead of the replacement, but don't discard pending prompts.
+      const firstPrompt = lane.queue.findIndex(
+        (pending) => pending.kind === "prompt" || pending.kind === "continuation",
+      );
+      if (firstPrompt !== -1) {
+        lane.queue.splice(firstPrompt, 0, item);
+        return;
+      }
+    }
+    lane.queue.push(item);
+  }
+
   private enqueue(runtime: UserRuntime, item: QueueItem): void {
-    runtime.queue.push(item);
+    this.insertQueueItem(runtime, item);
     if (!runtime.draining) {
       void this.drainUserQueue(runtime);
     }
@@ -2438,7 +2753,7 @@ export class CopilotBridge {
       clearTimeout(tr.idleTimer);
       tr.idleTimer = null;
     }
-    tr.queue.push(item);
+    this.insertQueueItem(tr, item);
     if (!tr.draining) {
       void this.drainThreadQueue(runtime, tr);
     }
@@ -2453,6 +2768,11 @@ export class CopilotBridge {
     try {
       while (!this.disposed && runtime.queue.length > 0) {
         const item = runtime.queue.shift()!;
+        if (this.isPromptBlocked(item)) {
+          (runtime.deferred ??= []).push(item);
+          this.jobs?.refreshIndicator(laneKeyForMain(runtime.userId));
+          continue;
+        }
         runtime.busy = true;
         try {
           if (item.kind === "reset") {
@@ -2463,6 +2783,8 @@ export class CopilotBridge {
             await this.modelController.executeApplySettings(runtime, runtime.acpClient);
           } else if (item.kind === "refresh_models") {
             await this.modelController.executeRefreshModels(runtime, item.event);
+          } else if (item.kind === "continuation") {
+            await this.executeContinuation(runtime, undefined, item.requestId);
           } else {
             await this.executePrompt(
               runtime,
@@ -2504,10 +2826,17 @@ export class CopilotBridge {
     try {
       while (!this.disposed && tr.queue.length > 0) {
         const item = tr.queue.shift()!;
+        if (this.isPromptBlocked(item)) {
+          (tr.deferred ??= []).push(item);
+          this.jobs?.refreshIndicator(laneKeyForThread(tr.threadId));
+          continue;
+        }
         tr.busy = true;
         try {
           if (item.kind === "reset") {
             await this.executeReset(runtime, item.event, tr);
+          } else if (item.kind === "continuation") {
+            await this.executeContinuation(runtime, tr, item.requestId);
           } else if (item.kind === "apply_settings") {
             await this.modelController.executeApplySettings(
               runtime,
@@ -2655,6 +2984,14 @@ export class CopilotBridge {
     this.noticeTimers.add(timer);
   }
 
+  private startTyping(channelId: string): ReturnType<typeof setInterval> {
+    const trigger = () => {
+      void this.client.triggerTyping(channelId).catch(() => {});
+    };
+    trigger();
+    return setInterval(trigger, this.typingIntervalMs);
+  }
+
   private async executePrompt(
     runtime: UserRuntime,
     event: DiscordEventRecord,
@@ -2663,11 +3000,14 @@ export class CopilotBridge {
     threadRuntime?: ThreadRuntime,
     scheduledContext?: PromptScheduledContext,
     extraImages?: readonly AcpImageAttachment[],
+    continuationRequestId?: string,
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
+    const laneKey = this.laneKeyOf(runtime, threadRuntime);
     // Each chat (main or thread) answers from its own saved outage; scheduled runs have their own fallback.
-    if (!scheduledContext) {
+    // Wake-ups skip the gate so an outage can't re-post the same notice every time they retry.
+    if (!scheduledContext && !continuationRequestId) {
       const gate = await this.modelController.guardModelHealthBeforeAction(
         runtime, event.channel_id, event.id, "chat", null, threadRuntime,
       );
@@ -2689,11 +3029,7 @@ export class CopilotBridge {
       }
     }
 
-    const triggerTypingSafe = () => {
-      void this.client.triggerTyping(event.channel_id).catch(() => {});
-    };
-    triggerTypingSafe();
-    const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
+    const typingTimer = scheduledContext ? undefined : this.startTyping(event.channel_id);
 
     const abortController = new AbortController();
     let daemonTurnId: string | null = null;
@@ -2716,6 +3052,7 @@ export class CopilotBridge {
         return picked ? [picked] : undefined;
       })(),
       tokenProvider: this.tokenProvider,
+      footer: this.jobs ? () => this.jobs?.progressFooter(laneKey) ?? null : undefined,
       onMessageCreated: (msgId) => {
         createdProgressMsgId = msgId;
         this.registerActiveProgress(event.channel_id, msgId, runtime.userId);
@@ -2739,16 +3076,36 @@ export class CopilotBridge {
     const voiceOnlyTurn = Boolean(
       voiceContext && !voiceContext.delegatedToMain && this.config.voicePostToText !== true,
     );
-    if (!voiceOnlyTurn) {
+    let jobRequestId: string | null = null;
+    let jobTurnEnded = false;
+    const endJobTurn = (outcome: { interrupted?: boolean; errored?: boolean }) => {
+      if (jobTurnEnded) return;
+      jobTurnEnded = true;
+      this.jobs?.endTurn(jobRequestId, outcome);
+    };
+    if (this.jobs && !voiceOnlyTurn) {
+      jobRequestId = this.jobs.beginTurn({
+        laneKey,
+        ownerUserId: runtime.userId,
+        continuationRequestId,
+        trigger: {
+          messageId: event.id,
+          channelId: event.channel_id,
+          guildId: event.guild_id,
+          authorId: event.author.id,
+          authorUsername: event.author.username,
+          authorGlobalName: event.author.global_name ?? null,
+        },
+        summary: cleanedText || event.content,
+        scheduled: Boolean(scheduledContext),
+      });
+      activeTurn.jobRequestId = jobRequestId;
+    }
+    if (!voiceOnlyTurn && !scheduledContext) {
       progress.start();
     }
 
-    const prompt = formatBridgePrompt(
-      event,
-      cleanedText,
-      runtime.role,
-      runtime.permissions.sandboxMode,
-    );
+    let prompt: string;
 
     const turnMetadata: AcpTurnMetadata = {
       userId: runtime.userId,
@@ -2759,6 +3116,8 @@ export class CopilotBridge {
       voiceOnly: voiceOnlyTurn,
       voiceContext: voiceContext ?? null,
       scheduledContext: scheduledContext ?? null,
+      jobRequestId,
+      jobSummary: jobRequestId ? (cleanedText || event.content).slice(0, 1_500) : null,
     };
 
     let toolStarted = false;
@@ -2881,8 +3240,49 @@ export class CopilotBridge {
 
     let detachedDuringShutdown = false;
     try {
-      const { timedOut, cancelled, errorMessage, rawOutput } = scheduledContext
-        ? await this.modelController.runScheduledPrompt({
+      let scriptReply: string | undefined;
+      const run = scheduledContext?.run;
+      if (scheduledContext && run) {
+        run.started = Date.now();
+        const task = this.scheduler?.getTask(scheduledContext.taskId);
+        if (!task && run.recurring) return;
+        if (task && task.schedule_kind !== "once") {
+          if (task.owner_user_id !== runtime.userId || task.channel_id !== event.channel_id ||
+              !this.isChannelAllowed(task.channel_id, task.parent_channel_id) ||
+              (threadEntry && threadEntry.owner_user_id !== runtime.userId)) {
+            throw new Error("Schedule owner or target changed before execution.");
+          }
+          const prepared = await prepareRun(task, run, {
+            permissions: runtime.permissions, signal: abortController.signal,
+            catalog: async () => {
+              const catalog = await this.modelController.refreshLaneCatalog(runtime, threadRuntime);
+              if (catalog.lastError) throw new Error(catalog.lastError);
+              return catalog.availableModels;
+            },
+          });
+          if (this.disposed || !this.scheduler?.getTask(task.id)) return;
+          scriptReply = prepared.reply;
+          if (prepared.instructions) cleanedText += `\n\n${redactToken(prepared.instructions, this.tokenProvider?.())}`;
+          // Only the decision and state digest are needed to resume delivery after a restart.
+          if (run.observation) delete run.observation.data;
+        }
+      }
+      if (continuationRequestId && this.jobs) {
+        prompt = await this.jobs.buildContinuationPrompt(continuationRequestId);
+      } else {
+        prompt = formatBridgePrompt(event, cleanedText, runtime.role, runtime.permissions.sandboxMode, Boolean(scheduledContext));
+        if (this.jobs && !scheduledContext && this.jobs.outstandingContext(laneKey, jobRequestId)) {
+          // A new message is often a status question: refresh pending checks briefly first.
+          await this.jobs.refreshLaneChecks(laneKey, 4_000);
+          const outstanding = this.jobs.outstandingContext(laneKey, jobRequestId);
+          if (outstanding) prompt += `\n\n${outstanding}`;
+        }
+      }
+      if (run?.review) {
+        prompt += `\nThis is a review run: even for ${SCHEDULE_NO_REPLY}, append the required private ${PLAN_MARKER} line. Only the result before it is delivered.`;
+      }
+      const executeModel = () => scheduledContext
+        ? this.modelController.runScheduledPrompt({
             context: scheduledContext,
             settings,
             acp: useAcp ? lane.acpClient : null,
@@ -2896,9 +3296,13 @@ export class CopilotBridge {
               }
             },
           })
-        : await runAttempt(settings.model);
+        : runAttempt(settings.model);
+      const { timedOut, cancelled, errorMessage, rawOutput } = scriptReply !== undefined
+        ? { timedOut: false, cancelled: false, errorMessage: null, rawOutput: scriptReply }
+        : await executeModel();
 
       if (activeTurn.interrupted || cancelled) {
+        endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         if (scheduledContext && !this.disposed) {
           await this.reportScheduledFailure(scheduledContext, event.channel_id, event.id, null, "Cancelled.");
@@ -2910,7 +3314,8 @@ export class CopilotBridge {
       }
 
       const progressMessageId = await progress.finish();
-      await this.deliverPromptOutcome({
+      jobTurnEnded = true;
+      await this.deliverTurnResult({
         runtime,
         threadRuntime,
         threadEntry,
@@ -2924,6 +3329,8 @@ export class CopilotBridge {
         voiceContext,
         voiceOnlyTurn,
         scheduledContext,
+        jobRequestId,
+        laneKey,
       });
       if (daemonTurnId && this.acpDaemonClient && !this.disposed) {
         void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
@@ -2933,10 +3340,12 @@ export class CopilotBridge {
         // http.js is reloading while acp-daemon.js keeps the turn alive; do NOT delete
         // the progress message or ack the turn so the next http.js delivers the reply!
         detachedDuringShutdown = true;
+        jobTurnEnded = true;
         progress.stopTimer();
         return;
       }
       if (activeTurn.interrupted) {
+        endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         if (scheduledContext && !this.disposed) {
           await this.reportScheduledFailure(scheduledContext, event.channel_id, event.id, null, "Cancelled.");
@@ -2946,6 +3355,7 @@ export class CopilotBridge {
         }
         return;
       }
+      endJobTurn({ errored: true });
       const progressMessageId = await progress.finish();
       if (this.disposed) {
         return;
@@ -2970,9 +3380,11 @@ export class CopilotBridge {
         progress.stopTimer();
       }
       clearInterval(typingTimer);
+      endJobTurn({ interrupted: true });
       if (lane.activeTurn === activeTurn) {
         lane.activeTurn = null;
       }
+      if (!detachedDuringShutdown) this.jobs?.refreshIndicator(laneKey);
     }
   }
 
@@ -3000,10 +3412,47 @@ export class CopilotBridge {
     );
   }
 
+  private async finishScheduledRun(
+    context: PromptScheduledContext, channelId: string, promptId: string | undefined,
+    error: string | null, messageId: string | null, excerpt?: string,
+  ): Promise<void> {
+    const run = context.run;
+    let metric: RunMetric | undefined;
+    if (run) {
+      const end = Date.now();
+      const thread = this.threads.sessions.get(channelId);
+      const sessionId = thread ? thread.session_id : this.userRuntimes.get(context.ownerUserId)?.sessionId;
+      let credits: number | null = run.mode === "script" ? 0 : null;
+      if (sessionId && run.mode !== "script") {
+        try {
+          credits = await readTurnCredits(sessionId, run.started, end, resolveSessionStoreDbPath(this.baseEnv));
+        } catch (err) {
+          this.log(`Could not meter schedule ${context.taskId}: ${String(err)}`);
+        }
+      }
+      metric = {
+        mode: run.mode, credits, durationMs: Math.max(0, end - run.started),
+        outcome: error ? "failed" : excerpt ? "reported" : "silent",
+      };
+    }
+    const notice = promptId && this.scheduler?.finishPrompt(context.taskId, promptId, error,
+      run && metric ? { run, metric } : undefined);
+    if (notice || (context.dmOwner && excerpt)) {
+      const nextReview = this.scheduler?.getTask(context.taskId)?.automation?.reviewAt;
+      const body = [
+        notice,
+        notice && nextReview ? `Next review: <t:${Math.floor(Date.parse(nextReview) / 1000)}:R>` : undefined,
+        metric ? `Execution: ${formatMetric(metric)}` : undefined,
+        context.dmOwner ? excerpt : undefined,
+      ].filter(Boolean).join("\n");
+      await this.sendScheduledDmNotification({ ...context, channelId, messageId, excerpt: body, silent: !excerpt });
+    }
+  }
+
   private async reportScheduledFailure(
     context: PromptScheduledContext,
     channelId: string,
-    triggerMessageId: string | undefined,
+    promptId: string | undefined,
     progressMessageId: string | null,
     reason: string,
   ): Promise<void> {
@@ -3020,16 +3469,88 @@ export class CopilotBridge {
     }
     const text = lines.join("\n");
     this.log(`Schedule ${context.taskId} failed: ${error}`);
-    if (triggerMessageId) {
-      void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
-    }
-    const firstId = await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [text]);
-    if (triggerMessageId) this.scheduler?.finishPrompt(context.taskId, triggerMessageId, error);
-    if (context.dmOwner) {
-      await this.sendScheduledDmNotification({
-        ...context, channelId, messageId: firstId ?? triggerMessageId, excerpt: text,
+    await this.prepareScheduledDelivery(channelId);
+    const firstId = await this.postFinalChunks(channelId, undefined, progressMessageId, [text]);
+    await this.finishScheduledRun(context, channelId, promptId, error, firstId, text);
+  }
+
+  /**
+   * Delivers a finished turn. When its background-job request still has open work, the text is
+   * posted as a labelled progress update and the request keeps waiting instead of being answered.
+   */
+  private async deliverTurnResult(params: {
+    runtime: UserRuntime;
+    threadRuntime?: ThreadRuntime;
+    threadEntry?: PersistedThreadSession;
+    channelId: string;
+    triggerMessageId: string;
+    progressMessageId: string | null;
+    backendLabel: string;
+    timedOut: boolean;
+    errorMessage: string | null;
+    rawOutput: string;
+    voiceContext?: PromptVoiceContext;
+    voiceOnlyTurn: boolean;
+    scheduledContext?: PromptScheduledContext;
+    jobRequestId: string | null;
+    laneKey: string;
+  }): Promise<void> {
+    const { jobRequestId, laneKey, ...outcome } = params;
+    const decision =
+      this.jobs && jobRequestId
+        ? this.jobs.endTurn(jobRequestId, { errored: params.timedOut || Boolean(params.errorMessage) })
+        : "final";
+    if (decision === "suspend") {
+      const text = params.rawOutput.trim();
+      if (!text) {
+        if (params.progressMessageId) {
+          await this.client.deleteMessage?.(params.channelId, params.progressMessageId).catch(() => {});
+          this.unregisterActiveProgress(params.progressMessageId);
+        }
+        params.runtime.processedCount += 1;
+        params.runtime.lastRunAt = new Date().toISOString();
+        return;
+      }
+      await this.deliverPromptOutcome({
+        ...outcome,
+        rawOutput: `-# ⏳ Progress update · still working on this request\n${text}`,
+        footer: null,
       });
+      return;
     }
+    await this.deliverPromptOutcome({
+      ...outcome,
+      footer: this.jobs?.finalFooter(laneKey, jobRequestId) ?? null,
+    });
+  }
+
+  private async executeContinuation(
+    runtime: UserRuntime,
+    threadRuntime: ThreadRuntime | undefined,
+    requestId: string,
+  ): Promise<void> {
+    const req = this.jobs?.getRequest(requestId);
+    if (!req || req.state !== "wake_pending" || req.laneKey !== this.laneKeyOf(runtime, threadRuntime)) {
+      return;
+    }
+    const event: DiscordEventRecord = {
+      id: req.trigger.messageId,
+      guild_id: req.guildId,
+      channel_id: req.channelId,
+      author: {
+        id: req.trigger.authorId,
+        username: req.trigger.authorUsername,
+        global_name: req.trigger.authorGlobalName,
+        bot: false,
+      },
+      content: req.summary,
+      timestamp: new Date().toISOString(),
+      reply_to_message_id: null,
+      mentions_bot: true,
+      attachments: [],
+      embed_count: 0,
+    };
+    await this.executePrompt(runtime, event, req.summary, undefined, threadRuntime, undefined, undefined, requestId);
   }
 
   private async deliverPromptOutcome(params: {
@@ -3046,6 +3567,8 @@ export class CopilotBridge {
     voiceContext?: PromptVoiceContext;
     voiceOnlyTurn: boolean;
     scheduledContext?: PromptScheduledContext;
+    /** Appended to a successful reply (e.g. other background jobs still running). */
+    footer?: string | null;
   }): Promise<void> {
     const {
       runtime,
@@ -3060,6 +3583,7 @@ export class CopilotBridge {
       voiceContext,
       voiceOnlyTurn,
       scheduledContext,
+      footer,
     } = params;
 
     runtime.lastRunAt = new Date().toISOString();
@@ -3075,15 +3599,57 @@ export class CopilotBridge {
       return;
     }
 
-    const sanitizedOut = redactToken(rawOutput.trim(), this.tokenProvider?.());
+    let sanitizedOut = redactToken(rawOutput.trim(), this.tokenProvider?.());
     const timeoutMessage = `${backendLabel} timed out after ${Math.round(this.config.timeoutMs / 1000)}s.`;
     if (scheduledContext) {
+      const run = scheduledContext.run;
+      const task = this.scheduler?.getTask(scheduledContext.taskId);
+      if (run && !timedOut && !errorMessage && (run.review || sanitizedOut.includes(PLAN_MARKER))) {
+        try {
+          const lane = params.threadRuntime ?? runtime;
+          sanitizedOut = run.review && task
+            ? await validateReview(task, run, sanitizedOut, {
+              permissions: runtime.permissions,
+              signal: lane.activeTurn?.abortController.signal ?? new AbortController().signal,
+              catalog: async () => lane.acpClient?.getAvailableModels() ?? [],
+            })
+            : parseReview(sanitizedOut).reply;
+        } catch (err) {
+          await this.reportScheduledFailure(scheduledContext, channelId, triggerMessageId, progressMessageId,
+            `${run.scriptError ? `${run.scriptError} ` : ""}Optimization failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
       const failedReply = isModelUnavailableReplyText(sanitizedOut) ||
+        sanitizedOut === "Error: No response was returned. Send your message again to retry." ||
         /^(?:⚠️\s*)?(?:Error:\s*)?Execution failed:/i.test(sanitizedOut);
-      const failure = timedOut ? timeoutMessage : errorMessage ||
+      const failure = timedOut ? timeoutMessage : errorMessage || run?.scriptError ||
         (failedReply ? sanitizedOut : !sanitizedOut ? "Copilot returned no output." : null);
       if (failure) {
         await this.reportScheduledFailure(scheduledContext, channelId, triggerMessageId, progressMessageId, failure);
+        return;
+      }
+      if (run?.review && run.decision !== "keep") {
+        delete run.observation;
+      }
+      if (run?.observation?.action === "complete" || run?.observation?.action === "notify") {
+        sanitizedOut = run.observation.message;
+      }
+      await this.prepareScheduledDelivery(channelId);
+      if (sanitizedOut === SCHEDULE_NO_REPLY) {
+        const ranAt = Math.floor((run?.started ?? Date.now()) / 1000);
+        let receipt: MessageSummary;
+        try {
+          receipt = await this.client.sendMessage(
+            channelId, `-# ✓ <t:${ranAt}:f> · ${scheduledContext.taskName} ran. Nothing to report.`, QUIET_SCHEDULE_POST,
+          );
+        } catch (err) {
+          await this.reportScheduledFailure(scheduledContext, channelId, triggerMessageId, null,
+            `Check ran, but the status message failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+        await this.finishScheduledRun(scheduledContext, channelId, triggerMessageId, null, receipt.id);
+        this.log(`Schedule ${scheduledContext.taskId} completed without notification (${triggerMessageId}).`);
         return;
       }
     }
@@ -3144,9 +3710,10 @@ export class CopilotBridge {
       this.voiceCoordinator.speakMainReply(voiceContext, runtime, sanitizedOut);
     }
 
-    const reply = scheduledContext?.fallbackFrom
+    const baseReply = scheduledContext?.fallbackFrom
       ? `-# Used \`auto\` for this run because \`${scheduledContext.fallbackFrom}\` was unavailable.\n${sanitizedOut}`
       : sanitizedOut;
+    const reply = footer ? `${baseReply}\n${footer}` : baseReply;
     const formatted = await formatDiscordTables(reply, {
       renderPng: this.tablePngRenderer,
       onLog: (m) => this.log(`[user:${runtime.userId}] ${m}`),
@@ -3171,7 +3738,7 @@ export class CopilotBridge {
     for (const [index, { text, file }] of formatted.sections.entries()) {
       const id = await this.postFinalChunks(
         channelId,
-        index === 0 && !voiceOnlyTurn ? triggerMessageId : undefined,
+        index === 0 && !voiceOnlyTurn && !scheduledContext ? triggerMessageId : undefined,
         index === 0 ? progressMessageId : null,
         text ? splitDiscordMessage(text, MAX_MESSAGE_LENGTH) : [""],
         file ? [file] : undefined,
@@ -3184,12 +3751,7 @@ export class CopilotBridge {
       if (index === 0) firstId = id;
     }
     if (scheduledContext) {
-      this.scheduler?.finishPrompt(scheduledContext.taskId, triggerMessageId, null);
-      if (scheduledContext.dmOwner) {
-        await this.sendScheduledDmNotification({
-          ...scheduledContext, channelId, messageId: firstId ?? triggerMessageId, excerpt: reply,
-        });
-      }
+      await this.finishScheduledRun(scheduledContext, channelId, triggerMessageId, null, firstId, reply);
     }
   }
 
@@ -3380,6 +3942,32 @@ export class CopilotBridge {
   ): Promise<void> {
     const meta = turn.metadata!;
     const lane: ExecutionLane = threadRuntime ?? runtime;
+    const laneKey = this.laneKeyOf(runtime, threadRuntime);
+    const scheduledForJobs = Boolean(meta.scheduledContext);
+    const jobRequestId =
+      this.jobs &&
+      meta.jobRequestId &&
+      this.jobs.rebindTurn(laneKey, meta.jobRequestId, {
+        ownerUserId: runtime.userId,
+        trigger: {
+          messageId: meta.triggerMessageId,
+          channelId: meta.channelId,
+          guildId: threadEntry?.guild_id ?? "",
+          authorId: runtime.userId,
+          authorUsername: `user_${runtime.userId}`,
+          authorGlobalName: null,
+        },
+        summary: meta.jobSummary || "(request text unavailable after a Teto restart)",
+        scheduled: scheduledForJobs,
+      })
+        ? meta.jobRequestId
+        : null;
+    let jobTurnEnded = false;
+    const endJobTurn = (outcome: { interrupted?: boolean; errored?: boolean }) => {
+      if (jobTurnEnded) return;
+      jobTurnEnded = true;
+      this.jobs?.endTurn(jobRequestId, outcome);
+    };
     const remoteClient = lane.acpClient instanceof RemoteAcpClient ? lane.acpClient : null;
     const voiceOnlyTurn = Boolean(meta.voiceOnly);
     const voiceContext = meta.voiceContext ?? undefined;
@@ -3410,6 +3998,7 @@ export class CopilotBridge {
       }
       const progressMsgId = meta.progressMessageId ?? null;
       if (turn.status === "cancelled") {
+        endJobTurn({ interrupted: true });
         await reportCancellation();
         if (progressMsgId) {
           if (this.client.deleteMessage) {
@@ -3418,6 +4007,7 @@ export class CopilotBridge {
           this.unregisterActiveProgress(progressMsgId);
         }
       } else if (turn.status === "failed") {
+        endJobTurn({ errored: true });
         await this.deliverPromptError({
           runtime,
           threadRuntime,
@@ -3429,7 +4019,8 @@ export class CopilotBridge {
           scheduledContext,
         });
       } else if (turn.result) {
-        await this.deliverPromptOutcome({
+        jobTurnEnded = true;
+        await this.deliverTurnResult({
           runtime,
           threadRuntime,
           threadEntry,
@@ -3443,8 +4034,12 @@ export class CopilotBridge {
           voiceContext,
           voiceOnlyTurn,
           scheduledContext,
+          jobRequestId,
+          laneKey,
         });
       }
+      endJobTurn({ interrupted: true });
+      this.jobs?.refreshIndicator(laneKey);
       if (!this.disposed && this.acpDaemonClient) {
         await this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
       }
@@ -3453,15 +4048,12 @@ export class CopilotBridge {
 
     // Still-running turn: mark lane busy & draining so queued messages wait cleanly until it completes
     if (!remoteClient) {
+      endJobTurn({ interrupted: true });
       return;
     }
     lane.busy = true;
     lane.draining = true;
-    const triggerTypingSafe = () => {
-      void this.client.triggerTyping(meta.channelId).catch(() => {});
-    };
-    triggerTypingSafe();
-    const typingTimer = setInterval(triggerTypingSafe, this.typingIntervalMs);
+    const typingTimer = scheduledContext ? undefined : this.startTyping(meta.channelId);
     const abortController = new AbortController();
 
     const progress = new TurnProgressTracker({
@@ -3475,6 +4067,7 @@ export class CopilotBridge {
       existingMessageId: meta.progressMessageId ?? null,
       startedAtMs: turn.startedAtMs,
       tokenProvider: this.tokenProvider,
+      footer: this.jobs ? () => this.jobs?.progressFooter(laneKey) ?? null : undefined,
       onMessageCreated: (msgId) => {
         this.registerActiveProgress(meta.channelId, msgId, runtime.userId);
         if (this.acpDaemonClient) {
@@ -3497,9 +4090,10 @@ export class CopilotBridge {
       progress,
       interrupted: false,
       cleanupPromise: null,
+      jobRequestId,
     };
     lane.activeTurn = activeTurn;
-    if (!voiceOnlyTurn) {
+    if (!voiceOnlyTurn && !scheduledContext) {
       progress.start();
     }
 
@@ -3516,6 +4110,7 @@ export class CopilotBridge {
         runtime.sessionId = remoteClient.currentSessionId;
       }
       if (activeTurn.interrupted || result.cancelled) {
+        endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         await reportCancellation();
         if (this.acpDaemonClient) {
@@ -3524,7 +4119,8 @@ export class CopilotBridge {
         return;
       }
       const progressMessageId = await progress.finish();
-      await this.deliverPromptOutcome({
+      jobTurnEnded = true;
+      await this.deliverTurnResult({
         runtime,
         threadRuntime,
         threadEntry,
@@ -3538,6 +4134,8 @@ export class CopilotBridge {
         voiceContext,
         voiceOnlyTurn,
         scheduledContext,
+        jobRequestId,
+        laneKey,
       });
       if (!this.disposed && this.acpDaemonClient) {
         await this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
@@ -3545,10 +4143,12 @@ export class CopilotBridge {
     } catch (err) {
       if (err instanceof AcpClientDetachedError) {
         detachedDuringShutdown = true;
+        jobTurnEnded = true;
         progress.stopTimer();
         return;
       }
       if (activeTurn.interrupted) {
+        endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         await reportCancellation();
         if (this.acpDaemonClient) {
@@ -3556,6 +4156,7 @@ export class CopilotBridge {
         }
         return;
       }
+      endJobTurn({ errored: true });
       const progressMessageId = await progress.finish();
       if (!this.disposed) {
         await this.deliverPromptError({
@@ -3580,9 +4181,11 @@ export class CopilotBridge {
         progress.stopTimer();
       }
       clearInterval(typingTimer);
+      endJobTurn({ interrupted: true });
       if (lane.activeTurn === activeTurn) {
         lane.activeTurn = null;
       }
+      if (!detachedDuringShutdown) this.jobs?.refreshIndicator(laneKey);
       lane.busy = false;
       lane.draining = false;
       if (!this.disposed && lane.queue.length > 0) {
@@ -3639,6 +4242,7 @@ export class CopilotBridge {
     channelId: string;
     messageId?: string | null;
     excerpt?: string;
+    silent?: boolean;
   }): Promise<void> {
     if (this.disposed || !this.client.openDm) {
       return;
@@ -3667,7 +4271,7 @@ export class CopilotBridge {
       } else {
         content = `${header}\n${footer}`;
       }
-      await this.client.sendMessage(dm.channel_id, content, { suppressEmbeds: true });
+      await this.client.sendMessage(dm.channel_id, content, options.silent ? QUIET_SCHEDULE_POST : { suppressEmbeds: true });
     } catch (err) {
       this.log(
         `[user:${options.ownerUserId}] Failed to send scheduled DM notification for "${options.taskName}": ${

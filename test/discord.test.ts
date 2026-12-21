@@ -209,6 +209,12 @@ describe("DiscordClient", () => {
     await client.editMessage(CHANNEL_ID, MESSAGE_ID, link, { suppressEmbeds: true });
     assert.deepEqual(capturedBody, { content: link, flags: 4 });
 
+    await client.editMessage(CHANNEL_ID, MESSAGE_ID, "", {
+      embeds: [{ title: "Usage & Quota" }],
+      replaceAttachments: true,
+    });
+    assert.deepEqual(capturedBody, { content: "", embeds: [{ title: "Usage & Quota" }], attachments: [] });
+
     await assert.rejects(
       () => client.sendMessage(CHANNEL_ID, "a".repeat(2001)),
       /2000-character limit/,

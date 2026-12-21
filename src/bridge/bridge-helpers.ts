@@ -29,6 +29,7 @@ import type {
 import type { DiscordClient } from "../discord/discord.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
+import type { JobManagerDeps } from "../jobs/job-manager.js";
 
 export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 export const DEFAULT_TYPING_INTERVAL_MS = 8_000;
@@ -163,6 +164,7 @@ export interface CopilotBridgeStatus {
   mentions_only: boolean;
   allowed_user_count: number;
   users: CopilotBridgeUserStatus[];
+  background_jobs?: { waiting_requests: number; running_jobs: number };
 }
 
 export interface CopilotCliRunRequest {
@@ -271,6 +273,9 @@ export interface CopilotBridgeOptions {
   threadGateway?: BridgeThreadGateway;
   visionRelay?: VisionRelayManager;
   onLog?: (message: string) => void;
+  /** Tests: replaces the Docker/PowerShell background job executors. */
+  jobExecutorFactory?: JobManagerDeps["executorFactory"];
+  jobTickIntervalMs?: number;
 }
 
 export interface PromptVoiceContext {
@@ -291,10 +296,18 @@ export type QueueItem =
       kind: "prompt";
       event: DiscordEventRecord;
       cleanedText: string;
+      queueMode?: "queued" | "interrupt";
       threadId?: string;
       voiceContext?: PromptVoiceContext;
       scheduledContext?: PromptScheduledContext;
       images?: AcpImageAttachment[];
+      /** `!queue` items wait until these background-job requests are answered. */
+      waitForRequests?: string[];
+    }
+  | {
+      kind: "continuation";
+      requestId: string;
+      threadId?: string;
     }
   | {
       kind: "reset";
@@ -340,6 +353,8 @@ export interface ActivePromptTurn {
   progress: TurnProgressTracker;
   interrupted: boolean;
   cleanupPromise: Promise<void> | null;
+  /** Background-job request this turn works on (null when jobs are disabled or not applicable). */
+  jobRequestId?: string | null;
 }
 
 export interface PendingVoiceBatch {
@@ -356,6 +371,8 @@ export interface ExecutionLane {
   busy: boolean;
   draining: boolean;
   activeTurn: ActivePromptTurn | null;
+  /** `!queue` items held back until the requests they wait for are answered. */
+  deferred?: QueueItem[];
 }
 
 export interface ThreadRuntime extends ExecutionLane {

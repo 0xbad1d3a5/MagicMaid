@@ -8,6 +8,7 @@ import type {
   CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
 import type { ContextTier, ReasoningEffort } from "../config.js";
+import type { ScheduledRun } from "../scheduler/automation.js";
 
 export interface AcpScheduledContext {
   taskId: string;
@@ -15,6 +16,7 @@ export interface AcpScheduledContext {
   ownerUserId: string;
   guildId: string | null;
   dmOwner: boolean;
+  run?: ScheduledRun;
   fallbackFrom?: string;
   previousModel?: string;
 }
@@ -33,6 +35,10 @@ export interface AcpTurnMetadata {
     language: string | null;
   } | null;
   scheduledContext?: AcpScheduledContext | null;
+  /** Background-job request the turn belongs to (lets a restarted http.js resume it). */
+  jobRequestId?: string | null;
+  /** The request text, so a request first persisted mid-turn can be rebuilt after a restart. */
+  jobSummary?: string | null;
 }
 
 export interface AcpPromptOptions {

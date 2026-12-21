@@ -3,20 +3,10 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import { resolvePythonExecutable, resolvePythonHelperPath } from "../paths.js";
 
 const execFileAsync = promisify(execFile);
-
-export interface LocalUsageBucket {
-  apiCalls: number;
-  userTurns: number;
-  aiCredits: number;
-  premiumRequests: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-  cacheHitPercent: number;
-}
 
 export interface DailyUsagePoint {
   date: string; // YYYY-MM-DD (UTC)
@@ -25,8 +15,6 @@ export interface DailyUsagePoint {
 }
 
 export interface LocalCopilotUsage {
-  today: LocalUsageBucket;
-  month: LocalUsageBucket;
   dailyMonth: DailyUsagePoint[];
   byUserMonth: Record<string, { aiCredits: number; apiCalls: number }>;
 }
@@ -103,34 +91,30 @@ async function loadNodeSqlite(): Promise<SqliteModuleLike | null> {
   return cachedSqliteModule;
 }
 
-function toBucket(row: Record<string, unknown> | undefined): LocalUsageBucket {
-  const apiCalls = Number(row?.api_calls ?? 0) || 0;
-  const userTurns = Number(row?.user_turns ?? 0) || 0;
-  const aiCredits = Number(row?.aic ?? 0) || 0;
-  const premiumRequests = Number(row?.prem ?? 0) || 0;
-  const inputTokens = Number(row?.in_tok ?? 0) || 0;
-  const cacheReadTokens = Number(row?.cache_tok ?? 0) || 0;
-  const outputTokens = Number(row?.out_tok ?? 0) || 0;
-  const cacheHitPercent =
-    inputTokens > 0 ? Math.min(100, Math.max(0, (cacheReadTokens / inputTokens) * 100)) : 0;
-  return {
-    apiCalls,
-    userTurns,
-    aiCredits,
-    premiumRequests,
-    inputTokens,
-    cacheReadTokens,
-    outputTokens,
-    cacheHitPercent,
-  };
-}
-
 export function resolveSessionStoreDbPath(env: NodeJS.ProcessEnv = process.env): string {
   const copilotHome = env.COPILOT_HOME?.trim();
   if (copilotHome) {
     return path.join(copilotHome, "session-store.db");
   }
   return path.join(os.homedir(), ".copilot", "session-store.db");
+}
+
+export async function readTurnCredits(
+  sessionId: string, started: number, ended: number, dbPath = resolveSessionStoreDbPath(),
+): Promise<number | null> {
+  if (!existsSync(dbPath)) return null;
+  const sqlite = await loadNodeSqlite();
+  if (!sqlite) return null;
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare(
+      `SELECT CASE WHEN count(*) = count(total_nano_aiu) THEN sum(total_nano_aiu) / 1e9 END AS credits
+       FROM assistant_usage_events WHERE session_id = ? AND created_at BETWEEN ? AND ?`,
+    ).get(sessionId, new Date(started).toISOString(), new Date(ended).toISOString());
+    return typeof row?.credits === "number" ? row.credits : null;
+  } finally {
+    db.close();
+  }
 }
 
 export async function readLocalCopilotUsage(options: {
@@ -148,43 +132,11 @@ export async function readLocalCopilotUsage(options: {
   }
 
   const now = options.now ?? new Date();
-  const localMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayStartIso = localMidnight.toISOString();
   const monthPrefix = now.toISOString().slice(0, 7); // YYYY-MM UTC (matches GitHub reset cycle)
 
   let db: SqliteDatabaseLike | null = null;
   try {
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-
-    const todayRow = db
-      .prepare(
-        `SELECT
-           count(*) AS api_calls,
-           sum(CASE WHEN initiator = 'user' THEN 1 ELSE 0 END) AS user_turns,
-           sum(COALESCE(total_nano_aiu, 0)) / 1000000000.0 AS aic,
-           sum(CASE WHEN initiator = 'user' THEN COALESCE(request_multiplier, 0) ELSE 0 END) AS prem,
-           sum(COALESCE(input_tokens, 0)) AS in_tok,
-           sum(COALESCE(cache_read_tokens, 0)) AS cache_tok,
-           sum(COALESCE(output_tokens, 0)) AS out_tok
-         FROM assistant_usage_events
-         WHERE created_at >= ?`,
-      )
-      .get(todayStartIso);
-
-    const monthRow = db
-      .prepare(
-        `SELECT
-           count(*) AS api_calls,
-           sum(CASE WHEN initiator = 'user' THEN 1 ELSE 0 END) AS user_turns,
-           sum(COALESCE(total_nano_aiu, 0)) / 1000000000.0 AS aic,
-           sum(CASE WHEN initiator = 'user' THEN COALESCE(request_multiplier, 0) ELSE 0 END) AS prem,
-           sum(COALESCE(input_tokens, 0)) AS in_tok,
-           sum(COALESCE(cache_read_tokens, 0)) AS cache_tok,
-           sum(COALESCE(output_tokens, 0)) AS out_tok
-         FROM assistant_usage_events
-         WHERE substr(created_at, 1, 7) = ?`,
-      )
-      .get(monthPrefix);
 
     const dailyRows = db
       .prepare(
@@ -229,25 +181,125 @@ export async function readLocalCopilotUsage(options: {
       }
     }
 
-    return {
-      today: toBucket(todayRow),
-      month: toBucket(monthRow),
-      dailyMonth,
-      byUserMonth,
-    };
-  } catch {
-    return null;
+    return { dailyMonth, byUserMonth };
   } finally {
+    db?.close();
+  }
+}
+
+/** One outstanding read per dashboard. A timed-out worker cannot answer a later request. */
+export class CopilotUsageWorker {
+  private worker: Worker | null = null;
+  private terminating: Promise<number | void> | null = null;
+  private pending: {
+    resolve: (result: LocalCopilotUsage | null) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+
+  constructor(private readonly log: (message: string) => void) {}
+
+  private start(): Worker {
+    const worker = new Worker(new URL("./copilot-usage-worker.js", import.meta.url));
+    worker.on("message", (usage: LocalCopilotUsage | Error | null) => {
+      if (worker !== this.worker) return;
+      if (usage instanceof Error) this.pending?.reject(usage);
+      else this.pending?.resolve(usage);
+      this.pending = null;
+    });
+    worker.on("error", (err) => {
+      if (worker !== this.worker) return;
+      this.log(`SQLite worker error: ${err.message}`);
+      this.pending?.reject(err);
+      this.pending = null;
+    });
+    worker.on("exit", (code) => {
+      if (worker !== this.worker) return;
+      this.worker = null;
+      this.pending?.reject(new Error(`SQLite worker exited (${code})`));
+      this.pending = null;
+      this.log(`SQLite worker exited (${code}); restarting on next refresh`);
+    });
+    return worker;
+  }
+
+  async read(
+    options: Parameters<typeof readLocalCopilotUsage>[0],
+    signal: AbortSignal,
+  ): Promise<LocalCopilotUsage | null> {
+    if (this.terminating) await this.terminating;
+    signal.throwIfAborted();
+    if (this.pending) throw new Error("SQLite query already in progress");
+    const worker = (this.worker ??= this.start());
+    worker.ref();
+    const abort = () => this.stop();
+    signal.addEventListener("abort", abort, { once: true });
     try {
-      db?.close();
-    } catch {
-      // Ignore close errors
+      return await new Promise<LocalCopilotUsage | null>((resolve, reject) => {
+        worker.postMessage(options);
+        this.pending = { resolve, reject };
+      });
+    } finally {
+      signal.removeEventListener("abort", abort);
+      worker.unref();
+    }
+  }
+
+  stop(): void {
+    const worker = this.worker;
+    this.worker = null;
+    this.pending?.reject(new Error("SQLite worker stopped"));
+    this.pending = null;
+    if (worker) {
+      this.terminating = worker.terminate()
+        .catch((err: Error) => this.log(`Failed to terminate SQLite worker: ${err.message}`))
+        .finally(() => {
+          this.terminating = null;
+        });
     }
   }
 }
 
 export function resolveQuotaScriptPath(): string {
   return resolvePythonHelperPath("fetch-copilot-quota.py");
+}
+
+export interface CopilotModel {
+  id: string;
+  /** Copilot capability type: chat, image, embeddings, completion, decisions, ... */
+  type: string;
+  /** Listed in Copilot's model picker (what `!model` can switch to). */
+  picker: boolean;
+}
+
+/** Every model Copilot's API offers this account; null when they couldn't be listed. */
+export async function fetchCopilotModels(options: { timeoutMs?: number } = {}): Promise<CopilotModel[] | null> {
+  const scriptPath = resolvePythonHelperPath("fetch-copilot-models.py");
+  if (!existsSync(scriptPath)) {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync(resolvePythonExecutable(), [scriptPath], {
+      timeout: options.timeoutMs ?? 8_000,
+      windowsHide: true,
+      maxBuffer: 256 * 1024,
+    });
+    const parsed = JSON.parse(stdout.trim()) as { ok?: unknown; models?: unknown };
+    if (parsed?.ok !== true || !Array.isArray(parsed.models)) {
+      return null;
+    }
+    const models = parsed.models.filter((m: unknown): m is CopilotModel => {
+      const r = m as Partial<CopilotModel> | null;
+      return (
+        typeof r?.id === "string" &&
+        r.id.trim() !== "" &&
+        typeof r.type === "string" &&
+        typeof r.picker === "boolean"
+      );
+    });
+    return models.length > 0 ? models : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchGitHubCopilotQuota(options: {

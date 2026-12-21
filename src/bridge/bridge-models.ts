@@ -757,26 +757,11 @@ export class ModelController {
     }
   }
 
-  /**
-   * `!model refresh`: restarts the ACP worker for the current scope (thread or main) to fetch a
-   * fresh model list, then edits one status message with the grouped list and flags any of the
-   * user's chats still set to a model that's no longer available.
-   */
-  async executeRefreshModels(
-    runtime: UserRuntime,
-    event: DiscordEventRecord,
-    threadRuntime?: ThreadRuntime,
-  ): Promise<void> {
+  async refreshLaneCatalog(runtime: UserRuntime, threadRuntime?: ThreadRuntime) {
     const threadEntry = threadRuntime
       ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null
       : null;
-    const scopeLabel = threadEntry ? "this thread" : "main chat";
-    const current = this.getEffectiveModelSettings(runtime, threadEntry);
-    const statusMessageId = await this.deps.postFinalChunks(event.channel_id, event.id, null, [
-      `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
-    ]);
-
-    const refresh = await this.refreshModelList(
+    return this.refreshModelList(
       runtime,
       threadRuntime
         ? {
@@ -791,7 +776,22 @@ export class ModelController {
           }
         : undefined,
     );
+  }
 
+  async executeRefreshModels(
+    runtime: UserRuntime,
+    event: DiscordEventRecord,
+    threadRuntime?: ThreadRuntime,
+  ): Promise<void> {
+    const threadEntry = threadRuntime
+      ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null
+      : null;
+    const scopeLabel = threadEntry ? "this thread" : "main chat";
+    const current = this.getEffectiveModelSettings(runtime, threadEntry);
+    const statusMessageId = await this.deps.postFinalChunks(event.channel_id, event.id, null, [
+      `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
+    ]);
+    const refresh = await this.refreshLaneCatalog(runtime, threadRuntime);
     if (refresh.availableModels.length === 0) {
       await this.replaceStatusMessage(
         event.channel_id,

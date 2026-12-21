@@ -221,6 +221,19 @@ function handle(msg) {
     const sid = msg.params?.sessionId;
     const text = msg.params?.prompt?.[0]?.text ?? "";
 
+    if (text.includes("WATCH_CATALOG")) {
+      const st = loadState();
+      st.pollPrompts = (st.pollPrompts ?? 0) + 1;
+      saveState(st);
+      const plan = text.includes("TETO_PLAN:")
+        ? '\\nTETO_PLAN: {"source":"catalog","model":"gemini-4-neon","action":"complete"}' : "";
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NO_REPLY" + plan },
+      } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text.includes("SLOW_TIMEOUT")) {
       pendingPromptId = msg.id;
       pendingPromptTimer = setTimeout(() => {
@@ -460,7 +473,8 @@ function handle(msg) {
             messageId: "m1",
             content: {
               type: "text",
-              text: "PID=" + process.pid + " SID=" + sid + " MODEL=" + currentModel + "/" + currentEffort + "/" + currentContext + imageInfo,
+              text: text.includes("SILENT_CHECK") ? "NO_REPLY" :
+                "PID=" + process.pid + " SID=" + sid + " MODEL=" + currentModel + "/" + currentEffort + "/" + currentContext + imageInfo,
             },
           },
         },
@@ -1066,6 +1080,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         const firstProgressId = sent[0].id;
         assert.equal(sent[0].content, "⏳ Working…");
 
+        bridge.handleEvent(makeEvent("600000000000000103", `<@${BOT_ID}> !queue queued follow-up`), BOT_ID);
+
         // 2. Interrupt with a new prompt -> cancels SLOW_TIMEOUT via session/cancel, deletes firstProgressId, replies on new message
         bridge.handleEvent(
           {
@@ -1090,6 +1106,9 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         );
         assert.ok(finalReply?.content.includes(`PID=${pidBefore}`));
         assert.ok(finalReply?.content.includes(`SID=${sidBefore}`));
+        const queuedReply = sent.find((m) => m.replyTo === "600000000000000103" && !m.content.startsWith("⏳"));
+        assert.ok(queuedReply?.content.includes(`SID=${sidBefore}`));
+        assert.ok(sent.indexOf(queuedReply!) > sent.indexOf(finalReply!));
         assert.equal(bridge.getStatus().acp_pid, pidBefore);
 
         const st = JSON.parse(readFileSync(statePath, "utf8"));
@@ -1458,11 +1477,103 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     }
   });
 
+  it("optimizes scheduled catalog checks after three successes and retires only after delivering the match", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "scheduled-catalog-"));
+    const { client, sent } = createFakeDiscordClient();
+    const threadId = "910000000000000010";
+    const dmId = "920000000000000010";
+    client.openDm = async (id) => ({
+      channel_id: dmId, type: 1, type_name: "dm", recipient: { id, username: "owner", global_name: null },
+    });
+    const config: CopilotBridgeConfig = {
+      enabled: true, mode: "acp", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
+      sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
+      cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "claude-sonnet-5.5",
+      allowAll: false, allowAllTools: false, timeoutMs: 5000, progressIntervalMs: 10, maxQueueSize: 10,
+    };
+    const statePath = path.join(tmpDir, "fake-acp-state.json");
+    const readState = () => JSON.parse(readFileSync(statePath, "utf8"));
+    writeFileSync(statePath, JSON.stringify({
+      sessions: {}, spawns: 0, configCalls: [], permissionOutcomes: [], cancels: 0,
+      availableModels: ["claude-sonnet-5.5", "auto"],
+    }));
+    const bridge = new CopilotBridge({ config, client, copilotCacheDir: null });
+    const makeScheduler = () => new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"),
+      getUserRole: (id) => bridge.getUserRole(id),
+      isChannelAllowed: (id, parent) => bridge.isChannelAllowed(id, parent),
+      resolveChannelInfo: (id) => bridge.resolveScheduleChannelInfo(id),
+      executeMessage: (task) => bridge.executeScheduledMessage(task),
+      executePrompt: (task) => bridge.executeScheduledPrompt(task),
+    });
+    let scheduler = makeScheduler();
+    bridge.attachScheduler(scheduler);
+    try {
+      bridge.handleThreadCreate({
+        id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER,
+        name: "watch", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      const actor = { userId: ALLOWED_USER, role: "admin" } as const;
+      const task = await scheduler.createTask({
+        name: "Watch", channel_id: threadId, action_kind: "prompt", dm_owner: false,
+        schedule_kind: "interval", every_ms: 3600000,
+        payload: "WATCH_CATALOG Check Copilot for Gemini 4 Neon, notify and retire when available.",
+      }, actor);
+      const run = async () => {
+        sent.length = 0;
+        await scheduler.runTaskNow(task.id, actor);
+        await bridge.waitForIdle();
+      };
+      await run();
+      await run();
+      assert.equal(scheduler.getTask(task.id)?.automation?.program, undefined);
+      await run();
+      assert.deepEqual(sent.map((m) => m.channelId), [threadId, dmId]);
+      assert.match(sent[1].content, /Optimized: script/);
+      for (const m of sent) assert.doesNotMatch(m.content, /NO_REPLY|TETO_PLAN/);
+      assert.equal(scheduler.getTask(task.id)?.automation?.reviewMs, 3 * 3600000);
+      scheduler.stop();
+      scheduler = makeScheduler();
+      bridge.attachScheduler(scheduler);
+      await run();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].channelId, threadId);
+      assert.equal(sent[0].replyToMessageId, undefined);
+      assert.match(sent[0].content, /Watch ran\. Nothing to report/);
+      assert.equal(scheduler.getTask(task.id)?.automation?.recent.at(-1)?.credits, 0);
+      const state = readState();
+      state.availableModels.push("gemini-4-neon-2026-12");
+      writeFileSync(statePath, JSON.stringify(state));
+      const post = client.sendMessage;
+      client.sendMessage = async (...args) => {
+        if (args[1]?.includes("gemini-4-neon-2026-12")) throw new Error("Delivery failed");
+        return post(...args);
+      };
+      await run();
+      assert.equal(readState().pollPrompts, 3);
+      assert.match(scheduler.getTask(task.id)?.last_error ?? "", /Discord could not deliver/);
+      assert.equal(scheduler.getTask(task.id)?.run_count, 4);
+      client.sendMessage = post;
+      await run();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].channelId, threadId);
+      assert.match(sent[0].content, /gemini-4-neon-2026-12/);
+      assert.equal(scheduler.getTask(task.id), null);
+    } finally {
+      scheduler.stop();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   it("uses auto only for scheduled thread runs with a missing or rejected model, then restores the preference", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-scheduled-acp-"));
     const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
     const { client, sent } = createFakeDiscordClient();
     const threadId = "910000000000000010";
+    let typingCount = 0;
+    client.triggerTyping = async () => { typingCount++; };
     const dmId = "920000000000000010";
     client.openDm = async (id) => ({
       channel_id: dmId, type: 1, type_name: "dm", recipient: { id, username: "owner", global_name: null },
@@ -1473,7 +1584,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon",
-      allowAll: false, allowAllTools: false, timeoutMs: 0, progressIntervalMs: 0, maxQueueSize: 10,
+      allowAll: false, allowAllTools: false, timeoutMs: 0, progressIntervalMs: 10, maxQueueSize: 10,
     };
     writeFileSync(statePath, JSON.stringify({
       sessions: {}, spawns: 0, configCalls: [], permissionOutcomes: [], cancels: 0,
@@ -1517,6 +1628,13 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === threadId)?.model, "gemini-4-neon");
       assert.equal(scheduler.getTask(task.id)?.run_count, 1);
 
+      const silent = await scheduler.createTask({ ...input, payload: "SILENT_CHECK" }, actor);
+      await run(silent.id);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].channelId, threadId);
+      assert.match(sent[0].content, /Nothing to report/);
+      assert.equal(scheduler.getTask(silent.id)?.run_count, 1);
+
       const state = JSON.parse(readFileSync(statePath, "utf8"));
       state.availableModels.push("gemini-4-neon");
       writeFileSync(statePath, JSON.stringify(state));
@@ -1549,6 +1667,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       }
       assert.equal(selected(), "auto");
       assert.equal(worker()?.busy, true);
+      assert.equal(sent.length, 0);
       assert.equal(scheduler.getStatus().in_flight_count, 1);
       await assert.rejects(scheduler.runTaskNow(delayed.id, actor), /already running/);
       scheduler.stop();
@@ -1561,7 +1680,28 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal(selected(), "gemini-4-neon");
       assert.equal(scheduler.getTask(delayed.id)?.run_count, 1);
       assert.equal(scheduler.getStatus().in_flight_count, 0);
+      assert.equal(typingCount, 0);
+      assert.deepEqual(sent.map((m) => m.channelId), [threadId, dmId]);
+      assert.equal(sent[0].replyToMessageId, undefined);
       assert.equal(sent.filter((m) => m.channelId === dmId && m.content.includes("Used `auto`")).length, 1);
+
+      const cancellable = await scheduler.createTask({ ...input, payload: "SLOW_TIMEOUT" }, actor);
+      sent.length = 0;
+      await scheduler.runTaskNow(cancellable.id, actor);
+      for (let i = 0; i < 100 && !worker()?.busy; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(worker()?.busy, true);
+      assert.equal(sent.length, 0);
+      bridge.handleEvent({
+        ...makeEvent("710000000000000005", `<@${BOT_ID}> !stop`), channel_id: threadId,
+      }, BOT_ID);
+      await bridge.waitForIdle();
+      assert.equal(scheduler.getTask(cancellable.id)?.last_error, "Cancelled.");
+      assert.equal(scheduler.getStatus().in_flight_count, 0);
+      const cancellation = sent.filter((m) => m.content.includes("Scheduled task failed"));
+      assert.deepEqual(cancellation.map((m) => m.channelId), [threadId, dmId]);
+      assert.equal(cancellation[0].replyToMessageId, undefined);
     } finally {
       scheduler.stop();
       bridge.stop();

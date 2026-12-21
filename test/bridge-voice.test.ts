@@ -2117,6 +2117,7 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       });
       await firstStartedPromise;
 
+      bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !queue pending text task`), BOT_ID);
       await bridge.handleVoiceTranscript({
         guildId: GUILD_ID,
         voiceChannelId: VOICE_CHANNEL_ID,
@@ -2129,8 +2130,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       await bridge.waitForIdle();
 
       assert.deepEqual(abortedIndices, [1]);
-      assert.equal(mainPrompts.length, 2);
+      assert.equal(mainPrompts.length, 3);
       assert.match(mainPrompts[1], /check GPU temps instead/i);
+      assert.match(mainPrompts[2], /pending text task/);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

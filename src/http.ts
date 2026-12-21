@@ -289,6 +289,7 @@ export async function startDiscordHttpServer(
           } catch (err) {
             log(`ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`);
           }
+          copilotBridge.startJobs();
           try {
             await copilotBridge.cleanupStrandedProgressMessages();
           } catch (err) {
@@ -738,6 +739,35 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname.startsWith("/jobs/")) {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+        return;
+      }
+      if ((req.method ?? "GET").toUpperCase() !== "POST") {
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const action = pathname.slice("/jobs/".length);
+      const rawAuth = req.headers.authorization;
+      const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+      const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+      (async () => {
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) {
+          sendJson(res, bodyResult.status, { error: bodyResult.message });
+          return;
+        }
+        const body = (bodyResult.value ?? {}) as Record<string, unknown>;
+        const result = await copilotBridge.handleJobsApi(token, action, body);
+        sendJson(res, result.status, result.body);
+      })().catch((err) => {
+        sendJson(res, 500, { error: redactToken(err instanceof Error ? err.message : String(err)) });
+      });
+      return;
+    }
+
     if (pathname === "/schedules" || pathname.startsWith("/schedules/")) {
       if (!isAllowedOrigin(req.headers.origin)) {
         sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
@@ -801,7 +831,6 @@ export async function startDiscordHttpServer(
             guild_id: typeof body.guild_id === "string" ? body.guild_id : undefined,
             channel_id: typeof body.channel_id === "string" ? body.channel_id : "",
             action_kind: body.action_kind as CreateScheduleInput["action_kind"],
-            session_mode: body.session_mode as CreateScheduleInput["session_mode"],
             dm_owner: typeof body.dm_owner === "boolean" ? body.dm_owner : undefined,
             payload: typeof body.payload === "string" ? body.payload : "",
             schedule_kind: body.schedule_kind as CreateScheduleInput["schedule_kind"],

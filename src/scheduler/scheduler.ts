@@ -3,6 +3,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { Cron } from "croner";
 import type { UserRole } from "../config.js";
 import { atomicWriteFileSync } from "../fs-utils.js";
+import {
+  automationFor, automationMode, automationSchema, recordRun, reviewDue,
+  type Automation, type RunMetric, type ScheduledRun,
+} from "./automation.js";
 
 const SNOWFLAKE_RE = /^\d{17,22}$/;
 const MAX_TIMER_DELAY_MS = 2_147_483_647; // 2^31 - 1 (~24.8 days) to prevent Node 32-bit timer overflow
@@ -16,7 +20,6 @@ const MAX_MESSAGE_PAYLOAD_LENGTH = 2_000;
 
 export type ScheduleKind = "once" | "interval" | "cron";
 export type ScheduleActionKind = "message" | "prompt";
-export type ScheduleSessionMode = "current" | "fresh_thread";
 export type ScheduleMisfirePolicy = "skip" | "run_once";
 
 export interface ScheduledTask {
@@ -28,7 +31,6 @@ export interface ScheduledTask {
   thread_id: string | null;
   parent_channel_id: string | null;
   action_kind: ScheduleActionKind;
-  session_mode: ScheduleSessionMode;
   dm_owner: boolean;
   payload: string;
   schedule_kind: ScheduleKind;
@@ -41,9 +43,15 @@ export interface ScheduledTask {
   last_run_at: string | null;
   last_error: string | null;
   pending_prompt_id?: string;
+  automation?: Automation;
   run_count: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface PromptDispatch extends ScheduledTask {
+  review?: boolean;
+  scheduledAt?: number;
 }
 
 export interface CreateScheduleInput {
@@ -52,7 +60,6 @@ export interface CreateScheduleInput {
   guild_id?: string | null;
   channel_id: string;
   action_kind: ScheduleActionKind;
-  session_mode?: ScheduleSessionMode;
   dm_owner?: boolean;
   payload: string;
   schedule_kind: ScheduleKind;
@@ -122,7 +129,7 @@ export interface SchedulerOptions {
   isChannelAllowed: (channelId: string, parentChannelId?: string | null) => boolean;
   resolveChannelInfo?: (channelId: string) => Promise<ScheduleChannelResolution | null>;
   executeMessage: (task: ScheduledTask) => Promise<void>;
-  executePrompt: (task: ScheduledTask) => Promise<void | { queuedMessageId: string }>;
+  executePrompt: (task: PromptDispatch) => Promise<void | { queuedPromptId: string }>;
   onThreadScheduleCountChanged?: (threadId: string, activeCount: number) => void | Promise<void>;
   onLog?: (message: string) => void;
 }
@@ -319,7 +326,7 @@ export class Scheduler {
       return null;
     }
 
-    return {
+    const task: ScheduledTask = {
       id,
       name: name.slice(0, MAX_NAME_LENGTH),
       owner_user_id: owner,
@@ -331,7 +338,6 @@ export class Scheduler {
           ? r.parent_channel_id
           : null,
       action_kind: actionKind,
-      session_mode: r.session_mode === "fresh_thread" ? "fresh_thread" : "current",
       dm_owner: r.dm_owner !== false,
       payload,
       schedule_kind: scheduleKind,
@@ -348,6 +354,17 @@ export class Scheduler {
       created_at: typeof r.created_at === "string" ? r.created_at : nextRunAt,
       updated_at: typeof r.updated_at === "string" ? r.updated_at : nextRunAt,
     };
+    if (r.automation && actionKind === "prompt" && scheduleKind !== "once") {
+      const parsed = automationSchema.safeParse(r.automation);
+      if (parsed.success) {
+        task.automation = parsed.data;
+        task.automation = automationFor(task);
+      } else {
+        this.log(`Invalid automation for ${id}; reverting to model execution.`);
+        task.last_error = "Invalid automation state; model execution required.";
+      }
+    }
+    return task;
   }
 
   private persist(): void {
@@ -619,9 +636,6 @@ export class Scheduler {
       );
     }
 
-    const sessionMode: ScheduleSessionMode =
-      input.session_mode === "fresh_thread" ? "fresh_thread" : "current";
-
     // Enforce per-user quota
     let existingForOwner = 0;
     for (const t of this.tasks.values()) {
@@ -693,7 +707,6 @@ export class Scheduler {
       thread_id: isThread ? channelId : null,
       parent_channel_id: parentChannelId,
       action_kind: actionKind,
-      session_mode: sessionMode,
       dm_owner: input.dm_owner !== false,
       payload,
       schedule_kind: input.schedule_kind,
@@ -784,7 +797,7 @@ export class Scheduler {
     return { ...task };
   }
 
-  async runTaskNow(id: string, actor: ScheduleActor): Promise<ScheduledTask> {
+  async runTaskNow(id: string, actor: ScheduleActor, optimize = false): Promise<ScheduledTask> {
     const actorRole = this.getUserRole(actor.userId);
     if (!actorRole) {
       throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
@@ -801,31 +814,50 @@ export class Scheduler {
     if (this.inFlightIds.has(task.id)) {
       throw new SchedulerValidationError(`Schedule "${task.name}" is already running.`);
     }
-    await this.fireTask(task.id, { manual: true });
+    if (optimize && (task.action_kind !== "prompt" || task.schedule_kind === "once")) {
+      throw new SchedulerValidationError("Only recurring prompts can be optimized.");
+    }
+    await this.fireTask(task.id, { manual: true, optimize });
     return this.getTask(task.id) ?? { ...task };
   }
 
-  resumePrompt(id: string, messageId: string): void {
-    if (this.tasks.get(id)?.pending_prompt_id === messageId) {
+  resumePrompt(id: string, promptId: string): void {
+    if (this.tasks.get(id)?.pending_prompt_id === promptId) {
       this.inFlightIds.add(id);
       this.armNextTimer();
     }
   }
 
   // A prompt can be queued behind the very turn that triggered it. Never block dispatch on it.
-  finishPrompt(id: string, messageId: string, error: string | null): void {
+  finishPrompt(
+    id: string, promptId: string, error: string | null,
+    execution?: { run: ScheduledRun; metric: RunMetric },
+  ): string | undefined {
     const task = this.tasks.get(id);
-    if (!task || task.pending_prompt_id !== messageId) return;
+    if (!task || task.pending_prompt_id !== promptId) return;
+    let notice: string | undefined;
+    if (execution && task.schedule_kind !== "once") {
+      const next = Date.parse(task.next_run_at);
+      const cadence = task.every_ms ?? Date.parse(computeNextRunIso(task, next, this.minIntervalMs)) - next;
+      const result = recordRun(task, execution.run, execution.metric, cadence);
+      task.automation = result.automation;
+      notice = result.notice;
+    }
     delete task.pending_prompt_id;
     task.last_error = error;
     if (error === null) task.run_count += 1;
     task.updated_at = new Date(this.nowFn()).toISOString();
     this.inFlightIds.delete(id);
+    if (!error && execution?.run.observation?.action === "complete") {
+      this.tasks.delete(id);
+      if (task.thread_id) this.notifyThreadScheduleCount(task.thread_id);
+    }
     this.persist();
     this.armNextTimer();
+    return notice;
   }
 
-  private async fireTask(id: string, options: { manual: boolean }): Promise<void> {
+  private async fireTask(id: string, options: { manual: boolean; optimize?: boolean }): Promise<void> {
     const task = this.tasks.get(id);
     if (!task) {
       return;
@@ -876,13 +908,17 @@ export class Scheduler {
       );
       const dispatch = snapshot.action_kind === "message"
         ? await this.executeMessage(snapshot)
-        : await this.executePrompt(snapshot);
+        : await this.executePrompt({
+            ...snapshot,
+            scheduledAt: options.manual ? startedMs : Date.parse(snapshot.next_run_at),
+            review: snapshot.schedule_kind !== "once" && (options.optimize || reviewDue(snapshot, startedMs)),
+          });
 
       const current = this.tasks.get(id);
       if (current) {
         current.last_run_at = startedIso;
         if (dispatch) {
-          current.pending_prompt_id = dispatch.queuedMessageId;
+          current.pending_prompt_id = dispatch.queuedPromptId;
         } else {
           current.last_error = null;
           current.run_count += 1;
@@ -911,6 +947,11 @@ export class Scheduler {
         current.last_run_at = startedIso;
         delete current.pending_prompt_id;
         current.last_error = msg;
+        if (current.automation) {
+          current.automation.streak = 0;
+          delete current.automation.reviewMs;
+          delete current.automation.reviewAt;
+        }
         current.updated_at = new Date(this.nowFn()).toISOString();
         if (current.schedule_kind === "once") {
           this.tasks.delete(id);
@@ -1070,20 +1111,20 @@ export function formatSchedulesListForDiscord(
     const timePart = Number.isFinite(nextUnix) ? `<t:${nextUnix}:f> (<t:${nextUnix}:R>)` : task.next_run_at;
     const kindIcon = task.action_kind === "prompt" ? "🤖" : "💬";
     const ownerPart = options.includeOwner ? ` · <@${task.owner_user_id}>` : "";
-    const modePart = task.action_kind === "prompt" && task.session_mode === "fresh_thread" ? " · fresh thread" : "";
     const dmPart = task.dm_owner === false ? " · no DM" : "";
     const preview = task.payload.replace(/\s+/g, " ").slice(0, 70);
     const ellipsis = task.payload.length > 70 ? "…" : "";
     lines.push(
-      `• \`${task.id}\` ${kindIcon} **${task.name}** — ${formatScheduleCadence(task)} · next ${timePart} · <#${task.channel_id}>${modePart}${dmPart}${ownerPart}`,
+      `• \`${task.id}\` ${kindIcon} **${task.name}** — ${formatScheduleCadence(task)} · next ${timePart} · <#${task.channel_id}>${dmPart}${ownerPart}`,
     );
-    lines.push(`  ↳ *${preview}${ellipsis}*`);
+    const mode = task.automation ? ` · ${automationMode(task.automation.program)}` : "";
+    lines.push(`  ↳ *${preview}${ellipsis}*${mode}`);
     if (task.pending_prompt_id) {
       lines.push("  ⏳ Waiting for the scheduled reply.");
     } else if (task.last_error) {
       lines.push(`  ❌ Last run failed: ${task.last_error.replace(/\s+/g, " ").slice(0, 180)}`);
     }
   }
-  lines.push("", "*Commands:* `!schedule delete <id>` · `!schedule run <id>`");
+  lines.push("", "*Commands:* `!schedule delete <id>` · `!schedule run <id>` · `!schedule inspect <id>` · `!schedule optimize <id>`");
   return lines.join("\n");
 }

@@ -738,6 +738,64 @@ export class DockerSandbox {
     };
   }
 
+  async collectScheduledText(helper: string, input: string, signal: AbortSignal): Promise<string> {
+    await this.ensureRunning();
+    signal.throwIfAborted();
+    const result = await this.dockerRunner([
+      "exec", "-i", "-u", "1000:1000", "-w", "/workspace", this.containerName,
+      "timeout", "20", "python3", "-I", "-S", "-X", "utf8", "-c", helper,
+    ], { input, signal, timeoutMs: 25_000 });
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw new Error(`Sandbox collector ${result.timedOut ? "timed out" : `failed (exit ${result.exitCode})`}.`);
+    }
+    return result.stdout;
+  }
+
+  /** Runs a bash script (stdin) as UID 1000 with positional args; used by background job tracking. */
+  async execScript(
+    script: string,
+    args: readonly string[],
+    options: { workdir?: string; timeoutMs: number; signal?: AbortSignal; ensureRunning?: boolean },
+  ): Promise<DockerRunResult> {
+    if (options.ensureRunning !== false) {
+      await this.ensureRunning();
+    }
+    const workdir = normalizeSandboxPath(options.workdir, "/workspace");
+    return this.dockerRunner(
+      ["exec", "-i", "-u", "1000:1000", "-w", workdir, this.containerName, "bash", "-s", "--", ...args],
+      { input: script, timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+  }
+
+  /** Runs an argv command as UID 1000 inside the container without (re)creating it. */
+  async execArgv(
+    argv: readonly string[],
+    options: { workdir?: string; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<DockerRunResult> {
+    const workdir = normalizeSandboxPath(options.workdir, "/workspace");
+    return this.dockerRunner(
+      ["exec", "-u", "1000:1000", "-w", workdir, this.containerName, ...argv],
+      { timeoutMs: options.timeoutMs, signal: options.signal },
+    );
+  }
+
+  /** Starts an argv command as UID 1000 detached from this client (`docker exec -d`); the shim reaps it. */
+  async execDetached(
+    argv: readonly string[],
+    options: { workdir?: string; timeoutMs: number },
+  ): Promise<DockerRunResult> {
+    await this.ensureRunning();
+    const workdir = normalizeSandboxPath(options.workdir, "/workspace");
+    return this.dockerRunner(
+      ["exec", "-d", "-u", "1000:1000", "-w", workdir, this.containerName, ...argv],
+      { timeoutMs: options.timeoutMs },
+    );
+  }
+
+  get quotaPollIntervalMs(): number {
+    return this.workspaceMode === "volume" ? VOLUME_QUOTA_POLL_INTERVAL_MS : QUOTA_POLL_INTERVAL_MS;
+  }
+
   async exec(
     command: string,
     options: { workdir?: string; timeoutSeconds?: number } = {},
