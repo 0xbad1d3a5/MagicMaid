@@ -173,6 +173,7 @@ export class JobManager {
   private readonly waiters = new Map<string, AbortController>();
   private readonly checksInFlight = new Set<string>();
   private readonly stopping = new Set<string>();
+  private readonly orphanSince = new Map<string, number>();
   private readonly checkAborts = new Map<string, AbortController>();
   private readonly indicatorChains = new Map<string, Promise<void>>();
   private readonly lastIndicatorRefresh = new Map<string, number>();
@@ -829,6 +830,22 @@ export class JobManager {
   private tick(): void {
     if (this.disposed) return;
     const now = this.now();
+    // Requests whose chat vanished (thread deleted, or not carried over by !nuke) are cancelled after
+    // a grace period that covers !nuke's remap window. They never post anywhere else.
+    for (const req of Array.from(this.requests.values())) {
+      if (!(isOpenRequestState(req.state) || req.state === "paused") || req.state === "working") continue;
+      if (this.deps.laneBelongsTo(req.laneKey, req.ownerUserId)) {
+        this.orphanSince.delete(req.id);
+        continue;
+      }
+      const since = this.orphanSince.get(req.id) ?? now;
+      this.orphanSince.set(req.id, since);
+      if (now - since >= 2 * 60_000) {
+        this.orphanSince.delete(req.id);
+        this.deps.log(`Background request ${req.id} cancelled: its conversation no longer exists.`);
+        this.cancelRequest(req.id, "Its conversation no longer exists.");
+      }
+    }
     for (const job of this.jobs.values()) {
       if (job.kind !== "check" || job.state !== "running" || job.released) continue;
       if (this.checksInFlight.has(job.id) || !job.nextCheckAt || Date.parse(job.nextCheckAt) > now) continue;
