@@ -320,6 +320,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.ok(progressA, "Expected initial silent progress message in thread");
 
       // Simulate http.js restarting mid-turn!
+      await bridge1.pauseQueues();
       await bridge1.gracefulStop({ drainTimeoutMs: 0 });
 
       // Progress message MUST NOT be deleted on daemon-backed graceful detach, and worker stays alive!
@@ -373,6 +374,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.ok(progressB);
 
       // Restart into bridge3 immediately while turn is still running
+      await bridge2.pauseQueues();
       await bridge2.gracefulStop({ drainTimeoutMs: 0 });
       assert.equal(daemon.getHealth().running_turns, 1);
 
@@ -457,6 +459,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.ok(activeProgress, "Expected silent progress message for in-flight turn");
 
       // Detach mid-turn (simulating restart-http.ps1)
+      await bridge1.pauseQueues();
       await bridge1.gracefulStop({ drainTimeoutMs: 0 });
       assert.equal(daemon.getHealth().running_turns, 1);
 

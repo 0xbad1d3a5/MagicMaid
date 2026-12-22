@@ -884,7 +884,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
         userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
         channelIds: [],
@@ -1038,7 +1038,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1142,7 +1142,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1272,7 +1272,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const cliCalls: string[][] = [];
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1397,7 +1397,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const THREAD = "910000000000000077";
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -1488,7 +1488,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       channel_id: dmId, type: 1, type_name: "dm", recipient: { id, username: "owner", global_name: null },
     });
     const config: CopilotBridgeConfig = {
-      enabled: true, mode: "acp", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      enabled: true, mode: "acp", voiceEnabled: false, allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "claude-sonnet-5.5",
@@ -1582,7 +1582,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     });
     const statePath = path.join(tmpDir, "fake-acp-state.json");
     const config: CopilotBridgeConfig = {
-      enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      enabled: true, mode: "acp", voiceEnabled: false, acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon",
@@ -1721,7 +1721,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const THREAD = "910000000000000088";
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -2049,7 +2049,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
+        mode: "acp", voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
