@@ -34,6 +34,7 @@ import {
   spawnCopilotCli,
   stripThreadPinPrefix,
   type ActivePromptTurn,
+  type HeldQueues,
   type BridgeThreadGateway,
   type BridgeVoiceController,
   type BridgeVoiceGateway,
@@ -184,6 +185,9 @@ export class CopilotBridge {
   private readonly reattachedTurnIds = new Set<string>();
   private reattachInFlight: Promise<number> | null = null;
   private daemonReattachSynced = false;
+  private queuesPaused = false;
+  private readonly createdAtMs = Date.now();
+  private heldQueues: HeldQueues = [];
   private readonly typingIntervalMs: number;
   private readonly clearNoticeAutoDeleteMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -790,6 +794,8 @@ export class CopilotBridge {
         );
       });
     }
+
+    this.restoreHeldQueues();
 
     // After daemon turns are rebound to their requests, resume background job supervision.
     this.startJobs();
@@ -1588,11 +1594,17 @@ export class CopilotBridge {
     return this.chatTokens?.issue(laneKey, ownerUserId) ?? null;
   }
 
-  /** Who a chat token belongs to, or null if it's invalid, outdated or its owner was removed. */
-  actorForToken(token: string | undefined): Actor | null {
+  /** Which chat a token belongs to, or null if it's invalid, outdated or its owner was removed. */
+  chatForToken(token: string | undefined): { actor: Actor; laneKey: string } | null {
     const identity = this.chatTokens?.verify(token);
     if (!identity || !this.laneBelongsTo(identity.laneKey, identity.ownerUserId)) return null;
-    return this.actorFor(identity.ownerUserId);
+    const actor = this.actorFor(identity.ownerUserId);
+    return actor && { actor, laneKey: identity.laneKey };
+  }
+
+  /** The Discord channel or thread a chat is being answered in right now. */
+  currentChannelOf(laneKey: string): string | null {
+    return this.laneForKey(laneKey)?.lane.activeTurn?.channelId ?? null;
   }
 
   /** Null for anyone who isn't on the allowlist. */
@@ -2052,11 +2064,71 @@ export class CopilotBridge {
     return this.voiceCoordinator.handleVoiceTranscript(transcript);
   }
 
+  /**
+   * Before a restart: starts nothing new, and waits until whatever was just starting either runs in the
+   * Copilot manager, where it survives, or is done.
+   */
+  async pauseQueues(timeoutMs = 30_000): Promise<void> {
+    this.queuesPaused = true;
+    if (!this.acpDaemonClient) return;
+    const deadline = Date.now() + timeoutMs;
+    const lanes = () => [...this.userRuntimes.values(), ...this.threads.runtimes.values()];
+    while (lanes().some((lane) => lane.starting) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  private collectQueues(): HeldQueues {
+    const held: HeldQueues = [];
+    const add = (laneKey: string, lane: ExecutionLane) => {
+      const starting = this.acpDaemonClient && lane.starting ? [lane.starting] : [];
+      // Wake-ups for background work are kept by the job manager.
+      const items = [...starting, ...(lane.deferred ?? []), ...lane.queue].filter((item) => item.kind !== "continuation");
+      if (items.length > 0) held.push({ laneKey, items });
+    };
+    for (const runtime of this.userRuntimes.values()) add(laneKeyForMain(runtime.userId), runtime);
+    for (const tr of this.threads.runtimes.values()) add(laneKeyForThread(tr.threadId), tr);
+    return held;
+  }
+
+  /** After `gracefulStop`: what the next process has to carry on with. */
+  takeHeldQueues(): HeldQueues {
+    return this.heldQueues.splice(0);
+  }
+
+  /** Queues from the previous process. They start once its running turns are attached again. */
+  holdQueues(held: HeldQueues): void {
+    this.heldQueues = held;
+  }
+
+  private restoreHeldQueues(): void {
+    if (this.disposed) return;
+    for (const { laneKey, items } of this.takeHeldQueues()) {
+      const target = this.laneForKey(laneKey, true);
+      if (!target) {
+        this.log(`[${laneKey}] Dropped ${items.length} queued message(s): the chat no longer exists.`);
+        continue;
+      }
+      const { runtime, threadRuntime, lane } = target;
+      for (const item of items) {
+        if (item.kind === "prompt" && item.scheduledContext) {
+          this.scheduler?.resumePrompt(item.scheduledContext.taskId, item.event.id);
+        }
+      }
+      // Ahead of anything queued since the restart.
+      const firstQueued = lane.queue.findIndex((p) => p.kind === "prompt" && p.queueMode === "queued");
+      lane.queue.splice(firstQueued === -1 ? lane.queue.length : firstQueued, 0, ...items);
+      this.log(`[${laneKey}] Restored ${items.length} queued message(s) after a restart`);
+      this.kickLane(runtime, threadRuntime);
+    }
+  }
+
   async gracefulStop(options: { drainTimeoutMs?: number } = {}): Promise<void> {
     if (this.disposed) {
       return;
     }
     this.acceptingNewEvents = false;
+    this.heldQueues = this.collectQueues();
 
     // When backed by the persistent ACP daemon, detach cleanly WITHOUT cancelling
     // in-flight turns or deleting their progress messages — the daemon finishes them
@@ -2797,7 +2869,7 @@ export class CopilotBridge {
     runtime.draining = true;
 
     try {
-      while (!this.disposed && runtime.queue.length > 0) {
+      while (!this.disposed && !this.queuesPaused && runtime.queue.length > 0) {
         const item = runtime.queue.shift()!;
         if (this.isPromptBlocked(item)) {
           (runtime.deferred ??= []).push(item);
@@ -2805,6 +2877,7 @@ export class CopilotBridge {
           continue;
         }
         runtime.busy = true;
+        runtime.starting = item;
         try {
           if (item.kind === "reset") {
             await this.executeReset(runtime, item.event);
@@ -2839,6 +2912,7 @@ export class CopilotBridge {
           }
         } finally {
           runtime.busy = false;
+          runtime.starting = null;
         }
       }
     } finally {
@@ -2855,7 +2929,7 @@ export class CopilotBridge {
     tr.draining = true;
 
     try {
-      while (!this.disposed && tr.queue.length > 0) {
+      while (!this.disposed && !this.queuesPaused && tr.queue.length > 0) {
         const item = tr.queue.shift()!;
         if (this.isPromptBlocked(item)) {
           (tr.deferred ??= []).push(item);
@@ -2863,6 +2937,7 @@ export class CopilotBridge {
           continue;
         }
         tr.busy = true;
+        tr.starting = item;
         try {
           if (item.kind === "reset") {
             await this.executeReset(runtime, item.event, tr);
@@ -2899,6 +2974,7 @@ export class CopilotBridge {
           }
         } finally {
           tr.busy = false;
+          tr.starting = null;
         }
       }
     } finally {
@@ -3035,6 +3111,7 @@ export class CopilotBridge {
   ): Promise<void> {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const lane: ExecutionLane = threadRuntime ?? runtime;
+    const startingItem = lane.starting;
     const laneKey = this.laneKeyOf(runtime, threadRuntime);
     // Each chat (main or thread) answers from its own saved outage; scheduled runs have their own fallback.
     // Wake-ups skip the gate so an outage can't re-post the same notice every time they retry.
@@ -3189,6 +3266,7 @@ export class CopilotBridge {
           turnMetadata,
           onTurnStarted: (tid) => {
             daemonTurnId = tid;
+            lane.starting = null;
             syncDaemonProgressId(tid, createdProgressMsgId);
           },
         });
@@ -3325,6 +3403,7 @@ export class CopilotBridge {
             runAttempt,
             canRetry: () => !toolStarted && !activeTurn.interrupted && !this.disposed,
             beforeFallback: async () => {
+              lane.starting = startingItem;
               if (daemonTurnId && this.acpDaemonClient) {
                 await this.acpDaemonClient.ackTurn(daemonTurnId);
                 daemonTurnId = null;
@@ -3862,6 +3941,7 @@ export class CopilotBridge {
       if (this.reattachInFlight === run) {
         this.reattachInFlight = null;
       }
+      this.restoreHeldQueues();
     });
     this.reattachInFlight = run;
     return run;
@@ -3924,7 +4004,8 @@ export class CopilotBridge {
 
     let reattached = 0;
     for (const turn of pending) {
-      if (this.disposed || this.reattachedTurnIds.has(turn.turnId)) {
+      // Turns started since then belong to this process, which is already following them.
+      if (this.disposed || this.reattachedTurnIds.has(turn.turnId) || turn.startedAtMs >= this.createdAtMs) {
         continue;
       }
       const meta = turn.metadata;

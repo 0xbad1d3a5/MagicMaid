@@ -200,6 +200,65 @@ function makeEvent(id: string, content: string, channelId = CHANNEL_ID): Discord
 }
 
 describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
+  it("carries queued and just-starting messages across a restart, each answered once and in order", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-queue-restart-"));
+    const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
+    const { client, sent } = createFakeDiscordClient();
+    const makeBridge = () =>
+      new CopilotBridge({
+        client,
+        config: {
+          enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
+          allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID], mentionsOnly: true,
+          sessionIdFilePath: path.join(tmpDir, "sid"), sessionsFilePath: path.join(tmpDir, "sessions.json"),
+          settingsFilePath: path.join(tmpDir, "settings.json"), jobsEnabled: true, jobsFilePath: path.join(tmpDir, "jobs.json"),
+          cliPath: writeMockAcpScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon", allowAll: true, allowAllTools: true,
+          timeoutMs: 0, progressIntervalMs: 0, maxQueueSize: 10,
+        },
+      });
+    const id = (n: number) => `82000000000000000${n}`;
+    const answered = () => sent.filter((m) => m.replyToMessageId && !m.silent).map((m) => m.replyToMessageId);
+    let bridge = makeBridge();
+    try {
+      await bridge.warmUp();
+      bridge.handleThreadCreate({
+        id: THREAD_ID, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER, name: "queue-test", type: 11,
+        archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      const say = (n: number, text: string, channel = CHANNEL_ID) => bridge.handleEvent(makeEvent(id(n), `<@${BOT_ID}> ${text}`, channel), BOT_ID);
+      say(1, "DELAY_500MS running");
+      say(2, "!queue DELAY_300MS second");
+      say(3, "!queue third");
+      // Restart before the thread's worker has even started.
+      say(4, "DELAY_300MS just starting", THREAD_ID);
+      say(5, "!queue after that", THREAD_ID);
+
+      await bridge.pauseQueues();
+      assert.equal(daemon.getHealth().running_turns, 2, "the starting message reached the manager first");
+      say(6, "!queue sent while restarting");
+      await bridge.gracefulStop();
+      const held = JSON.parse(JSON.stringify(bridge.takeHeldQueues()));
+      assert.deepEqual(held.map((h: { items: unknown[] }) => h.items.length), [3, 1]);
+
+      bridge = makeBridge();
+      bridge.holdQueues(held);
+      await bridge.warmUp();
+      // Discord's READY reattaches once more, by now with a restored message running.
+      for (let i = 0; i < 200 && !answered().includes(id(1)); i++) await new Promise((r) => setTimeout(r, 10));
+      for (let i = 0; i < 200 && daemon.getHealth().running_turns === 0; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(await bridge.reattachPendingTurns(), 0);
+      for (let i = 0; i < 200 && answered().length < 6; i++) await new Promise((r) => setTimeout(r, 50));
+      await bridge.waitForIdle();
+      const order = answered();
+      assert.deepEqual(order.filter((m) => ![id(4), id(5)].includes(m!)), [id(1), id(2), id(3), id(6)]);
+      assert.deepEqual(order.filter((m) => [id(4), id(5)].includes(m!)), [id(4), id(5)]);
+    } finally {
+      bridge.stop();
+      await daemon.close();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   it("keeps in-flight turns alive across CopilotBridge restart and delivers replies whether finished during restart or still running", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-daemon-"));
     const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });

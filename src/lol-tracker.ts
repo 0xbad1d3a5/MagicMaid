@@ -32,7 +32,7 @@ async function runTrackerTask(code: string): Promise<void> {
  * Teto starts it with a code that works once and expires quickly, and the tracker swaps it for a token.
  */
 export class LolTracker {
-  private pending: { code: string; expiresAt: number; claimed: () => void } | null = null;
+  private pending: { code: string; channelId: string | null; expiresAt: number; claimed: () => void } | null = null;
 
   constructor(
     private readonly tokens: ChatTokens,
@@ -40,29 +40,30 @@ export class LolTracker {
     private readonly claimWindowMs = CLAIM_WINDOW_MS,
   ) {}
 
-  async start(): Promise<{ started: true }> {
+  /** `channelId` is where the tracker posts its callouts. */
+  async start(channelId: string | null): Promise<{ started: true; channel_id: string | null }> {
     if (this.pending) throw new Error("The tracker is already starting.");
     const code = randomBytes(24).toString("hex");
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const claimed = new Promise<void>((resolve, reject) => {
-        this.pending = { code, expiresAt: Date.now() + this.claimWindowMs, claimed: resolve };
+        this.pending = { code, channelId, expiresAt: Date.now() + this.claimWindowMs, claimed: resolve };
         timer = setTimeout(() => reject(new Error("The tracker didn't start. Is someone signed in to Windows? Check tracker.log.")), this.claimWindowMs);
       });
       await Promise.all([claimed, this.run(code)]);
-      return { started: true };
+      return { started: true, channel_id: channelId };
     } finally {
       clearTimeout(timer);
       this.pending = null;
     }
   }
 
-  claim(code: unknown): string | null {
+  claim(code: unknown): { token: string; channel_id: string | null } | null {
     const pending = this.pending;
     if (!pending || typeof code !== "string" || Date.now() > pending.expiresAt || !sameSecret(code, pending.code)) return null;
     pending.code = randomBytes(24).toString("hex");
     pending.claimed();
-    return this.tokens.issueService("lol-tracker");
+    return { token: this.tokens.issueService("lol-tracker"), channel_id: pending.channelId };
   }
 
   stop(): { stopping: true } {

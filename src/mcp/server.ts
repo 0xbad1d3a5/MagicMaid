@@ -59,6 +59,8 @@ export interface DiscordMcpServerOptions {
   actor?: Actor;
   lifecycle?: TetoLifecycle | null;
   lolTracker?: LolTracker;
+  /** The channel or thread the connected chat is being answered in. */
+  currentChannelId?: () => string | null;
   voiceManager?: DiscordVoiceManager;
   voiceGateway?: BridgeVoiceGateway;
   scheduler?: Scheduler;
@@ -611,7 +613,7 @@ export function createDiscordMcpServer(
       {
         title: "Restart Teto",
         description:
-          "Restart Teto to load a new build. 'quick' replaces the main process within seconds and keeps every reply in progress, including this one. 'full' also restarts all Copilot processes and changes the key; it waits until no chat is busy (including this one), so end your turn afterwards. Use 'full' only when worker flags, worker environment, or acp-daemon code changed. If the new build can't load, nothing is restarted and the error is returned. This is the only way to restart Teto from a chat; never stop its processes yourself.",
+          "Restart Teto to load a new build. 'quick' replaces the main process within seconds and keeps queued messages and every reply in progress, including this one. 'full' also restarts all Copilot processes and changes the key; it waits until no chat is busy (including this one), so end your turn afterwards. Use 'full' only when worker flags, worker environment, or acp-daemon code changed. If the new build can't load, nothing is restarted and the error is returned. This is the only way to restart Teto from a chat; never stop its processes yourself.",
         inputSchema: { mode: z.enum(["quick", "full"]) },
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       },
@@ -625,11 +627,12 @@ export function createDiscordMcpServer(
       "lol_tracker",
       {
         title: "LoL Tracker",
-        description: "Start or stop the League of Legends minimap tracker on the signed-in Windows desktop.",
+        description:
+          "Start or stop the League of Legends minimap tracker on the signed-in Windows desktop. It posts its callouts in the chat it was started from.",
         inputSchema: { action: z.enum(["start", "stop"]) },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       },
-      async ({ action }) => runTool<unknown>(async () => (action === "start" ? tracker.start() : tracker.stop())),
+      async ({ action }) => runTool<unknown>(async () => (action === "start" ? tracker.start(options.currentChannelId?.() ?? null) : tracker.stop())),
     );
   }
 

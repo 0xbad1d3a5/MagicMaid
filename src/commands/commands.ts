@@ -334,7 +334,7 @@ export function createCommands(host: CommandHost): Command[] {
           "": route("teto.restart", (c) => host.restart(c, "quick")),
           full: route("teto.restart", (c) => host.restart(c, "full")),
         },
-        "Usage: `!restart` (replies in progress continue) · `!restart full` (waits until no chat is busy)",
+        "Usage: `!restart` (keeps queued messages and replies in progress) · `!restart full` (waits until no chat is busy)",
       ),
     },
     {

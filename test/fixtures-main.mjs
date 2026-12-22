@@ -7,7 +7,8 @@ import { runMain } from "../dist/lifecycle.js";
 if (existsSync(path.join(process.env.TETO_LOG_DIR, "BROKEN"))) throw new Error("this build is broken");
 
 let idle = !existsSync(path.join(process.env.TETO_LOG_DIR, "BUSY"));
-await runMain(async ({ tokens, manager, lifecycle }) => {
+await runMain(async ({ tokens, manager, lifecycle, queues }) => {
+  let paused = false;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/restart") {
@@ -18,11 +19,13 @@ await runMain(async ({ tokens, manager, lifecycle }) => {
     if (url.pathname === "/idle") idle = true;
     if (url.pathname === "/throw") setImmediate(() => { throw new Error("a bug in main Teto"); });
     const health = await fetch(`${manager.url}/health`, { headers: { authorization: `Bearer ${manager.token}` } }).then((r) => r.json());
-    res.end(JSON.stringify({ pid: process.pid, manager: health.pid, managerUrl: manager.url, key: tokens.issueService("lol-tracker") }));
+    res.end(JSON.stringify({ pid: process.pid, manager: health.pid, managerUrl: manager.url, key: tokens.issueService("lol-tracker"), queues }));
   });
   await new Promise((resolve) => server.listen(Number(process.env.DISCORD_MCP_PORT), "127.0.0.1", resolve));
   return {
     isIdle: () => idle,
+    pause: async () => { paused = true; },
+    takeQueues: () => [`${process.pid} paused=${paused}`],
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
 });

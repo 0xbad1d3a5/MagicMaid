@@ -329,6 +329,9 @@ export type QueueItem =
       event: DiscordEventRecord;
     };
 
+/** What was still queued in each chat when Teto restarted. */
+export type HeldQueues = Array<{ laneKey: string; items: QueueItem[] }>;
+
 export interface NukeSnapshotMessage {
   id: string;
   authorId: string;
@@ -376,6 +379,8 @@ export interface ExecutionLane {
   activeTurn: ActivePromptTurn | null;
   /** `!queue` items held back until the requests they wait for are answered. */
   deferred?: QueueItem[];
+  /** Taken from the queue, but not yet running where it would survive a restart. */
+  starting?: QueueItem | null;
 }
 
 export interface ThreadRuntime extends ExecutionLane {

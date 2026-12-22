@@ -30,6 +30,8 @@ export type RestartMode = "quick" | "full";
 interface Handover {
   key?: string;
   managerUrl?: string;
+  /** Messages that were still queued. */
+  queues?: unknown;
   /** A full restart that was still waiting for chats to finish. */
   fullRestartUntil?: number;
 }
@@ -43,10 +45,16 @@ export interface MainServices {
   tokens: ChatTokens;
   manager: { url: string; token: string } | null;
   lifecycle: TetoLifecycle;
+  /** What `takeQueues` returned in the process this one replaces. */
+  queues?: unknown;
 }
 
 export interface MainServer {
   isIdle(): boolean;
+  /** Starts nothing new, and waits for anything that couldn't survive a restart yet. */
+  pause(): Promise<void>;
+  /** Messages still queued after `close`. */
+  takeQueues(): unknown;
   close(): Promise<void>;
 }
 
@@ -321,14 +329,16 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     committing = true;
     try {
       log(`Restarting (${mode})...`);
+      await server.pause();
       if (mode === "quick") await link?.leave("replace");
       await Promise.race([server.close(), sleep(20_000)]);
       if (mode === "full") await link?.leave("shutdown");
       link?.close();
-      const next: Handover =
-        mode === "full"
-          ? {}
-          : { key: key.toString("base64"), managerUrl: manager?.url, ...(fullRestartUntil ? { fullRestartUntil } : {}) };
+      const next: Handover = {
+        queues: server.takeQueues(),
+        ...(mode === "quick" ? { key: key.toString("base64"), managerUrl: manager?.url } : {}),
+        ...(mode === "quick" && fullRestartUntil ? { fullRestartUntil } : {}),
+      };
       await new Promise<void>((resolve, reject) => {
         // The new process hangs up once it has the message.
         child.once("disconnect", resolve);
@@ -388,11 +398,11 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
       }
       // Leaves time for this answer to be delivered first.
       setTimeout(() => void switchTo(child, "quick"), 2_000);
-      return { message: "Restarting now. Replies in progress continue." };
+      return { message: "Restarting now. Replies in progress continue, and queued messages are kept." };
     },
   };
 
-  server = await start({ tokens, manager, lifecycle });
+  server = await start({ tokens, manager, lifecycle, queues: handover?.queues });
   if (handover?.fullRestartUntil) {
     fullRestartUntil = handover.fullRestartUntil;
     void restartWhenIdle();

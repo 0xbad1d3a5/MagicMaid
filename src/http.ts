@@ -13,6 +13,7 @@ import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { getDependencyStatus } from "./dependencies.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
+import type { HeldQueues } from "./bridge/bridge-helpers.js";
 import { DiscordClient } from "./discord/discord.js";
 import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
@@ -183,6 +184,7 @@ export async function startDiscordHttpServer(
     });
   copilotBridge.attachScheduler(scheduler);
   if (services) copilotBridge.attachLifecycle(services.lifecycle);
+  if (Array.isArray(services?.queues)) copilotBridge.holdQueues(services.queues as HeldQueues);
   const lolTracker = services ? new LolTracker(services.tokens) : undefined;
 
   let statusDashboard: StatusDashboard | null = null;
@@ -541,7 +543,7 @@ export async function startDiscordHttpServer(
     });
   }
 
-  const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor): Promise<void> => {
+  const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor, laneKey: string): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     if (method !== "POST" && method !== "GET" && method !== "DELETE") {
       res.setHeader("Allow", "GET, POST, DELETE");
@@ -595,6 +597,7 @@ export async function startDiscordHttpServer(
         actor,
         lifecycle: services?.lifecycle,
         lolTracker,
+        currentChannelId: () => copilotBridge.currentChannelOf(laneKey),
       });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -627,8 +630,8 @@ export async function startDiscordHttpServer(
   const identifyCaller = (req: IncomingMessage): ApiCaller | null => {
     const token = bearerToken(req.headers.authorization);
     if (services?.tokens.verifyService("lol-tracker", token)) return { kind: "lol-tracker" };
-    const actor = copilotBridge.actorForToken(token);
-    return actor && { kind: "chat", actor };
+    const chat = copilotBridge.chatForToken(token);
+    return chat && { kind: "chat", ...chat };
   };
 
   const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
@@ -647,8 +650,8 @@ export async function startDiscordHttpServer(
     if (pathname === "/tracker/claim" && req.method === "POST") {
       void readJsonBody(req).then((body) => {
         const code = body.ok && body.value && typeof body.value === "object" ? (body.value as { code?: unknown }).code : null;
-        const token = lolTracker?.claim(code);
-        sendJson(res, token ? 200 : 401, token ? { token } : { error: "That code is wrong, used or expired." });
+        const claimed = lolTracker?.claim(code);
+        sendJson(res, claimed ? 200 : 401, claimed ?? { error: "That code is wrong, used or expired." });
       }, () => sendJson(res, 400, { error: "Unreadable request." }));
       return;
     }
@@ -685,7 +688,7 @@ export async function startDiscordHttpServer(
     }
 
     if (pathname === "/mcp" && caller?.kind === "chat") {
-      handleMcpRequest(req, res, caller.actor).catch((err) => {
+      handleMcpRequest(req, res, caller.actor, caller.laneKey).catch((err) => {
         log(`Unhandled /mcp request error: ${err instanceof Error ? err.message : String(err)}`);
         sendJson(res, 500, {
           jsonrpc: "2.0",
@@ -1088,6 +1091,8 @@ if (isExecutedDirectly()) {
     const running = await startDiscordHttpServer({ services });
     return {
       isIdle: () => running.copilotBridge.canRestartFully(),
+      pause: () => running.copilotBridge.pauseQueues(),
+      takeQueues: () => running.copilotBridge.takeHeldQueues(),
       close: () => running.close({ drainTimeoutMs: 0 }),
     };
   }).catch((err) => crash("main Teto", `Couldn't start: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`));

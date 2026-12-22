@@ -53,14 +53,15 @@ def read_setting(key: str) -> str | None:
     return None
 
 
-def claim_token(code: str) -> str:
+def claim_token(code: str) -> dict:
+    """The token, and the Discord chat the tracker was started from."""
     req = urllib.request.Request(
         f"{MAGIC_MAID_URL}/tracker/claim",
         data=json.dumps({"code": code}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read())["token"]
+        return json.loads(r.read())
 
 
 def teto_headers() -> dict[str, str]:
@@ -1174,7 +1175,9 @@ def main() -> None:
         if not args.claim_code:
             p.error("Announcements only work when Teto starts the tracker. Ask Teto in Discord to start it.")
         global TETO_TOKEN
-        TETO_TOKEN = claim_token(args.claim_code)
+        claimed = claim_token(args.claim_code)
+        TETO_TOKEN = claimed["token"]
+        args.channel_id = claimed.get("channel_id") or args.channel_id
     if args.data_dir:
         global DATA_DIR, DDRAGON_DIR, TRACKER_DIR
         DATA_DIR = os.path.abspath(args.data_dir)

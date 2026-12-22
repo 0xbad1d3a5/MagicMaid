@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { can, type Actor } from "./policy.js";
 
 /** Whoever is calling the local API, worked out from their token and nothing else. */
-export type ApiCaller = { kind: "chat"; actor: Actor } | { kind: "lol-tracker" };
+export type ApiCaller = { kind: "chat"; actor: Actor; laneKey: string } | { kind: "lol-tracker" };
 
 type RouteRule =
   /** No token needed. Must not reveal or change anything. */

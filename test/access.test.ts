@@ -137,7 +137,7 @@ describe("Permission policy", () => {
   });
 
   it("opens each local API route only to the callers it names, and nothing it doesn't", () => {
-    const callers: Array<ApiCaller | null> = [null, { kind: "chat", actor: user }, { kind: "chat", actor: admin }, { kind: "lol-tracker" }];
+    const callers: Array<ApiCaller | null> = [null, { kind: "chat", actor: user, laneKey: "" }, { kind: "chat", actor: admin, laneKey: "" }, { kind: "lol-tracker" }];
     const statuses = (route: string) => callers.map((c) => refuseRoute(route, c)?.status ?? 200);
     const expected: Record<string, number[]> = {
       "/health": [200, 200, 200, 200],
@@ -164,12 +164,12 @@ describe("Permission policy", () => {
     const tracker: LolTracker = new LolTracker(tokens, async (c) => {
       code = c;
       assert.equal(tracker.claim("wrong"), null);
-      assert.equal(tracker.claim(c), tokens.issueService("lol-tracker"));
+      assert.deepEqual(tracker.claim(c), { token: tokens.issueService("lol-tracker"), channel_id: CHANNEL_ID });
       assert.equal(tracker.claim(c), null);
     });
-    await tracker.start();
+    await tracker.start(CHANNEL_ID);
     assert.equal(tracker.claim(code), null);
-    await assert.rejects(new LolTracker(tokens, async () => {}, 20).start(), /didn't start/);
+    await assert.rejects(new LolTracker(tokens, async () => {}, 20).start(null), /didn't start/);
   });
 });
 

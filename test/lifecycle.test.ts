@@ -15,6 +15,7 @@ interface Info {
   manager: number;
   managerUrl: string;
   key: string;
+  queues?: string[];
 }
 
 function freePort(): Promise<number> {
@@ -96,6 +97,7 @@ describe("Teto lifecycle", () => {
       await teto.get("/restart?mode=quick");
       const second = await teto.replaced(teto.first);
       assert.deepEqual([second.manager, second.key], [teto.first.manager, teto.first.key]);
+      assert.deepEqual(second.queues, [`${teto.first.pid} paused=true`], "queued messages move to the new process");
       await until("the old process to exit", () => !isAlive(teto.first.pid));
 
       writeFileSync(path.join(teto.dir, "BROKEN"), "");
