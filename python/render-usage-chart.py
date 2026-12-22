@@ -176,7 +176,7 @@ def render_chart(data: dict) -> bytes:
     pct_str = f" ({round(proj_ratio * 100)}%)" if entitlement else ""
     header_text(f"Used {fmt_short(current_used)} ", COL_ACTUAL, F_HERO)
     header_text(usd_suffix(current_used), TXT_MUTED, F_USD)
-    header_text(" \u00b7 ", TXT_MUTED, F_HERO)
+    header_x += 22 * SCALE
     header_text(f"Proj {fmt_short(proj_recent)} ", col_proj, F_HERO)
     header_text(usd_suffix(proj_recent), TXT_MUTED, F_USD)
 
@@ -224,7 +224,7 @@ def render_chart(data: dict) -> bytes:
         qy = y_of(entitlement)
         qy_ref = qy
         draw_dashed_line(draw, (plot_l + 2 * SCALE, qy), (plot_r - 2 * SCALE, qy), COL_QUOTA, width=3 * SCALE, dash=10 * SCALE, gap=6 * SCALE)
-        q_lbl = f"{fmt_short(entitlement)} Quota  {usd_suffix(entitlement)}".rstrip()
+        q_lbl = f"{fmt_short(entitlement)} Quota"
         draw.text((plot_l + 10 * SCALE, qy + 6 * SCALE), q_lbl, fill=COL_QUOTA, font=F_SUB)
 
     # Today vertical marker
