@@ -162,7 +162,7 @@ The server binds to `127.0.0.1:3847`, serves the Discord tools at `/mcp` to the 
 `http.js` (main Teto) starts `acp-daemon.js` (the Copilot manager), which owns every Copilot process.
 
 - **`!restart`** (admins) loads a new build within seconds. The manager keeps running, so replies in progress continue, and queued messages are passed on to the new process. Admin chats can also do this with the `restart_teto` tool.
-- **`!restart full`** also restarts the manager and every Copilot process, with a new key. It waits until no chat is busy and gives up after 2 hours. It is needed when `acp-daemon.ts`, worker flags, or worker environment changed.
+- **`!restart full`** also restarts the manager and every Copilot process, with a new key. It waits until no chat is busy and gives up after 2 hours. It is needed when `acp-daemon.ts`, worker flags, or worker environment changed. If it has to wait, Teto pings everyone in the main channel (the one most threads belong to) and asks them to hold off on new requests. It posts there again when the restart is done or cancelled.
 - **A build that can't load** is never switched to: the running version stays up and reports the error.
 - **A crash is final.** If main Teto or the manager disappears unannounced, the other one stops too and nothing restarts them. The reason is kept in `.data/crash.log`. Start Teto again with `scripts\restart-http.ps1` or by rebooting.
 

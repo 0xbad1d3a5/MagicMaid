@@ -133,7 +133,7 @@ import { ensureGitBoundary, InstructionsController, InstructionStore } from "./b
 import { resolveDistEntrypoint } from "../paths.js";
 import { AccessDeniedError, can, execute, ItemNotFoundError, type Actor } from "../access/policy.js";
 import { ChatTokens } from "../access/chat-tokens.js";
-import type { TetoLifecycle } from "../lifecycle.js";
+import type { RestartNews, TetoLifecycle } from "../lifecycle.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost, type CommandMatch } from "../commands/commands.js";
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
@@ -1493,7 +1493,7 @@ export class CopilotBridge {
       pin: (call, pin) => this.threads.handlePinThreadCommand(call.event, call.threadEntry, pin),
       restart: async (call, mode) => {
         if (!this.lifecycle) throw new Error("This Teto wasn't started in a way that can restart itself.");
-        const { message } = await this.lifecycle.restart(mode);
+        const { message } = await this.lifecycle.restart(mode, call.event.channel_id);
         await this.replyToCommand(call, `🔄 ${message}`);
       },
       nuke: (call) =>
@@ -1593,6 +1593,32 @@ export class CopilotBridge {
 
   attachLifecycle(lifecycle: TetoLifecycle): void {
     this.lifecycle = lifecycle;
+  }
+
+  /** The channel most threads belong to. Unlike a setting, this stays right when `!nuke` replaces the channel. */
+  private mainChannelId(): string | undefined {
+    const counts = new Map<string, number>();
+    for (const { parent_channel_id: id } of this.threads.sessions.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+
+  /** Full restarts concern everyone, so they go to the main channel; a quick one only to where it was asked for. */
+  async announceRestart(news: RestartNews): Promise<void> {
+    const quick = news.kind === "done" && news.mode === "quick";
+    const channelId = quick ? news.channelId : (this.mainChannelId() ?? news.channelId);
+    if (!channelId) return;
+    let text: string;
+    if (news.kind === "waiting") {
+      const everyone = [...this.userRuntimes.keys()].map((id) => `<@${id}>`).join(" ");
+      text =
+        `🔄 ${everyone} **Teto is waiting to restart.** It can only start once no replies are running and no messages are queued, ` +
+        `so please hold off on new requests if you can. If that doesn't happen by <t:${Math.floor(news.until / 1000)}:t>, the restart is cancelled.`;
+    } else if (news.kind === "cancelled") {
+      text = `⚠️ **The restart was cancelled** because ${news.reason}. You can send requests as usual.`;
+    } else {
+      text = `✅ **Teto restarted successfully.**${quick ? "" : " You can send requests as usual."}`;
+    }
+    await this.safeSendReply(channelId, text);
   }
 
   attachScheduler(scheduler: Scheduler): void {

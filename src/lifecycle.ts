@@ -33,12 +33,23 @@ interface Handover {
   /** Messages that were still queued. */
   queues?: unknown;
   /** A full restart that was still waiting for chats to finish. */
-  fullRestartUntil?: number;
+  fullRestart?: PendingFullRestart;
+  restarted?: { mode: RestartMode; channelId?: string };
 }
 
+interface PendingFullRestart {
+  until: number;
+  channelId?: string;
+}
+
+export type RestartNews =
+  | { kind: "waiting"; until: number; channelId?: string }
+  | { kind: "cancelled"; reason: string; channelId?: string }
+  | { kind: "done"; mode: RestartMode; channelId?: string };
+
 export interface TetoLifecycle {
-  /** Resolves once the restart is certain to happen; the process exits shortly after. */
-  restart(mode: RestartMode): Promise<{ message: string }>;
+  /** Resolves once the restart is certain to happen; the process exits shortly after. `channelId` is where it was asked for. */
+  restart(mode: RestartMode, channelId?: string): Promise<{ message: string }>;
 }
 
 export interface MainServices {
@@ -55,6 +66,8 @@ export interface MainServer {
   pause(): Promise<void>;
   /** Messages still queued after `close`. */
   takeQueues(): unknown;
+  /** Tells people about a restart. Never fails. */
+  announce(news: RestartNews): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -308,7 +321,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
 
   let server!: MainServer;
   let committing = false;
-  let fullRestartUntil = 0;
+  let fullRestart: PendingFullRestart | null = null;
 
   const prepareReplacement = async (): Promise<ChildProcess> => {
     const env = await currentEnvironment();
@@ -325,7 +338,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
   };
 
   /** From here on there is no way back: anything that goes wrong is a crash. */
-  const switchTo = async (child: ChildProcess, mode: RestartMode): Promise<void> => {
+  const switchTo = async (child: ChildProcess, mode: RestartMode, channelId?: string): Promise<void> => {
     committing = true;
     try {
       log(`Restarting (${mode})...`);
@@ -337,7 +350,8 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
       const next: Handover = {
         queues: server.takeQueues(),
         ...(mode === "quick" ? { key: key.toString("base64"), managerUrl: manager?.url } : {}),
-        ...(mode === "quick" && fullRestartUntil ? { fullRestartUntil } : {}),
+        ...(mode === "quick" && fullRestart ? { fullRestart } : {}),
+        restarted: { mode, channelId },
       };
       await new Promise<void>((resolve, reject) => {
         // The new process hangs up once it has the message.
@@ -355,37 +369,42 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
 
   const isQuiet = async () => !committing && server.isIdle() && (await sleep(1_500), !committing && server.isIdle());
 
-  const restartWhenIdle = async (): Promise<void> => {
+  const restartWhenIdle = async (pending: PendingFullRestart): Promise<void> => {
+    const { until, channelId } = pending;
+    const cancel = (reason: string) => {
+      fullRestart = null;
+      void server.announce({ kind: "cancelled", reason, channelId });
+    };
     while (!(await isQuiet())) {
-      if (Date.now() > fullRestartUntil) {
-        fullRestartUntil = 0;
+      if (Date.now() > until) {
         log("Gave up on the full restart: chats stayed busy.");
-        return;
+        return cancel("chats stayed busy for too long");
       }
       await sleep(1_000);
     }
     try {
       const child = await prepareReplacement();
-      if (!committing && server.isIdle()) await switchTo(child, "full");
+      if (!committing && server.isIdle()) await switchTo(child, "full", channelId);
       else {
         child.kill();
-        return restartWhenIdle();
+        return restartWhenIdle(pending);
       }
     } catch (err) {
-      fullRestartUntil = 0;
       log(`Full restart cancelled: ${errorText(err)}`);
+      cancel("the new version didn't start");
     }
   };
 
   const lifecycle: TetoLifecycle = {
-    async restart(mode) {
+    async restart(mode, channelId) {
       if (committing) throw new Error("Teto is already restarting.");
       if (mode === "full") {
-        if (fullRestartUntil) return { message: "A full restart is already waiting for every chat to finish." };
+        if (fullRestart) return { message: "A full restart is already waiting for every chat to finish." };
         // Fail now rather than in two hours if the build is broken.
         (await prepareReplacement()).kill();
-        fullRestartUntil = Date.now() + FULL_RESTART_WAIT_MS;
-        void restartWhenIdle();
+        fullRestart = { until: Date.now() + FULL_RESTART_WAIT_MS, channelId };
+        if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
+        void restartWhenIdle(fullRestart);
         return { message: "Full restart queued. It happens when no chat is busy, and gives up after 2 hours." };
       }
       committing = true;
@@ -397,15 +416,16 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
         throw err;
       }
       // Leaves time for this answer to be delivered first.
-      setTimeout(() => void switchTo(child, "quick"), 2_000);
+      setTimeout(() => void switchTo(child, "quick", channelId), 2_000);
       return { message: "Restarting now. Replies in progress continue, and queued messages are kept." };
     },
   };
 
   server = await start({ tokens, manager, lifecycle, queues: handover?.queues });
-  if (handover?.fullRestartUntil) {
-    fullRestartUntil = handover.fullRestartUntil;
-    void restartWhenIdle();
+  if (handover?.restarted) void server.announce({ kind: "done", ...handover.restarted });
+  if (handover?.fullRestart) {
+    fullRestart = handover.fullRestart;
+    void restartWhenIdle(fullRestart);
   }
 
   const stop = (signal: string) => {

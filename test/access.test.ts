@@ -279,7 +279,7 @@ describe("Commands", () => {
 describe("Permissions in the bridge", () => {
   async function setup() {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-access-"));
-    const sent: Array<{ content: string; reply?: string; pinged: boolean }> = [];
+    const sent: Array<{ channel: string; content: string; reply?: string; pinged: boolean }> = [];
     const nuked: string[] = [];
     const message = (content: string) => ({
       id: `5000000000000${String(sent.length).padStart(5, "0")}`,
@@ -294,8 +294,8 @@ describe("Permissions in the bridge", () => {
       reactions: [],
     });
     const client = {
-      sendMessage: async (_c: string, content: string, opts?: { replyToMessageId?: string; repliedUser?: boolean }) => {
-        sent.push({ content, reply: opts?.replyToMessageId, pinged: opts?.repliedUser !== false });
+      sendMessage: async (channel: string, content: string, opts?: { replyToMessageId?: string; repliedUser?: boolean }) => {
+        sent.push({ channel, content, reply: opts?.replyToMessageId, pinged: opts?.repliedUser !== false });
         return message(content);
       },
       editMessage: async (_c: string, _id: string, content: string) => message(content),
@@ -391,6 +391,26 @@ describe("Permissions in the bridge", () => {
         assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*!queue @name/, text);
       }
       assert.deepEqual(t.runs, []);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("pings everyone in the main channel when a full restart has to wait, and says how it ended", async () => {
+    const t = await setup();
+    try {
+      const channelId = THREAD_ID;
+      await t.bridge.announceRestart({ kind: "waiting", until: 1_800_000_000_000, channelId });
+      await t.bridge.announceRestart({ kind: "cancelled", reason: "chats stayed busy", channelId });
+      await t.bridge.announceRestart({ kind: "done", mode: "full", channelId });
+      await t.bridge.announceRestart({ kind: "done", mode: "quick", channelId });
+      await t.bridge.announceRestart({ kind: "done", mode: "quick" });
+      assert.deepEqual(t.sent.map((m) => m.channel), [CHANNEL_ID, CHANNEL_ID, CHANNEL_ID, THREAD_ID]);
+      const [waiting, cancelled, ...done] = t.sent.map((m) => m.content);
+      for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "<t:1800000000:t>"]) assert.ok(waiting.includes(text), text);
+      assert.equal(t.sent[0].pinged, true);
+      assert.match(cancelled, /cancelled.*because chats stayed busy/);
+      for (const text of done) assert.match(text, /restarted successfully/);
     } finally {
       t.cleanup();
     }

@@ -111,7 +111,16 @@ describe("Teto lifecycle", () => {
       // A queued full restart waits for busy chats, also across a quick restart.
       writeFileSync(path.join(teto.dir, "BUSY"), "");
       await teto.get("/restart?mode=quick");
-      const busy = await teto.replaced(second);
+      const toCancel = await teto.replaced(second);
+      await teto.get("/restart?mode=full");
+      writeFileSync(path.join(teto.dir, "BROKEN"), "");
+      await teto.get("/idle");
+      const news = () => readFileSync(path.join(teto.dir, "news.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      await until("the full restart to be cancelled", () => news().at(-1).kind === "cancelled");
+      rmSync(path.join(teto.dir, "BROKEN"));
+
+      await teto.get("/restart?mode=quick");
+      const busy = await teto.replaced(toCancel);
       await teto.get("/restart?mode=full");
       await teto.get("/restart?mode=quick");
       const stillBusy = await teto.replaced(busy);
@@ -128,6 +137,11 @@ describe("Teto lifecycle", () => {
       const fresh = await teto.replaced(stillBusy);
       assert.notEqual(fresh.manager, teto.first.manager);
       assert.notEqual(fresh.key, teto.first.key);
+      const done = (mode: string) => ({ kind: "done", mode, channelId: "asked-here" });
+      await until("the last announcement", () => news().at(-1).mode === "full");
+      const waiting = { kind: "waiting", channelId: "asked-here" };
+      const cancelled = { kind: "cancelled", reason: "the new version didn't start", channelId: "asked-here" };
+      assert.deepEqual(news(), [done("quick"), done("quick"), waiting, cancelled, done("quick"), waiting, done("quick"), done("full")]);
       await teto.gone(teto.first);
       assert.throws(teto.crashLog, /ENOENT/, "planned restarts aren't crashes");
     } finally {

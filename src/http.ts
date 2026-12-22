@@ -1066,6 +1066,14 @@ if (isExecutedDirectly()) {
       isIdle: () => running.copilotBridge.canRestartFully(),
       pause: () => running.copilotBridge.pauseQueues(),
       takeQueues: () => running.copilotBridge.takeHeldQueues(),
+      announce: async (news) => {
+        // Only call a restart successful once Teto can receive messages again.
+        for (let i = 0; news.kind === "done" && !running.gateway.getStatus().connected; i++) {
+          if (i === 120) return;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        await running.copilotBridge.announceRestart(news);
+      },
       close: () => running.close({ drainTimeoutMs: 0 }),
     };
   }).catch((err) => crash("main Teto", `Couldn't start: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`));
