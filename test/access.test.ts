@@ -224,10 +224,6 @@ describe("Commands", () => {
       ["!schedule user <@ID> create ping them", "createSchedule"],
       ["!reset user <@ID>", "denied"],
       ["!sandbox user <@ID> reset", "denied"],
-      ["!queue clear user <@ID>", "queue:clear"],
-      ["!instructions clear <@ID>", "instructions:clear"],
-      ["!jobs list user <@ID>", "jobs:own"],
-      ["!model opus high <@ID>", "model"],
     ];
     for (const [spelled, asAdmin] of aimed) {
       for (const text of [spelled, spelled.replace("user ", "")]) {
@@ -255,7 +251,7 @@ describe("Commands", () => {
     }
     assert.equal(attempt(user, "!queue list the files"), "queueMessage");
     assert.equal(attempt(user, `!ask user <@${ADMIN}> what?`), "ask", "free text may start with a mention");
-    for (const text of [`!queue <@${ADMIN}> can you check this`, `!queue tell <@${ADMIN}>`]) assert.equal(attempt(user, text), "queueMessage", text);
+    for (const text of [`!queue ask <@${ADMIN}> about this`, `!queue tell <@${ADMIN}>`]) assert.equal(attempt(user, text), "queueMessage", text);
     assert.equal(attempt(user, `!schedule create remind <@${ADMIN}>`), "createSchedule");
     assert.equal(attempt(user, `!instructions set my boss is <@${ADMIN}>`), "instructions:set");
     for (const text of [`!stop pinging <@${ADMIN}>`, `!mute <@${ADMIN}>`, `!mute user <@${ADMIN}>`, `!pin user <@${ADMIN}>`]) assert.equal(attempt(user, text, true), "message", text);
@@ -264,7 +260,8 @@ describe("Commands", () => {
   it("runs nothing when text is left over or the target is misplaced", () => {
     for (const text of [
       "!instructions clear the second rule", `!instructions set user <@${USER}> hi`, `!instructions set <@${USER}> hi`,
-      `!queue user <@${USER}> do this next`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
+      `!queue <@${USER}> do this next`, `!queue clear <@${USER}>`, `!queue list <@${USER}>`, `!instructions clear <@${USER}>`,
+      `!jobs list <@${USER}>`, `!jobs stop <@${USER}>`, `!model opus <@${USER}>`, `!schedule create <@${USER}> ping them`, `!reset now <@${USER}>`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
     ]) {
       assert.equal(attempt(admin, text), "usage", text);
     }
@@ -452,7 +449,7 @@ describe("Permissions in the bridge", () => {
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}>`)).content, /^⛔/);
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}> clear`)).content, /^⛔/);
 
-      assert.match((await t.ask(ADMIN, `!queue clear <@${USER}>`, inThread)).content, /Cleared 2 queued messages/);
+      assert.match((await t.ask(ADMIN, `!queue <@${USER}> clear`, inThread)).content, /Cleared 2 queued messages/);
       assert.match((await t.ask(USER, "!queue list", inThread)).content, /empty/);
       assert.match((await t.ask(ADMIN, "!queue list")).content, /admin task/);
       assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /Stopped 2 replies/);

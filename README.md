@@ -264,7 +264,7 @@ Every command, camera reaction, voice request, and local schedule/job API call i
 | `shared` | Every allowlisted user |
 | `admin` | Admins only |
 
-- **Acting for someone else.** Admins can mention someone in `!model`, `!instructions`, `!stop`, `!queue`, `!jobs`, or `!schedule` to act on that person, also inside that person's threads: `!queue @someone clear` or `!queue clear @someone`. When the command takes free text, such as `!instructions @someone set <text>`, the mention has to come first. With `!queue` they can list and clear, but not add. Chats, resets, and pins are `own`, so admins can't act on another person's.
+- **Acting for someone else.** Admins can put `@someone` right after `!model`, `!instructions`, `!stop`, `!queue`, `!jobs`, or `!schedule` to act on that person, also inside that person's threads: `!queue @someone clear`, `!instructions @someone set <text>`. That is the only place it works, for every command. Right after a subcommand (`!queue clear @someone`) nothing runs and Teto says where to put it. With `!queue` they can list and clear, but not add. Chats, resets, and pins are `own`, so admins can't act on another person's.
 - **Private IDs.** Using someone else's job or schedule ID gives the same "not found" reply as an ID that doesn't exist.
 - **Camera.** Anyone in voice can pair one, but only its owner or an admin can disconnect it.
 - **Local API.** Every route needs a signed token; see [Who can use the local API](#who-can-use-the-local-api).

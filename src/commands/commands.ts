@@ -21,7 +21,7 @@ export interface CommandCall {
 export interface CommandRoute extends Operation<CommandCall, void | Promise<void>> {
   /** The text a message replies to is part of this command's input. */
   usesQuotedMessage?: boolean;
-  /** Takes free text, so a mention at its end is part of that text. */
+  /** Takes free text, which may contain mentions. */
   takesText?: boolean;
 }
 
@@ -31,7 +31,7 @@ type Picked = { route: CommandRoute; args: string } | { usage: string } | "messa
 export interface Command {
   names: readonly [string, ...string[]];
   help?: { section: "chat" | "manage" | "voice"; text: string; action: Action };
-  /** Mentioning someone makes the command about them. */
+  /** A mention right after the command name makes the command about that person. */
   targetable?: boolean;
   /** Also works in the text chat of the voice channel Teto is in. */
   inVoiceChat?: boolean;
@@ -92,6 +92,9 @@ function bare(only: CommandRoute): Pick<Command, "routes" | "pick"> {
   return { routes: [only], pick: (args) => (args ? "message" : { route: only, args }) };
 }
 
+const MISPLACED_MENTION = "Nothing changed. To act on someone, put `@name` right after the command, e.g. `!queue @name clear`.";
+const startsWithMention = (text: string) => /^(?:user\s+)?<@!?\d+>/i.test(text);
+
 /** First word picks the subcommand; `""` is the default when there is none. */
 function subcommands(
   table: Record<string, CommandRoute>,
@@ -104,10 +107,7 @@ function subcommands(
       const word = /^\S*/.exec(args)![0].toLowerCase();
       const found = Object.hasOwn(table, word) ? table[word] : undefined;
       const rest = args.slice(word.length).trim();
-      // "set @name ..." would overwrite the sender's own text with something meant for someone else.
-      if (/^user\s+<@!?\d+>/i.test(rest) || (word === "set" && /^<@!?\d+>/.test(rest))) {
-        return { usage: "Put `@name` right after the command name, before the subcommand." };
-      }
+      if (found && startsWithMention(rest)) return { usage: MISPLACED_MENTION };
       const kind = Object.hasOwn(takes, word) ? takes[word] : undefined;
       // Leftover text means the request was misread, so nothing runs.
       const fits = kind === "text" || (kind === "id" ? /^\S+$/.test(rest) : !rest || (kind === "here" && rest.toLowerCase() === "here"));
@@ -239,7 +239,10 @@ export function createCommands(host: CommandHost): Command[] {
       pick: (args, _inThread, targeted) => {
         const word = args.toLowerCase() || (targeted ? "list" : "");
         if (word === "list" || word === "clear") return { route: queue[word], args: "" };
-        if (targeted) return { usage: "Usage: `!queue @name` · `!queue @name clear`. You can't add to someone else's queue." };
+        if (targeted) {
+          return { usage: "You can't add to someone else's queue, only use `!queue @name` or `!queue @name clear`. To queue your own message, start it with a word instead of the mention." };
+        }
+        if (/^(?:list|clear)\s/.test(word) && startsWithMention(word.replace(/^\S+\s+/, ""))) return { usage: MISPLACED_MENTION };
         return { route: queue.send, args };
       },
     },
@@ -397,17 +400,12 @@ export class CommandRegistry {
       return { command, route: picked.route, usage: null, args: picked.args, targetUserId };
     };
     if (command.targetable) {
-      const leading = /^(user\s+)?<@!?(\d{17,22})>(?=\s|$)/i.exec(args);
-      if (leading) {
-        const about = interpret(args.slice(leading[0].length).trim(), leading[2]);
-        // "!queue @name can you..." is a message that starts with a mention.
-        if (leading[1] || about?.route) return about;
-      }
-      const trailing = /(?:^|\s)(?:user\s+)?<@!?(\d{17,22})>$/i.exec(args);
-      if (trailing && !leading) {
-        const about = interpret(args.slice(0, trailing.index).trim(), trailing[1]);
-        if (about?.route && !about.route.takesText) return about;
-      }
+      const mention = /^(?:user\s+)?<@!?(\d{17,22})>(?=\s|$)/i.exec(args);
+      if (mention) return interpret(args.slice(mention[0].length).trim(), mention[1]);
+      const own = interpret(args, null);
+      // Anywhere else it was probably meant to name someone, so don't run the command on the sender instead.
+      if (own?.route && !own.route.takesText && /<@!?\d+>/.test(args)) return { ...own, route: null, usage: MISPLACED_MENTION };
+      return own;
     }
     return interpret(args, null);
   }
@@ -432,7 +430,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — Add `@name` to `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
+        ? ["", "**Admin** — Put `@name` right after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
         : []),
     ].join("\n");
   }
