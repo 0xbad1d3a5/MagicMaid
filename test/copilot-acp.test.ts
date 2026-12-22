@@ -644,6 +644,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         progressIntervalMs: 0,
         maxQueueSize: 20,
         interruptOnNewMessage: false,
+        // Voice would start a Copilot process of its own.
+        voiceEnabled: false,
       };
 
       const bridge = new CopilotBridge({
