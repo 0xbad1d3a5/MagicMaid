@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
-  JOBS_MCP_SERVER_NAME,
+  TETO_MCP_SERVER_NAME,
   RUN_COMMAND_GUIDANCE,
   WAIT_DESCRIPTION,
   createJobsApiClient,
@@ -13,11 +13,21 @@ import {
   runToolCall,
   type JobsApiClient,
 } from "./jobs/job-tools.js";
+import { combineInstructions, digestInstructions, readInstructionsFile } from "./bridge/bridge-instructions.js";
+import { atomicWriteFileSync } from "./fs-utils.js";
 
 const jobIdSchema = z.string().trim().regex(/^j[a-z0-9]{5,16}$/, "Job IDs look like 'jab12cd'.");
 
-export function createJobsMcpServer(api: JobsApiClient, options: { role: "admin" | "user" }): McpServer {
-  const server = new McpServer({ name: JOBS_MCP_SERVER_NAME, version: "1.0.0" });
+/** Per-chat server: carries the chat's `!instructions` and, when available, its background job tools. */
+export function createTetoMcpServer(
+  api: JobsApiClient,
+  options: { role: "admin" | "user"; instructions?: string | null },
+): McpServer {
+  const server = new McpServer(
+    { name: TETO_MCP_SERVER_NAME, version: "1.0.0" },
+    options.instructions ? { instructions: options.instructions } : {},
+  );
+  if (!api.enabled) return server;
 
   if (options.role === "admin") {
     server.registerTool(
@@ -31,7 +41,7 @@ export function createJobsMcpServer(api: JobsApiClient, options: { role: "admin"
           command: z.string().min(1).describe("PowerShell command or script to run (non-interactive; stdin is empty)."),
           workdir: z.string().optional().describe("Working directory (defaults to Teto's working directory)."),
           wait_seconds: z.number().min(1).max(120).optional().describe("How long to wait for it to finish before it becomes a background job (default/max 120)."),
-          label: z.string().max(80).optional().describe("Short human-readable label shown on Discord (e.g. 'Glimmer AIME benchmark')."),
+          label: z.string().max(80).optional().describe("Short human-readable label shown on Discord (e.g. 'Nightly benchmark')."),
         },
       },
       async (input) => runManagedCommand(api, input),
@@ -129,7 +139,19 @@ async function main(): Promise<void> {
     token: process.env.MAGIC_MAID_JOBS_TOKEN,
   });
   const role = process.env.MAGIC_MAID_JOBS_ROLE === "admin" ? "admin" : "user";
-  const server = createJobsMcpServer(api, { role });
+  const instructions = combineInstructions(
+    readInstructionsFile(process.env.TETO_USER_INSTRUCTIONS_FILE),
+    readInstructionsFile(process.env.TETO_THREAD_INSTRUCTIONS_FILE),
+  );
+  const loadedFile = process.env.TETO_INSTRUCTIONS_LOADED_FILE;
+  if (loadedFile) {
+    try {
+      atomicWriteFileSync(loadedFile, `${digestInstructions(instructions)}\n`);
+    } catch (err) {
+      process.stderr.write(`[teto-mcp] Couldn't record loaded instructions: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
+  const server = createTetoMcpServer(api, { role, instructions });
   await server.connect(new StdioServerTransport());
 }
 
@@ -144,7 +166,7 @@ function isExecutedDirectly(): boolean {
 
 if (isExecutedDirectly()) {
   main().catch((err) => {
-    process.stderr.write(`[jobs-mcp] Fatal error: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+    process.stderr.write(`[teto-mcp] Fatal error: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
     process.exit(1);
   });
 }

@@ -1793,6 +1793,37 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     }
   });
 
+  it("reloads the session on the next prompt after a restart that failed to load it", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-failed-restart-"));
+    const statePath = path.join(tmpDir, "fake-acp-state.json");
+    const setLoadDelay = (ms: number) => {
+      const state = JSON.parse(readFileSync(statePath, "utf8"));
+      writeFileSync(statePath, JSON.stringify({ ...state, sessionLoadDelayMs: ms }), "utf8");
+    };
+    const client = new CopilotAcpClient({
+      command: process.execPath,
+      prefixArgs: [writeFakeAcpServerScript(tmpDir)],
+      cwd: tmpDir,
+      env: buildSanitizedChildEnv(process.env),
+      allowAll: true,
+      allowAllTools: true,
+      sessionLoadTimeoutMs: 1_000,
+    });
+    try {
+      const sid = await client.ensureReady(null);
+      setLoadDelay(3_000);
+      await assert.rejects(client.restart(sid));
+      assert.equal(client.connected, false);
+      setLoadDelay(0);
+      const result = await client.prompt("hello", { preferredSessionId: sid, timeoutMs: 10_000 });
+      assert.ok(result.text);
+      assert.equal(client.currentSessionId, sid);
+    } finally {
+      client.stop();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  });
+
   it("uses dedicated sessionLoadTimeoutMs and recovers cleanly when session/load reports already loaded", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-already-loaded-"));
     try {

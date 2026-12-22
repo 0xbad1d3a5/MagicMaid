@@ -25,7 +25,7 @@ MagicMaid/
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
 │   ├── acp-daemon.ts      # Entrypoint: persistent detached Copilot ACP daemon (:3848)
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
-│   ├── jobs-mcp.ts        # Entrypoint: per-chat background jobs MCP (token-bound to one chat)
+│   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
 │   ├── config.ts          # Environment & configuration parser
 │   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
@@ -222,6 +222,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !queue list` — Shows your pending messages in this channel or thread, in order.
 - `@Bot !queue clear` — Removes those pending messages without stopping the active turn or cancelling scheduled tasks.
 - `@Bot !jobs` — Lists background jobs in this chat (running, plus finished in the last 24 hours). `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it.
+- `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes custom system instructions. In a thread it changes that thread only; in main chat it applies to all your chats, threads included. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
 - `@Bot !schedule [list|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
@@ -237,14 +238,25 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
 
+### Custom Instructions
+
+`!instructions` text becomes part of the chat's real system prompt (ACP mode only). Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
+
+- **Scopes.** User text applies to that user's main chat and all their threads. Thread text is added after it and wins on conflict. Each is capped at 8 KB and accepts one `.md` or `.txt` attachment, which also preserves indentation. Voice, `!ask`, and `!nuke` summaries don't use them.
+- **Permissions.** Users manage their own chats and threads. Admins can also use `!instructions user @someone …` and `!instructions thread #thread …`. Instructions can't grant tools; those stay limited by the worker's flags.
+- **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current files and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the files are picked up too.
+- **Storage.** Plain Markdown in `.data/instructions/users/<id>.md` and `.data/instructions/threads/<id>.md`. `!reset` keeps them, `!nuke` moves them to the new thread, and deleting a thread removes its file.
+
+**Host instructions stay private.** Copilot ignores `--no-custom-instructions` in ACP mode, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
+
 ### Background Jobs
 
 A Discord request isn't finished just because a Copilot turn ended. When tracked work is still running, the request stays open, Teto waits without calling the model, then resumes the model and posts **one** final answer as a reply to the original message.
 
-- **Tracked commands.** Sandbox `run_command` and the admin `jobs-run_command` (Windows PowerShell) return output normally. If the command is still running after `wait_seconds` (max 120), it is never killed: it becomes a background job with an ID. Sandbox jobs run under `docker exec -d` in the user's container (`/workspace/.teto-jobs/<id>`); admin jobs run under a detached runner (`.data/jobs/runs/<id>`). Both record the real exit code, so they survive `http.js` restarts.
+- **Tracked commands.** Sandbox `run_command` and the admin `teto-run_command` (Windows PowerShell) return output normally. If the command is still running after `wait_seconds` (max 120), it is never killed: it becomes a background job with an ID. Sandbox jobs run under `docker exec -d` in the user's container (`/workspace/.teto-jobs/<id>`); admin jobs run under a detached runner (`.data/jobs/runs/<id>`). Both record the real exit code, so they survive `http.js` restarts.
 - **Checks and timed check-ins.** `background_job_wait` accepts job IDs, check commands, and/or `wake_after_seconds`. A check prints `TETO_DONE exit=<n>` when the work has finished or `TETO_PENDING <progress>` while it hasn't; anything else means "couldn't check" and is retried. This covers work Teto can't see directly, such as a `nohup` run on a remote GPU host over SSH. Checks run in the owner's environment (inside the sandbox for `user` roles) with the agreed backoff: 1s for the first 15s, then 3s, 5s, 15s, 1m, 2m, 5m, 10m, 15m, 20m, and 30m after 8 hours. Failures wake the model early; a check that keeps failing for 15 minutes wakes it to decide. The default 12-hour deadline only prompts a reassessment and never stops anything.
 - **Discord.** While a request waits, one `⏳` indicator per chat shows its status, the number of running jobs, and queued messages. Text the model wrote before suspending is posted as a `-# ⏳ Progress update`. Other messages are answered immediately with a footer such as `-# ⏳ 2 background jobs still running`, and their prompt includes a short summary of the pending work. After 20 automatic check-ins Teto pauses the request and asks the user.
-- **Tools.** Every worker gets a `jobs` MCP server bound to its chat by an HMAC token: `background_job_wait`, `background_job_list`, `background_job_status`, `background_job_release`, `background_job_stop`, and `background_request_cancel`. Releasing a service (server, tunnel, VPN) stops waiting without stopping it.
+- **Tools.** Every worker gets a `teto` MCP server whose job tools are bound to its chat by an HMAC token: `background_job_wait`, `background_job_list`, `background_job_status`, `background_job_release`, `background_job_stop`, and `background_request_cancel`. Releasing a service (server, tunnel, VPN) stops waiting without stopping it.
 - **State.** Requests and jobs persist in `.data/jobs.json`. `!nuke` remaps them to the new channel or thread, `!reset` and thread deletion cancel them, and finished jobs are kept for 7 days.
 
 ### Training “Hey Teto” with background noise
@@ -354,9 +366,11 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
 | `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Sends an immediate `⏳ Working…` reply and edits it every N ms with a 1–2 sentence progress update (`0` disables). |
 | `COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE` | No | `true` | Interrupts a user's in-flight turn when they send a new message and deletes the interrupted progress message (`!queue <msg>` queues without interrupting; `!stop` cancels). |
+| `COPILOT_BRIDGE_INSTRUCTIONS_DIR` | No | `.data/instructions` | Per-user and per-thread `!instructions` files. |
+| `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` | No | *(none)* | Copilot instruction folder(s), comma-separated, loaded by admin workers only. |
 | `COPILOT_BRIDGE_JOBS_ENABLED` | No | `true` | Background jobs: keep requests open while tracked work runs and resume them automatically. |
 | `COPILOT_BRIDGE_JOBS_FILE` | No | `.data/jobs.json` | Durable background request/job ledger. |
-| `COPILOT_BRIDGE_JOBS_ADMIN_SHELL` | No | `augment` | `augment` adds the tracked `jobs-run_command` next to Copilot's built-in shell for admins; `replace` also denies the built-in shell. |
+| `COPILOT_BRIDGE_JOBS_ADMIN_SHELL` | No | `augment` | `augment` adds the tracked `teto-run_command` next to Copilot's built-in shell for admins; `replace` also denies the built-in shell. |
 | `COPILOT_BRIDGE_JOBS_POWERSHELL` | No | `powershell.exe` | PowerShell executable for admin background jobs and checks. |
 
 ---

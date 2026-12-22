@@ -63,6 +63,8 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   canManageModel: boolean;
   canViewAllUsers: boolean;
   canNukeChannel: boolean;
+  /** Copilot instruction folder(s) this role may load. Never set for sandboxed users. */
+  customInstructionsDir?: string;
   cwd: string;
 }
 
@@ -94,6 +96,7 @@ export function resolveRolePermissions(
       availableTools: [],
       allowTools: [],
       denyTools: [],
+      ...(config.adminInstructionsDir ? { customInstructionsDir: config.adminInstructionsDir } : {}),
       cwd: config.cwd,
     };
   }
@@ -255,7 +258,7 @@ export function resolveCopilotCliInvocation(
 
 export function buildSanitizedChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
-  options: { copilotGithubToken?: string } = {},
+  options: { copilotGithubToken?: string; customInstructionsDir?: string } = {},
 ): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -265,10 +268,18 @@ export function buildSanitizedChildEnv(
     if (key.toUpperCase() === "DISCORD_BOT_TOKEN") {
       continue;
     }
+    // The host account may point this at private instructions. ACP mode ignores
+    // --no-custom-instructions, so only roles that were explicitly given a folder may see one.
+    if (key.toUpperCase() === "COPILOT_CUSTOM_INSTRUCTIONS_DIRS") {
+      continue;
+    }
     sanitized[key] = value;
   }
   if (options.copilotGithubToken) {
     sanitized.COPILOT_GITHUB_TOKEN = options.copilotGithubToken;
+  }
+  if (options.customInstructionsDir) {
+    sanitized.COPILOT_CUSTOM_INSTRUCTIONS_DIRS = options.customInstructionsDir;
   }
   return sanitized;
 }

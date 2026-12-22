@@ -107,7 +107,7 @@ export function createSandboxMcpServer(
             .max(120)
             .optional()
             .describe("How long to wait for it to finish before it becomes a background job (default/max 120)."),
-          label: z.string().max(80).optional().describe("Short label shown on Discord (e.g. 'Glimmer benchmark')."),
+          label: z.string().max(80).optional().describe("Short label shown on Discord (e.g. 'Nightly benchmark')."),
         },
       },
       async (input) => runManagedCommand(jobsApi, input),

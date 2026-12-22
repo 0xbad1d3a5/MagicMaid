@@ -1,18 +1,18 @@
 import { randomBytes } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
-export const JOBS_MCP_SERVER_NAME = "jobs";
+export const TETO_MCP_SERVER_NAME = "teto";
 
 export const JOBS_MCP_TOOL_NAMES = [
-  "jobs-background_job_wait",
-  "jobs-background_job_list",
-  "jobs-background_job_status",
-  "jobs-background_job_release",
-  "jobs-background_job_stop",
-  "jobs-background_request_cancel",
+  "teto-background_job_wait",
+  "teto-background_job_list",
+  "teto-background_job_status",
+  "teto-background_job_release",
+  "teto-background_job_stop",
+  "teto-background_request_cancel",
 ] as const;
 
-export const JOBS_ADMIN_RUN_TOOL_NAME = "jobs-run_command";
+export const JOBS_ADMIN_RUN_TOOL_NAME = "teto-run_command";
 
 export const RUN_COMMAND_GUIDANCE =
   "Returns stdout/stderr when the command finishes. If it is still running after wait_seconds (max and default 120), " +

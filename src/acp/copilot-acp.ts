@@ -68,6 +68,8 @@ export interface CopilotAcpRestrictionOptions {
   disallowTempDir?: boolean;
   noCustomInstructions?: boolean;
   disableBuiltinMcps?: boolean;
+  /** Lets MCP servers (Teto's own) add their instructions to the system prompt. */
+  allowMcpInstructions?: boolean;
   disableMcpServers?: readonly string[];
   availableTools?: readonly string[];
   allowTools?: readonly string[];
@@ -161,6 +163,9 @@ export function appendCopilotPolicyAndModelArgs(
   }
   if (options.disableBuiltinMcps) {
     args.push("--disable-builtin-mcps");
+  }
+  if (options.allowMcpInstructions) {
+    args.push("--allow-all-mcp-server-instructions");
   }
   if (options.disableMcpServers && options.disableMcpServers.length > 0) {
     for (const serverName of options.disableMcpServers) {
@@ -296,6 +301,7 @@ export class CopilotAcpClient {
       disallowTempDir: options.disallowTempDir,
       noCustomInstructions: options.noCustomInstructions,
       disableBuiltinMcps: options.disableBuiltinMcps,
+      allowMcpInstructions: options.allowMcpInstructions,
       disableMcpServers: options.disableMcpServers ? [...options.disableMcpServers] : undefined,
       availableTools: options.availableTools ? [...options.availableTools] : undefined,
       allowTools: options.allowTools ? [...options.allowTools] : undefined,
@@ -692,6 +698,8 @@ export class CopilotAcpClient {
 
   private async startAndOpenSession(preferredSessionId?: string | null): Promise<string> {
     if (!this.child || this.child.exitCode !== null || this.child.killed) {
+      // A new process has no session until one loads. If loading fails, the next prompt must retry it.
+      this.sessionId = null;
       this.spawnProcess();
     }
 

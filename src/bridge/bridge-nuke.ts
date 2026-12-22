@@ -124,6 +124,11 @@ export class NukeController {
     return this.pendingThreadInits.size > 0;
   }
 
+  /** True while `!nuke` replaces this channel or thread (its data is about to be remapped). */
+  isNuking(channelId: string): boolean {
+    return this.nukingChannels.has(channelId);
+  }
+
   isCarryingOverParent(parentId: string): boolean {
     return this.carryingOverParents.has(parentId);
   }

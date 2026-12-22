@@ -124,9 +124,10 @@ import { JobApiError, JobManager } from "../jobs/job-manager.js";
 import { laneKeyForMain, laneKeyForThread, type JobRequestRecord } from "../jobs/job-types.js";
 import {
   JOBS_ADMIN_RUN_TOOL_NAME,
-  JOBS_MCP_SERVER_NAME,
   JOBS_MCP_TOOL_NAMES,
+  TETO_MCP_SERVER_NAME,
 } from "../jobs/job-tools.js";
+import { ensureGitBoundary, InstructionsController, InstructionStore } from "./bridge-instructions.js";
 import { resolveDistEntrypoint } from "../paths.js";
 import type { AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
@@ -219,6 +220,10 @@ export class CopilotBridge {
   private readonly nukeController: NukeController;
   private scheduler: Scheduler | null = null;
   private readonly jobs: JobManager | null;
+  private readonly instructionStore: InstructionStore | null;
+  private readonly instructions: InstructionsController | null;
+  /** Restarts that never confirmed what they loaded, so such a worker isn't restarted every turn. */
+  private readonly unconfirmedInstructions = new Map<string, string>();
 
   private acceptingNewEvents = true;
   private disposed = false;
@@ -286,8 +291,11 @@ export class CopilotBridge {
       initialThreadGateway: options.threadGateway,
       hasActiveScheduleForThread: (tid) => this.scheduler?.hasActiveScheduleForThread(tid) ?? false,
       onThreadDeleted: (tid) => {
+        // A nuked thread's delete event can arrive before its data moves to the replacement thread.
+        if (this.nukeController.isNuking(tid)) return;
         this.scheduler?.handleThreadDeleted(tid);
         this.jobs?.cancelLane(laneKeyForThread(tid), "The thread was deleted.");
+        this.withInstructionFiles((store) => store.removeThread(tid));
       },
       isDisposed: () => this.disposed,
       isCarryingOverParent: (parentId) => this.nukeController.isCarryingOverParent(parentId),
@@ -299,6 +307,24 @@ export class CopilotBridge {
       },
       log: (m) => this.log(m),
     });
+
+    // Delivered through a per-chat MCP server, which only ACP workers get.
+    this.instructionStore =
+      this.config.enabled && this.config.mode === "acp" && this.config.instructionsDir
+        ? new InstructionStore(this.config.instructionsDir)
+        : null;
+    this.instructions = this.instructionStore
+      ? new InstructionsController({
+          store: this.instructionStore,
+          fetchFn: this.fetchFn,
+          userRuntimes: this.userRuntimes,
+          threadSessions: this.threads.sessions,
+          reply: async (channelId, content, replyToMessageId, files) => {
+            await this.safeSendReply(channelId, content, replyToMessageId, files);
+          },
+          log: (m) => this.log(m),
+        })
+      : null;
 
     this.modelController = new ModelController({
       config: this.config,
@@ -416,6 +442,7 @@ export class CopilotBridge {
       onThreadRemapped: (oldThreadId, newThreadId, newParentChannelId) => {
         this.scheduler?.remapThread(oldThreadId, newThreadId, newParentChannelId);
         this.jobs?.remapThread(oldThreadId, newThreadId);
+        this.withInstructionFiles((store) => store.remapThread(oldThreadId, newThreadId));
       },
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
@@ -1051,6 +1078,7 @@ export class CopilotBridge {
       initialLowerCmd === "!cancel" ||
       initialLowerCmd === "!jobs" ||
       initialLowerCmd.startsWith("!jobs ") ||
+      /^!instructions(?:\s|$)/.test(initialLowerCmd) ||
       parseQueueCommand(initialCleanedText)?.control ||
       initialLowerCmd === "!mute" ||
       initialLowerCmd === "!unmute" ||
@@ -1356,6 +1384,21 @@ export class CopilotBridge {
       return;
     }
 
+    if (/^!instructions(?:\s|$)/.test(lowerCmd)) {
+      if (!this.instructions) {
+        void this.safeSendReply(effectiveEvent.channel_id, "Custom instructions aren't available on this MagicMaid instance.", effectiveEvent.id);
+        return;
+      }
+      void this.instructions
+        .handleCommand(effectiveEvent, runtime, threadEntry, cleanedText.slice("!instructions".length))
+        .catch(async (err) => {
+          const detail = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.());
+          this.log(`!instructions failed: ${detail}`);
+          await this.safeSendReply(effectiveEvent.channel_id, `⚠️ Couldn't update the instructions: ${detail.slice(0, 300)}`, effectiveEvent.id);
+        });
+      return;
+    }
+
     if (lowerCmd === "!pin" || lowerCmd === "!unpin") {
       void this.threads.handlePinThreadCommand(effectiveEvent, threadEntry, lowerCmd === "!pin");
       return;
@@ -1491,7 +1534,7 @@ export class CopilotBridge {
     return Boolean(this.jobs);
   }
 
-  /** Lane-bound token the `jobs`/`sandbox` MCP servers use (also used by tests). */
+  /** Lane-bound token the `teto`/`sandbox` MCP servers use (also used by tests). */
   jobsTokenFor(laneKey: string, ownerUserId: string): string | null {
     return this.jobs?.tokenFor(laneKey, ownerUserId) ?? null;
   }
@@ -1500,7 +1543,7 @@ export class CopilotBridge {
     await this.jobs?.settleIndicators();
   }
 
-  /** Token-authenticated tool API used by the `jobs` and `sandbox` MCP servers. */
+  /** Token-authenticated tool API used by the `teto` and `sandbox` MCP servers. */
   async handleJobsApi(
     token: string | undefined,
     action: string,
@@ -2310,6 +2353,7 @@ export class CopilotBridge {
     if (permissions.restricted) {
       try {
         mkdirSync(permissions.cwd, { recursive: true });
+        ensureGitBoundary(permissions.cwd);
         if (
           permissions.sandbox?.workspaceDir &&
           permissions.sandbox.workspaceMode !== "volume"
@@ -2338,6 +2382,7 @@ export class CopilotBridge {
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
     const sanitizedEnv = buildSanitizedChildEnv(this.baseEnv, {
       copilotGithubToken: this.config.copilotGithubToken,
+      customInstructionsDir: runtime.permissions.customInstructionsDir,
     });
     const envRecord: Record<string, string> = {};
     for (const [k, v] of Object.entries(sanitizedEnv)) {
@@ -2363,6 +2408,7 @@ export class CopilotBridge {
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
+      allowMcpInstructions: Boolean(this.instructionStore),
       disableMcpServers: runtime.permissions.disableMcpServers
         ? [...runtime.permissions.disableMcpServers]
         : undefined,
@@ -2377,8 +2423,9 @@ export class CopilotBridge {
   }
 
   /**
-   * Per-conversation MCP servers and tool policy. With background jobs enabled, every worker gets
-   * the `jobs` server bound (by token) to its own conversation, and sandbox commands become tracked.
+   * Per-conversation MCP servers and tool policy. Workers get a `teto` server bound to their own
+   * conversation: it carries the chat's `!instructions` and, with background jobs enabled, the job
+   * tools (authenticated by token). Sandbox commands then become tracked too.
    */
   private lanePolicy(
     runtime: UserRuntime,
@@ -2394,7 +2441,33 @@ export class CopilotBridge {
     let availableTools = perms.availableTools ? [...perms.availableTools] : undefined;
     let allowTools = perms.allowTools ? [...perms.allowTools] : undefined;
     let denyTools = perms.denyTools ? [...perms.denyTools] : undefined;
+    const tetoEnv: AcpMcpServerSpec["env"] = [];
+    const addTetoServer = () => {
+      if (tetoEnv.length === 0) return;
+      mcpServers.push({
+        name: TETO_MCP_SERVER_NAME,
+        command: process.execPath,
+        args: [resolveDistEntrypoint("teto-mcp.js")],
+        env: tetoEnv,
+      });
+    };
+    if (this.instructionStore) {
+      tetoEnv.push(
+        {
+          name: "TETO_USER_INSTRUCTIONS_FILE",
+          value: this.instructionStore.pathFor({ kind: "user", id: runtime.userId }),
+        },
+        { name: "TETO_INSTRUCTIONS_LOADED_FILE", value: this.instructionStore.loadedPathFor(laneKey) },
+      );
+      if (laneKey.startsWith("thread:")) {
+        tetoEnv.push({
+          name: "TETO_THREAD_INSTRUCTIONS_FILE",
+          value: this.instructionStore.pathFor({ kind: "thread", id: laneKey.slice("thread:".length) }),
+        });
+      }
+    }
     if (!this.jobs || !this.config.httpBaseUrl?.trim()) {
+      addTetoServer();
       return { mcpServers, availableTools, allowTools, denyTools };
     }
     const token = this.jobs.tokenFor(laneKey, runtime.userId);
@@ -2408,28 +2481,24 @@ export class CopilotBridge {
     const isAdmin = runtime.role === "admin";
     const canRunJobs = isAdmin || (perms.sandboxMode === "docker" && Boolean(perms.sandbox));
     if (canRunJobs) {
-      mcpServers.push({
-        name: JOBS_MCP_SERVER_NAME,
-        command: process.execPath,
-        args: [resolveDistEntrypoint("jobs-mcp.js")],
-        env: [
-          { name: "MAGIC_MAID_API_URL", value: apiUrl },
-          { name: "MAGIC_MAID_JOBS_TOKEN", value: token },
-          { name: "MAGIC_MAID_JOBS_ROLE", value: isAdmin ? "admin" : "user" },
-        ],
-      });
+      tetoEnv.push(
+        { name: "MAGIC_MAID_API_URL", value: apiUrl },
+        { name: "MAGIC_MAID_JOBS_TOKEN", value: token },
+        { name: "MAGIC_MAID_JOBS_ROLE", value: isAdmin ? "admin" : "user" },
+      );
       if (availableTools && availableTools.length > 0) {
         availableTools = Array.from(
           new Set([...availableTools, ...JOBS_MCP_TOOL_NAMES, ...(isAdmin ? [JOBS_ADMIN_RUN_TOOL_NAME] : [])]),
         );
       }
       if (allowTools && (allowTools.length > 0 || perms.restricted)) {
-        allowTools = Array.from(new Set([...allowTools, JOBS_MCP_SERVER_NAME]));
+        allowTools = Array.from(new Set([...allowTools, TETO_MCP_SERVER_NAME]));
       }
       if (isAdmin && this.config.jobsAdminShell === "replace") {
         denyTools = Array.from(new Set([...(denyTools ?? []), "shell"]));
       }
     }
+    addTetoServer();
     return { mcpServers, availableTools, allowTools, denyTools };
   }
 
@@ -2469,6 +2538,7 @@ export class CopilotBridge {
       cwd,
       env: buildSanitizedChildEnv(this.baseEnv, {
         copilotGithubToken: this.config.copilotGithubToken,
+        customInstructionsDir: runtime.permissions.customInstructionsDir,
       }),
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
@@ -2478,6 +2548,7 @@ export class CopilotBridge {
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
+      allowMcpInstructions: Boolean(this.instructionStore),
       disableMcpServers: runtime.permissions.disableMcpServers,
       availableTools: policy.availableTools,
       allowTools: policy.allowTools,
@@ -2532,6 +2603,7 @@ export class CopilotBridge {
       cwd,
       env: buildSanitizedChildEnv(this.baseEnv, {
         copilotGithubToken: this.config.copilotGithubToken,
+        customInstructionsDir: runtime.permissions.customInstructionsDir,
       }),
       allowAll: runtime.permissions.allowAll,
       allowAllTools: runtime.permissions.allowAllTools,
@@ -2541,6 +2613,7 @@ export class CopilotBridge {
       disallowTempDir: runtime.permissions.disallowTempDir,
       noCustomInstructions: runtime.permissions.noCustomInstructions,
       disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
+      allowMcpInstructions: Boolean(this.instructionStore),
       disableMcpServers: runtime.permissions.disableMcpServers,
       availableTools: policy.availableTools,
       allowTools: policy.allowTools,
@@ -2640,6 +2713,53 @@ export class CopilotBridge {
     }
   }
 
+  /** Instruction files are secondary to thread lifecycle work, so file errors are only logged. */
+  private withInstructionFiles(action: (store: InstructionStore) => void): void {
+    if (!this.instructionStore) return;
+    try {
+      action(this.instructionStore);
+    } catch (err) {
+      this.log(`Instruction file update failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Copilot reads instructions only when a session starts or resumes, so a chat whose process started
+   * with different ones is restarted on the same session. Comparing against what the process recorded
+   * also covers changes made before an http.js reload or by editing the files directly.
+   */
+  private async ensureInstructionsCurrent(runtime: UserRuntime, threadRuntime?: ThreadRuntime): Promise<void> {
+    const store = this.instructionStore;
+    const acp = (threadRuntime ?? runtime).acpClient;
+    if (!store || !acp) return;
+    const laneKey = this.laneKeyOf(runtime, threadRuntime);
+    const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
+    const sessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
+    try {
+      const wanted = store.currentDigest(runtime.userId, threadRuntime?.threadId);
+      const isCurrent = () => store.loadedDigest(laneKey) === wanted;
+      // The MCP server records what it loaded as it starts, slightly after the session may be ready.
+      const settles = async () => {
+        for (let i = 0; i < 60 && !isCurrent(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+        return isCurrent();
+      };
+      if (isCurrent() || this.unconfirmedInstructions.get(laneKey) === wanted) return;
+      if (!acp.connected) {
+        await acp.ensureReady(sessionId);
+        if (await settles()) return;
+      }
+      this.log(`[${laneKey}] Restarting the Copilot worker to load changed instructions`);
+      await acp.restart(acp.currentSessionId ?? sessionId);
+      if (await settles()) this.unconfirmedInstructions.delete(laneKey);
+      else this.unconfirmedInstructions.set(laneKey, wanted);
+      // The process starts with the model it was first created with; reapply this chat's current choice.
+      await this.modelController.executeApplySettings(runtime, acp, threadEntry);
+    } catch (err) {
+      // The prompt that follows starts the worker again and reports a persistent failure itself.
+      this.log(`[${laneKey}] Instruction restart failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private isPromptBlocked(item: QueueItem): boolean {
     return (
       item.kind === "prompt" &&
@@ -2704,7 +2824,8 @@ export class CopilotBridge {
       "• `!queue <msg>` — Run after the current request is fully answered",
       "• `!queue list` / `!queue clear` — View or clear your pending messages in this chat",
       "• `!jobs [log|release|stop <id>]` — Background jobs: list, output, stop waiting, terminate",
-      "• `!ask <question>` *(alias: `!btw`)* — Ask a quick tool-free side question using this chat's context without interrupting or adding to session history",
+      "• `!instructions [set <text>|clear]` — Custom system instructions for this thread, or all your chats from main",
+      "• `!ask <question>` *(alias: `!btw`)* — Quick tool-free side question, without interrupting or adding to history",
       "• `!reset` — Start a fresh Copilot session in this chat",
       "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",
       "",
@@ -3210,6 +3331,7 @@ export class CopilotBridge {
         ];
         const childEnv = buildSanitizedChildEnv(this.baseEnv, {
           copilotGithubToken: this.config.copilotGithubToken,
+          customInstructionsDir: runtime.permissions.customInstructionsDir,
         });
         const result = await this.cliRunner({
           command: invocation.command,
@@ -3280,6 +3402,9 @@ export class CopilotBridge {
       }
       if (run?.review) {
         prompt += `\nThis is a review run: even for ${SCHEDULE_NO_REPLY}, append the required private ${PLAN_MARKER} line. Only the result before it is delivered.`;
+      }
+      if (useAcp && scriptReply === undefined && !activeTurn.interrupted) {
+        await this.ensureInstructionsCurrent(runtime, threadRuntime);
       }
       const executeModel = () => scheduledContext
         ? this.modelController.runScheduledPrompt({

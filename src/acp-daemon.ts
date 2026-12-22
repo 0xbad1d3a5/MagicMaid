@@ -210,6 +210,7 @@ export async function startAcpDaemonServer(
           disallowTempDir: spec.disallowTempDir,
           noCustomInstructions: spec.noCustomInstructions,
           disableBuiltinMcps: spec.disableBuiltinMcps,
+          allowMcpInstructions: spec.allowMcpInstructions,
           disableMcpServers: spec.disableMcpServers,
           availableTools: spec.availableTools,
           allowTools: spec.allowTools,
