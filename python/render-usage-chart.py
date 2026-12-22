@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 SCALE = 2
 W = 560 * SCALE
-H = 330 * SCALE
+H = 358 * SCALE
 
 # Discord dark palette
 BG_OUTER = (35, 37, 42, 255)      # #23252A
@@ -37,6 +37,7 @@ COL_PROJ_WARN = (254, 231, 92, 255)    # Discord amber
 COL_PROJ_DANGER = (237, 66, 69, 255)   # Discord coral red
 COL_QUOTA = (237, 66, 69, 230)         # Quota limit red
 COL_TODAY = (255, 255, 255, 95)
+COL_TETO = (240, 100, 125, 255)        # Teto's own share
 
 
 def load_font(candidates: list[str], size: int):
@@ -59,6 +60,7 @@ F_HERO = load_font(BOLD_FONTS, 21 * SCALE)
 F_SUB = load_font(BOLD_FONTS, 15 * SCALE)
 F_AXIS = load_font(BOLD_FONTS, 15 * SCALE)
 F_BADGE = load_font(BOLD_FONTS, 17 * SCALE)
+F_USD = load_font(BOLD_FONTS, 16 * SCALE)
 
 
 def fmt_short(n: float) -> str:
@@ -73,6 +75,12 @@ def fmt_short(n: float) -> str:
     if a >= 1_000:
         return f"{n / 1_000:.1f}k"
     return f"{round(n)}"
+
+
+def fmt_usd(n: float) -> str:
+    if abs(n) < 1_000:
+        return f"${n:.0f}"
+    return f"${n / 1_000:.1f}".removesuffix(".0") + "k"
 
 
 def fmt_date(d: dt.datetime) -> str:
@@ -153,17 +161,34 @@ def render_chart(data: dict) -> bytes:
     pad_x = 18 * SCALE
     header_y = 14 * SCALE
 
-    used_txt = f"Used {fmt_short(current_used)}"
-    draw.text((pad_x, header_y), used_txt, fill=COL_ACTUAL, font=F_HERO)
-    uw, _ = measure(draw, used_txt, F_HERO)
+    usd_per_unit = data.get("usdPerUnit")
 
-    sep = "  \u00b7  "
-    draw.text((pad_x + uw, header_y), sep, fill=TXT_MUTED, font=F_HERO)
-    sw, _ = measure(draw, sep, F_HERO)
+    def usd_suffix(amount: float) -> str:
+        return f"~{fmt_usd(amount * float(usd_per_unit))}" if usd_per_unit else ""
+
+    header_x = pad_x
+    baseline = header_y + F_HERO.getmetrics()[0]
+
+    def header_text(text: str, fill, font) -> None:
+        nonlocal header_x
+        draw.text((header_x, baseline), text, fill=fill, font=font, anchor="ls")
+        header_x += draw.textlength(text, font=font)
 
     pct_str = f" ({round(proj_ratio * 100)}%)" if entitlement else ""
-    proj_txt = f"Proj {fmt_short(proj_recent)}{pct_str}"
-    draw.text((pad_x + uw + sw, header_y), proj_txt, fill=col_proj, font=F_HERO)
+    header_text(f"Used {fmt_short(current_used)} ", COL_ACTUAL, F_HERO)
+    header_text(usd_suffix(current_used), TXT_MUTED, F_USD)
+    header_text(" \u00b7 ", TXT_MUTED, F_HERO)
+    header_text(f"Proj {fmt_short(proj_recent)} ", col_proj, F_HERO)
+    header_text(usd_suffix(proj_recent), TXT_MUTED, F_USD)
+
+    # Teto's part of the quota next to everything used
+    teto_used = data.get("tetoUsed")
+    if teto_used is not None and entitlement:
+        header_x = pad_x
+        baseline = header_y + 29 * SCALE + F_SUB.getmetrics()[0]
+        header_text(f"Teto {float(teto_used) / entitlement * 100:.1f}%", COL_TETO, F_SUB)
+        header_text(" / ", TXT_MUTED, F_SUB)
+        header_text(f"{current_used / entitlement * 100:.1f}% total", COL_ACTUAL, F_SUB)
 
     rem_txt = f"{round(remaining_days)}d left" if remaining_days >= 2 else f"{remaining_days:.1f}d left"
     rw, _ = measure(draw, rem_txt, F_SUB)
@@ -172,7 +197,7 @@ def render_chart(data: dict) -> bytes:
     # --- Single Spacious Burn-Up Plot ---
     plot_l = 66 * SCALE
     plot_r = W - 20 * SCALE
-    plot_t = 54 * SCALE
+    plot_t = 82 * SCALE
     plot_b = H - 40 * SCALE
     plot_w = plot_r - plot_l
     plot_h = plot_b - plot_t
@@ -209,7 +234,7 @@ def render_chart(data: dict) -> bytes:
         qy = y_of(entitlement)
         qy_ref = qy
         draw_dashed_line(draw, (plot_l + 2 * SCALE, qy), (plot_r - 2 * SCALE, qy), COL_QUOTA, width=3 * SCALE, dash=10 * SCALE, gap=6 * SCALE)
-        q_lbl = f"{fmt_short(entitlement)} Quota"
+        q_lbl = f"{fmt_short(entitlement)} Quota  {usd_suffix(entitlement)}".rstrip()
         draw.text((plot_l + 10 * SCALE, qy + 6 * SCALE), q_lbl, fill=COL_QUOTA, font=F_SUB)
 
     # Today vertical marker

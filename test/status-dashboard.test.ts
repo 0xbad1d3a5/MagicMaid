@@ -33,6 +33,32 @@ const STATUS_CH = "1582152000000000040";
 const BOT_ID = "1580397000000000002";
 const USER_ID = "200000000000000002";
 
+describe("Teto's share of the quota", () => {
+  const now = new Date("2026-01-11T00:00:00.000Z");
+  const quota = {
+    ok: true as const, plan: "enterprise", sku: null, resetDate: "2026-02-01", resetDateUtc: "2026-02-01T00:00:00.000Z",
+    tokenBasedBilling: true, unlimited: false, entitlement: 1_000_000, creditsUsed: 60_000, remaining: 940_000,
+    percentRemaining: 94, overageCount: 0, overagePermitted: true,
+  };
+  const local = (teto: number[]) => ({
+    dailyMonth: [{ date: "2026-01-05", aiCredits: 80_000, apiCalls: 10 }],
+    byUserMonth: Object.fromEntries(teto.map((aiCredits, i) => [String(i), { aiCredits, apiCalls: 1 }])),
+  });
+
+  it("follows what GitHub counted and never exceeds the total", () => {
+    const teto = (used: number[]) => computeMonthlyProjection({ quota, local: local(used) }, now)!.tetoUsed;
+    assert.equal(teto([30_000, 10_000]), 30_000, "half of the local records is half of GitHub's number");
+    assert.equal(teto([90_000]), 60_000);
+    assert.equal(teto([]), 0);
+    assert.equal(computeMonthlyProjection({ quota, local: null }, now)!.tetoUsed, null, "unknown without local records");
+  });
+
+  it("only puts a price on AI credits", () => {
+    assert.equal(computeMonthlyProjection({ quota, local: null }, now)!.usdPerUnit, 0.01);
+    assert.equal(computeMonthlyProjection({ quota: { ...quota, tokenBasedBilling: false }, local: null }, now)!.usdPerUnit, null);
+  });
+});
+
 describe("Thread activity label", () => {
   it("stays short and rounds down", () => {
     const now = Date.parse("2026-01-10T00:00:00.000Z");

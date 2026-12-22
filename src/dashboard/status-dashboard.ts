@@ -718,6 +718,7 @@ export class StatusDashboard {
       e: projection.cycleEndIso.slice(0, 10),
       t: Math.floor(projection.elapsedDays * 4),
       u: Math.round(projection.currentUsed / 1000),
+      m: projection.tetoUsed === null ? null : Math.round(projection.tetoUsed / 1000),
       r: Math.round(projection.projectedEndRecent / 1000),
       q: projection.entitlement ?? 0,
       d: projection.dailyBars.length,

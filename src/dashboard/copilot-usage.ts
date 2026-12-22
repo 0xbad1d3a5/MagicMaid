@@ -19,6 +19,9 @@ export interface LocalCopilotUsage {
   byUserMonth: Record<string, { aiCredits: number; apiCalls: number }>;
 }
 
+/** GitHub's list price for one AI credit. */
+const USD_PER_AI_CREDIT = 0.01;
+
 export interface MonthlyUsageProjection {
   cycleStartIso: string;
   cycleEndIso: string;
@@ -30,6 +33,10 @@ export interface MonthlyUsageProjection {
   entitlement: number | null;
   unlimited: boolean;
   currentUsed: number;
+  /** The part used through Teto, scaled like the rest to what GitHub counted. Null without local records. */
+  tetoUsed: number | null;
+  /** Null when usage isn't counted in AI credits. */
+  usdPerUnit: number | null;
   mtdDailyRate: number;
   recentDailyRate: number;
   projectedEndMtd: number;
@@ -418,6 +425,8 @@ export function computeMonthlyProjection(
 
   const currentUsed = Math.max(0, quota ? quota.creditsUsed : localSum);
   const scale = localSum > 0 ? currentUsed / localSum : 1;
+  const tetoLocal = Object.values(local?.byUserMonth ?? {}).reduce((sum, u) => sum + u.aiCredits, 0);
+  const tetoUsed = localSum > 0 ? Math.min(currentUsed, tetoLocal * scale) : null;
 
   const cumulativeActual: Array<{ day: number; value: number }> = [{ day: 0, value: 0 }];
   if (localSum > 0) {
@@ -478,6 +487,8 @@ export function computeMonthlyProjection(
     entitlement,
     unlimited,
     currentUsed,
+    tetoUsed,
+    usdPerUnit: !quota || quota.tokenBasedBilling ? USD_PER_AI_CREDIT : null,
     mtdDailyRate,
     recentDailyRate,
     projectedEndMtd,
