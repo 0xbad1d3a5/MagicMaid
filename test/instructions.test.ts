@@ -47,7 +47,7 @@ class FakeCopilot implements AcpClientLike {
 
   private async start(sessionId?: string | null): Promise<string> {
     const teto = this.spec.mcpServers?.find((s) => s.name === "teto");
-    if (teto) {
+    if (teto && "command" in teto) {
       const client = new Client({ name: "fake-copilot", version: "1.0.0" });
       const env = Object.fromEntries(teto.env.map((e) => [e.name, e.value]));
       await client.connect(new StdioClientTransport({ command: teto.command, args: teto.args, env }));
@@ -96,6 +96,7 @@ async function setup() {
   execFileSync("git", ["init", "-q", tmpDir]);
   const workers = new Map<string, FakeCopilot>();
   const daemon = await startAcpDaemonServer({
+    token: "test-manager-token",
     host: "127.0.0.1",
     port: 0,
     onLog: () => {},
@@ -141,6 +142,7 @@ async function setup() {
       enabled: true,
       mode: "acp",
       acpDaemonUrl: daemon.url,
+      acpDaemonToken: "test-manager-token",
       allowedUserIds: [ADMIN, USER],
       userRoles: { [ADMIN]: "admin", [USER]: "user" },
       channelIds: [CHANNEL_ID],
@@ -232,6 +234,13 @@ describe("Instruction isolation", () => {
       assert.deepEqual(dirs(`thread:${USER_THREAD}`), []);
       await waitFor(() => t.workers.has(`voice:${ADMIN}`), "the voice worker");
       assert.deepEqual(dirs(`voice:${ADMIN}`), []);
+
+      const discordTools = (key: string) => t.workers.get(key)!.spec.mcpServers?.find((s) => s.name === "discord");
+      const token = t.bridge.chatTokenFor(`main:${ADMIN}`, ADMIN);
+      assert.deepEqual(discordTools(`main:${ADMIN}`), {
+        type: "http", name: "discord", url: "http://127.0.0.1:9/mcp", headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+      });
+      for (const key of [`main:${USER}`, `thread:${USER_THREAD}`, `voice:${ADMIN}`]) assert.equal(discordTools(key), undefined, key);
 
       const { cwd, ...spec } = t.workers.get(`main:${USER}`)!.spec;
       const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();

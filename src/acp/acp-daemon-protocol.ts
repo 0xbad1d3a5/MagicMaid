@@ -1,6 +1,7 @@
 import type {
   AcpConfigOption,
   AcpImageAttachment,
+  AcpHttpMcpServerSpec,
   AcpMcpServerSpec,
   AcpModelSettings,
   AcpProgressUpdate,
@@ -90,7 +91,7 @@ export interface AcpWorkerSpec extends CopilotAcpRestrictionOptions {
   allowAll: boolean;
   allowAllTools: boolean;
   autoApprovePermissions?: boolean;
-  mcpServers?: AcpMcpServerSpec[];
+  mcpServers?: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec>;
   initialModel?: string | null;
   initialReasoningEffort?: ReasoningEffort | null;
   initialContextTier?: ContextTier | null;

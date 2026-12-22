@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { AccessDeniedError, can, execute, ItemNotFoundError, POLICY, type Action, type Actor } from "../dist/access/policy.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
+import { LOCAL_ROUTES, refuseRoute, type ApiCaller } from "../dist/access/local-api.js";
+import { LolTracker } from "../dist/lol-tracker.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient, type CopilotCliRunRequest } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -53,6 +56,8 @@ const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: bool
   "camera.status": [true, true, true],
   "camera.pair": [true, true, true],
   "camera.disconnect": [true, false, true],
+  "teto.restart": [false, false, true],
+  "teto.api": [false, false, true],
 };
 
 function fakeHost(ran: string[]): CommandHost {
@@ -71,6 +76,7 @@ function fakeHost(ran: string[]): CommandHost {
     runSchedule: async (_c, optimize) => void ran.push(optimize ? "optimize" : "run"),
     pin: async (_c, pin) => void ran.push(pin ? "pin" : "unpin"),
     nuke: async (c) => void ran.push(c.threadEntry ? "nuke:thread" : "nuke:channel"),
+    restart: async (_c, mode) => void ran.push(`restart:${mode}`),
     voice: async (_c, command) => void ran.push(command),
     jobOwner: (id) => owners[id] ?? null,
     scheduleOwner: (id) => owners[id] ?? null,
@@ -112,20 +118,55 @@ describe("Permission policy", () => {
     assert.equal(can(user, "jobs.stop", null), false, "an unknown owner is never the caller");
   });
 
-  it("rejects forged, altered and foreign chat tokens", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "teto-tokens-"));
-    const other = mkdtempSync(path.join(os.tmpdir(), "teto-tokens-"));
-    try {
-      const tokens = new ChatTokens(dir);
-      const token = tokens.issue(`main:${USER}`, USER);
-      assert.deepEqual(new ChatTokens(dir).verify(token), { laneKey: `main:${USER}`, ownerUserId: USER });
-      for (const bad of [undefined, "", USER, token.replace(USER, ADMIN), `${token}x`, new ChatTokens(other).issue(`main:${USER}`, USER)]) {
-        assert.equal(tokens.verify(bad), null);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(other, { recursive: true, force: true });
+  it("rejects forged, altered and foreign tokens, and keeps chats and programs apart", () => {
+    const key = randomBytes(32);
+    const tokens = new ChatTokens(key);
+    const token = tokens.issue(`main:${USER}`, USER);
+    assert.deepEqual(new ChatTokens(key).verify(token), { laneKey: `main:${USER}`, ownerUserId: USER });
+    const tracker = tokens.issueService("lol-tracker");
+    for (const bad of [undefined, "", USER, token.replace(USER, ADMIN), `${token}x`, new ChatTokens().issue(`main:${USER}`, USER), tracker]) {
+      assert.equal(tokens.verify(bad), null);
     }
+    assert.ok(tokens.verifyService("lol-tracker", tracker));
+    for (const bad of [undefined, "", token, tokens.issueService("manager"), new ChatTokens().issueService("lol-tracker")]) {
+      assert.equal(tokens.verifyService("lol-tracker", bad), false);
+    }
+  });
+
+  it("opens each local API route only to the callers it names, and nothing it doesn't", () => {
+    const callers: Array<ApiCaller | null> = [null, { kind: "chat", actor: user }, { kind: "chat", actor: admin }, { kind: "lol-tracker" }];
+    const statuses = (route: string) => callers.map((c) => refuseRoute(route, c)?.status ?? 200);
+    const expected: Record<string, number[]> = {
+      "/health": [200, 200, 200, 200],
+      "/tracker/claim": [200, 200, 200, 200],
+      "/mcp": [401, 403, 200, 403],
+      "/jobs/": [401, 200, 200, 403],
+      "/schedules": [401, 200, 200, 403],
+      "/schedules/": [401, 200, 200, 403],
+      "/voice/speak": [401, 403, 200, 200],
+      "/voice/prewarm": [401, 403, 200, 200],
+      "/messages/send": [401, 403, 200, 200],
+    };
+    assert.deepEqual(Object.keys(LOCAL_ROUTES).sort(), Object.keys(expected).sort());
+    for (const [route, want] of Object.entries(expected)) assert.deepEqual(statuses(route), want, route);
+    assert.deepEqual(statuses("/schedules/x/run"), [401, 200, 200, 403]);
+    for (const unknown of ["/", "/mcp/", "/admin/shutdown", "/bridge/handoff", "/constructor", "/voice/"]) {
+      assert.deepEqual(statuses(unknown), [404, 404, 404, 404], unknown);
+    }
+  });
+
+  it("gives the tracker a token once, for the code Teto started it with", async () => {
+    const tokens = new ChatTokens();
+    let code = "";
+    const tracker: LolTracker = new LolTracker(tokens, async (c) => {
+      code = c;
+      assert.equal(tracker.claim("wrong"), null);
+      assert.equal(tracker.claim(c), tokens.issueService("lol-tracker"));
+      assert.equal(tracker.claim(c), null);
+    });
+    await tracker.start();
+    assert.equal(tracker.claim(code), null);
+    await assert.rejects(new LolTracker(tokens, async () => {}, 20).start(), /didn't start/);
   });
 });
 
@@ -148,6 +189,9 @@ describe("Commands", () => {
       ["!unpin", "unpin", "unpin", true],
       ["!nuke keep the logs", "nuke:thread", "nuke:thread", true],
       ["!nuke", "denied", "nuke:channel"],
+      ["!restart", "denied", "restart:quick"],
+      ["!restart full", "denied", "restart:full"],
+      ["!restart now", "usage", "usage"],
       ["!mute", "!mute", "!mute"],
       ["!say hello there", "!say hello there", "!say hello there"],
       ["!camera", "!camera", "!camera"],
@@ -332,6 +376,17 @@ describe("Permissions in the bridge", () => {
       t.say(ADMIN, "!nuke");
       await t.until(() => t.nuked.length === 1);
       assert.match((await t.ask(ADMIN, "!stop", { channel_id: THREAD_ID })).content, /Only the thread creator/);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("doesn't count a chat with a side question as ready for a full restart", async () => {
+    const t = await setup();
+    try {
+      assert.equal(t.bridge.canRestartFully(), true);
+      t.say(USER, "!ask HOLD this");
+      assert.equal(t.bridge.canRestartFully(), false);
     } finally {
       t.cleanup();
     }

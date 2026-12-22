@@ -67,6 +67,7 @@ export interface CommandHost {
   deleteSchedule(call: CommandCall): Promise<void>;
   pin(call: CommandCall, pin: boolean): Promise<void>;
   nuke(call: CommandCall): Promise<void>;
+  restart(call: CommandCall, mode: "quick" | "full"): Promise<void>;
   voice(call: CommandCall, command: string): Promise<void>;
   jobOwner(id: string): string | null;
   scheduleOwner(id: string): string | null;
@@ -325,6 +326,16 @@ export function createCommands(host: CommandHost): Command[] {
       pick: (args, inThread) => ({ route: inThread ? nuke.thread : nuke.channel, args }),
     },
     {
+      names: ["restart"],
+      ...subcommands(
+        {
+          "": route("teto.restart", (c) => host.restart(c, "quick")),
+          full: route("teto.restart", (c) => host.restart(c, "full")),
+        },
+        "Usage: `!restart` (replies in progress continue) · `!restart full` (waits until no chat is busy)",
+      ),
+    },
+    {
       names: ["mute"],
       inVoiceChat: true,
       help: { section: "voice", action: "voice.mute", text: "`!mute` / `!unmute` — Silence or re-enable spoken replies (still listens)" },
@@ -408,7 +419,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — `user @name` after `!model`, `!stop`, `!instructions`, `!jobs` or `!schedule` acts on that person. `!jobs all` · `!schedule all`"]
+        ? ["", "**Admin** — `user @name` after `!model`, `!stop`, `!instructions`, `!jobs` or `!schedule` acts on that person. `!jobs all` · `!schedule all` · `!restart [full]`"]
         : []),
     ].join("\n");
   }

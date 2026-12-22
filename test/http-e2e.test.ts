@@ -16,6 +16,8 @@ const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MOCK_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.HTTP.MOCKBOTTOKENVALUE99999";
 const BOT_ID = "999999999999999999";
 const GUILD_ID = "111111111111111111";
+const ADMIN_ID = "111111111111111111";
+const USER_ID = "222222222222222222";
 const CHANNEL_ID = "222222222222222222";
 
 function encodeWsTextFrame(text: string): Buffer {
@@ -265,9 +267,11 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       eventBufferSize: 100,
       eventStorePath,
       copilotBridge: {
-        enabled: false,
-        mode: "acp",
-        allowedUserIds: [],
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [ADMIN_ID, USER_ID],
+        userRoles: { [ADMIN_ID]: "admin", [USER_ID]: "user" },
+        sandboxMode: "none",
         channelIds: [],
         mentionsOnly: true,
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
@@ -302,7 +306,11 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
 
   it("serves /health, enforces Origin/session checks, and shares one Gateway across two concurrent MCP clients", async () => {
     // 1. Verify /health (no secrets leaked)
-    const healthRes = await fetch(runningHttp.healthUrl);
+    const bearer = (id: string) => ({ authorization: `Bearer ${runningHttp.copilotBridge.chatTokenFor(`main:${id}`, id)}` });
+    const auth = bearer(ADMIN_ID);
+    assert.deepEqual(await (await fetch(runningHttp.healthUrl)).json(), { status: "ok" }, "no details without a token");
+    assert.deepEqual(await (await fetch(runningHttp.healthUrl, { headers: bearer(USER_ID) })).json(), { status: "ok" });
+    const healthRes = await fetch(runningHttp.healthUrl, { headers: auth });
     assert.equal(healthRes.status, 200);
     const healthText = await healthRes.text();
     assert.equal(healthText.includes(MOCK_TOKEN), false);
@@ -310,8 +318,8 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     assert.equal(healthJson.status, "ok");
     assert.equal(healthJson.gateway.connected, true);
     assert.equal(healthJson.gateway.bot_user.username, "LiveGatewayBot");
-    assert.equal(healthJson.copilot_bridge.enabled, false);
-    assert.equal(healthJson.copilot_bridge.mode, "acp");
+    assert.equal(healthJson.copilot_bridge.enabled, true);
+    assert.equal(healthJson.copilot_bridge.mode, "cli");
     assert.equal(healthJson.copilot_bridge.acp_connected, false);
     assert.equal(healthJson.copilot_bridge.acp_pid, null);
     assert.equal(healthJson.copilot_bridge.busy, false);
@@ -323,14 +331,31 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     // 2. Verify non-local Origin is rejected with 403 and unknown session returns 404
     const badOrigin = await fetch(runningHttp.mcpUrl, {
       method: "POST",
-      headers: { Origin: "https://evil.example", "Content-Type": "application/json" },
+      headers: { ...auth, Origin: "https://evil.example", "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
     assert.equal(badOrigin.status, 403);
+    // A website that points its own domain at this PC sends that domain as the Host.
+    const badHost = await new Promise<number>((resolve, reject) => {
+      http.get(runningHttp.healthUrl, { headers: { Host: "evil.example" } }, (res) => resolve(res.resume().statusCode!)).on("error", reject);
+    });
+    assert.equal(badHost, 403);
+    // Malformed addresses are refused without stopping the server.
+    for (const target of ["//", "//?x", "/schedules/%/run"]) {
+      const { port } = new URL(runningHttp.url);
+      const status = await new Promise<number>((resolve, reject) => {
+        http.request({ host: "127.0.0.1", port, path: target, method: "POST", headers: auth }, (res) => resolve(res.resume().statusCode!)).on("error", reject).end();
+      });
+      assert.equal(status, 400, target);
+    }
+    for (const [headers, status] of [[{}, 401], [bearer(USER_ID), 403]] as const) {
+      const refused = await fetch(runningHttp.mcpUrl, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: "{}" });
+      assert.equal(refused.status, status);
+    }
 
     const missingSession = await fetch(runningHttp.mcpUrl, {
       method: "POST",
-      headers: { "mcp-session-id": "nonexistent-session", "Content-Type": "application/json" },
+      headers: { ...auth, "mcp-session-id": "nonexistent-session", "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     assert.equal(missingSession.status, 404);
@@ -338,8 +363,8 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     // 3. Connect TWO concurrent Streamable HTTP MCP clients
     const clientA = new Client({ name: "copilot-project-a", version: "1.0.0" });
     const clientB = new Client({ name: "copilot-project-b", version: "1.0.0" });
-    const transportA = new StreamableHTTPClientTransport(new URL(runningHttp.mcpUrl));
-    const transportB = new StreamableHTTPClientTransport(new URL(runningHttp.mcpUrl));
+    const transportA = new StreamableHTTPClientTransport(new URL(runningHttp.mcpUrl), { requestInit: { headers: auth } });
+    const transportB = new StreamableHTTPClientTransport(new URL(runningHttp.mcpUrl), { requestInit: { headers: auth } });
 
     await Promise.all([clientA.connect(transportA), clientB.connect(transportB)]);
 
@@ -357,6 +382,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         "get_messages",
         "get_recent_events",
         "get_voice_status",
+        "handoff_to_thread",
         "join_voice_channel",
         "leave_voice_channel",
         "list_channels",
@@ -447,7 +473,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       assert.equal(statusJson.connected, true);
       assert.equal(statusJson.buffered_events, 3);
       assert.equal(statusJson.buffered_mentions, 1);
-      assert.equal(statusJson.copilot_bridge.enabled, false);
+      assert.equal(statusJson.copilot_bridge.enabled, true);
       assert.equal(statusJson.copilot_bridge.processed_count, 0);
 
       const mentionsJson = JSON.parse(extractText(mentionsB as never));
@@ -466,10 +492,10 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       assert.equal(JSON.parse(extractText(guildsB as never)).guilds[0].name, "Shared Guild");
       assert.equal(JSON.parse(extractText(sentA as never)).content, "Reply from Project A");
 
-      // Verify POST /messages/send allows local plugins to post silently without holding DISCORD_BOT_TOKEN
+      // Verify POST /messages/send posts silently
       const msgRes = await fetch(`${runningHttp.url}/messages/send`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify({
           channel_id: CHANNEL_ID,
           content: "Plugin callout without bot token",
@@ -482,33 +508,13 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
 
       const badMsgRes = await fetch(`${runningHttp.url}/messages/send`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify({ channel_id: "invalid", content: "hi" }),
       });
       assert.equal(badMsgRes.status, 400);
 
-      // Verify POST /bridge/handoff enforces local Origin and validates inputs
-      const badHandoffOrigin = await fetch(`${runningHttp.url}/bridge/handoff`, {
-        method: "POST",
-        headers: { Origin: "https://evil.example", "content-type": "application/json" },
-        body: JSON.stringify({ thread_id: CHANNEL_ID, prompt: "hello" }),
-      });
-      assert.equal(badHandoffOrigin.status, 403);
-
-      const badHandoffThread = await fetch(`${runningHttp.url}/bridge/handoff`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ thread_id: "invalid", prompt: "hello" }),
-      });
-      assert.equal(badHandoffThread.status, 400);
-
-      const missingHandoffOwner = await fetch(`${runningHttp.url}/bridge/handoff`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ thread_id: CHANNEL_ID, prompt: "hello" }),
-      });
-      assert.equal(missingHandoffOwner.status, 400);
-      assert.match(((await missingHandoffOwner.json()) as { error: string }).error, /owner_user_id/);
+      const handoff = await clientA.callTool({ name: "handoff_to_thread", arguments: { thread_id: CHANNEL_ID, prompt: "hello" } });
+      assert.match(extractText(handoff as never), /Unknown thread session/);
 
       // Verify persistence flush writes events.json
       runningHttp.eventStore.flush();

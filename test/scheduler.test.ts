@@ -1390,7 +1390,7 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
       assert.equal(anonymousRes.status, 401);
 
       // /health exposes scheduler status
-      const health = (await (await fetch(server.healthUrl)).json()) as {
+      const health = (await (await fetch(server.healthUrl, { headers: { authorization: `Bearer ${server.copilotBridge.chatTokenFor(`main:${ADMIN_ID}`, ADMIN_ID)}` } })).json()) as {
         scheduler: { total_tasks: number; running: boolean };
       };
       assert.equal(health.scheduler.total_tasks, 1);

@@ -37,9 +37,10 @@ export class AcpDaemonClient {
   readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
 
-  constructor(baseUrl: string, fetchFn: typeof fetch = fetch) {
+  constructor(baseUrl: string, fetchFn: typeof fetch = fetch, token = "") {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.fetchFn = fetchFn;
+    this.fetchFn = (input, init) =>
+      fetchFn(input, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${token}` } });
   }
 
   async requestJson<T>(

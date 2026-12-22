@@ -454,7 +454,7 @@ describe("Background jobs end to end", () => {
       const storeFilePath = path.join(tmpDir, "jobs.json");
       writeFileSync(storeFilePath, JSON.stringify({ version: 1, requests: [], jobs, indicators: [] }));
       const manager = new JobManager({
-        dataDir: tmpDir, tokens: new ChatTokens(tmpDir), now: () => now, log: () => {},
+        dataDir: tmpDir, tokens: new ChatTokens(), now: () => now, log: () => {},
       } as unknown as ConstructorParameters<typeof JobManager>[0]);
       try {
         return manager.describeJobs({ ownerUserId: USER, currentLaneKey: LANE });

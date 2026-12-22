@@ -1,3 +1,4 @@
+import type { ChatTokens } from "../access/chat-tokens.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
@@ -266,6 +267,8 @@ export interface CopilotBridgeOptions {
   /** Copilot CLI cache dir cleared by `!model refresh` (null disables clearing). */
   copilotCacheDir?: string | null;
   baseEnv?: NodeJS.ProcessEnv;
+  /** Main Teto's signing key. Defaults to a new random one. */
+  tokens?: ChatTokens;
   fetchFn?: typeof fetch;
   tablePngRenderer?: TablePngRenderer;
   voiceManager?: BridgeVoiceController | DiscordVoiceManager;

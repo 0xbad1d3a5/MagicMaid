@@ -6,8 +6,7 @@
   "main": "dist/index.js",
   "bin": {
     "magic-maid": "dist/index.js",
-    "magic-maid-http": "dist/http.js",
-    "magic-maid-acp-daemon": "dist/acp-daemon.js"
+    "magic-maid-http": "dist/http.js"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -19,7 +18,6 @@
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "start": "node dist/index.js",
     "start:http": "node dist/http.js",
-    "start:acp-daemon": "node dist/acp-daemon.js",
     "test": "npm run build && node --test test/*.test.ts",
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1"
   },

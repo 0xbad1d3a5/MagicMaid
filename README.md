@@ -3,7 +3,7 @@
 A lightweight, fast, standalone local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for the official **Discord Bot REST API v10** and **Discord Gateway v10** — scoped strictly to **server channels** (no DM tools or DM intents).
 
 Supports two run modes:
-- **Shared Streamable HTTP (`dist/http.js`, recommended):** One local process on `127.0.0.1:3847` shared by all GitHub Copilot Projects, with a single live Discord Gateway v10 WebSocket listener that captures real-time guild messages and bot mentions in memory (plus lightweight gitignored `.data/events.json` persistence).
+- **Shared Streamable HTTP (`dist/http.js`, recommended):** Teto itself: a background service on `127.0.0.1:3847` with a single live Discord Gateway v10 WebSocket listener that captures real-time guild messages and bot mentions in memory (plus lightweight gitignored `.data/events.json` persistence).
 - **Local Stdio (`dist/index.js`):** On-demand per-client stdio MCP server exposing the 8 Discord REST tools.
 
 Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's built-in `fetch` and `WebSocket` — zero native dependencies, fast Windows startup, and sub-200 ms REST calls.
@@ -23,12 +23,15 @@ MagicMaid/
 ├── src/
 │   ├── index.ts           # Entrypoint: stdio MCP server
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
-│   ├── acp-daemon.ts      # Entrypoint: persistent detached Copilot ACP daemon (:3848)
+│   ├── acp-daemon.ts      # Entrypoint: Copilot manager, started by http.js (:3848)
+│   ├── launch.ts          # Entrypoint: starts http.js in the background and waits for it
+│   ├── lifecycle.ts       # Startup, planned restarts, key handover, crash handling
+│   ├── lol-tracker.ts     # Starts the LoL tracker and gives it its token
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
 │   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
 │   ├── config.ts          # Environment & configuration parser
 │   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
-│   ├── access/            # Permission table, authorization check, signed chat tokens
+│   ├── access/            # Permission table, local API route rules, signed tokens
 │   ├── commands/          # Discord command registry: parsing, routing, generated !help
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
 │   ├── mcp/               # MCP tool definitions & server registration
@@ -40,7 +43,7 @@ MagicMaid/
 ├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer, vendor fetcher)
 ├── plugins/lol-tracker/   # Standalone out-of-process LoL minimap tracker plugin
 ├── docker/                # sandbox.Dockerfile and qwen3-asr container
-├── scripts/               # Windows service supervisor, reload, and setup PowerShell scripts
+├── scripts/               # Startup, recovery, and setup PowerShell scripts
 ├── test/                  # Automated Node test suite
 ├── vendor.lock.json       # Pinned URLs + SHA-256 for third-party binaries (never committed)
 └── .data/                 # Git-ignored runtime state, logs, caches, Python .venv, and vendor/ binaries
@@ -139,7 +142,7 @@ Or copy `.env.example` to `.env` manually and fill in `DISCORD_BOT_TOKEN`.
 
 ## 3. Run the Shared Streamable HTTP Server (Recommended)
 
-The HTTP server binds strictly to `127.0.0.1:3847` by default, serves MCP at `http://127.0.0.1:3847/mcp` (supporting multiple concurrent Copilot sessions/Projects), exposes `GET http://127.0.0.1:3847/health`, and maintains a single Discord Gateway v10 WebSocket connection with server-channel intents (`GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT`).
+The server binds to `127.0.0.1:3847`, serves the Discord tools at `/mcp` to the Copilot processes it starts itself, and maintains a single Discord Gateway v10 WebSocket connection with server-channel intents (`GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT`).
 
 ### Start manually
 
@@ -152,15 +155,26 @@ The HTTP server binds strictly to `127.0.0.1:3847` by default, serves MCP at `ht
 .\scripts\start-http.ps1 -Background
 ```
 
-Check health at any time:
+`GET /health` only says whether Teto is up. For details, ask an admin chat to call `get_gateway_status`.
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:3847/health
-```
+### Processes, restarts and crashes
+
+`http.js` (main Teto) starts `acp-daemon.js` (the Copilot manager), which owns every Copilot process.
+
+- **`!restart`** (admins) loads a new build within seconds. The manager keeps running, so replies in progress continue. Admin chats can also do this with the `restart_teto` tool.
+- **`!restart full`** also restarts the manager and every Copilot process, with a new key. It waits until no chat is busy and gives up after 2 hours. It is needed when `acp-daemon.ts`, worker flags, or worker environment changed.
+- **A build that can't load** is never switched to: the running version stays up and reports the error.
+- **A crash is final.** If main Teto or the manager disappears unannounced, the other one stops too and nothing restarts them. The reason is kept in `.data/crash.log`. Start Teto again with `scripts\restart-http.ps1` or by rebooting.
+
+### Who can use the local API
+
+Only Teto's own processes. Main Teto creates a random key at startup and keeps it in memory; it is never written to disk or passed in arguments or environment variables. Each chat gets a token derived from it, limited to that chat and its owner. `LOCAL_ROUTES` in `src/access/local-api.ts` lists every route and who may call it, and a path that isn't listed can't be reached. The manager accepts only main Teto.
+
+The LoL tracker is started from an admin chat with the `lol_tracker` tool. Teto runs its Windows task with a one-time code, which the tracker swaps for a token that can only speak and send messages. The `MagicMaid-LoL-Tracker` task's arguments must end in `--claim-code $(Arg0)`.
 
 ### Auto-start on Windows (Task Scheduler)
 
-No secrets are stored in Task Scheduler arguments — the task runs `node.exe C:\MagicMaid\dist\http.js` and reads `DISCORD_BOT_TOKEN` from `C:\MagicMaid\.env` or your Windows User environment variables.
+No secrets are stored in Task Scheduler arguments — the task runs `scripts\run-service.ps1`, which starts Teto and finishes. Teto reads `DISCORD_BOT_TOKEN` from `C:\MagicMaid\.env` or your Windows User environment variables.
 
 ```powershell
 # Run automatically at Windows user logon (no admin privileges required)
@@ -237,7 +251,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
   - `!schedule inspect <id>` in the target chat shows mode, review time, recent execution durations, measured AI credits and estimated savings. Costs use local session usage for the run window; missing data is marked unavailable. `!schedule optimize <id>` runs a recurring prompt with immediate review without shifting the normal schedule.
 - `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions). Main channels are admin-only; anyone can nuke their own thread.
 
-Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
+Bridge status is also available from the `get_gateway_status` MCP tool under `copilot_bridge`.
 
 ### Permissions
 
@@ -253,7 +267,7 @@ Every command, camera reaction, voice request, and local schedule/job API call i
 - **Acting for someone else.** Admins can add `user @someone` right after `!model`, `!instructions`, `!stop`, `!jobs`, or `!schedule`. Chats, queues, resets, and pins are `own`, so admins can't act on another person's.
 - **Private IDs.** Using someone else's job or schedule ID gives the same "not found" reply as an ID that doesn't exist.
 - **Camera.** Anyone in voice can pair one, but only its owner or an admin can disconnect it.
-- **Local API.** `/schedules` and the job API identify callers by the signed per-chat token Teto gives each worker, never by an ID in the request.
+- **Local API.** Every route needs a signed token; see [Who can use the local API](#who-can-use-the-local-api).
 - **Adding a command.** Add an entry to `src/commands/commands.ts` and name its action. An action missing from `POLICY` doesn't compile, and `!help` is generated from the same entries.
 
 This governs what people can ask Teto to do. What a user's model can touch is limited separately, by its Docker sandbox and tool flags.
@@ -295,29 +309,9 @@ Browser camera permission is separate from pairing. If the camera cannot start, 
 
 ---
 
-## 4. Register Globally in GitHub Copilot
+## 4. Use the Discord Tools Without Teto
 
-Register the server once globally so every Project and chat in the GitHub Copilot app can use it.
-
-### Recommended — Shared Streamable HTTP (`type: "http"`)
-
-Open `%USERPROFILE%\.copilot\mcp-config.json` (or configure via **Customize → Installed**) and add a `discord` entry under `mcpServers`:
-
-```json
-{
-  "mcpServers": {
-    "discord": {
-      "type": "http",
-      "url": "http://127.0.0.1:3847/mcp",
-      "tools": ["*"]
-    }
-  }
-}
-```
-
-### Alternative — On-Demand Local Stdio (`type: "local"`)
-
-If you prefer not to keep the shared HTTP/Gateway process running (REST tools only, no live Gateway buffer):
+Teto gives its own Copilot processes the Discord tools directly, so nothing needs registering for Discord chats. A Copilot you open yourself can't use the running Teto. To give it Discord tools of its own, add the standalone stdio server to `%USERPROFILE%\.copilot\mcp-config.json`. It has the REST tools only and uses the bot token itself.
 
 ```json
 {
@@ -335,7 +329,7 @@ If you prefer not to keep the shared HTTP/Gateway process running (REST tools on
 ### Verify It Works
 
 In any Copilot Project or chat, ask Copilot to:
-1. Run `get_gateway_status` (HTTP mode) — confirms the shared Gateway WebSocket is `connected`.
+1. Run `get_gateway_status` (Teto's own chats only) — confirms the Gateway WebSocket is `connected`.
 2. Run `get_bot_info` — confirms your Bot token is loaded and valid.
 3. Run `list_guilds` and `list_channels` — discovers server and channel IDs.
 4. Run `get_recent_events` (e.g. `mentions_only: true`) or `get_messages` — reads server channel messages.

@@ -1,0 +1,28 @@
+// A stand-in for main Teto (http.js) that never talks to Discord. Used by lifecycle.test.ts.
+import { existsSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { runMain } from "../dist/lifecycle.js";
+
+if (existsSync(path.join(process.env.TETO_LOG_DIR, "BROKEN"))) throw new Error("this build is broken");
+
+let idle = !existsSync(path.join(process.env.TETO_LOG_DIR, "BUSY"));
+await runMain(async ({ tokens, manager, lifecycle }) => {
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/restart") {
+      const result = await lifecycle.restart(url.searchParams.get("mode")).catch((err) => ({ error: err.message }));
+      res.end(JSON.stringify(result));
+      return;
+    }
+    if (url.pathname === "/idle") idle = true;
+    if (url.pathname === "/throw") setImmediate(() => { throw new Error("a bug in main Teto"); });
+    const health = await fetch(`${manager.url}/health`, { headers: { authorization: `Bearer ${manager.token}` } }).then((r) => r.json());
+    res.end(JSON.stringify({ pid: process.pid, manager: health.pid, managerUrl: manager.url, key: tokens.issueService("lol-tracker") }));
+  });
+  await new Promise((resolve) => server.listen(Number(process.env.DISCORD_MCP_PORT), "127.0.0.1", resolve));
+  return {
+    isIdle: () => idle,
+    close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
+  };
+});

@@ -2083,6 +2083,7 @@ export class VisionRelayManager {
     if (!srv) return;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
+      srv.closeAllConnections();
     });
   }
 

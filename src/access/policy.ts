@@ -51,6 +51,9 @@ export const POLICY = {
   "camera.status": "shared",
   "camera.pair": "shared",
   "camera.disconnect": "own+admin",
+
+  "teto.restart": "admin",
+  "teto.api": "admin",
 } as const satisfies Record<string, Rule>;
 
 export type Action = keyof typeof POLICY;

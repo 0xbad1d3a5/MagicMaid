@@ -127,12 +127,14 @@ import {
   JOBS_MCP_TOOL_NAMES,
   TETO_MCP_SERVER_NAME,
 } from "../jobs/job-tools.js";
+import { DISCORD_MCP_SERVER_NAME } from "../mcp/server.js";
 import { ensureGitBoundary, InstructionsController, InstructionStore } from "./bridge-instructions.js";
 import { resolveDistEntrypoint } from "../paths.js";
 import { AccessDeniedError, can, execute, ItemNotFoundError, type Actor } from "../access/policy.js";
 import { ChatTokens } from "../access/chat-tokens.js";
+import type { TetoLifecycle } from "../lifecycle.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost, type CommandMatch } from "../commands/commands.js";
-import type { AcpMcpServerSpec } from "../acp/copilot-acp.js";
+import type { AcpHttpMcpServerSpec, AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
 export {
   buildCopilotCliArgs,
@@ -208,6 +210,7 @@ export class CopilotBridge {
   private scheduler: Scheduler | null = null;
   private readonly jobs: JobManager | null;
   private readonly chatTokens: ChatTokens | null;
+  private lifecycle: TetoLifecycle | null = null;
   private readonly commands: CommandRegistry;
   private readonly instructionStore: InstructionStore | null;
   private readonly instructions: InstructionsController | null;
@@ -240,7 +243,7 @@ export class CopilotBridge {
     this.fetchFn = options.fetchFn ?? fetch;
     this.acpDaemonClient =
       options.config.mode === "acp" && options.config.acpDaemonUrl?.trim()
-        ? new AcpDaemonClient(options.config.acpDaemonUrl.trim(), this.fetchFn)
+        ? new AcpDaemonClient(options.config.acpDaemonUrl.trim(), this.fetchFn, options.config.acpDaemonToken)
         : null;
     this.tablePngRenderer = options.tablePngRenderer;
     this.onLog = options.onLog;
@@ -473,7 +476,7 @@ export class CopilotBridge {
     });
 
     const jobsDataDir = path.dirname(this.config.jobsFilePath ?? this.config.sessionIdFilePath);
-    this.chatTokens = this.config.enabled ? new ChatTokens(jobsDataDir) : null;
+    this.chatTokens = this.config.enabled ? (options.tokens ?? new ChatTokens()) : null;
     this.commands = new CommandRegistry(createCommands(this.createCommandHost()));
     this.jobs =
       this.chatTokens && this.config.jobsEnabled === true
@@ -1440,6 +1443,11 @@ export class CopilotBridge {
       },
 
       pin: (call, pin) => this.threads.handlePinThreadCommand(call.event, call.threadEntry, pin),
+      restart: async (call, mode) => {
+        if (!this.lifecycle) throw new Error("This Teto wasn't started in a way that can restart itself.");
+        const { message } = await this.lifecycle.restart(mode);
+        await this.replyToCommand(call, `🔄 ${message}`);
+      },
       nuke: (call) =>
         this.nukeController.handleNukeCommand(call.event, call.runtime, call.botUserId, call.args || undefined, call.threadEntry),
       voice: (call, command) => this.voiceCoordinator.handleVoiceCommand(call.event, command),
@@ -1532,6 +1540,10 @@ export class CopilotBridge {
     this.voiceCoordinator.attachVision(visionRelay);
   }
 
+  attachLifecycle(lifecycle: TetoLifecycle): void {
+    this.lifecycle = lifecycle;
+  }
+
   attachScheduler(scheduler: Scheduler): void {
     this.scheduler = scheduler;
   }
@@ -1584,10 +1596,6 @@ export class CopilotBridge {
 
   getUserRole(userId: string): UserRole | null {
     return this.userRuntimes.get(userId)?.role ?? null;
-  }
-
-  getPrimaryAdminUserId(): string | null {
-    return this.primaryUserId;
   }
 
   isChannelAllowed(channelId: string, parentChannelId?: string | null): boolean {
@@ -2334,13 +2342,14 @@ export class CopilotBridge {
     runtime: UserRuntime,
     laneKey: string,
   ): {
-    mcpServers: AcpMcpServerSpec[];
+    mcpServers: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec>;
     availableTools: string[] | undefined;
     allowTools: string[] | undefined;
     denyTools: string[] | undefined;
   } {
     const perms = runtime.permissions;
-    const mcpServers = (perms.mcpServers ?? []).map((s) => ({ ...s, args: [...s.args], env: [...s.env] }));
+    const ownServers = (perms.mcpServers ?? []).map((s) => ({ ...s, args: [...s.args], env: [...s.env] }));
+    const mcpServers: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec> = [...ownServers];
     let availableTools = perms.availableTools ? [...perms.availableTools] : undefined;
     let allowTools = perms.allowTools ? [...perms.allowTools] : undefined;
     let denyTools = perms.denyTools ? [...perms.denyTools] : undefined;
@@ -2369,7 +2378,7 @@ export class CopilotBridge {
       return { mcpServers, availableTools, allowTools, denyTools };
     }
     const token = this.chatTokens.issue(laneKey, runtime.userId);
-    for (const server of mcpServers) {
+    for (const server of ownServers) {
       if (server.name === "sandbox") {
         server.env = server.env.filter((e) => e.name !== "MAGIC_MAID_API_URL");
         server.env.push({ name: "MAGIC_MAID_API_URL", value: apiUrl }, { name: "MAGIC_MAID_CHAT_TOKEN", value: token });
@@ -2377,6 +2386,14 @@ export class CopilotBridge {
       }
     }
     const isAdmin = runtime.role === "admin";
+    if (can(this.actorOf(runtime), "teto.api")) {
+      mcpServers.push({
+        type: "http",
+        name: DISCORD_MCP_SERVER_NAME,
+        url: `${apiUrl.replace(/\/+$/, "")}/mcp`,
+        headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+      });
+    }
     const canRunJobs = this.jobs !== null && (isAdmin || (perms.sandboxMode === "docker" && Boolean(perms.sandbox)));
     if (canRunJobs) {
       tetoEnv.push(
@@ -2529,6 +2546,16 @@ export class CopilotBridge {
       },
       onLog: (msg) => this.log(`[${logLabel}] ${msg}`),
     });
+  }
+
+  /** True when stopping every Copilot process wouldn't cut anything off or lose a queued message. */
+  canRestartFully(): boolean {
+    const lanes: ExecutionLane[] = [...this.userRuntimes.values(), ...this.threads.runtimes.values()];
+    return (
+      this.isAllIdle() &&
+      lanes.every((lane) => !lane.deferred?.length) &&
+      Array.from(this.userRuntimes.values()).every((rt) => !rt.voiceFastBusy && !rt.voicePendingBatch)
+    );
   }
 
   private isAllIdle(): boolean {

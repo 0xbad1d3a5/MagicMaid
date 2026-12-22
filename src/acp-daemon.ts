@@ -13,7 +13,10 @@ import type {
   AcpWorkerSpec,
   AcpWorkerState,
 } from "./acp/acp-daemon-protocol.js";
+import { bearerToken, sameSecret } from "./access/chat-tokens.js";
+import { isLocalRequest } from "./access/local-api.js";
 import { loadConfig, redactToken } from "./config.js";
+import { crash, installCrashLog, listenWhenFree, receiveFromParent } from "./lifecycle.js";
 import {
   CopilotAcpClient,
   type AcpImageAttachment,
@@ -28,9 +31,17 @@ const MAX_DAEMON_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB (accommodates base64 i
 const ACKED_TURN_RETENTION_MS = 60_000;
 const UNACKED_TURN_MAX_AGE_MS = 30 * 60 * 1000;
 const STREAM_HEARTBEAT_MS = 30_000;
-const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const MAIN_RETURN_MS = 90_000;
 
 export interface StartAcpDaemonOptions {
+  /** Main Teto's token. Every request has to carry it. */
+  token: string;
+  /**
+   * Called when main Teto is gone: with a reason if it vanished, or null if it asked for a shutdown.
+   * Without this the manager doesn't watch for it (tests).
+   */
+  onMainGone?: (reason: string | null) => void;
+  mainReturnMs?: number;
   host?: string;
   port?: number;
   tokenProvider?: () => string | undefined;
@@ -75,18 +86,6 @@ interface TurnRecord {
 
 function defaultLog(message: string): void {
   process.stderr.write(`[magic-maid-acp-daemon] ${redactToken(message)}\n`);
-}
-
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) {
-    return true;
-  }
-  try {
-    const parsed = new URL(origin);
-    return LOCAL_HOSTNAMES.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -144,7 +143,7 @@ function writeNdjson(res: ServerResponse, event: AcpTurnStreamEvent): void {
 }
 
 export async function startAcpDaemonServer(
-  options: StartAcpDaemonOptions = {},
+  options: StartAcpDaemonOptions,
 ): Promise<RunningAcpDaemonServer> {
   const host = options.host?.trim() || process.env.COPILOT_BRIDGE_ACP_DAEMON_HOST?.trim() || DEFAULT_ACP_DAEMON_HOST;
   const rawPort = options.port ?? Number.parseInt(process.env.COPILOT_BRIDGE_ACP_DAEMON_PORT ?? "", 10);
@@ -315,15 +314,49 @@ export async function startAcpDaemonServer(
     turn.subscribers.clear();
   };
 
+  let mainLink: ServerResponse | null = null;
+  let mainWillReturn = false;
+  let mainTimer: ReturnType<typeof setTimeout> | null = null;
+  const expectMain = (reason: string): void => {
+    if (!options.onMainGone || closed) return;
+    if (mainTimer) clearTimeout(mainTimer);
+    mainTimer = setTimeout(() => options.onMainGone?.(reason), options.mainReturnMs ?? MAIN_RETURN_MS);
+  };
+
+  const attachMain = (res: ServerResponse): void => {
+    if (mainTimer) clearTimeout(mainTimer);
+    mainTimer = null;
+    mainWillReturn = false;
+    mainLink = res;
+    res.once("close", () => {
+      if (mainLink !== res) return;
+      mainLink = null;
+      if (closed) return;
+      if (mainWillReturn) expectMain("Main Teto didn't come back after a restart.");
+      else options.onMainGone?.("Main Teto stopped unexpectedly, so the Copilot manager stopped too.");
+    });
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.flushHeaders();
+  };
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!isAllowedOrigin(req.headers.origin)) {
-      sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
+    if (!isLocalRequest(req)) {
+      sendJson(res, 403, { error: "Only local requests are accepted." });
+      return;
+    }
+    if (!options.token || !sameSecret(bearerToken(req.headers.authorization) ?? "", options.token)) {
+      sendJson(res, 401, { error: "Only main Teto can use this." });
       return;
     }
 
     const method = (req.method ?? "GET").toUpperCase();
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
+
+    if (pathname === "/main/attach" && method === "GET") {
+      attachMain(res);
+      return;
+    }
 
     if (pathname === "/health" && method === "GET") {
       sendJson(res, 200, getHealth());
@@ -408,6 +441,13 @@ export async function startAcpDaemonServer(
       if (parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
         body = parsed.value as Record<string, unknown>;
       }
+    }
+
+    if (pathname === "/main/leave" && method === "POST") {
+      if (body.next === "replace") mainWillReturn = true;
+      sendJson(res, 200, { ok: true });
+      if (body.next === "shutdown") setImmediate(() => options.onMainGone?.(null));
+      return;
     }
 
     // POST /workers/ensure
@@ -654,13 +694,8 @@ export async function startAcpDaemonServer(
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(port, host, () => {
-      httpServer.off("error", reject);
-      resolve();
-    });
-  });
+  await listenWhenFree(httpServer, port, host);
+  expectMain("Main Teto never connected.");
 
   const addr = httpServer.address();
   const actualPort = addr && typeof addr !== "string" ? addr.port : port;
@@ -673,6 +708,7 @@ export async function startAcpDaemonServer(
     }
     closed = true;
     clearInterval(gcTimer);
+    if (mainTimer) clearTimeout(mainTimer);
     for (const turn of turns.values()) {
       turn.abortController.abort();
       for (const sub of Array.from(turn.subscribers)) {
@@ -722,17 +758,18 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  startAcpDaemonServer()
-    .then((running) => {
-      const shutdown = (sig: string) => {
-        defaultLog(`Received ${sig}; stopping ACP daemon...`);
-        void running.close().finally(() => process.exit(0));
-      };
-      process.once("SIGINT", () => shutdown("SIGINT"));
-      process.once("SIGTERM", () => shutdown("SIGTERM"));
-    })
-    .catch((err) => {
-      defaultLog(`Fatal ACP daemon error: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+  installCrashLog("Copilot manager");
+  void (async () => {
+    const start = await receiveFromParent<{ token: string }>(false);
+    if (!start?.token) {
+      throw new Error("Main Teto starts this process. Run dist/launch.js instead.");
+    }
+    const running = await startAcpDaemonServer({
+      token: start.token,
+      onMainGone: (reason) => {
+        void running.close().finally(() => (reason ? crash("Copilot manager", reason) : process.exit(0)));
+      },
     });
+    process.send!({ url: running.url }, () => process.disconnect?.());
+  })().catch((err) => crash("Copilot manager", `Couldn't start: ${err instanceof Error ? err.message : String(err)}`));
 }

@@ -1569,7 +1569,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
   it("uses auto only for scheduled thread runs with a missing or rejected model, then restores the preference", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-scheduled-acp-"));
-    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
     const { client, sent } = createFakeDiscordClient();
     const threadId = "910000000000000010";
     let typingCount = 0;
@@ -1580,7 +1580,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     });
     const statePath = path.join(tmpDir, "fake-acp-state.json");
     const config: CopilotBridgeConfig = {
-      enabled: true, mode: "acp", acpDaemonUrl: daemon.url, allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon",

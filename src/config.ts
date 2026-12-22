@@ -80,7 +80,9 @@ export type TokenSource = "env" | "dotenv" | "missing";
 export interface CopilotBridgeConfig {
   enabled: boolean;
   mode: CopilotBridgeMode;
+  /** The Copilot manager main Teto started. Set at runtime, not from settings. */
   acpDaemonUrl?: string;
+  acpDaemonToken?: string;
   allowedUserIds: string[];
   userRoles?: Record<string, UserRole>;
   channelIds: string[];
@@ -687,7 +689,6 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
   const copilotBridge: CopilotBridgeConfig = {
     enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
     mode: parseBridgeMode(readSetting("COPILOT_BRIDGE_MODE")),
-    acpDaemonUrl: readSetting("COPILOT_BRIDGE_ACP_DAEMON_URL")?.trim() || undefined,
     allowedUserIds,
     userRoles,
     channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),

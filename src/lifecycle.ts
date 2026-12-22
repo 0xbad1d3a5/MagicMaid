@@ -1,0 +1,438 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { promisify } from "node:util";
+import { ChatTokens } from "./access/chat-tokens.js";
+import { loadConfig, redactToken } from "./config.js";
+import { getProjectRoot, resolveDistEntrypoint } from "./paths.js";
+
+/**
+ * Main Teto (http.js) starts the Copilot manager (acp-daemon.js) and replaces itself for updates.
+ * Keys pass between these processes over Node's private IPC channel, never through arguments,
+ * environment variables or files.
+ *
+ * A crash is fatal by design: if either process disappears without saying so, the other one records it
+ * and stops too. Nothing restarts by itself.
+ */
+
+const READY_TIMEOUT_MS = 45_000;
+const MANAGER_START_TIMEOUT_MS = 30_000;
+const FULL_RESTART_WAIT_MS = 2 * 60 * 60_000;
+const MAX_LOG_BYTES = 10 * 1024 * 1024;
+/** Set for processes that wait for their keys on the IPC channel. Not a secret. */
+const START_MODE_VAR = "TETO_START_MODE";
+
+export type RestartMode = "quick" | "full";
+
+/** What a planned restart hands to the new process. Without a key it makes a new one. */
+interface Handover {
+  key?: string;
+  managerUrl?: string;
+  /** A full restart that was still waiting for chats to finish. */
+  fullRestartUntil?: number;
+}
+
+export interface TetoLifecycle {
+  /** Resolves once the restart is certain to happen; the process exits shortly after. */
+  restart(mode: RestartMode): Promise<{ message: string }>;
+}
+
+export interface MainServices {
+  tokens: ChatTokens;
+  manager: { url: string; token: string } | null;
+  lifecycle: TetoLifecycle;
+}
+
+export interface MainServer {
+  isIdle(): boolean;
+  close(): Promise<void>;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+function dataPath(name: string): string {
+  const dir = process.env.TETO_LOG_DIR || path.join(getProjectRoot(), ".data");
+  mkdirSync(dir, { recursive: true });
+  return path.join(dir, name);
+}
+
+function recordCrash(role: string, detail: string): void {
+  const line = `${new Date().toISOString()} [${role} pid=${process.pid}] ${redactToken(detail)}\n`;
+  process.stderr.write(line);
+  try {
+    appendFileSync(dataPath("crash.log"), line, "utf8");
+  } catch {
+    // The same line is in the process's error log.
+  }
+}
+
+/** Saves the reason for a crash. Node still exits afterwards. */
+export function installCrashLog(role: string): void {
+  process.on("uncaughtExceptionMonitor", (err, origin) => {
+    recordCrash(role, `${origin}: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  });
+}
+
+export function crash(role: string, reason: string): never {
+  recordCrash(role, reason);
+  process.exit(1);
+}
+
+function openLog(name: string): number {
+  const file = dataPath(name);
+  try {
+    if (statSync(file).size > MAX_LOG_BYTES) renameSync(file, `${file}.old`);
+  } catch {
+    // Missing, or still open in the process being replaced.
+  }
+  return openSync(file, "a");
+}
+
+/** Picks up settings changed in Windows since this process started. */
+async function currentEnvironment(): Promise<NodeJS.ProcessEnv> {
+  const env = { ...process.env };
+  if (process.platform !== "win32") return env;
+  const script =
+    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $u = @{}; " +
+    "[Environment]::GetEnvironmentVariables('User').GetEnumerator() | Where-Object { $_.Key -match '^(COPILOT_BRIDGE_|DISCORD_|COPILOT_GITHUB_TOKEN$|GH_TOKEN$)' } | ForEach-Object { $u[$_.Key] = $_.Value }; " +
+    "$u['Path'] = (@([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }) -join ';'; $u | ConvertTo-Json -Compress";
+  try {
+    const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true,
+      timeout: 20_000,
+    });
+    for (const [name, value] of Object.entries(JSON.parse(stdout) as Record<string, string>)) {
+      const existing = Object.keys(env).find((k) => k.toLowerCase() === name.toLowerCase());
+      if (value) env[existing ?? name] = value;
+    }
+  } catch (err) {
+    process.stderr.write(`Couldn't refresh Windows settings: ${errorText(err)}\n`);
+  }
+  return env;
+}
+
+/** Starts one of Teto's processes so that it outlives this one, with its output appended to a log. */
+function spawnDetached(script: string, log: string, env: NodeJS.ProcessEnv, withIpc: boolean): ChildProcess {
+  const fd = openLog(log);
+  try {
+    return spawn(process.execPath, [script], {
+      cwd: getProjectRoot(),
+      detached: true,
+      windowsHide: true,
+      env: withIpc ? { ...env, [START_MODE_VAR]: "ipc" } : env,
+      stdio: ["ignore", fd, fd, ...(withIpc ? (["ipc"] as const) : [])],
+    });
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** First message from a child that was just started, or why there wasn't one. */
+function firstMessage<T>(child: ChildProcess, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error("It took too long to start.")), timeoutMs);
+    const finish = (err: Error | null, value?: T) => {
+      clearTimeout(timer);
+      child.removeAllListeners("message");
+      child.removeAllListeners("exit");
+      child.removeAllListeners("error");
+      child.on("error", () => {});
+      if (err) reject(err);
+      else resolve(value as T);
+    };
+    child.once("message", (message) => finish(null, message as T));
+    child.once("exit", (code) => finish(new Error(`It exited with code ${code}.`)));
+    child.once("error", (err) => finish(err));
+  });
+}
+
+/** For the child side: waits for what the parent has to hand over. */
+export async function receiveFromParent<T>(ready: boolean): Promise<T | null> {
+  const viaIpc = process.env[START_MODE_VAR] === "ipc" && Boolean(process.send);
+  delete process.env[START_MODE_VAR];
+  if (!viaIpc) return null;
+  return new Promise<T>((resolve) => {
+    const orphaned = () => process.exit(1);
+    process.once("disconnect", orphaned);
+    process.once("message", (message) => {
+      process.off("disconnect", orphaned);
+      resolve(message as T);
+    });
+    if (ready) process.send!({ ready: true });
+  });
+}
+
+function logSince(name: string, offset: number): string {
+  try {
+    return redactToken(readFileSync(dataPath(name)).subarray(offset).toString("utf8")).trim().slice(-600);
+  } catch {
+    return "";
+  }
+}
+
+function logSize(name: string): number {
+  try {
+    return statSync(dataPath(name)).size;
+  } catch {
+    return 0;
+  }
+}
+
+async function startManager(token: string): Promise<string> {
+  const child = spawnDetached(resolveDistEntrypoint("acp-daemon.js"), "acp-daemon-stderr.log", process.env, true);
+  child.send({ token });
+  try {
+    const { url } = await firstMessage<{ url: string }>(child, MANAGER_START_TIMEOUT_MS);
+    child.disconnect();
+    child.unref();
+    return url;
+  } catch (err) {
+    child.kill();
+    throw new Error(`The Copilot manager didn't start. ${errorText(err)} See .data/acp-daemon-stderr.log.`);
+  }
+}
+
+/** The connection that lets main Teto and the manager notice when the other one is gone. */
+export class ManagerLink {
+  private request: http.ClientRequest | null = null;
+  private expected = false;
+
+  private constructor(
+    private readonly url: string,
+    private readonly token: string,
+  ) {}
+
+  static async open(url: string, token: string, onLost: () => void): Promise<ManagerLink> {
+    const link = new ManagerLink(url, token);
+    await new Promise<void>((resolve, reject) => {
+      const req = http.get(`${url}/main/attach`, { agent: false, headers: { authorization: `Bearer ${token}` } }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`The Copilot manager refused the connection (${res.statusCode}).`));
+          return;
+        }
+        res.on("error", () => {});
+        res.on("close", () => {
+          if (!link.expected) onLost();
+        });
+        res.resume();
+        resolve();
+      });
+      req.on("error", reject);
+      link.request = req;
+    });
+    return link;
+  }
+
+  /** Tells the manager that this process is about to go away on purpose. */
+  async leave(next: "replace" | "shutdown"): Promise<void> {
+    this.expected = true;
+    const res = await fetch(`${this.url}/main/leave`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ next }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`The Copilot manager answered ${res.status}.`);
+  }
+
+  close(): void {
+    this.expected = true;
+    this.request?.destroy();
+  }
+}
+
+/** Listens, waiting up to 20 seconds for a process that is being replaced to let go of the port. */
+export async function listenWhenFree(server: http.Server, port: number, host: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE" || attempt >= 40) throw err;
+      await sleep(500);
+    }
+  }
+}
+
+function isPortFree(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = http.createServer();
+    probe.once("error", () => resolve(false));
+    probe.listen(port, host, () => probe.close(() => resolve(true)));
+  });
+}
+
+/** Runs main Teto until it is told to stop, replaced by an update, or crashes. */
+export async function runMain(start: (services: MainServices) => Promise<MainServer>): Promise<void> {
+  installCrashLog("main Teto");
+  // Loading the settings before saying "ready" keeps a broken update from replacing a working Teto.
+  const config = loadConfig();
+  const usesManager = config.copilotBridge.enabled && config.copilotBridge.mode === "acp";
+  if (usesManager) await import("./acp-daemon.js");
+  const handover = await receiveFromParent<Handover>(true);
+  if (handover) process.disconnect();
+  else if (!(await isPortFree(config.httpHost, config.httpPort))) {
+    throw new Error(`Teto is already running on port ${config.httpPort}.`);
+  }
+
+  const log = (message: string) => process.stderr.write(`[teto] ${redactToken(message)}\n`);
+  const key = handover?.key ? Buffer.from(handover.key, "base64") : randomBytes(32);
+  const tokens = new ChatTokens(key);
+
+  let link: ManagerLink | null = null;
+  let manager: MainServices["manager"] = null;
+  if (usesManager) {
+    const token = tokens.issueService("manager");
+    const url = handover?.managerUrl ?? (await startManager(token));
+    manager = { url, token };
+    link = await ManagerLink.open(url, token, () => crash("main Teto", "The Copilot manager stopped unexpectedly, so Teto stopped too."));
+  }
+
+  let server!: MainServer;
+  let committing = false;
+  let fullRestartUntil = 0;
+
+  const prepareReplacement = async (): Promise<ChildProcess> => {
+    const env = await currentEnvironment();
+    const offset = logSize("http-stderr.log");
+    const child = spawnDetached(process.argv[1], "http-stderr.log", env, true);
+    try {
+      await firstMessage(child, READY_TIMEOUT_MS);
+      return child;
+    } catch (err) {
+      child.kill();
+      const output = logSince("http-stderr.log", offset);
+      throw new Error(`The new version didn't start, so nothing changed. ${errorText(err)}${output ? `\n${output}` : ""}`);
+    }
+  };
+
+  /** From here on there is no way back: anything that goes wrong is a crash. */
+  const switchTo = async (child: ChildProcess, mode: RestartMode): Promise<void> => {
+    committing = true;
+    try {
+      log(`Restarting (${mode})...`);
+      if (mode === "quick") await link?.leave("replace");
+      await Promise.race([server.close(), sleep(20_000)]);
+      if (mode === "full") await link?.leave("shutdown");
+      link?.close();
+      const next: Handover =
+        mode === "full"
+          ? {}
+          : { key: key.toString("base64"), managerUrl: manager?.url, ...(fullRestartUntil ? { fullRestartUntil } : {}) };
+      await new Promise<void>((resolve, reject) => {
+        // The new process hangs up once it has the message.
+        child.once("disconnect", resolve);
+        setTimeout(() => reject(new Error("The new process didn't take over.")), 10_000);
+        child.send(next, (err) => err && reject(err));
+      });
+      child.unref();
+      process.exit(0);
+    } catch (err) {
+      child.kill();
+      crash("main Teto", `A ${mode} restart failed halfway: ${errorText(err)}`);
+    }
+  };
+
+  const isQuiet = async () => !committing && server.isIdle() && (await sleep(1_500), !committing && server.isIdle());
+
+  const restartWhenIdle = async (): Promise<void> => {
+    while (!(await isQuiet())) {
+      if (Date.now() > fullRestartUntil) {
+        fullRestartUntil = 0;
+        log("Gave up on the full restart: chats stayed busy.");
+        return;
+      }
+      await sleep(1_000);
+    }
+    try {
+      const child = await prepareReplacement();
+      if (!committing && server.isIdle()) await switchTo(child, "full");
+      else {
+        child.kill();
+        return restartWhenIdle();
+      }
+    } catch (err) {
+      fullRestartUntil = 0;
+      log(`Full restart cancelled: ${errorText(err)}`);
+    }
+  };
+
+  const lifecycle: TetoLifecycle = {
+    async restart(mode) {
+      if (committing) throw new Error("Teto is already restarting.");
+      if (mode === "full") {
+        if (fullRestartUntil) return { message: "A full restart is already waiting for every chat to finish." };
+        // Fail now rather than in two hours if the build is broken.
+        (await prepareReplacement()).kill();
+        fullRestartUntil = Date.now() + FULL_RESTART_WAIT_MS;
+        void restartWhenIdle();
+        return { message: "Full restart queued. It happens when no chat is busy, and gives up after 2 hours." };
+      }
+      committing = true;
+      let child: ChildProcess;
+      try {
+        child = await prepareReplacement();
+      } catch (err) {
+        committing = false;
+        throw err;
+      }
+      // Leaves time for this answer to be delivered first.
+      setTimeout(() => void switchTo(child, "quick"), 2_000);
+      return { message: "Restarting now. Replies in progress continue." };
+    },
+  };
+
+  server = await start({ tokens, manager, lifecycle });
+  if (handover?.fullRestartUntil) {
+    fullRestartUntil = handover.fullRestartUntil;
+    void restartWhenIdle();
+  }
+
+  const stop = (signal: string) => {
+    if (committing) return;
+    committing = true;
+    log(`Received ${signal}; stopping.`);
+    void (async () => {
+      await Promise.race([server.close(), sleep(30_000)]);
+      await link?.leave("shutdown").catch(() => {});
+      process.exit(0);
+    })();
+  };
+  process.once("SIGINT", () => stop("SIGINT"));
+  process.once("SIGTERM", () => stop("SIGTERM"));
+}
+
+/** Starts main Teto in the background and waits until it answers. */
+export async function launchMain(): Promise<void> {
+  const config = loadConfig();
+  if (!(await isPortFree(config.httpHost, config.httpPort))) {
+    throw new Error(`Teto is already running on port ${config.httpPort}.`);
+  }
+  const offset = logSize("http-stderr.log");
+  const child = spawnDetached(resolveDistEntrypoint("http.js"), "http-stderr.log", process.env, false);
+  let exitCode: number | null | undefined;
+  child.once("exit", (code) => (exitCode = code));
+  child.once("error", () => (exitCode = null));
+  for (let i = 0; i < 120; i++) {
+    await sleep(500);
+    if (exitCode !== undefined) {
+      throw new Error(`Teto didn't start (exit code ${exitCode}).\n${logSince("http-stderr.log", offset)}`);
+    }
+    const up = await fetch(`http://${config.httpHost}:${config.httpPort}/health`, { signal: AbortSignal.timeout(2_000) }).then((r) => r.ok, () => false);
+    if (up) {
+      child.unref();
+      return;
+    }
+  }
+  throw new Error("Teto started but isn't answering. See .data/http-stderr.log.");
+}

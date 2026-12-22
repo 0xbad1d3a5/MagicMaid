@@ -202,7 +202,7 @@ function makeEvent(id: string, content: string, channelId = CHANNEL_ID): Discord
 describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
   it("keeps in-flight turns alive across CopilotBridge restart and delivers replies whether finished during restart or still running", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-daemon-"));
-    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
     try {
       const cliPath = writeMockAcpScript(tmpDir);
       const { client, sent, deleted } = createFakeDiscordClient();
@@ -210,7 +210,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const makeConfig = (): CopilotBridgeConfig => ({
         enabled: true,
         mode: "acp",
-        acpDaemonUrl: daemon.url,
+        acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -355,7 +355,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
   it("warmUp() reattaches running daemon turns before cleaning stranded progress messages (no 404 race)", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-warmup-"));
-    const daemon = await startAcpDaemonServer({ host: "127.0.0.1", port: 0, onLog: () => {} });
+    const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
     try {
       const cliPath = writeMockAcpScript(tmpDir);
       const { client, sent, edited, deleted } = createFakeDiscordClient();
@@ -364,7 +364,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const makeConfig = (): CopilotBridgeConfig => ({
         enabled: true,
         mode: "acp",
-        acpDaemonUrl: daemon.url,
+        acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,

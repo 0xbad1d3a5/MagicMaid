@@ -17,8 +17,11 @@ import { DiscordClient } from "./discord/discord.js";
 import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
 import { bearerToken } from "./access/chat-tokens.js";
-import { can } from "./access/policy.js";
+import { isAdminCaller, isLocalRequest, refuseRoute, type ApiCaller } from "./access/local-api.js";
+import { can, type Actor } from "./access/policy.js";
 import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/server.js";
+import { crash, listenWhenFree, runMain, type MainServices } from "./lifecycle.js";
+import { LolTracker } from "./lol-tracker.js";
 import { StatusDashboard } from "./dashboard/status-dashboard.js";
 import {
   Scheduler,
@@ -29,7 +32,6 @@ import {
 } from "./scheduler/scheduler.js";
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
-const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export interface StartHttpServerOptions {
   config?: DiscordMcpConfig;
@@ -41,6 +43,8 @@ export interface StartHttpServerOptions {
   cliRunner?: CopilotCliRunner;
   webSocketFactory?: WebSocketFactory;
   onLog?: (message: string) => void;
+  /** Set when this is the real main Teto; without it there is no manager and no restarting. */
+  services?: MainServices;
 }
 
 export interface RunningDiscordHttpServer {
@@ -61,6 +65,7 @@ export interface RunningDiscordHttpServer {
 interface SessionEntry {
   server: McpServer;
   transport: StreamableHTTPServerTransport;
+  userId: string;
 }
 
 function defaultLog(message: string): void {
@@ -77,18 +82,6 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     "cache-control": "no-store",
   });
   res.end(serialized);
-}
-
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) {
-    return true;
-  }
-  try {
-    const parsed = new URL(origin);
-    return LOCAL_HOSTNAMES.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; value: unknown } | { ok: false; status: number; message: string }> {
@@ -123,7 +116,18 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; value: un
 export async function startDiscordHttpServer(
   options: StartHttpServerOptions = {},
 ): Promise<RunningDiscordHttpServer> {
-  const config = options.config ?? loadConfig();
+  const settings = options.config ?? loadConfig();
+  const { services } = options;
+  const config: DiscordMcpConfig = services?.manager
+    ? {
+        ...settings,
+        copilotBridge: {
+          ...settings.copilotBridge,
+          acpDaemonUrl: services.manager.url,
+          acpDaemonToken: services.manager.token,
+        },
+      }
+    : settings;
   const log = options.onLog ?? defaultLog;
   const startedAtMs = Date.now();
 
@@ -152,6 +156,7 @@ export async function startDiscordHttpServer(
       config: config.copilotBridge,
       client,
       tokenProvider,
+      tokens: services?.tokens,
       cliRunner: options.cliRunner,
       onLog: log,
     });
@@ -177,6 +182,8 @@ export async function startDiscordHttpServer(
       onLog: log,
     });
   copilotBridge.attachScheduler(scheduler);
+  if (services) copilotBridge.attachLifecycle(services.lifecycle);
+  const lolTracker = services ? new LolTracker(services.tokens) : undefined;
 
   let statusDashboard: StatusDashboard | null = null;
   let visionRelay: VisionRelayManager | null = null;
@@ -522,6 +529,7 @@ export async function startDiscordHttpServer(
         getBotRoleIds: (gid) => gateway.getBotRoleIds(gid),
       },
       acpDaemonUrl: config.copilotBridge.acpDaemonUrl ?? null,
+      acpDaemonToken: config.copilotBridge.acpDaemonToken ?? null,
       asrHealthUrl,
       elvenreaderPingUrl,
       gpuQueueStatusUrl: "http://10.0.1.4:7777/queue/api/status",
@@ -531,16 +539,7 @@ export async function startDiscordHttpServer(
     });
   }
 
-  const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!isAllowedOrigin(req.headers.origin)) {
-      sendJson(res, 403, {
-        jsonrpc: "2.0",
-        error: { code: -32000, message: "Forbidden: non-local Origin header." },
-        id: null,
-      });
-      return;
-    }
-
+  const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     if (method !== "POST" && method !== "GET" && method !== "DELETE") {
       res.setHeader("Allow", "GET, POST, DELETE");
@@ -571,7 +570,7 @@ export async function startDiscordHttpServer(
 
     if (sessionId) {
       const existing = sessions.get(sessionId);
-      if (!existing) {
+      if (!existing || existing.userId !== actor.userId) {
         sendJson(res, 404, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "Session not found" },
@@ -591,12 +590,14 @@ export async function startDiscordHttpServer(
         voiceManager,
         voiceGateway: gateway,
         scheduler,
-        getPrimaryAdminUserId: () => copilotBridge.getPrimaryAdminUserId(),
+        actor,
+        lifecycle: services?.lifecycle,
+        lolTracker,
       });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (newSessionId) => {
-          sessions.set(newSessionId, { server, transport });
+          sessions.set(newSessionId, { server, transport, userId: actor.userId });
         },
         onsessionclosed: (closedSessionId) => {
           sessions.delete(closedSessionId);
@@ -621,13 +622,43 @@ export async function startDiscordHttpServer(
     });
   };
 
-  const httpServer = createServer((req, res) => {
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  const identifyCaller = (req: IncomingMessage): ApiCaller | null => {
+    const token = bearerToken(req.headers.authorization);
+    if (services?.tokens.verifyService("lol-tracker", token)) return { kind: "lol-tracker" };
+    const actor = copilotBridge.actorForToken(token);
+    return actor && { kind: "chat", actor };
+  };
+
+  const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
+    if (!isLocalRequest(req)) {
+      sendJson(res, 403, { error: "Only local requests are accepted." });
+      return;
+    }
+    const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
+    const caller = identifyCaller(req);
+    const refusal = refuseRoute(pathname, caller);
+    if (refusal) {
+      sendJson(res, refusal.status, { error: refusal.error });
+      return;
+    }
+
+    if (pathname === "/tracker/claim" && req.method === "POST") {
+      void readJsonBody(req).then((body) => {
+        const code = body.ok && body.value && typeof body.value === "object" ? (body.value as { code?: unknown }).code : null;
+        const token = lolTracker?.claim(code);
+        sendJson(res, token ? 200 : 401, token ? { token } : { error: "That code is wrong, used or expired." });
+      }, () => sendJson(res, 400, { error: "Unreadable request." }));
+      return;
+    }
 
     if (pathname === "/health") {
       if ((req.method ?? "GET").toUpperCase() !== "GET") {
         res.setHeader("Allow", "GET");
         sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      if (!isAdminCaller(caller)) {
+        sendJson(res, 200, { status: "ok" });
         return;
       }
       sendJson(res, 200, {
@@ -651,8 +682,8 @@ export async function startDiscordHttpServer(
       return;
     }
 
-    if (pathname === "/mcp") {
-      handleMcpRequest(req, res).catch((err) => {
+    if (pathname === "/mcp" && caller?.kind === "chat") {
+      handleMcpRequest(req, res, caller.actor).catch((err) => {
         log(`Unhandled /mcp request error: ${err instanceof Error ? err.message : String(err)}`);
         sendJson(res, 500, {
           jsonrpc: "2.0",
@@ -664,15 +695,7 @@ export async function startDiscordHttpServer(
     }
 
     if (pathname.startsWith("/voice/")) {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
       const method = (req.method ?? "GET").toUpperCase();
-      if (pathname === "/voice/status" && method === "GET") {
-        sendJson(res, 200, voiceManager.getStatus());
-        return;
-      }
       if (method !== "POST") {
         res.setHeader("Allow", "POST");
         sendJson(res, 405, { error: "Method not allowed" });
@@ -702,27 +725,6 @@ export async function startDiscordHttpServer(
           sendJson(res, 400, { error: "Valid guild_id is required." });
           return;
         }
-        if (pathname === "/voice/join") {
-          const channelId = typeof body.channel_id === "string" ? body.channel_id.trim() : "";
-          const textChannelId =
-            typeof body.text_channel_id === "string" ? body.text_channel_id.trim() : "";
-          if (!/^\d{17,22}$/.test(channelId) || !/^\d{17,22}$/.test(textChannelId)) {
-            sendJson(res, 400, { error: "Valid channel_id and text_channel_id are required." });
-            return;
-          }
-          const status = await voiceManager.join({
-            guildId,
-            channelId,
-            textChannelId,
-            adapterCreator: gateway.getVoiceAdapterCreator(guildId),
-          });
-          sendJson(res, 200, status);
-          return;
-        }
-        if (pathname === "/voice/leave") {
-          sendJson(res, 200, { guild_id: guildId, disconnected: voiceManager.leave(guildId) });
-          return;
-        }
         if (pathname === "/voice/speak") {
           const text = typeof body.text === "string" ? body.text.trim() : "";
           if (!text) {
@@ -743,10 +745,6 @@ export async function startDiscordHttpServer(
     }
 
     if (pathname.startsWith("/jobs/")) {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
       if ((req.method ?? "GET").toUpperCase() !== "POST") {
         res.setHeader("Allow", "POST");
         sendJson(res, 405, { error: "Method not allowed" });
@@ -770,17 +768,10 @@ export async function startDiscordHttpServer(
     }
 
     if (pathname === "/schedules" || pathname.startsWith("/schedules/")) {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
       const reqUrl = new URL(req.url ?? "/schedules", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();
-      const actor = copilotBridge.actorForToken(bearerToken(req.headers.authorization));
-      if (!actor) {
-        sendJson(res, 401, { error: "A valid chat token is required." });
-        return;
-      }
+      if (caller?.kind !== "chat") return;
+      const { actor } = caller;
 
       const handleScheduleError = (err: unknown): void => {
         const msg = redactToken(err instanceof Error ? err.message : String(err));
@@ -864,40 +855,7 @@ export async function startDiscordHttpServer(
       return;
     }
 
-    if (pathname === "/status/refresh") {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
-      if ((req.method ?? "GET").toUpperCase() !== "POST") {
-        res.setHeader("Allow", "POST");
-        sendJson(res, 405, { error: "Method not allowed" });
-        return;
-      }
-      if (!statusDashboard) {
-        sendJson(res, 404, { error: "Status dashboard is not configured." });
-        return;
-      }
-      void statusDashboard
-        .refresh(true)
-        .then(() => {
-          sendJson(res, 200, {
-            ok: true,
-            channel_id: statusDashboard!.channelId,
-            message_id: statusDashboard!.currentStatusMessageId,
-          });
-        })
-        .catch((err) => {
-          sendJson(res, 500, { error: redactToken(err instanceof Error ? err.message : String(err)) });
-        });
-      return;
-    }
-
     if (pathname === "/messages/send") {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
       if ((req.method ?? "GET").toUpperCase() !== "POST") {
         res.setHeader("Allow", "POST");
         sendJson(res, 405, { error: "Method not allowed" });
@@ -938,118 +896,20 @@ export async function startDiscordHttpServer(
       return;
     }
 
-    if (pathname === "/bridge/handoff") {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
-      if ((req.method ?? "GET").toUpperCase() !== "POST") {
-        res.setHeader("Allow", "POST");
-        sendJson(res, 405, { error: "Method not allowed" });
-        return;
-      }
-      (async () => {
-        const bodyResult = await readJsonBody(req);
-        if (!bodyResult.ok) {
-          sendJson(res, bodyResult.status, { error: bodyResult.message });
-          return;
-        }
-        const body = (bodyResult.value ?? {}) as Record<string, unknown>;
-        const threadId = typeof body.thread_id === "string" ? body.thread_id.trim() : "";
-        if (!/^\d{17,22}$/.test(threadId)) {
-          sendJson(res, 400, { error: "Valid thread_id is required." });
-          return;
-        }
-        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-        if (!prompt || prompt.length > 16000) {
-          sendJson(res, 400, { error: "Non-empty prompt (<= 16000 chars) is required." });
-          return;
-        }
-        const ownerUserId = typeof body.owner_user_id === "string" ? body.owner_user_id.trim() : "";
-        if (!/^\d{17,22}$/.test(ownerUserId)) {
-          sendJson(res, 400, { error: "owner_user_id (the thread owner's Discord user ID) is required." });
-          return;
-        }
-        const sourceLabel =
-          typeof body.source_label === "string" && body.source_label.trim()
-            ? body.source_label.trim().slice(0, 80)
-            : undefined;
-        const summary =
-          typeof body.summary === "string" && body.summary.trim()
-            ? body.summary.trim().slice(0, 400)
-            : undefined;
-        const result = await copilotBridge.handoffToThread({
-          ownerUserId,
-          threadId,
-          prompt,
-          sourceLabel,
-          summary,
-        });
-        sendJson(res, 200, result);
-      })().catch((err) => {
-        const msg = redactToken(err instanceof Error ? err.message : String(err));
-        const status = /Unknown thread session/i.test(msg)
-          ? 404
-          : /not configured|cannot hand off/i.test(msg)
-            ? 403
-            : /queue is full/i.test(msg)
-              ? 429
-              : 500;
-        sendJson(res, status, { error: msg });
-      });
-      return;
-    }
+    sendJson(res, 404, { error: "Not found" });
+  };
 
-    if (pathname === "/admin/shutdown") {
-      if (!isAllowedOrigin(req.headers.origin)) {
-        sendJson(res, 403, { error: "Forbidden: non-local Origin header." });
-        return;
-      }
-      if ((req.method ?? "GET").toUpperCase() !== "POST") {
-        res.setHeader("Allow", "POST");
-        sendJson(res, 405, { error: "Method not allowed" });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        shutting_down: true,
-        acp_daemon_enabled: copilotBridge.getStatus().acp_daemon.enabled,
-      });
-      setTimeout(() => {
-        log("Received /admin/shutdown; detaching cleanly and exiting...");
-        void close({ drainTimeoutMs: 0 }).finally(() => {
-          if (isExecutedDirectly()) {
-            process.exit(0);
-          }
-        });
-      }, 25);
-      return;
+  // An error that escapes here would stop Teto, so a malformed request must never get that far.
+  const httpServer = createServer((req, res) => {
+    try {
+      handleRequest(req, res);
+    } catch (err) {
+      log(`Bad request: ${err instanceof Error ? err.message : String(err)}`);
+      sendJson(res, 400, { error: "Bad request" });
     }
-
-    sendJson(res, 404, {
-      error: "Not found",
-      endpoints: [
-        "/mcp",
-        "/health",
-        "/schedules",
-        "/messages/send",
-        "/bridge/handoff",
-        "/voice/status",
-        "/voice/join",
-        "/voice/leave",
-        "/voice/speak",
-        "/admin/shutdown",
-      ],
-    });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(config.httpPort, config.httpHost, () => {
-      httpServer.off("error", reject);
-      resolve();
-    });
-  });
+  await listenWhenFree(httpServer, config.httpPort, config.httpHost);
 
   const addr = httpServer.address();
   const actualPort = addr && typeof addr !== "string" ? addr.port : config.httpPort;
@@ -1226,17 +1086,11 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  startDiscordHttpServer()
-    .then((running) => {
-      const shutdown = (signal: string) => {
-        defaultLog(`Received ${signal}; draining active turns and shutting down cleanly...`);
-        void running.close({ drainTimeoutMs: 30_000 }).finally(() => process.exit(0));
-      };
-      process.once("SIGINT", () => shutdown("SIGINT"));
-      process.once("SIGTERM", () => shutdown("SIGTERM"));
-    })
-    .catch((err) => {
-      defaultLog(`Fatal startup error: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
-      process.exit(1);
-    });
+  runMain(async (services) => {
+    const running = await startDiscordHttpServer({ services });
+    return {
+      isIdle: () => running.copilotBridge.canRestartFully(),
+      close: () => running.close({ drainTimeoutMs: 0 }),
+    };
+  }).catch((err) => crash("main Teto", `Couldn't start: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`));
 }

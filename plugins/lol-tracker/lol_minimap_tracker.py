@@ -34,6 +34,24 @@ DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
 TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
 MAGIC_MAID_URL = os.environ.get("MAGIC_MAID_URL", "http://127.0.0.1:3847").rstrip("/")
 
+# Given by Teto when it starts the tracker. Kept in memory only.
+TETO_TOKEN = ""
+
+
+def claim_token(code: str) -> str:
+    req = urllib.request.Request(
+        f"{MAGIC_MAID_URL}/tracker/claim",
+        data=json.dumps({"code": code}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())["token"]
+
+
+def teto_headers() -> dict[str, str]:
+    return {"Content-Type": "application/json", "Authorization": f"Bearer {TETO_TOKEN}"}
+
+
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
@@ -574,7 +592,7 @@ class LiveAnnouncer:
             req = urllib.request.Request(
                 f"{MAGIC_MAID_URL}/voice/prewarm",
                 data=json.dumps({"texts": phrases}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=teto_headers(),
             )
             with urllib.request.urlopen(req, timeout=10) as r:
                 resp = r.read().decode("utf-8", errors="ignore")
@@ -621,10 +639,12 @@ class LiveAnnouncer:
                         "POST",
                         "/voice/speak",
                         body=payload,
-                        headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                        headers={**teto_headers(), "Connection": "keep-alive"},
                     )
                     resp = self._http_conn.getresponse()
                     resp.read()
+                    if resp.status == 401:
+                        self.log("Teto no longer accepts this tracker's token. Start the tracker again from Discord.")
                     return
                 except Exception as exc:
                     try:
@@ -645,7 +665,7 @@ class LiveAnnouncer:
                     "content": content,
                     "silent": True,
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=teto_headers(),
             )
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
@@ -1133,7 +1153,13 @@ def main() -> None:
     p.add_argument("--roster", default=None, help="Optional pre-locked roster, e.g. 'SELF:Jinx;BLUE:Ahri,Thresh;RED:Lux,Caitlyn'.")
     p.add_argument("--guild-id", default="100000000000000001", help="Discord guild ID for voice announcements.")
     p.add_argument("--channel-id", default="100000000000000002", help="Discord channel ID for chat announcements.")
+    p.add_argument("--claim-code", default=None, help="One-time code from Teto. Announcements need it, so start the tracker from Discord.")
     args = p.parse_args()
+    if args.announce_voice or args.announce_chat:
+        if not args.claim_code:
+            p.error("Announcements only work when Teto starts the tracker. Ask Teto in Discord to start it.")
+        global TETO_TOKEN
+        TETO_TOKEN = claim_token(args.claim_code)
     if args.data_dir:
         global DATA_DIR, DDRAGON_DIR, TRACKER_DIR
         DATA_DIR = os.path.abspath(args.data_dir)

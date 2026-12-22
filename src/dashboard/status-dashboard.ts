@@ -102,6 +102,7 @@ export interface StatusDashboardOptions {
   client: StatusDashboardDiscordClient;
   providers: StatusDashboardProviders;
   acpDaemonUrl?: string | null;
+  acpDaemonToken?: string | null;
   asrHealthUrl?: string | null;
   elvenreaderPingUrl?: string | null;
   gpuQueueStatusUrl?: string | null;
@@ -265,6 +266,7 @@ export class StatusDashboard {
   private readonly client: StatusDashboardDiscordClient;
   private readonly providers: StatusDashboardProviders;
   private readonly acpDaemonUrl: string | null;
+  private readonly acpDaemonToken: string;
   private readonly asrHealthUrl: string | null;
   private readonly elvenreaderPingUrl: string | null;
   private readonly gpuQueueStatusUrl: string | null;
@@ -310,6 +312,7 @@ export class StatusDashboard {
     this.client = options.client;
     this.providers = options.providers;
     this.acpDaemonUrl = options.acpDaemonUrl?.trim().replace(/\/+$/, "") || null;
+    this.acpDaemonToken = options.acpDaemonToken ?? "";
     this.asrHealthUrl = options.asrHealthUrl?.trim() || null;
     this.elvenreaderPingUrl = options.elvenreaderPingUrl?.trim() || null;
     this.gpuQueueStatusUrl = options.gpuQueueStatusUrl?.trim() || null;
@@ -733,7 +736,8 @@ export class StatusDashboard {
     this.activeWindow = window;
     try {
       const [daemon, asr, tts, gpu, models, { usage, chart }] = await Promise.all([
-        window.probe("ACP daemon", this.acpDaemonUrl && `${this.acpDaemonUrl}/health`, daemonHealth, this.fetchFn),
+        window.probe("ACP daemon", this.acpDaemonUrl && `${this.acpDaemonUrl}/health`, daemonHealth, (input, init) =>
+          this.fetchFn(input, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${this.acpDaemonToken}` } })),
         window.probe("ASR", this.asrHealthUrl, asrHealth, this.fetchFn),
         window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
         window.probe("GPU server", this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),

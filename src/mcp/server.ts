@@ -9,6 +9,9 @@ import type { BridgeVoiceGateway, CopilotBridgeStatus } from "../bridge/copilot-
 import { DiscordClient, MAX_MESSAGE_LENGTH } from "../discord/discord.js";
 import type { EventRingBuffer } from "../discord/events.js";
 import type { GatewayStatus } from "../discord/gateway.js";
+import type { Actor } from "../access/policy.js";
+import type { TetoLifecycle } from "../lifecycle.js";
+import type { LolTracker } from "../lol-tracker.js";
 import type { Scheduler } from "../scheduler/scheduler.js";
 
 const MAX_MCP_UPLOAD_FILES = 10;
@@ -34,6 +37,8 @@ function guessUploadContentType(filename: string): string {
 
 export const SERVER_NAME = "magic-maid";
 export const SERVER_VERSION = "1.0.0";
+/** The name Copilot sees, which prefixes the tool names (`discord-send_message`). */
+export const DISCORD_MCP_SERVER_NAME = "discord";
 
 export interface DiscordMcpServerOptions {
   eventStore?: EventRingBuffer;
@@ -42,11 +47,21 @@ export interface DiscordMcpServerOptions {
   };
   copilotBridge?: {
     getStatus(): CopilotBridgeStatus;
+    handoffToThread(params: {
+      ownerUserId: string;
+      threadId: string;
+      prompt: string;
+      sourceLabel?: string;
+      summary?: string;
+    }): Promise<{ thread_id: string; anchor_message_id: string; queued: true }>;
   };
+  /** The admin whose chat is connected. Schedules, handoffs and restarts need one. */
+  actor?: Actor;
+  lifecycle?: TetoLifecycle | null;
+  lolTracker?: LolTracker;
   voiceManager?: DiscordVoiceManager;
   voiceGateway?: BridgeVoiceGateway;
   scheduler?: Scheduler;
-  getPrimaryAdminUserId?: () => string | null;
 }
 
 const snowflakeSchema = z
@@ -78,7 +93,7 @@ function toErrorResult(err: unknown): CallToolResult {
   };
 }
 
-async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
+async function runTool<T>(fn: () => Promise<T>): Promise<CallToolResult> {
   try {
     const result = await fn();
     return toSuccessResult(result);
@@ -560,17 +575,66 @@ export function createDiscordMcpServer(
     );
   }
 
-  if (options.scheduler) {
-    const scheduler = options.scheduler;
-    const resolveAdminActor = (requestedOwner?: string) => {
-      const userId = options.getPrimaryAdminUserId?.() ?? requestedOwner?.trim() ?? "";
-      if (!userId) {
-        throw new Error(
-          "No configured bridge admin user ID found. Pass `owner_user_id` or configure COPILOT_BRIDGE_USER_ROLES.",
-        );
-      }
-      return { userId, role: "admin" as const };
-    };
+  if (options.actor && options.copilotBridge) {
+    const { actor, copilotBridge } = options;
+    server.registerTool(
+      "handoff_to_thread",
+      {
+        title: "Hand Off to Thread",
+        description:
+          "Queue a prompt in another Teto thread, which has its own Copilot session. Include everything that session needs, since it can't see this chat. Only use this when the user asks for work to be handed off or queued in a thread.",
+        inputSchema: {
+          thread_id: snowflakeSchema.describe("Thread to hand the work to."),
+          prompt: z.string().trim().min(1).max(16_000).describe("Self-contained prompt for the thread's session."),
+          summary: z.string().trim().max(400).optional().describe("Short preview shown in the thread."),
+          source_label: z.string().trim().max(80).optional().describe("Where this comes from, e.g. 'main chat'."),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async ({ thread_id, prompt, summary, source_label }) =>
+        runTool(() =>
+          copilotBridge.handoffToThread({
+            ownerUserId: actor.userId,
+            threadId: thread_id,
+            prompt,
+            summary,
+            sourceLabel: source_label,
+          }),
+        ),
+    );
+  }
+
+  if (options.actor && options.lifecycle) {
+    const lifecycle = options.lifecycle;
+    server.registerTool(
+      "restart_teto",
+      {
+        title: "Restart Teto",
+        description:
+          "Restart Teto to load a new build. 'quick' replaces the main process within seconds and keeps every reply in progress, including this one. 'full' also restarts all Copilot processes and changes the key; it waits until no chat is busy (including this one), so end your turn afterwards. Use 'full' only when worker flags, worker environment, or acp-daemon code changed. If the new build can't load, nothing is restarted and the error is returned. This is the only way to restart Teto from a chat; never stop its processes yourself.",
+        inputSchema: { mode: z.enum(["quick", "full"]) },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      },
+      async ({ mode }) => runTool(() => lifecycle.restart(mode)),
+    );
+  }
+
+  if (options.actor && options.lolTracker) {
+    const tracker = options.lolTracker;
+    server.registerTool(
+      "lol_tracker",
+      {
+        title: "LoL Tracker",
+        description: "Start or stop the League of Legends minimap tracker on the signed-in Windows desktop.",
+        inputSchema: { action: z.enum(["start", "stop"]) },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      },
+      async ({ action }) => runTool<unknown>(async () => (action === "start" ? tracker.start() : tracker.stop())),
+    );
+  }
+
+  if (options.scheduler && options.actor) {
+    const { scheduler, actor } = options;
 
     server.registerTool(
       "schedule_create",
@@ -683,7 +747,7 @@ export function createDiscordMcpServer(
               owner_user_id,
               guild_id,
             },
-            resolveAdminActor(owner_user_id),
+            actor,
           ),
         ),
     );
@@ -707,7 +771,7 @@ export function createDiscordMcpServer(
       },
       async ({ owner_user_id, channel_id }) =>
         runTool(async () => {
-          const tasks = scheduler.listTasks(resolveAdminActor(owner_user_id), {
+          const tasks = scheduler.listTasks(actor, {
             owner_user_id,
             channel_id,
           });
@@ -731,7 +795,7 @@ export function createDiscordMcpServer(
           openWorldHint: false,
         },
       },
-      async ({ id }) => runTool(async () => scheduler.deleteTask(id, resolveAdminActor())),
+      async ({ id }) => runTool(async () => scheduler.deleteTask(id, actor)),
     );
 
     server.registerTool(
@@ -749,7 +813,7 @@ export function createDiscordMcpServer(
           openWorldHint: true,
         },
       },
-      async ({ id }) => runTool(() => scheduler.runTaskNow(id, resolveAdminActor())),
+      async ({ id }) => runTool(() => scheduler.runTaskNow(id, actor)),
     );
   }
 

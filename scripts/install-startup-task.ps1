@@ -136,8 +136,8 @@ if ($StartNow) {
     for ($i = 0; $i -lt 16; $i++) {
         Start-Sleep -Milliseconds 500
         try {
-            $health = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
-            Write-Host "Task started and healthy at $healthUrl (gateway: $($health.gateway.state))." -ForegroundColor Green
+            $null = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
+            Write-Host "Task started and healthy at $healthUrl." -ForegroundColor Green
             $ready = $true
             break
         } catch {

@@ -63,6 +63,14 @@ export interface AcpMcpServerSpec {
   env: AcpMcpServerEnvVar[];
 }
 
+/** An MCP server reached by URL. Its headers carry a token, so it is only ever passed over ACP. */
+export interface AcpHttpMcpServerSpec {
+  type: "http";
+  name: string;
+  url: string;
+  headers: AcpMcpServerEnvVar[];
+}
+
 export interface CopilotAcpRestrictionOptions {
   restricted?: boolean;
   disallowTempDir?: boolean;
@@ -84,7 +92,7 @@ export interface CopilotAcpClientOptions extends CopilotAcpRestrictionOptions {
   allowAll: boolean;
   allowAllTools: boolean;
   autoApprovePermissions?: boolean;
-  mcpServers?: readonly AcpMcpServerSpec[];
+  mcpServers?: ReadonlyArray<AcpMcpServerSpec | AcpHttpMcpServerSpec>;
   initialModel?: string | null;
   initialReasoningEffort?: ReasoningEffort | null;
   initialContextTier?: ContextTier | null;
@@ -261,7 +269,7 @@ export class CopilotAcpClient {
   private readonly allowAllTools: boolean;
   private readonly autoApprovePermissions: boolean;
   private readonly restrictions: CopilotAcpRestrictionOptions;
-  private readonly mcpServers: AcpMcpServerSpec[];
+  private readonly mcpServers: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec>;
   private readonly rpcTimeoutMs: number;
   private readonly sessionLoadTimeoutMs: number;
   private readonly sessionPruneOptions: SessionPruneOptions | false | undefined;
@@ -307,14 +315,7 @@ export class CopilotAcpClient {
       allowTools: options.allowTools ? [...options.allowTools] : undefined,
       denyTools: options.denyTools ? [...options.denyTools] : undefined,
     };
-    this.mcpServers = options.mcpServers
-      ? options.mcpServers.map((s) => ({
-          name: s.name,
-          command: s.command,
-          args: [...s.args],
-          env: s.env.map((e) => ({ name: e.name, value: e.value })),
-        }))
-      : [];
+    this.mcpServers = structuredClone([...(options.mcpServers ?? [])]);
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.sessionLoadTimeoutMs =
       options.sessionLoadTimeoutMs ?? Math.max(this.rpcTimeoutMs, DEFAULT_SESSION_LOAD_TIMEOUT_MS);

@@ -9,8 +9,7 @@ Never passes secrets via command-line arguments; reads DISCORD_BOT_TOKEN from
 environment variables or the gitignored .env file in the project root.
 
 .PARAMETER Background
-Start the server as a hidden background process, redirect logs to .data/, and
-wait for /health to respond.
+Start the server in the background and wait until it answers. Logs go to .data/.
 
 .PARAMETER HostAddress
 Optional bind host override (sets DISCORD_MCP_HOST; defaults to 127.0.0.1).
@@ -62,7 +61,6 @@ if ($Port -gt 0) {
 
 $effectiveHost = if ($env:DISCORD_MCP_HOST) { $env:DISCORD_MCP_HOST } else { "127.0.0.1" }
 $effectivePort = if ($env:DISCORD_MCP_PORT) { $env:DISCORD_MCP_PORT } else { "3847" }
-$healthUrl = "http://${effectiveHost}:${effectivePort}/health"
 
 if (-not $Background) {
     Write-Host "Starting MagicMaid HTTP server in foreground (MCP: http://${effectiveHost}:${effectivePort}/mcp)..." -ForegroundColor Cyan
@@ -75,43 +73,10 @@ if (-not $Background) {
     exit $LASTEXITCODE
 }
 
-$dataDir = Join-Path $projectRoot ".data"
-New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-$stdoutLog = Join-Path $dataDir "http-stdout.log"
-$stderrLog = Join-Path $dataDir "http-stderr.log"
-
-$proc = Start-Process `
-    -FilePath $nodePath `
-    -ArgumentList @("`"$entrypoint`"") `
-    -WorkingDirectory $projectRoot `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $stdoutLog `
-    -RedirectStandardError $stderrLog `
-    -PassThru
-
-$ready = $false
-$healthResponse = $null
-for ($i = 0; $i -lt 20; $i++) {
-    Start-Sleep -Milliseconds 500
-    if ($proc.HasExited) {
-        throw "MagicMaid HTTP server exited early (code $($proc.ExitCode)). Check $stderrLog."
-    }
-    try {
-        $healthResponse = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
-        $ready = $true
-        break
-    } catch {
-        # Still starting up
-    }
+Push-Location $projectRoot
+try {
+    & $nodePath (Join-Path $projectRoot "dist\launch.js")
+} finally {
+    Pop-Location
 }
-
-if (-not $ready) {
-    Write-Warning "Process started (PID $($proc.Id)), but $healthUrl did not respond within 10s. Check $stderrLog."
-    exit 1
-}
-
-Write-Host "MagicMaid HTTP server running in background (PID $($proc.Id))." -ForegroundColor Green
-Write-Host "  MCP URL:    http://${effectiveHost}:${effectivePort}/mcp" -ForegroundColor Cyan
-Write-Host "  Health URL: $healthUrl" -ForegroundColor Cyan
-Write-Host "  Gateway:    $($healthResponse.gateway.state)" -ForegroundColor Cyan
-Write-Host "  Logs:       $stderrLog" -ForegroundColor DarkGray
+exit $LASTEXITCODE
