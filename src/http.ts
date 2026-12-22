@@ -1,17 +1,15 @@
 #!/usr/bin/env node
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { isInitializeRequest, isJSONRPCRequest } from "@modelcontextprotocol/sdk/types.js";
 import { DiscordVoiceManager } from "./voice/bridge-voice.js";
 import { VisionRelayManager, type VisionFeedItem } from "./voice/vision-relay.js";
 import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
-import { resolveDistEntrypoint } from "./paths.js";
 import { getDependencyStatus } from "./dependencies.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
 import type { HeldQueues } from "./bridge/bridge-helpers.js";
@@ -487,10 +485,10 @@ export async function startDiscordHttpServer(
   copilotBridge.attachVoice(voiceManager, gateway);
   copilotBridge.attachThreads(gateway);
 
-  // Session IDs start with a fingerprint of the tools. After a restart, a connection that still knows the
-  // current tools carries on as if nothing happened; one with outdated tools is told to connect again.
+  // Never answer "session not found": after 3 reconnects in a row that each last under about 90 seconds,
+  // Copilot drops the server for good (measured with 1.0.125). Connections from before a restart carry on,
+  // and are told to reload their tools in case the update changed them.
   const mcpSessions = new Set<string>();
-  const toolsVersion = createHash("sha256").update(readFileSync(resolveDistEntrypoint("mcp/server.js"))).digest("hex").slice(0, 16);
 
   if (config.copilotBridge.statusChannelId) {
     const asrUrl = config.copilotBridge.asrUrl ?? "http://127.0.0.1:8765/v1/audio/transcriptions";
@@ -572,19 +570,11 @@ export async function startDiscordHttpServer(
     const headerSessionId = req.headers["mcp-session-id"];
     let sessionId = Array.isArray(headerSessionId) ? headerSessionId[0] : headerSessionId;
 
-    if (sessionId) {
-      if (!sessionId.startsWith(`${toolsVersion}.`)) {
-        sendJson(res, 404, {
-          jsonrpc: "2.0",
-          error: { code: -32001, message: "Session not found" },
-          id: null,
-        });
-        return;
-      }
-    } else if (method === "POST" && isInitializeRequest(parsedBody)) {
-      sessionId = `${toolsVersion}.${randomUUID()}`;
+    if (method === "POST" && isInitializeRequest(parsedBody)) {
+      sessionId = randomUUID();
+      mcpSessions.add(sessionId);
       res.setHeader("mcp-session-id", sessionId);
-    } else {
+    } else if (!sessionId) {
       sendJson(res, 400, {
         jsonrpc: "2.0",
         error: { code: -32000, message: "Bad Request: No valid session ID provided" },
@@ -598,7 +588,6 @@ export async function startDiscordHttpServer(
       res.writeHead(200).end();
       return;
     }
-    mcpSessions.add(sessionId);
 
     const server = createDiscordMcpServer(client, {
       eventStore,
@@ -615,6 +604,16 @@ export async function startDiscordHttpServer(
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.once("close", () => void server.close().catch(() => {}));
     await server.connect(transport);
+    if (!mcpSessions.has(sessionId) && isJSONRPCRequest(parsedBody)) {
+      mcpSessions.add(sessionId);
+      const handle = transport.onmessage;
+      transport.onmessage = (message, extra) => {
+        void transport
+          .send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }, { relatedRequestId: parsedBody.id })
+          .catch(() => {})
+          .then(() => handle?.(message, extra));
+      };
+    }
     await transport.handleRequest(req, res, parsedBody);
   };
 

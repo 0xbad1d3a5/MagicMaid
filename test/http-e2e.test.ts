@@ -357,10 +357,10 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
 
     const missingSession = await fetch(runningHttp.mcpUrl, {
       method: "POST",
-      headers: { ...auth, "mcp-session-id": "nonexistent-session", "Content-Type": "application/json" },
+      headers: { ...auth, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    assert.equal(missingSession.status, 404);
+    assert.equal(missingSession.status, 400);
 
     // 3. Connect TWO concurrent Streamable HTTP MCP clients
     const clientA = new Client({ name: "copilot-project-a", version: "1.0.0" });
@@ -518,7 +518,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       const handoff = await clientA.callTool({ name: "handoff_to_thread", arguments: { thread_id: CHANNEL_ID, prompt: "hello" } });
       assert.match(extractText(handoff as never), /Unknown thread session/);
 
-      // After a restart the same connection carries on, unless its tools are outdated.
+      // After a restart the same connection carries on, and is told once to reload its tools.
       const session = transportA.sessionId!;
       const list = (id: string, port: number, method = "POST") =>
         fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -536,9 +536,10 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         auth = { authorization: `Bearer ${tokens.issue(`main:${ADMIN_ID}`, ADMIN_ID)}` };
         const carriedOn = await list(session, restarted.port);
         assert.equal(carriedOn.status, 200);
-        assert.match(await carriedOn.text(), /"restart_teto"/);
+        const reply = await carriedOn.text();
+        assert.match(reply, /tools\/list_changed[\s\S]*"restart_teto"/);
+        assert.doesNotMatch(await (await list(session, restarted.port)).text(), /list_changed/);
         assert.equal(restarted.getActiveSessionCount(), 1);
-        assert.equal((await list(session.replace(/^./, (c) => (c === "0" ? "1" : "0")), restarted.port)).status, 404);
         assert.equal((await list(session, restarted.port, "GET")).status, 405);
         assert.equal((await list(session, restarted.port, "DELETE")).status, 200);
         assert.equal(restarted.getActiveSessionCount(), 0);
