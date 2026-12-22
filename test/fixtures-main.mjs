@@ -12,7 +12,7 @@ await runMain(async ({ tokens, manager, lifecycle, queues }) => {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/restart") {
-      const result = await lifecycle.restart(url.searchParams.get("mode"), "asked-here").catch((err) => ({ error: err.message }));
+      const result = await lifecycle.restart(url.searchParams.get("mode"), { reason: url.searchParams.get("reason") ?? undefined }).catch((err) => ({ error: err.message }));
       res.end(JSON.stringify(result));
       return;
     }

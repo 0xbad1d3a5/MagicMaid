@@ -79,7 +79,7 @@ function fakeHost(ran: string[]): CommandHost {
     runSchedule: async (_c, optimize) => void ran.push(optimize ? "optimize" : "run"),
     pin: async (_c, pin) => void ran.push(pin ? "pin" : "unpin"),
     nuke: async (c) => void ran.push(c.threadEntry ? "nuke:thread" : "nuke:channel"),
-    restart: async (_c, mode) => void ran.push(`restart:${mode}`),
+    restart: async (c, mode) => void ran.push(`restart:${mode}${c.args && `:${c.args}`}`),
     voice: async (_c, command) => void ran.push(command),
     jobOwner: (id) => owners[id] ?? null,
     scheduleOwner: (id) => owners[id] ?? null,
@@ -194,7 +194,8 @@ describe("Commands", () => {
       ["!nuke", "denied", "nuke:channel"],
       ["!restart", "denied", "restart:quick"],
       ["!restart full", "denied", "restart:full"],
-      ["!restart now", "usage", "usage"],
+      ["!restart fuller charts", "denied", "restart:quick:fuller charts"],
+      ["!restart full new voice settings", "denied", "restart:full:new voice settings"],
       ["!mute", "!mute", "!mute"],
       ["!say hello there", "!say hello there", "!say hello there"],
       ["!camera", "!camera", "!camera"],
@@ -399,22 +400,22 @@ describe("Permissions in the bridge", () => {
   it("pings everyone in the main channel when a full restart has to wait, and says how it ended", async () => {
     const t = await setup();
     try {
-      const channelId = THREAD_ID;
-      await t.bridge.announceRestart({ kind: "waiting", until: 1_800_000_000_000, channelId });
-      await t.bridge.announceRestart({ kind: "cancelled", reason: "chats stayed busy", channelId });
-      await t.bridge.announceRestart({ kind: "done", mode: "full", channelId });
+      const [everyone, since, reason] = [`<@${ADMIN}> <@${USER}>`, Date.now() - 9.2 * 3_600_000, "New voice\nsettings for @everyone"];
+      await t.bridge.announceRestart({ kind: "waiting", until: 1_800_000_000_000, reason, channelId: THREAD_ID });
+      await t.bridge.announceRestart({ kind: "cancelled", cause: "Chats stayed busy", reason });
+      await t.bridge.announceRestart({ kind: "done", mode: "full", reason });
       await t.bridge.announceRestart({ kind: "done", mode: "quick" });
-      assert.deepEqual(t.sent.map((m) => m.channel), Array(4).fill(CHANNEL_ID));
-      const [waiting, cancelled, ...done] = t.sent.map((m) => m.content);
-      for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "<t:1800000000:t>"]) assert.ok(waiting.includes(text), text);
-      assert.equal(t.sent[0].pinged, true);
-      const since = Date.now() - 9.2 * 3_600_000;
       assert.equal(await t.bridge.announceRestart({ kind: "back", since }), true);
-      const back = t.sent.at(-1)!;
-      assert.deepEqual([back.channel, back.pinged], [CHANNEL_ID, true]);
-      for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "about 9 hours", `<t:${Math.floor(since / 1000)}:f>`]) assert.ok(back.content.includes(text), text);
-      assert.match(cancelled, /cancelled.*because chats stayed busy/);
-      for (const text of done) assert.match(text, /restarted successfully.*<t:\d+:T> may have been lost/);
+      assert.deepEqual(t.sent.map((m) => m.channel), Array(5).fill(CHANNEL_ID));
+      assert.ok(t.sent.every((m) => m.pinged));
+      const reasonLine = "Reason: New voice settings for @\u200beveryone";
+      assert.deepEqual(t.sent.map((m) => m.content.replace(/<t:\d+:T>/, "<now>")), [
+        `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Please hold off on new requests until it's done. Cancels at <t:1800000000:t> if chats are still busy`,
+        `⚠️ **Full restart cancelled**\n${reasonLine}\n-# Chats stayed busy`,
+        `✅ **Full restart done**\n${reasonLine}\n-# Messages sent around <now> may be lost`,
+        "✅ **Teto restarted**\n-# Messages sent around <now> may be lost",
+        `🔌 **Teto is back online** · ${everyone}\n-# Offline for about 9 hours, since <t:${Math.floor(since / 1000)}:f>. If a message didn't get an answer, please send it again`,
+      ]);
     } finally {
       t.cleanup();
     }

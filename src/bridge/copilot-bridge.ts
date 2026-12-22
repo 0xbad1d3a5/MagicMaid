@@ -1498,7 +1498,7 @@ export class CopilotBridge {
       pin: (call, pin) => this.threads.handlePinThreadCommand(call.event, call.threadEntry, pin),
       restart: async (call, mode) => {
         if (!this.lifecycle) throw new Error("This Teto wasn't started in a way that can restart itself.");
-        const { message } = await this.lifecycle.restart(mode, call.event.channel_id);
+        const { message } = await this.lifecycle.restart(mode, { reason: call.args || undefined, channelId: call.event.channel_id });
         await this.replyToCommand(call, `🔄 ${message}`);
       },
       nuke: (call) =>
@@ -1612,20 +1612,25 @@ export class CopilotBridge {
     const channelId = this.mainChannelId() ?? news.channelId;
     if (!channelId) return true;
     const everyone = [...this.userRuntimes.keys()].map((id) => `<@${id}>`).join(" ");
-    let text: string;
+    const time = (ms: number, style: string) => `<t:${Math.floor(ms / 1000)}:${style}>`;
+    let title: string;
+    let details: string;
     if (news.kind === "back") {
-      text =
-        `🔌 ${everyone} **Teto is back online** after about ${Math.round((Date.now() - news.since) / 3_600_000)} hours ` +
-        `(offline since <t:${Math.floor(news.since / 1000)}:f>). If a message of yours didn't get an answer, please send it again.`;
+      title = `🔌 **Teto is back online** · ${everyone}`;
+      details = `Offline for about ${Math.round((Date.now() - news.since) / 3_600_000)} hours, since ${time(news.since, "f")}. If a message didn't get an answer, please send it again`;
     } else if (news.kind === "waiting") {
-      text =
-        `🔄 ${everyone} **Teto is waiting to restart.** It can only start once no replies are running and no messages are queued, ` +
-        `so please hold off on new requests if you can. If that doesn't happen by <t:${Math.floor(news.until / 1000)}:t>, the restart is cancelled.`;
+      title = `🔄 **Full restart waiting** · ${everyone}`;
+      details = `Please hold off on new requests until it's done. Cancels at ${time(news.until, "t")} if chats are still busy`;
     } else if (news.kind === "cancelled") {
-      text = `⚠️ **The restart was cancelled** because ${news.reason}. You can send requests as usual.`;
+      title = "⚠️ **Full restart cancelled**";
+      details = news.cause;
     } else {
-      text = `✅ **Teto restarted successfully.** Messages sent within a few seconds of <t:${Math.floor(Date.now() / 1000)}:T> may have been lost.`;
+      title = news.mode === "full" ? "✅ **Full restart done**" : "✅ **Teto restarted**";
+      details = `Messages sent around ${time(Date.now(), "T")} may be lost`;
     }
+    // The invisible space after "@" keeps a reason from pinging anyone.
+    const reason = news.reason?.replace(/\s+/g, " ").trim().slice(0, 300).replace(/@/g, "@\u200b");
+    const text = [title, ...(reason ? [`Reason: ${reason}`] : []), `-# ${details}`].join("\n");
     return (await this.safeSendReply(channelId, text)) !== null;
   }
 

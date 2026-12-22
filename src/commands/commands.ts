@@ -335,13 +335,15 @@ export function createCommands(host: CommandHost): Command[] {
     },
     {
       names: ["restart"],
-      ...subcommands(
-        {
-          "": route("teto.restart", (c) => host.restart(c, "quick")),
-          full: route("teto.restart", (c) => host.restart(c, "full")),
-        },
-        "Usage: `!restart` (keeps queued messages and replies in progress) · `!restart full` (waits until no chat is busy)",
-      ),
+      ...(() => {
+        const quick = route("teto.restart", (c) => host.restart(c, "quick"));
+        const full = route("teto.restart", (c) => host.restart(c, "full"));
+        return {
+          routes: [quick, full],
+          pick: (args: string): Picked =>
+            /^full(?=\s|$)/i.test(args) ? { route: full, args: args.slice(4).trim() } : { route: quick, args },
+        };
+      })(),
     },
     {
       names: ["mute"],
@@ -430,7 +432,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — Put `@name` right after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
+        ? ["", "**Admin** — Put `@name` right after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full] [reason]`"]
         : []),
     ].join("\n");
   }

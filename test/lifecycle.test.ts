@@ -113,7 +113,7 @@ describe("Teto lifecycle", () => {
       writeFileSync(path.join(teto.dir, "BUSY"), "");
       await teto.get("/restart?mode=quick");
       const toCancel = await teto.replaced(second);
-      await teto.get("/restart?mode=full");
+      await teto.get("/restart?mode=full&reason=broken");
       writeFileSync(path.join(teto.dir, "BROKEN"), "");
       await teto.get("/idle");
       const news = () => readFileSync(path.join(teto.dir, "news.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
@@ -122,8 +122,8 @@ describe("Teto lifecycle", () => {
 
       await teto.get("/restart?mode=quick");
       const busy = await teto.replaced(toCancel);
-      await teto.get("/restart?mode=full");
-      await teto.get("/restart?mode=quick");
+      await teto.get("/restart?mode=full&reason=big");
+      await teto.get("/restart?mode=quick&reason=small");
       const stillBusy = await teto.replaced(busy);
       await new Promise((r) => setTimeout(r, 2_500));
       assert.equal((await teto.info()).pid, stillBusy.pid);
@@ -138,11 +138,18 @@ describe("Teto lifecycle", () => {
       const fresh = await teto.replaced(stillBusy);
       assert.notEqual(fresh.manager, teto.first.manager);
       assert.notEqual(fresh.key, teto.first.key);
-      const done = (mode: string) => ({ kind: "done", mode, channelId: "asked-here" });
+      const done = (mode: string, reason?: string) => ({ kind: "done", mode, ...(reason ? { reason } : {}) });
       await until("the last announcement", () => news().at(-1).mode === "full");
-      const waiting = { kind: "waiting", channelId: "asked-here" };
-      const cancelled = { kind: "cancelled", reason: "the new version didn't start", channelId: "asked-here" };
-      assert.deepEqual(news(), [done("quick"), done("quick"), waiting, cancelled, done("quick"), waiting, done("quick"), done("full")]);
+      assert.deepEqual(news(), [
+        done("quick"),
+        done("quick"),
+        { kind: "waiting", reason: "broken" },
+        { kind: "cancelled", cause: "The new version didn't start", reason: "broken" },
+        done("quick"),
+        { kind: "waiting", reason: "big" },
+        done("quick", "small"),
+        done("full", "big"),
+      ]);
       await teto.gone(teto.first);
       assert.throws(teto.crashLog, /ENOENT/, "planned restarts aren't crashes");
     } finally {
