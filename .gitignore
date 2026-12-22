@@ -8,6 +8,9 @@ dist/
 .data/
 plugins/*/.data/
 assets/local/
+assets/banner/magic-maid-banner.orig.png
+assets/banner/magic-maid.mp4
+assets/banner/banner-caption.txt
 
 # Trained wake word models can carry someone's voice; train your own (see README)
 *.onnx
