@@ -384,7 +384,7 @@ describe("Background jobs end to end", () => {
     }
   });
 
-  it("leaves a command out of !jobs only while its own turn is still waiting on it", async () => {
+  it("labels a command as quick in !jobs only while its own turn is still waiting on it", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-jobs-initial-wait-"));
     const discord = fakeDiscord();
     const fake = new FakeExecutor();
@@ -419,19 +419,19 @@ describe("Background jobs end to end", () => {
       bridge.startJobs();
       bridge.handleEvent(makeEvent("600000000000000030", "INLINE build it"), BOT_ID);
       await waitFor(() => fake.launches.length === 1);
-      assert.match(await listJobs(), /^No background jobs/);
+      assert.match(await listJobs(), /^\*\*Active jobs \(0\)\*\* \+ 1 quick command\n.*jheld001.*\(quick, not a job yet\)/);
 
       // The turn is interrupted, so nothing is waiting on the command any more.
       bridge.handleEvent(makeEvent("600000000000000050", "something else"), BOT_ID);
       await bridge.waitForIdle();
-      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001/);
+      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001(?!.*quick)/);
 
       // http.js restarts before the initial wait ends.
       bridge.stop();
       const stopped = bridge;
       bridge = makeBridge();
       bridge.startJobs();
-      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001/);
+      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001(?!.*quick)/);
       stopped.stop();
     } finally {
       releaseLaunch();
@@ -471,7 +471,7 @@ describe("Background jobs end to end", () => {
         job("jstopped", { state: "stopped", finishedAt: ago(10), outcomeNote: "line one\nline two" }),
         job("jexpired", { finishedAt: ago(25 * 60) }),
       ]);
-      assert.match(mixed, /^\*\*Active jobs \(2\)\*\*\n.*jcheck01.*\n.*jold0001.*\n\n\*\*Recent jobs \(2\)\*\*.*\n.*jfailed1.*\n.*jstopped.*line one line two\n-# `!jobs log/);
+      assert.match(mixed, /^\*\*Active jobs \(2\)\*\*\n.*jcheck01.*\n.*jold0001.*\n\n\*\*Recent jobs \(2\)\*\*.*\n.*jfailed1.*\n.*jstopped.*line one line two · <t:\d+:R>\n-# `!jobs log/);
       assert.match(list([job("jdone001", {})]), /^\*\*Active jobs \(0\)\*\*\n\n\*\*Recent jobs \(1\)\*\*/);
 
       const many = (count: number, prefix: string, extra: Partial<JobRecord>) =>

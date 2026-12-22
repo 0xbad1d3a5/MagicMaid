@@ -1591,23 +1591,26 @@ export class JobManager {
       .filter((j) => options.ownerUserId === null || j.ownerUserId === options.ownerUserId)
       .filter((j) => !options.onlyHere || j.laneKey === options.currentLaneKey);
     const active = jobs
-      .filter((j) => j.state === "running" && !this.inInitialWait(j))
+      .filter((j) => j.state === "running")
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const recent = jobs
       .filter((j) => j.state !== "running" && j.finishedAt && now - Date.parse(j.finishedAt) < 24 * 3_600_000)
       .sort((a, b) => b.finishedAt!.localeCompare(a.finishedAt!));
     if (active.length === 0 && recent.length === 0) return "No background jobs are running or finished in the last 24 hours.";
+    const quick = active.filter((j) => this.inInitialWait(j)).length;
     const describe = (j: JobRecord) => {
       const channelId = j.laneKey.startsWith("thread:")
         ? j.laneKey.slice("thread:".length)
         : j.requestId && this.requests.get(j.requestId)?.channelId;
       const where = j.laneKey === options.currentLaneKey ? "" : ` · ${channelId ? `<#${channelId}>` : "main chat"}`;
       const owner = options.ownerUserId === null ? ` · <@${j.ownerUserId}>` : "";
-      const released = j.released && j.state === "running" ? " *(released)*" : "";
+      const note = j.state !== "running" ? "" : this.inInitialWait(j) ? " *(quick, not a job yet)*" : j.released ? " *(released)*" : "";
+      const finished = j.finishedAt ? ` · <t:${Math.floor(Date.parse(j.finishedAt) / 1_000)}:R>` : "";
       const state = clampText(describeJobState(j, now).replace(/\s+/g, " "), 240);
-      return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${state}${released}${where}${owner}`;
+      return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${state}${finished}${note}${where}${owner}`;
     };
-    const head = [`**Active jobs (${active.length})**`, ...active.map(describe), "", `**Recent jobs (${recent.length})** · last 24 hours`];
+    const quickCount = quick > 0 ? ` + ${quick} quick command${quick === 1 ? "" : "s"}` : "";
+    const head = [`**Active jobs (${active.length - quick})**${quickCount}`, ...active.map(describe), "", `**Recent jobs (${recent.length})** · last 24 hours`];
     const footer = "-# `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`";
     const omitted = (count: number) => `-# …and ${count} older not shown`;
     // Active jobs are always listed in full, over several messages if needed. Recent ones only fill the space left.
