@@ -188,6 +188,8 @@ export class CopilotBridge {
   private reattachInFlight: Promise<number> | null = null;
   private daemonReattachSynced = false;
   private queuesPaused = false;
+  /** A full restart is waiting for running replies, so everything new stays queued until after it. */
+  private holding = false;
   private readonly createdAtMs = Date.now();
   private heldQueues: HeldQueues = [];
   private readonly typingIntervalMs: number;
@@ -1620,7 +1622,7 @@ export class CopilotBridge {
       details = `Offline for about ${Math.round((Date.now() - news.since) / 3_600_000)} hours, since ${time(news.since, "f")}. If a message didn't get an answer, please send it again`;
     } else if (news.kind === "waiting") {
       title = `🔄 **Full restart waiting** · ${everyone}`;
-      details = `Please hold off on new requests until it's done. Cancels at ${time(news.until, "t")} if chats are still busy`;
+      details = `Replies in progress finish first. New messages are answered after the restart. Cancels at ${time(news.until, "t")} if a reply is still running`;
     } else if (news.kind === "cancelled") {
       title = "⚠️ **Full restart cancelled**";
       details = news.cause;
@@ -2185,6 +2187,14 @@ export class CopilotBridge {
 
   async handleVoiceTranscript(transcript: VoiceTranscriptEvent): Promise<void> {
     return this.voiceCoordinator.handleVoiceTranscript(transcript);
+  }
+
+  /** While on, running replies finish but nothing new starts. */
+  setHolding(on: boolean): void {
+    this.holding = on;
+    if (on) return;
+    for (const runtime of this.userRuntimes.values()) this.kickLane(runtime);
+    for (const tr of this.threads.runtimes.values()) this.kickLane(this.userRuntimes.get(tr.userId)!, tr);
   }
 
   /**
@@ -2771,12 +2781,13 @@ export class CopilotBridge {
     });
   }
 
-  /** True when stopping every Copilot process wouldn't cut anything off or lose a queued message. */
+  /** True when stopping every Copilot process wouldn't cut anything off. Queued work is handed over. */
   canRestartFully(): boolean {
     const lanes: ExecutionLane[] = [...this.userRuntimes.values(), ...this.threads.runtimes.values()];
     return (
-      this.isAllIdle() &&
-      lanes.every((lane) => !lane.deferred?.length) &&
+      !this.nukeController.hasPendingThreadInits() &&
+      this.activeSideQuestionPromises.size === 0 &&
+      lanes.every((lane) => !lane.busy && !lane.draining) &&
       Array.from(this.userRuntimes.values()).every((rt) => !rt.voiceFastBusy && !rt.voicePendingBatch)
     );
   }
@@ -2952,6 +2963,16 @@ export class CopilotBridge {
   }
 
   private insertQueueItem(lane: ExecutionLane, item: QueueItem): void {
+    if (this.holding) {
+      // Interrupting would throw away the running reply without starting the new one.
+      const later = lane.queue.findIndex((p) => p.kind === "continuation" || (p.kind === "prompt" && p.queueMode === "queued"));
+      if (later === -1 || (item.kind === "prompt" && item.queueMode === "queued")) lane.queue.push(item);
+      else lane.queue.splice(later, 0, item);
+      if ("event" in item && !(item.kind === "prompt" && (item.scheduledContext || item.voiceContext))) {
+        void this.safeSendReply(item.event.channel_id, "-# 🔄 Saved. Teto will get to this right after the restart", item.event.id, undefined, false);
+      }
+      return;
+    }
     if (item.kind === "prompt" && item.queueMode === "interrupt") {
       if (this.interruptActiveTurn(lane)) {
         this.log(`[user:${item.event.author.id}] Interrupted turn in ${item.event.channel_id} with message ${item.event.id}`);
@@ -2993,7 +3014,7 @@ export class CopilotBridge {
     runtime.draining = true;
 
     try {
-      while (!this.disposed && !this.queuesPaused && runtime.queue.length > 0) {
+      while (!this.disposed && !this.queuesPaused && !this.holding && runtime.queue.length > 0) {
         const item = runtime.queue.shift()!;
         if (this.isPromptBlocked(item)) {
           (runtime.deferred ??= []).push(item);
@@ -3053,7 +3074,7 @@ export class CopilotBridge {
     tr.draining = true;
 
     try {
-      while (!this.disposed && !this.queuesPaused && tr.queue.length > 0) {
+      while (!this.disposed && !this.queuesPaused && !this.holding && tr.queue.length > 0) {
         const item = tr.queue.shift()!;
         if (this.isPromptBlocked(item)) {
           (tr.deferred ??= []).push(item);

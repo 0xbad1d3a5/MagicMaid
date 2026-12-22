@@ -17,6 +17,7 @@ interface Info {
   managerUrl: string;
   key: string;
   queues?: string[];
+  holding: boolean;
 }
 
 function freePort(): Promise<number> {
@@ -118,6 +119,7 @@ describe("Teto lifecycle", () => {
       await teto.get("/idle");
       const news = () => readFileSync(path.join(teto.dir, "news.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
       await until("the full restart to be cancelled", () => news().at(-1).kind === "cancelled");
+      assert.equal((await teto.info()).holding, false, "queues run again");
       rmSync(path.join(teto.dir, "BROKEN"));
 
       await teto.get("/restart?mode=quick");
@@ -125,6 +127,7 @@ describe("Teto lifecycle", () => {
       await teto.get("/restart?mode=full&reason=big");
       await teto.get("/restart?mode=quick&reason=small");
       const stillBusy = await teto.replaced(busy);
+      assert.equal(stillBusy.holding, true, "a quick restart in between keeps holding new work");
       await new Promise((r) => setTimeout(r, 2_500));
       assert.equal((await teto.info()).pid, stillBusy.pid);
 
@@ -136,6 +139,7 @@ describe("Teto lifecycle", () => {
       rmSync(path.join(teto.dir, "BROKEN"));
       rmSync(path.join(teto.dir, "BUSY"));
       const fresh = await teto.replaced(stillBusy);
+      assert.equal(fresh.holding, false);
       assert.notEqual(fresh.manager, teto.first.manager);
       assert.notEqual(fresh.key, teto.first.key);
       const done = (mode: string, reason?: string) => ({ kind: "done", mode, ...(reason ? { reason } : {}) });

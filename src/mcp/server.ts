@@ -613,7 +613,7 @@ export function createDiscordMcpServer(
       {
         title: "Restart Teto",
         description:
-          "Restart Teto to load a new build. 'quick' replaces the main process within seconds and keeps queued messages and every reply in progress, including this one. 'full' also restarts all Copilot processes and changes the key; it waits until no chat is busy (including this one), so end your turn afterwards. Use 'full' only when worker flags, worker environment, or acp-daemon code changed. If the new build can't load, nothing is restarted and the error is returned. This is the only way to restart Teto from a chat; never stop its processes yourself.",
+          "Restart Teto to load a new build. 'quick' replaces the main process within seconds and keeps queued messages and every reply in progress, including this one. 'full' also restarts all Copilot processes and changes the key; it waits for every reply in progress (including this one), so end your turn afterwards. New messages are held until it is done. Use 'full' only when worker flags, worker environment, or acp-daemon code changed. If the new build can't load, nothing is restarted and the error is returned. This is the only way to restart Teto from a chat; never stop its processes yourself.",
         inputSchema: {
           mode: z.enum(["quick", "full"]),
           reason: z.string().trim().min(1).max(300).describe("Shown to everyone in the main channel. A few plain words on what's new or why, e.g. \"`!ask` now survives restarts\"."),

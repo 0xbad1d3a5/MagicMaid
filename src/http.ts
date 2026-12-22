@@ -180,6 +180,7 @@ export async function startDiscordHttpServer(
   copilotBridge.attachScheduler(scheduler);
   if (services) copilotBridge.attachLifecycle(services.lifecycle);
   if (Array.isArray(services?.queues)) copilotBridge.holdQueues(services.queues as HeldQueues);
+  if (services?.holding) copilotBridge.setHolding(true);
   const lolTracker = services ? new LolTracker(services.tokens) : undefined;
 
   let statusDashboard: StatusDashboard | null = null;
@@ -1072,6 +1073,7 @@ if (isExecutedDirectly()) {
     });
     return {
       isIdle: () => running.copilotBridge.canRestartFully(),
+      hold: (on) => running.copilotBridge.setHolding(on),
       pause: () => running.copilotBridge.pauseQueues(),
       takeQueues: () => running.copilotBridge.takeHeldQueues(),
       announce: async (news) => {

@@ -410,12 +410,37 @@ describe("Permissions in the bridge", () => {
       assert.ok(t.sent.every((m) => m.pinged));
       const reasonLine = "Reason: New voice settings for @\u200beveryone";
       assert.deepEqual(t.sent.map((m) => m.content.replace(/<t:\d+:T>/, "<now>")), [
-        `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Please hold off on new requests until it's done. Cancels at <t:1800000000:t> if chats are still busy`,
+        `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Replies in progress finish first. New messages are answered after the restart. Cancels at <t:1800000000:t> if a reply is still running`,
         `⚠️ **Full restart cancelled**\n${reasonLine}\n-# Chats stayed busy`,
         `✅ **Full restart done**\n${reasonLine}\n-# Messages sent around <now> may be lost`,
         "✅ **Teto restarted**\n-# Messages sent around <now> may be lost",
         `🔌 **Teto is back online** · ${everyone}\n-# Offline for about 9 hours, since <t:${Math.floor(since / 1000)}:f>. If a message didn't get an answer, please send it again`,
       ]);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("holds new messages for a full restart without cutting off the running reply", async () => {
+    const t = await setup();
+    try {
+      t.say(USER, "HOLD running");
+      await t.until(() => t.runs.length === 1);
+      t.say(USER, "!queue last");
+      t.bridge.setHolding(true);
+      for (const text of ["first", "second"]) assert.match((await t.ask(USER, text)).content, /Saved.*after the restart/);
+      assert.match((await t.ask(ADMIN, "another chat")).content, /Saved/);
+      assert.deepEqual(t.runs.map((r) => r.aborted), [false]);
+      assert.equal(t.bridge.canRestartFully(), false);
+
+      t.say(USER, "!stop");
+      await t.until(() => t.bridge.canRestartFully());
+      assert.equal(t.runs.length, 1, "nothing new started");
+
+      t.bridge.setHolding(false);
+      await t.until(() => t.runs.length === 5);
+      const own = t.runs.map((r) => /first|second|last/.exec(r.prompt.split("\n").slice(1).join("\n"))?.[0]).filter(Boolean);
+      assert.deepEqual(own, ["first", "second", "last"]);
     } finally {
       t.cleanup();
     }

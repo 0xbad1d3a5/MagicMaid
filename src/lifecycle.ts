@@ -66,10 +66,15 @@ export interface MainServices {
   lifecycle: TetoLifecycle;
   /** What `takeQueues` returned in the process this one replaces. */
   queues?: unknown;
+  /** A full restart is waiting, so nothing new may start. */
+  holding?: boolean;
 }
 
 export interface MainServer {
+  /** No reply is running. Queued work doesn't count, because it is handed over. */
   isIdle(): boolean;
+  /** Queues new work instead of starting it, or lets the queues run again. */
+  hold(on: boolean): void;
   /** Starts nothing new, and waits for anything that couldn't survive a restart yet. */
   pause(): Promise<void>;
   /** Messages still queued after `close`. */
@@ -381,12 +386,13 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     const { until, ...request } = pending;
     const cancel = (cause: string) => {
       fullRestart = null;
+      server.hold(false);
       void server.announce({ kind: "cancelled", cause, ...request });
     };
     while (!(await isQuiet())) {
       if (Date.now() > until) {
         log("Gave up on the full restart: chats stayed busy.");
-        return cancel("Chats stayed busy for 2 hours");
+        return cancel("A reply was still running after 2 hours");
       }
       await sleep(1_000);
     }
@@ -407,13 +413,14 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     async restart(mode, request = {}) {
       if (committing) throw new Error("Teto is already restarting.");
       if (mode === "full") {
-        if (fullRestart) return { message: "A full restart is already waiting for every chat to finish." };
+        if (fullRestart) return { message: "A full restart is already waiting for the replies in progress." };
         // Fail now rather than in two hours if the build is broken.
         (await prepareReplacement()).kill();
         fullRestart = { until: Date.now() + FULL_RESTART_WAIT_MS, ...request };
+        server.hold(true);
         if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
         void restartWhenIdle(fullRestart);
-        return { message: "Full restart queued. It happens when no chat is busy, and gives up after 2 hours." };
+        return { message: "Full restart queued. It happens as soon as the replies in progress are done. New messages are answered afterwards." };
       }
       committing = true;
       let child: ChildProcess;
@@ -429,7 +436,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     },
   };
 
-  server = await start({ tokens, manager, lifecycle, queues: handover?.queues });
+  server = await start({ tokens, manager, lifecycle, queues: handover?.queues, holding: Boolean(handover?.fullRestart) });
   if (handover?.restarted) void server.announce({ kind: "done", ...handover.restarted });
   if (handover?.fullRestart) {
     fullRestart = handover.fullRestart;
