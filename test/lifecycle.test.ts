@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
+import { watchDowntime } from "../dist/downtime.js";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures-main.mjs", import.meta.url));
 
@@ -165,6 +166,46 @@ describe("Teto lifecycle", () => {
       } finally {
         teto.cleanup();
       }
+    }
+  });
+
+  it("reports being offline for more than 8 hours once, as soon as it can", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "teto-downtime-"));
+    const file = path.join(dir, "last-online");
+    const wentOffline = (hoursAgo: number) => utimesSync(file, new Date(), new Date(Date.now() - hoursAgo * 3_600_000));
+    const isFresh = () => existsSync(file) && Date.now() - statSync(file).mtimeMs < 60_000;
+    const reports: number[] = [];
+    let [online, canSend] = [true, false];
+    void watchDowntime({
+      file,
+      isOnline: () => online,
+      onReturn: async (since) => (reports.push(Math.round((Date.now() - since) / 3_600_000)), canSend),
+      log: () => {},
+      checkMs: 5,
+    });
+    try {
+      await until("the first start", isFresh);
+      wentOffline(7);
+      await until("a short outage to be ignored", isFresh);
+      assert.deepEqual(reports, []);
+
+      online = false;
+      await new Promise((r) => setTimeout(r, 20));
+      wentOffline(9);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(reports, [], "nothing to say before Discord is reachable");
+      online = true;
+      await until("a second try", () => reports.length > 1);
+      canSend = true;
+      await until("the report to be sent", isFresh);
+      const sent = reports.length;
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(reports.length, sent);
+      assert.ok(reports.every((hours) => hours === 9));
+    } finally {
+      online = false;
+      await new Promise((r) => setTimeout(r, 20));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

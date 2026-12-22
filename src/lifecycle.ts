@@ -43,6 +43,7 @@ interface PendingFullRestart {
 }
 
 export type RestartNews =
+  | { kind: "back"; since: number; channelId?: undefined }
   | { kind: "waiting"; until: number; channelId?: string }
   | { kind: "cancelled"; reason: string; channelId?: string }
   | { kind: "done"; mode: RestartMode; channelId?: string };

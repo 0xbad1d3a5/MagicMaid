@@ -1602,14 +1602,21 @@ export class CopilotBridge {
     return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
   }
 
-  /** Full restarts concern everyone, so they go to the main channel; a quick one only to where it was asked for. */
-  async announceRestart(news: RestartNews): Promise<void> {
+  /**
+   * Full restarts and long downtime concern everyone, so they go to the main channel; a quick restart only
+   * to where it was asked for. Returns false if the message couldn't be sent.
+   */
+  async announceRestart(news: RestartNews): Promise<boolean> {
     const quick = news.kind === "done" && news.mode === "quick";
     const channelId = quick ? news.channelId : (this.mainChannelId() ?? news.channelId);
-    if (!channelId) return;
+    if (!channelId) return true;
+    const everyone = [...this.userRuntimes.keys()].map((id) => `<@${id}>`).join(" ");
     let text: string;
-    if (news.kind === "waiting") {
-      const everyone = [...this.userRuntimes.keys()].map((id) => `<@${id}>`).join(" ");
+    if (news.kind === "back") {
+      text =
+        `🔌 ${everyone} **Teto is back online** after about ${Math.round((Date.now() - news.since) / 3_600_000)} hours ` +
+        `(offline since <t:${Math.floor(news.since / 1000)}:f>). If a message of yours didn't get an answer, please send it again.`;
+    } else if (news.kind === "waiting") {
       text =
         `🔄 ${everyone} **Teto is waiting to restart.** It can only start once no replies are running and no messages are queued, ` +
         `so please hold off on new requests if you can. If that doesn't happen by <t:${Math.floor(news.until / 1000)}:t>, the restart is cancelled.`;
@@ -1618,7 +1625,7 @@ export class CopilotBridge {
     } else {
       text = `✅ **Teto restarted successfully.**${quick ? "" : " You can send requests as usual."}`;
     }
-    await this.safeSendReply(channelId, text);
+    return (await this.safeSendReply(channelId, text)) !== null;
   }
 
   attachScheduler(scheduler: Scheduler): void {

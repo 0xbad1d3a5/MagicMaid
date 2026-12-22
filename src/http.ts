@@ -11,6 +11,8 @@ import { VisionRelayManager, type VisionFeedItem } from "./voice/vision-relay.js
 import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { getDependencyStatus } from "./dependencies.js";
+import { watchDowntime } from "./downtime.js";
+import { getProjectRoot } from "./paths.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
 import type { HeldQueues } from "./bridge/bridge-helpers.js";
 import { DiscordClient } from "./discord/discord.js";
@@ -1062,6 +1064,12 @@ function isExecutedDirectly(): boolean {
 if (isExecutedDirectly()) {
   runMain(async (services) => {
     const running = await startDiscordHttpServer({ services });
+    void watchDowntime({
+      file: path.join(getProjectRoot(), ".data", "last-online"),
+      isOnline: () => running.gateway.getStatus().connected,
+      onReturn: (since) => running.copilotBridge.announceRestart({ kind: "back", since }),
+      log: defaultLog,
+    });
     return {
       isIdle: () => running.copilotBridge.canRestartFully(),
       pause: () => running.copilotBridge.pauseQueues(),

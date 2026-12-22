@@ -409,6 +409,11 @@ describe("Permissions in the bridge", () => {
       const [waiting, cancelled, ...done] = t.sent.map((m) => m.content);
       for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "<t:1800000000:t>"]) assert.ok(waiting.includes(text), text);
       assert.equal(t.sent[0].pinged, true);
+      const since = Date.now() - 9.2 * 3_600_000;
+      assert.equal(await t.bridge.announceRestart({ kind: "back", since }), true);
+      const back = t.sent.at(-1)!;
+      assert.deepEqual([back.channel, back.pinged], [CHANNEL_ID, true]);
+      for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "about 9 hours", `<t:${Math.floor(since / 1000)}:f>`]) assert.ok(back.content.includes(text), text);
       assert.match(cancelled, /cancelled.*because chats stayed busy/);
       for (const text of done) assert.match(text, /restarted successfully/);
     } finally {

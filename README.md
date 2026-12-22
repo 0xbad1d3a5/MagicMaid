@@ -25,6 +25,7 @@ MagicMaid/
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
 │   ├── acp-daemon.ts      # Entrypoint: Copilot manager, started by http.js (:3848)
 │   ├── launch.ts          # Entrypoint: starts http.js in the background and waits for it
+│   ├── downtime.ts        # Notices when Teto was offline for long
 │   ├── lifecycle.ts       # Startup, planned restarts, key handover, crash handling
 │   ├── lol-tracker.ts     # Starts the LoL tracker and gives it its token
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
@@ -165,6 +166,7 @@ The server binds to `127.0.0.1:3847`, serves the Discord tools at `/mcp` to the 
 - **`!restart full`** also restarts the manager and every Copilot process, with a new key. It waits until no chat is busy and gives up after 2 hours. It is needed when `acp-daemon.ts`, worker flags, or worker environment changed. If it has to wait, Teto pings everyone in the main channel (the one most threads belong to) and asks them to hold off on new requests. It posts there again when the restart is done or cancelled.
 - **A build that can't load** is never switched to: the running version stays up and reports the error.
 - **A crash is final.** If main Teto or the manager disappears unannounced, the other one stops too and nothing restarts them. The reason is kept in `.data/crash.log`. Start Teto again with `scripts\restart-http.ps1` or by rebooting.
+- **After more than 8 hours offline**, for example because of a power cut, Teto pings everyone in the main channel once it is back. `.data/last-online` records when it was last connected to Discord.
 
 ### Who can use the local API
 
