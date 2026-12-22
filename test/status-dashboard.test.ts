@@ -22,6 +22,7 @@ import {
 } from "../dist/dashboard/model-badges.js";
 import {
   computeLockdownOverwrites,
+  formatAge,
   StatusDashboard,
   type StatusDashboardDiscordClient,
   type StatusDashboardOptions,
@@ -31,6 +32,15 @@ const GUILD_ID = "300000000000000001";
 const STATUS_CH = "1582152000000000040";
 const BOT_ID = "1580397000000000002";
 const USER_ID = "200000000000000002";
+
+describe("Thread activity label", () => {
+  it("stays short and rounds down", () => {
+    const now = Date.parse("2026-01-10T00:00:00.000Z");
+    const ago = (minutes: number) => formatAge(new Date(now - minutes * 60_000).toISOString(), now);
+    assert.deepEqual([-1, 0.5, 1, 59.9, 60, 1_439, 1_440, 9 * 1_440].map(ago), ["now", "now", "1m", "59m", "1h", "23h", "1d", "9d"]);
+    assert.equal(formatAge("not a date", now), "?");
+  });
+});
 
 describe("StatusDashboard (locked #status channel + live updating embed)", () => {
   it("computes lockdown overwrites preserving VIEW_CHANNEL while denying send/react/threads for users and allowing bot", () => {
@@ -354,7 +364,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
               archived: false,
               pinned: true,
               created_at: new Date().toISOString(),
-              last_used_at: new Date().toISOString(),
+              last_used_at: new Date(Date.now() - 3 * 86_400_000).toISOString(),
             },
           ],
           getThreadRuntimeStatus: () => ({ connected: true, pid: 1111, busy: false, queue_length: 0 }),
@@ -404,7 +414,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
       assert.match(embeds[1].description ?? "", / ⚠️ · `82\.0k AIC`/);
       assert.doesNotMatch(embeds[1].description ?? "", /outage/);
-      assert.match(embeds[1].description ?? "", /<#1581926000000000087>/);
+      assert.match(embeds[1].description ?? "", /🟢 <#1581926000000000087> · `3d`/);
       assert.doesNotMatch(embeds[1].description ?? "", /aaaaaaaa/);
       assert.doesNotMatch(embeds[1].description ?? "", /\(ElvenReader/);
       assert.doesNotMatch(embeds[1].description ?? "", /cccccccc/);

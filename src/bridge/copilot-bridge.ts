@@ -863,8 +863,14 @@ export class CopilotBridge {
     this.threads.handleThreadUpdate(thread);
   }
 
-  async reconcilePinnedThreads(): Promise<void> {
-    return this.threads.reconcilePinnedThreads();
+  async reconcileThreads(): Promise<void> {
+    // An unfinished !nuke still needs the old thread's data, although the thread itself is gone.
+    await this.recoverPendingNukes();
+    if (this.store.readPendingNukes().length > 0) {
+      this.log("Skipped the thread check: a !nuke is still being recovered");
+      return;
+    }
+    await this.threads.reconcileThreads();
   }
 
   handleThreadDelete(thread: { id: string; guildId: string; parentId: string | null }): void {

@@ -406,20 +406,27 @@ export class ThreadController {
     }
   }
 
-  async reconcilePinnedThreads(): Promise<void> {
+  /** Catches up with threads that were archived, renamed or deleted while Teto was offline. */
+  async reconcileThreads(): Promise<void> {
     if (!this.deps.config.enabled || this.deps.isDisposed()) {
       return;
     }
-    const pinnedEntries = Array.from(this.sessions.values()).filter((t) =>
-      this.isEffectivelyPinned(t),
-    );
-    for (const entry of pinnedEntries) {
+    for (const entry of Array.from(this.sessions.values())) {
       if (this.deps.isDisposed()) return;
+      const pinned = this.isEffectivelyPinned(entry);
       if (this.deps.client.getChannel) {
         try {
           const ch = await this.deps.client.getChannel(entry.thread_id);
           const isArchived = Boolean(ch.thread_metadata?.archived);
           const currentName = ch.name?.trim() || entry.name;
+          if (!pinned) {
+            if (entry.archived !== isArchived || entry.name !== currentName) {
+              entry.archived = isArchived;
+              entry.name = currentName;
+              this.persistSessions();
+            }
+            continue;
+          }
           const desiredName = withThreadPinPrefix(currentName);
           if (isArchived) {
             await this.keepPinnedThreadActive(entry, "startup reconciliation");
@@ -446,20 +453,16 @@ export class ThreadController {
             (typeof (err as { status?: unknown })?.status === "number" &&
               (err as { status: number }).status === 404);
           if (isNotFound) {
-            this.sessions.delete(entry.thread_id);
-            this.persistSessions();
-            this.deps.log(
-              `Pruned deleted pinned thread "${entry.name}" (${entry.thread_id}) on startup reconciliation`,
-            );
+            this.handleThreadDelete({ id: entry.thread_id, guildId: entry.guild_id, parentId: entry.parent_channel_id });
           } else {
             this.deps.log(
-              `Failed to check pinned thread "${entry.name}" (${entry.thread_id}) on startup: ${
+              `Failed to check thread "${entry.name}" (${entry.thread_id}) on startup: ${
                 err instanceof Error ? err.message : String(err)
               }`,
             );
           }
         }
-      } else if (entry.archived) {
+      } else if (pinned && entry.archived) {
         await this.keepPinnedThreadActive(entry, "startup reconciliation");
       }
     }

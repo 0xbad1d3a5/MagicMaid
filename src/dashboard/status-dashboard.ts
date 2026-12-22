@@ -174,6 +174,15 @@ function buildModelsCard(models: readonly CopilotModel[] | null): DiscordEmbed {
   };
 }
 
+/** How long ago something happened, in 2 to 4 characters where possible: "now", "12m", "10h", "3d". */
+export function formatAge(iso: string, nowMs = Date.now()): string {
+  const minutes = Math.floor((nowMs - Date.parse(iso)) / 60_000);
+  if (Number.isNaN(minutes)) return "?";
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  return minutes < 1_440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1_440)}d`;
+}
+
 function formatDuration(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const d = Math.floor(s / 86400);
@@ -896,7 +905,7 @@ export class StatusDashboard {
       const tLines = ownedThreads.slice(0, 8).map((t) => {
         const rt = this.providers.getThreadRuntimeStatus(t.thread_id);
         const icon = rt?.busy ? "⚡" : rt?.connected ? "🟢" : "⚪";
-        const stateLabel = rt?.busy ? "working" : rt?.connected ? "warm" : "idle";
+        const stateLabel = rt?.busy ? "working" : formatAge(t.last_used_at);
         const tModel = t.model !== undefined ? t.model : ownerDefaultModel;
         const tEffort = t.reasoning_effort !== undefined ? t.reasoning_effort : ownerDefaultEffort;
         const tContext = t.context_tier !== undefined ? t.context_tier : ownerDefaultContext;

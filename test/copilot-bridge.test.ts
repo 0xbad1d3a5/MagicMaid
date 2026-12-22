@@ -2823,6 +2823,46 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("catches up at startup with unpinned threads that were archived, renamed, reopened or deleted while offline", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-check-"));
+    const { client } = createFakeDiscordClient();
+    const updates: string[] = [];
+    client.updateThread = async (id) => {
+      updates.push(id);
+      throw new Error("must not touch unpinned threads");
+    };
+    const ids = { archived: "940000000000000001", reopened: "940000000000000002", deleted: "940000000000000003", unreachable: "940000000000000004" };
+    client.getChannel = async (id) => {
+      if (id === ids.deleted) throw Object.assign(new Error("Unknown Channel"), { status: 404 });
+      if (id === ids.unreachable) throw Object.assign(new Error("Discord is down"), { status: 503 });
+      return {
+        id, guild_id: GUILD_ID, parent_id: CHANNEL_ID, owner_id: ALLOWED_USER, type: 11,
+        name: id === ids.archived ? "new name" : "thread",
+        thread_metadata: { archived: id === ids.archived, auto_archive_duration: 4320 },
+      };
+    };
+    const bridge = new CopilotBridge({ config: makeConfig(tmpDir, { channelIds: [CHANNEL_ID] }), client });
+    try {
+      for (const id of Object.values(ids)) {
+        bridge.handleThreadCreate({
+          id, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER, name: "thread", type: 11,
+          archived: id === ids.reopened, locked: false, autoArchiveDuration: 4320,
+        });
+      }
+      await bridge.reconcileThreads();
+      const seen = Object.fromEntries(bridge.getThreadSessions().map((s) => [s.thread_id, [s.name, s.archived]]));
+      assert.deepEqual(seen, {
+        [ids.archived]: ["new name", true],
+        [ids.reopened]: ["thread", false],
+        [ids.unreachable]: ["thread", false],
+      });
+      assert.deepEqual(updates, []);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("supports thread !pin / !unpin with silent auto-unarchive, startup reconciliation, and guaranteed !nuke survival", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-pin-"));
     try {
@@ -3056,7 +3096,7 @@ describe("CopilotBridge behavior", () => {
         "⚲ renamed-project",
       );
 
-      // 4. Restart persists pinned flag; reconcilePinnedThreads auto-unarchives archived pinned thread, ensures ⚲ prefix, & prunes 404
+      // 4. Restart persists pinned flag; reconcileThreads auto-unarchives archived pinned thread, ensures ⚲ prefix, & prunes 404
       bridge.stop();
       const restarted = new CopilotBridge({
         config,
@@ -3065,7 +3105,7 @@ describe("CopilotBridge behavior", () => {
       });
       assert.equal(restarted.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, true);
       const countBeforeReconcile = updatedThreads.length;
-      await restarted.reconcilePinnedThreads();
+      await restarted.reconcileThreads();
       assert.ok(updatedThreads.length >= countBeforeReconcile + 1);
       assert.ok(
         updatedThreads

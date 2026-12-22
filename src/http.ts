@@ -312,8 +312,8 @@ export async function startDiscordHttpServer(
           log(`Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`);
         });
         scheduler.start();
-        void copilotBridge.reconcilePinnedThreads().catch((err) => {
-          log(`Pinned thread reconciliation error: ${err instanceof Error ? err.message : String(err)}`);
+        void copilotBridge.reconcileThreads().catch((err) => {
+          log(`Thread reconciliation error: ${err instanceof Error ? err.message : String(err)}`);
         });
         if (statusDashboard) {
           void statusDashboard.start().catch((err) => {
