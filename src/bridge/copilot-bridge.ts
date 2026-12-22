@@ -984,7 +984,7 @@ export class CopilotBridge {
     void this.safeSendReply(
       event.channel_id,
       `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.${
-        canManage ? " Admin commands with `user @name` do work here, e.g. `!queue user @name`." : ""
+        canManage ? " Admin commands that mention someone do work here, e.g. `!queue @name`." : ""
       }`,
       event.id,
       undefined,
@@ -1512,7 +1512,7 @@ export class CopilotBridge {
     return [this.userRuntimes.get(userId)!, ...Array.from(this.threads.runtimes.values()).filter((tr) => tr.userId === userId)];
   }
 
-  /** `!stop user @name`: stops every reply in progress for that person, since admins can't enter their threads. */
+  /** `!stop @name`: stops every reply in progress for that person, since admins can't enter their threads. */
   private stopEverythingFor(call: CommandCall): void {
     let stopped = 0;
     for (const lane of this.lanesOf(call.targetUserId)) {

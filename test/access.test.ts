@@ -224,10 +224,16 @@ describe("Commands", () => {
       ["!schedule user <@ID> create ping them", "createSchedule"],
       ["!reset user <@ID>", "denied"],
       ["!sandbox user <@ID> reset", "denied"],
+      ["!queue clear user <@ID>", "queue:clear"],
+      ["!instructions clear <@ID>", "instructions:clear"],
+      ["!jobs list user <@ID>", "jobs:own"],
+      ["!model opus high <@ID>", "model"],
     ];
-    for (const [text, asAdmin] of aimed) {
-      assert.equal(attempt(user, text.replace("ID", ADMIN)), "denied", text);
-      assert.equal(attempt(admin, text.replace("ID", USER)), asAdmin, text);
+    for (const [spelled, asAdmin] of aimed) {
+      for (const text of [spelled, spelled.replace("user ", "")]) {
+        assert.equal(attempt(user, text.replace("ID", ADMIN)), "denied", text);
+        assert.equal(attempt(admin, text.replace("ID", USER)), asAdmin, text);
+      }
     }
 
     for (const [prefix, ran] of [
@@ -249,13 +255,16 @@ describe("Commands", () => {
     }
     assert.equal(attempt(user, "!queue list the files"), "queueMessage");
     assert.equal(attempt(user, `!ask user <@${ADMIN}> what?`), "ask", "free text may start with a mention");
-    for (const text of [`!mute user <@${ADMIN}>`, `!pin user <@${ADMIN}>`]) assert.equal(attempt(user, text, true), "message", text);
+    for (const text of [`!queue <@${ADMIN}> can you check this`, `!queue tell <@${ADMIN}>`]) assert.equal(attempt(user, text), "queueMessage", text);
+    assert.equal(attempt(user, `!schedule create remind <@${ADMIN}>`), "createSchedule");
+    assert.equal(attempt(user, `!instructions set my boss is <@${ADMIN}>`), "instructions:set");
+    for (const text of [`!stop pinging <@${ADMIN}>`, `!mute <@${ADMIN}>`, `!mute user <@${ADMIN}>`, `!pin user <@${ADMIN}>`]) assert.equal(attempt(user, text, true), "message", text);
   });
 
   it("runs nothing when text is left over or the target is misplaced", () => {
     for (const text of [
-      "!instructions clear the second rule", `!instructions clear user <@${USER}>`, `!instructions set user <@${USER}> hi`,
-      `!queue user <@${USER}> do this next`, `!jobs list user <@${USER}>`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
+      "!instructions clear the second rule", `!instructions set user <@${USER}> hi`, `!instructions set <@${USER}> hi`,
+      `!queue user <@${USER}> do this next`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
     ]) {
       assert.equal(attempt(admin, text), "usage", text);
     }
@@ -265,8 +274,8 @@ describe("Commands", () => {
     const registry = new CommandRegistry(createCommands(fakeHost([])));
     const [forUser, forAdmin] = [registry.help(user), registry.help(admin)];
     for (const text of [forUser, forAdmin]) assert.ok(text.length <= 2_000, `${text.length} characters`);
-    assert.doesNotMatch(forUser, /admin|user @name|!jobs all/i);
-    assert.match(forAdmin, /user @name[\s\S]*!jobs all/);
+    assert.doesNotMatch(forUser, /admin|@name|!jobs all/i);
+    assert.match(forAdmin, /`@name`[\s\S]*!jobs all/);
   });
 });
 
@@ -382,7 +391,7 @@ describe("Permissions in the bridge", () => {
       t.say(ADMIN, "!nuke");
       await t.until(() => t.nuked.length === 1);
       for (const text of ["!stop", "!queue do this", "hello"]) {
-        assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*user @name/, text);
+        assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*!queue @name/, text);
       }
       assert.deepEqual(t.runs, []);
     } finally {
@@ -443,10 +452,10 @@ describe("Permissions in the bridge", () => {
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}>`)).content, /^⛔/);
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}> clear`)).content, /^⛔/);
 
-      assert.match((await t.ask(ADMIN, `!queue user <@${USER}> clear`, inThread)).content, /Cleared 2 queued messages/);
+      assert.match((await t.ask(ADMIN, `!queue clear <@${USER}>`, inThread)).content, /Cleared 2 queued messages/);
       assert.match((await t.ask(USER, "!queue list", inThread)).content, /empty/);
       assert.match((await t.ask(ADMIN, "!queue list")).content, /admin task/);
-      assert.match((await t.ask(ADMIN, `!stop user <@${USER}>`, inThread)).content, /Stopped 2 replies/);
+      assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /Stopped 2 replies/);
       assert.equal(t.runs.length, 3, "nothing cleared ever runs");
     } finally {
       t.cleanup();

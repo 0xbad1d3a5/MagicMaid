@@ -17,7 +17,7 @@ export const POLICY = {
   "help.view": "shared",
 
   "thread.use": "own",
-  /** Commands with `user @name` inside someone else's thread. */
+  /** Commands about a mentioned person, inside someone else's thread. */
   "thread.manage": "admin",
   "thread.pin": "own",
   "thread.nuke": "own",

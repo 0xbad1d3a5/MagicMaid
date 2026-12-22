@@ -10,9 +10,9 @@ export interface CommandCall {
   runtime: UserRuntime;
   /** The thread the command was sent in, or null in main chat. */
   threadEntry: PersistedThreadSession | null;
-  /** Everything after the command, `user @name` and subcommand. */
+  /** Everything after the command, subcommand and mentioned person. */
   args: string;
-  /** Who the command is about: `user @name` if given, otherwise the sender. */
+  /** Who the command is about: the person mentioned, otherwise the sender. */
   targetUserId: string;
   targeted: boolean;
   botUserId?: string | null;
@@ -21,6 +21,8 @@ export interface CommandCall {
 export interface CommandRoute extends Operation<CommandCall, void | Promise<void>> {
   /** The text a message replies to is part of this command's input. */
   usesQuotedMessage?: boolean;
+  /** Takes free text, so a mention at its end is part of that text. */
+  takesText?: boolean;
 }
 
 /** A usage string to show instead of running, or "message" when the text is an ordinary chat message. */
@@ -29,7 +31,7 @@ type Picked = { route: CommandRoute; args: string } | { usage: string } | "messa
 export interface Command {
   names: readonly [string, ...string[]];
   help?: { section: "chat" | "manage" | "voice"; text: string; action: Action };
-  /** Accepts `user @name` right after the command name. */
+  /** Mentioning someone makes the command about them. */
   targetable?: boolean;
   /** Also works in the text chat of the voice channel Teto is in. */
   inVoiceChat?: boolean;
@@ -80,7 +82,7 @@ const target = (call: CommandCall) => call.targetUserId;
 function route(
   action: Action,
   run: CommandRoute["run"],
-  options: Partial<Pick<CommandRoute, "owner" | "item" | "usesQuotedMessage">> = {},
+  options: Partial<Pick<CommandRoute, "owner" | "item" | "usesQuotedMessage" | "takesText">> = {},
 ): CommandRoute {
   return { action, owner: target, run, ...options };
 }
@@ -102,8 +104,9 @@ function subcommands(
       const word = /^\S*/.exec(args)![0].toLowerCase();
       const found = Object.hasOwn(table, word) ? table[word] : undefined;
       const rest = args.slice(word.length).trim();
-      if (/^user\s+<@!?\d+>/i.test(rest)) {
-        return { usage: "Put `user @name` right after the command name, before the subcommand." };
+      // "set @name ..." would overwrite the sender's own text with something meant for someone else.
+      if (/^user\s+<@!?\d+>/i.test(rest) || (word === "set" && /^<@!?\d+>/.test(rest))) {
+        return { usage: "Put `@name` right after the command name, before the subcommand." };
       }
       const kind = Object.hasOwn(takes, word) ? takes[word] : undefined;
       // Leftover text means the request was misread, so nothing runs.
@@ -141,13 +144,13 @@ export function createCommands(host: CommandHost): Command[] {
   };
   const instructions = {
     show: route("instructions.view", (c) => host.instructions(c, "show")),
-    set: route("instructions.change", (c) => host.instructions(c, "set")),
+    set: route("instructions.change", (c) => host.instructions(c, "set"), { takesText: true }),
     clear: route("instructions.change", (c) => host.instructions(c, "clear")),
   };
   const reset = route("chat.reset", (c) => host.reset(c));
   const resetSandbox = route("sandbox.reset", (c) => host.resetSandbox(c));
   const queue = {
-    send: route("chat.queue", (c) => host.queueMessage(c), { usesQuotedMessage: true }),
+    send: route("chat.queue", (c) => host.queueMessage(c), { usesQuotedMessage: true, takesText: true }),
     list: route("queue.view", (c) => host.manageQueue(c, false)),
     clear: route("queue.clear", (c) => host.manageQueue(c, true)),
   };
@@ -161,7 +164,7 @@ export function createCommands(host: CommandHost): Command[] {
   const schedules = {
     list: route("schedule.view", (c) => host.listSchedules(c, c.args.toLowerCase() === "here" ? "here" : "own")),
     all: route("schedule.viewAll", (c) => host.listSchedules(c, "all")),
-    create: route("schedule.create", (c) => host.createSchedule(c), { usesQuotedMessage: true }),
+    create: route("schedule.create", (c) => host.createSchedule(c), { usesQuotedMessage: true, takesText: true }),
     inspect: route("schedule.view", (c) => host.inspectSchedule(c), schedule),
     run: route("schedule.run", (c) => host.runSchedule(c, false), schedule),
     optimize: route("schedule.run", (c) => host.runSchedule(c, true), schedule),
@@ -236,7 +239,7 @@ export function createCommands(host: CommandHost): Command[] {
       pick: (args, _inThread, targeted) => {
         const word = args.toLowerCase() || (targeted ? "list" : "");
         if (word === "list" || word === "clear") return { route: queue[word], args: "" };
-        if (targeted) return { usage: "Usage: `!queue user @name` · `!queue user @name clear`. You can't add to someone else's queue." };
+        if (targeted) return { usage: "Usage: `!queue @name` · `!queue @name clear`. You can't add to someone else's queue." };
         return { route: queue.send, args };
       },
     },
@@ -386,19 +389,27 @@ export class CommandRegistry {
     const found = /^!([a-z]+)(?=\s|$)/i.exec(text);
     const command = found ? this.byName.get(found[1].toLowerCase()) : undefined;
     if (!found || !command) return null;
-    let args = text.slice(found[0].length).trim();
-    let targetUserId: string | null = null;
+    const args = text.slice(found[0].length).trim();
+    const interpret = (rest: string, targetUserId: string | null): CommandMatch | null => {
+      const picked = command.pick(rest, inThread, targetUserId !== null);
+      if (picked === "message") return null;
+      if ("usage" in picked) return { command, route: null, usage: picked.usage, args: rest, targetUserId };
+      return { command, route: picked.route, usage: null, args: picked.args, targetUserId };
+    };
     if (command.targetable) {
-      const targeted = /^user\s+<@!?(\d{17,22})>(?=\s|$)/i.exec(args);
-      if (targeted) {
-        targetUserId = targeted[1];
-        args = args.slice(targeted[0].length).trim();
+      const leading = /^(user\s+)?<@!?(\d{17,22})>(?=\s|$)/i.exec(args);
+      if (leading) {
+        const about = interpret(args.slice(leading[0].length).trim(), leading[2]);
+        // "!queue @name can you..." is a message that starts with a mention.
+        if (leading[1] || about?.route) return about;
+      }
+      const trailing = /(?:^|\s)(?:user\s+)?<@!?(\d{17,22})>$/i.exec(args);
+      if (trailing && !leading) {
+        const about = interpret(args.slice(0, trailing.index).trim(), trailing[1]);
+        if (about?.route && !about.route.takesText) return about;
       }
     }
-    const picked = command.pick(args, inThread, targetUserId !== null);
-    if (picked === "message") return null;
-    if ("usage" in picked) return { command, route: null, usage: picked.usage, args, targetUserId };
-    return { command, route: picked.route, usage: null, args: picked.args, targetUserId };
+    return interpret(args, null);
   }
 
   /** Lists only what this person can use. */
@@ -421,7 +432,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — `user @name` after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` acts on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
+        ? ["", "**Admin** — Add `@name` to `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
         : []),
     ].join("\n");
   }
