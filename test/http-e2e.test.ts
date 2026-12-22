@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { DiscordMcpConfig } from "../dist/config.js";
 import { GATEWAY_OP } from "../dist/discord/gateway.js";
+import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { startDiscordHttpServer, type RunningDiscordHttpServer } from "../dist/http.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -103,6 +104,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
   let mockDiscordServer: http.Server;
   let mockPort = 0;
   let runningHttp: RunningDiscordHttpServer;
+  let config: DiscordMcpConfig;
   let tmpDir = "";
   let eventStorePath = "";
   const gatewaySockets = new Set<Duplex>();
@@ -254,7 +256,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     assert.ok(addr && typeof addr !== "string");
     mockPort = addr.port;
 
-    const config: DiscordMcpConfig = {
+    config = {
       botToken: MOCK_TOKEN,
       tokenSource: "env",
       apiBaseUrl: `http://127.0.0.1:${mockPort}/api/v10`,
@@ -307,7 +309,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
   it("serves /health, enforces Origin/session checks, and shares one Gateway across two concurrent MCP clients", async () => {
     // 1. Verify /health (no secrets leaked)
     const bearer = (id: string) => ({ authorization: `Bearer ${runningHttp.copilotBridge.chatTokenFor(`main:${id}`, id)}` });
-    const auth = bearer(ADMIN_ID);
+    let auth = bearer(ADMIN_ID);
     assert.deepEqual(await (await fetch(runningHttp.healthUrl)).json(), { status: "ok" }, "no details without a token");
     assert.deepEqual(await (await fetch(runningHttp.healthUrl, { headers: bearer(USER_ID) })).json(), { status: "ok" });
     const healthRes = await fetch(runningHttp.healthUrl, { headers: auth });
@@ -515,6 +517,34 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
 
       const handoff = await clientA.callTool({ name: "handoff_to_thread", arguments: { thread_id: CHANNEL_ID, prompt: "hello" } });
       assert.match(extractText(handoff as never), /Unknown thread session/);
+
+      // After a restart the same connection carries on, unless its tools are outdated.
+      const session = transportA.sessionId!;
+      const list = (id: string, port: number, method = "POST") =>
+        fetch(`http://127.0.0.1:${port}/mcp`, {
+          method,
+          headers: { ...auth, "mcp-session-id": id, "content-type": "application/json", accept: "application/json, text/event-stream" },
+          ...(method === "POST" ? { body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }) } : {}),
+        });
+      const tokens = new ChatTokens();
+      const restarted = await startDiscordHttpServer({
+        config: { ...config, gatewayEnabled: false, eventStorePath: null },
+        services: { tokens, manager: null, lifecycle: { restart: async () => ({ message: "" }) } },
+        onLog: () => {},
+      });
+      try {
+        auth = { authorization: `Bearer ${tokens.issue(`main:${ADMIN_ID}`, ADMIN_ID)}` };
+        const carriedOn = await list(session, restarted.port);
+        assert.equal(carriedOn.status, 200);
+        assert.match(await carriedOn.text(), /"restart_teto"/);
+        assert.equal(restarted.getActiveSessionCount(), 1);
+        assert.equal((await list(session.replace(/^./, (c) => (c === "0" ? "1" : "0")), restarted.port)).status, 404);
+        assert.equal((await list(session, restarted.port, "GET")).status, 405);
+        assert.equal((await list(session, restarted.port, "DELETE")).status, 200);
+        assert.equal(restarted.getActiveSessionCount(), 0);
+      } finally {
+        await restarted.close();
+      }
 
       // Verify persistence flush writes events.json
       runningHttp.eventStore.flush();

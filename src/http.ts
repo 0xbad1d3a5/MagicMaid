@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { DiscordVoiceManager } from "./voice/bridge-voice.js";
 import { VisionRelayManager, type VisionFeedItem } from "./voice/vision-relay.js";
 import { VisionSshTunnel } from "./voice/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
+import { resolveDistEntrypoint } from "./paths.js";
 import { getDependencyStatus } from "./dependencies.js";
 import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
 import type { HeldQueues } from "./bridge/bridge-helpers.js";
@@ -61,12 +62,6 @@ export interface RunningDiscordHttpServer {
   scheduler: Scheduler;
   getActiveSessionCount: () => number;
   close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
-}
-
-interface SessionEntry {
-  server: McpServer;
-  transport: StreamableHTTPServerTransport;
-  userId: string;
 }
 
 function defaultLog(message: string): void {
@@ -492,7 +487,10 @@ export async function startDiscordHttpServer(
   copilotBridge.attachVoice(voiceManager, gateway);
   copilotBridge.attachThreads(gateway);
 
-  const sessions = new Map<string, SessionEntry>();
+  // Session IDs start with a fingerprint of the tools. After a restart, a connection that still knows the
+  // current tools carries on as if nothing happened; one with outdated tools is told to connect again.
+  const mcpSessions = new Set<string>();
+  const toolsVersion = createHash("sha256").update(readFileSync(resolveDistEntrypoint("mcp/server.js"))).digest("hex").slice(0, 16);
 
   if (config.copilotBridge.statusChannelId) {
     const asrUrl = config.copilotBridge.asrUrl ?? "http://127.0.0.1:8765/v1/audio/transcriptions";
@@ -522,7 +520,7 @@ export async function startDiscordHttpServer(
       client,
       providers: {
         getHttpUptimeSeconds: () => Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
-        getActiveMcpSessions: () => sessions.size,
+        getActiveMcpSessions: () => mcpSessions.size,
         getGatewayStatus: () => gateway.getStatus(),
         getBridgeStatus: () => copilotBridge.getStatus(),
         getThreadSessions: () => copilotBridge.getThreadSessions(),
@@ -546,8 +544,9 @@ export async function startDiscordHttpServer(
 
   const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor, laneKey: string): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
-    if (method !== "POST" && method !== "GET" && method !== "DELETE") {
-      res.setHeader("Allow", "GET, POST, DELETE");
+    // No GET stream: Teto has nothing to send outside an answer, and a restart would break it.
+    if (method !== "POST" && method !== "DELETE") {
+      res.setHeader("Allow", "POST, DELETE");
       sendJson(res, 405, {
         jsonrpc: "2.0",
         error: { code: -32000, message: `Method ${method} not allowed.` },
@@ -571,11 +570,10 @@ export async function startDiscordHttpServer(
     }
 
     const headerSessionId = req.headers["mcp-session-id"];
-    const sessionId = Array.isArray(headerSessionId) ? headerSessionId[0] : headerSessionId;
+    let sessionId = Array.isArray(headerSessionId) ? headerSessionId[0] : headerSessionId;
 
     if (sessionId) {
-      const existing = sessions.get(sessionId);
-      if (!existing || existing.userId !== actor.userId) {
+      if (!sessionId.startsWith(`${toolsVersion}.`)) {
         sendJson(res, 404, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "Session not found" },
@@ -583,49 +581,41 @@ export async function startDiscordHttpServer(
         });
         return;
       }
-      await existing.transport.handleRequest(req, res, parsedBody);
+    } else if (method === "POST" && isInitializeRequest(parsedBody)) {
+      sessionId = `${toolsVersion}.${randomUUID()}`;
+      res.setHeader("mcp-session-id", sessionId);
+    } else {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Bad Request: No valid session ID provided" },
+        id: null,
+      });
       return;
     }
 
-    if (method === "POST" && isInitializeRequest(parsedBody)) {
-      const server = createDiscordMcpServer(client, {
-        eventStore,
-        gateway,
-        copilotBridge,
-        voiceManager,
-        voiceGateway: gateway,
-        scheduler,
-        actor,
-        lifecycle: services?.lifecycle,
-        lolTracker,
-        currentChannelId: () => copilotBridge.currentChannelOf(laneKey),
-      });
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (newSessionId) => {
-          sessions.set(newSessionId, { server, transport, userId: actor.userId });
-        },
-        onsessionclosed: (closedSessionId) => {
-          sessions.delete(closedSessionId);
-        },
-      });
-
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          sessions.delete(transport.sessionId);
-        }
-      };
-
-      await server.connect(transport);
-      await transport.handleRequest(req, res, parsedBody);
+    if (method === "DELETE") {
+      mcpSessions.delete(sessionId);
+      res.writeHead(200).end();
       return;
     }
+    mcpSessions.add(sessionId);
 
-    sendJson(res, 400, {
-      jsonrpc: "2.0",
-      error: { code: -32000, message: "Bad Request: No valid session ID provided" },
-      id: null,
+    const server = createDiscordMcpServer(client, {
+      eventStore,
+      gateway,
+      copilotBridge,
+      voiceManager,
+      voiceGateway: gateway,
+      scheduler,
+      actor,
+      lifecycle: services?.lifecycle,
+      lolTracker,
+      currentChannelId: () => copilotBridge.currentChannelOf(laneKey),
     });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.once("close", () => void server.close().catch(() => {}));
+    await server.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
   };
 
   const identifyCaller = (req: IncomingMessage): ApiCaller | null => {
@@ -672,7 +662,7 @@ export async function startDiscordHttpServer(
         server: SERVER_NAME,
         version: SERVER_VERSION,
         uptime_seconds: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
-        active_sessions: sessions.size,
+        active_sessions: mcpSessions.size,
         gateway: gateway.getStatus(),
         copilot_bridge: copilotBridge.getStatus(),
         voice: voiceManager.getStatus(),
@@ -1035,23 +1025,6 @@ export async function startDiscordHttpServer(
     await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });
     eventStore.dispose();
 
-    const activeEntries = Array.from(sessions.values());
-    sessions.clear();
-    await Promise.allSettled(
-      activeEntries.map(async (entry) => {
-        try {
-          await entry.transport.close();
-        } catch {
-          // Ignore individual transport close errors
-        }
-        try {
-          await entry.server.close();
-        } catch {
-          // Ignore individual server close errors
-        }
-      }),
-    );
-
     await new Promise<void>((resolve) => {
       httpServer.close(() => resolve());
       httpServer.closeAllConnections();
@@ -1071,7 +1044,7 @@ export async function startDiscordHttpServer(
     eventStore,
     copilotBridge,
     scheduler,
-    getActiveSessionCount: () => sessions.size,
+    getActiveSessionCount: () => mcpSessions.size,
     close,
   };
 }
