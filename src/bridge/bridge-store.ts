@@ -76,6 +76,9 @@ export class BridgeStore {
   private readonly activeProgressFilePath: string;
   private readonly pendingNukesFilePath: string;
   private readonly bannerVideoRefsFilePath: string;
+  private readonly sessionOwnersFilePath: string;
+  /** Session ID to user ID, for every session Teto ever used. */
+  private sessionOwners: Map<string, string> | null = null;
   private readonly onLog: (message: string) => void;
 
   constructor(options: {
@@ -107,7 +110,47 @@ export class BridgeStore {
     this.bannerVideoRefsFilePath =
       options.bannerVideoRefsFilePath ??
       path.join(path.dirname(options.activeProgressFilePath), "banner-video-refs.json");
+    this.sessionOwnersFilePath = path.join(path.dirname(options.sessionsFilePath), "session-owners.json");
     this.onLog = options.onLog;
+  }
+
+  private loadSessionOwners(): Map<string, string> {
+    if (this.sessionOwners) return this.sessionOwners;
+    this.sessionOwners = new Map();
+    try {
+      if (existsSync(this.sessionOwnersFilePath)) {
+        const parsed = JSON.parse(readFileSync(this.sessionOwnersFilePath, "utf8")) as Record<string, unknown>;
+        for (const [sessionId, userId] of Object.entries(parsed)) {
+          if (typeof userId === "string") this.sessionOwners.set(sessionId, userId);
+        }
+      }
+    } catch (err) {
+      this.onLog(`Failed to read session owners: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return this.sessionOwners;
+  }
+
+  /** Keeps a session attributed to its user after a reset, nuke or thread deletion, so usage still counts it. */
+  rememberSessions(sessions: Iterable<readonly [userId: string, sessionId: string | null | undefined]>): void {
+    const owners = this.loadSessionOwners();
+    let changed = false;
+    for (const [userId, sessionId] of sessions) {
+      if (!sessionId || owners.has(sessionId)) continue;
+      owners.set(sessionId, userId);
+      changed = true;
+    }
+    if (!changed) return;
+    try {
+      atomicWriteFileSync(this.sessionOwnersFilePath, `${JSON.stringify(Object.fromEntries(owners), null, 2)}\n`);
+    } catch (err) {
+      this.onLog(`Failed to save session owners: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  sessionsByUser(): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const [sessionId, userId] of this.loadSessionOwners()) (out[userId] ??= []).push(sessionId);
+    return out;
   }
 
   loadLegacySessionId(): string | null {
@@ -150,10 +193,12 @@ export class BridgeStore {
         `Failed to read sessions map file: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    this.rememberSessions(Object.entries(map));
     return map;
   }
 
   persistSessions(sessionsByUser: Record<string, string>, primarySessionId: string | null): void {
+    this.rememberSessions(Object.entries(sessionsByUser));
     try {
       atomicWriteFileSync(this.sessionsFilePath, `${JSON.stringify(sessionsByUser, null, 2)}\n`);
     } catch (err) {
@@ -321,10 +366,12 @@ export class BridgeStore {
         `Failed to read thread sessions file: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    this.rememberSessions(Object.values(out).map((t) => [t.owner_user_id, t.session_id]));
     return out;
   }
 
   persistThreadSessions(threadsById: Record<string, PersistedThreadSession>): void {
+    this.rememberSessions(Object.values(threadsById).map((t) => [t.owner_user_id, t.session_id]));
     try {
       atomicWriteFileSync(
         this.threadSessionsFilePath,

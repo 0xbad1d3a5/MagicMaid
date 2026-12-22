@@ -260,7 +260,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         gpuQueueStatusUrl: "http://192.0.2.4:7777/queue/api/status",
         bannerFilePaths: [bannerImg],
         bannerTextFilePath: bannerTxt,
-        usageProvider: async () => ({
+        usageProvider: async (sessions) => ({
           quota: {
             ok: true,
             plan: "enterprise",
@@ -285,7 +285,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
               { date: "2026-12-14", aiCredits: 18_000, apiCalls: 1100 },
             ],
             byUserMonth: {
-              "200000000000000001": { aiCredits: 82_000, apiCalls: 4000 },
+              "200000000000000001": { aiCredits: sessions["200000000000000001"]?.includes("reset-chat") ? 82_000 : 1, apiCalls: 4000 },
             },
           },
         }),
@@ -352,6 +352,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
               },
             ],
           }),
+          getSessionsByUser: () => ({ "200000000000000001": ["reset-chat"] }),
           getThreadSessions: () => [
             {
               thread_id: "1581926000000000087",
@@ -555,7 +556,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
 
       await t.test("combines usage health without hiding independent data or changing the service headline", async (ctx) => {
         ctx.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-        const { quota, local } = await options.usageProvider!({});
+        const { quota, local } = await options.usageProvider!(options.providers.getSessionsByUser());
         let calls = 0;
         let slowRead = false;
         ctx.mock.method(CopilotUsageWorker.prototype, "read", async () => {
@@ -757,6 +758,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           users: [],
         }),
         getThreadSessions: () => [],
+        getSessionsByUser: () => ({}),
         getThreadRuntimeStatus: () => null,
         getVoiceStatus: () => ({
           enabled: false,
@@ -855,6 +857,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           users: [],
         }),
         getThreadSessions: () => [],
+        getSessionsByUser: () => ({}),
         getThreadRuntimeStatus: () => null,
         getVoiceStatus: () => ({
           enabled: false,

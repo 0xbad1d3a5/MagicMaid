@@ -2823,6 +2823,54 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("keeps counting a person's sessions after !reset, thread deletion and a restart", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-owners-"));
+    const { client } = createFakeDiscordClient();
+    const makeBridge = () =>
+      new CopilotBridge({
+        config: makeConfig(tmpDir, { allowedUserIds: [ALLOWED_USER, OTHER_USER], channelIds: [CHANNEL_ID] }),
+        client,
+        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      });
+    let bridge = makeBridge();
+    try {
+      const threadId = "950000000000000001";
+      const mainSession = () => bridge.getStatus().users.find((u) => u.user_id === ALLOWED_USER)!.session_id!;
+      const say = async (id: string, text: string, extra: Partial<DiscordEventRecord> = {}) => {
+        bridge.handleEvent(makeEvent({ id, content: `<@${BOT_ID}> ${text}`, ...extra }), BOT_ID);
+        await bridge.waitForIdle();
+      };
+      bridge.handleThreadCreate({
+        id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER, name: "t", type: 11,
+        archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      await say("600000000000002001", "hi");
+      const beforeReset = mainSession();
+      await say("600000000000002002", "!reset");
+      await say("600000000000002003", "hi again");
+      const afterReset = mainSession();
+      await say("600000000000002004", "hi", { channel_id: threadId });
+      const threadSession = bridge.getThreadSessions()[0].session_id!;
+      bridge.handleThreadDelete({ id: threadId, guildId: GUILD_ID, parentId: CHANNEL_ID });
+      await say("600000000000002005", "hi", { author: { id: OTHER_USER, username: "guest", global_name: null, bot: false } });
+
+      assert.notEqual(beforeReset, afterReset);
+      const expected = [beforeReset, afterReset, threadSession].sort();
+      const check = () => {
+        const sessions = bridge.getSessionsByUser();
+        for (const id of expected) assert.ok(sessions[ALLOWED_USER].includes(id), id);
+        assert.ok(sessions[OTHER_USER].length > 0 && !sessions[OTHER_USER].some((id) => expected.includes(id)));
+      };
+      check();
+      bridge.stop();
+      bridge = makeBridge();
+      check();
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("catches up at startup with unpinned threads that were archived, renamed, reopened or deleted while offline", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-thread-check-"));
     const { client } = createFakeDiscordClient();

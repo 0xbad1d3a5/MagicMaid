@@ -359,6 +359,7 @@ export class CopilotBridge {
       channelIds: this.channelIds,
       userRuntimes: this.userRuntimes,
       primaryUserId: this.primaryUserId,
+      rememberSession: (userId, sessionId) => this.store.rememberSessions([[userId, sessionId]]),
       lastTextChannelByGuild: this.lastTextChannelByGuild,
       initialVoiceManager: options.voiceManager,
       initialVoiceGateway: options.voiceGateway,
@@ -849,6 +850,11 @@ export class CopilotBridge {
 
   attachThreads(threadGateway: BridgeThreadGateway): void {
     this.threads.attachGateway(threadGateway);
+  }
+
+  /** Every Copilot session each person has used through Teto, including reset and deleted chats. */
+  getSessionsByUser(): Record<string, string[]> {
+    return this.store.sessionsByUser();
   }
 
   getThreadSessions(): PersistedThreadSession[] {

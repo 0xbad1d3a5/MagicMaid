@@ -60,6 +60,7 @@ export interface VoiceCoordinatorDeps {
   readonly channelIds: ReadonlySet<string>;
   readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
   readonly primaryUserId: string | null;
+  readonly rememberSession: (userId: string, sessionId: string) => void;
   readonly lastTextChannelByGuild: ReadonlyMap<string, string>;
   readonly initialVoiceManager?: BridgeVoiceController;
   readonly initialVoiceGateway?: BridgeVoiceGateway;
@@ -1792,6 +1793,7 @@ export class VoiceCoordinator {
         },
         onSessionIdChanged: (newSessionId) => {
           runtime.voiceSessionId = newSessionId;
+          this.deps.rememberSession(runtime.userId, newSessionId);
         },
         onLog: (msg) => this.deps.log(`[user:${runtime.userId}/voice-fast] ${msg}`),
       });
@@ -1822,6 +1824,7 @@ export class VoiceCoordinator {
       tokenProvider: this.deps.tokenProvider,
       onSessionIdChanged: (newSessionId) => {
         runtime.voiceSessionId = newSessionId;
+        this.deps.rememberSession(runtime.userId, newSessionId);
       },
       onLog: (msg) => this.deps.log(`[user:${runtime.userId}/voice-fast] ${msg}`),
     });

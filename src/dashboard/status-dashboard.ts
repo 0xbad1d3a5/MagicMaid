@@ -84,6 +84,8 @@ export interface StatusDashboardProviders {
   getGatewayStatus: () => GatewayStatus;
   getBridgeStatus: () => CopilotBridgeStatus;
   getThreadSessions: () => PersistedThreadSession[];
+  /** Every Copilot session each person has used, so credits don't drop when a chat is reset or deleted. */
+  getSessionsByUser: () => Record<string, string[]>;
   getThreadRuntimeStatus: (threadId: string) => {
     connected: boolean;
     pid: number | null;
@@ -671,20 +673,8 @@ export class StatusDashboard {
 
   private async collectCopilotUsage(
     window: RefreshWindow,
-    bridge: CopilotBridgeStatus,
-    threads: PersistedThreadSession[],
   ): Promise<CopilotUsageSnapshot> {
-    const userSessionIds: Record<string, string[]> = {};
-    for (const u of bridge.users) {
-      const list: string[] = [];
-      if (u.session_id) list.push(u.session_id);
-      for (const t of threads) {
-        if (t.owner_user_id === u.user_id && t.session_id) {
-          list.push(t.session_id);
-        }
-      }
-      userSessionIds[u.user_id] = list;
-    }
+    const userSessionIds = this.providers.getSessionsByUser();
 
     if (this.usageProvider) {
       const provider = this.usageProvider;
@@ -743,7 +733,7 @@ export class StatusDashboard {
     return { key, png: result.data };
   }
 
-  private async collectSources(bridge: CopilotBridgeStatus, threads: PersistedThreadSession[]) {
+  private async collectSources() {
     const window = new RefreshWindow((message) => this.log(message));
     this.activeWindow = window;
     try {
@@ -754,7 +744,7 @@ export class StatusDashboard {
         window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
         window.probe(this.gpuLabel, this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
         this.collectModels(window),
-        this.collectCopilotUsage(window, bridge, threads).then(async (usage) => ({
+        this.collectCopilotUsage(window).then(async (usage) => ({
           usage,
           chart: await this.collectChart(window, usage),
         })),
@@ -784,7 +774,7 @@ export class StatusDashboard {
     const httpUptime = this.providers.getHttpUptimeSeconds();
     const mcpSessions = this.providers.getActiveMcpSessions();
 
-    const { daemon, asr, tts, gpu, models, usage, chart } = await this.collectSources(bridge, threads);
+    const { daemon, asr, tts, gpu, models, usage, chart } = await this.collectSources();
     const degraded = !gw.connected || daemon.state === "offline";
     const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
     const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
