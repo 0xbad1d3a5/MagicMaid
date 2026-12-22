@@ -31,7 +31,7 @@ random.seed(SEED)
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 
-REPO_ROOT = Path("/mnt/c/MagicMaid")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 WORK_DIR = Path.home() / "oww-train"
 TTS_CACHE_DIR = WORK_DIR / "tts_cache"
 VAL_FEATURES_PATH = WORK_DIR / "data" / "validation_set_features.npy"

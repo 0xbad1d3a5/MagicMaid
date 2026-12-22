@@ -188,6 +188,9 @@ export interface CopilotBridgeConfig {
   visionTunnelTarget?: string;
   visionTunnelKeyPath?: string;
   visionTunnelKnownHostsPath?: string;
+  visionHiddenIcePrefixes?: string[];
+  gpuQueueStatusUrl?: string;
+  gpuLabel?: string;
   statusChannelId?: string;
   statusRefreshIntervalMs?: number;
   statusStateFilePath?: string;
@@ -920,17 +923,17 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     visionEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VISION_ENABLED"), true),
     visionHost: readSetting("COPILOT_BRIDGE_VISION_HOST")?.trim() || "127.0.0.1",
     visionPort: parsePositiveInt(readSetting("COPILOT_BRIDGE_VISION_PORT"), 3849),
-    visionPublicUrl:
-      readSetting("COPILOT_BRIDGE_VISION_PUBLIC_URL")?.trim() || "https://teto.example.com",
+    visionPublicUrl: readSetting("COPILOT_BRIDGE_VISION_PUBLIC_URL")?.trim() || undefined,
     visionTunnelEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_VISION_TUNNEL_ENABLED"), true),
-    visionTunnelTarget:
-      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_TARGET")?.trim() || "user@192.0.2.10",
-    visionTunnelKeyPath:
-      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KEY")?.trim() ||
-      "C:\\keys\\web_ed25519",
-    visionTunnelKnownHostsPath:
-      readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KNOWN_HOSTS")?.trim() ||
-      "C:\\keys\\known_hosts",
+    visionTunnelTarget: readSetting("COPILOT_BRIDGE_VISION_TUNNEL_TARGET")?.trim() || undefined,
+    visionTunnelKeyPath: readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KEY")?.trim() || undefined,
+    visionTunnelKnownHostsPath: readSetting("COPILOT_BRIDGE_VISION_TUNNEL_KNOWN_HOSTS")?.trim() || undefined,
+    visionHiddenIcePrefixes: (readSetting("COPILOT_BRIDGE_VISION_HIDDEN_ICE_PREFIXES") ?? "")
+      .split(",")
+      .map((prefix) => prefix.trim())
+      .filter(Boolean),
+    gpuQueueStatusUrl: readSetting("COPILOT_BRIDGE_GPU_QUEUE_STATUS_URL")?.trim() || undefined,
+    gpuLabel: readSetting("COPILOT_BRIDGE_GPU_LABEL")?.trim() || undefined,
     statusChannelId: readSetting("COPILOT_BRIDGE_STATUS_CHANNEL_ID")?.trim() || undefined,
     statusRefreshIntervalMs: parsePositiveInt(
       readSetting("COPILOT_BRIDGE_STATUS_INTERVAL_MS"),

@@ -10,7 +10,6 @@ import {
 
 export const DEFAULT_VISION_HOST = "127.0.0.1";
 export const DEFAULT_VISION_PORT = 3849;
-export const DEFAULT_VISION_PUBLIC_URL = "https://teto.example.com";
 
 export const MAX_VISION_FRAME_BYTES = 512 * 1024; // 512 KiB strict cap
 export const DEFAULT_PAIR_TTL_MS = 120_000; // 2 minutes
@@ -152,7 +151,9 @@ interface ActiveVisionSession {
 export interface VisionRelayOptions {
   host?: string;
   port?: number;
+  /** Defaults to the relay's own local address. */
   publicUrl?: string;
+  hiddenIcePrefixes?: readonly string[];
   pairTtlMs?: number;
   maxPairFailures?: number;
   /** Enable WebRTC DataChannel P2P transport with automatic HTTP/SSE fallback (default true). */
@@ -1480,6 +1481,7 @@ export class VisionRelayManager {
   private readonly port: number;
   readonly publicUrl: string;
   private readonly pairTtlMs: number;
+  private readonly hiddenIcePrefixes: readonly string[];
   private readonly webrtcEnabled: boolean;
   private readonly webrtcPortRange: [number, number] | undefined;
   private readonly webrtcStunUrl: string | null;
@@ -1504,8 +1506,9 @@ export class VisionRelayManager {
     this.host = options.host?.trim() || DEFAULT_VISION_HOST;
     this.port = options.port ?? DEFAULT_VISION_PORT;
     this.boundPort = this.port;
-    this.publicUrl = (options.publicUrl?.trim() || DEFAULT_VISION_PUBLIC_URL).replace(/\/+$/, "");
+    this.publicUrl = (options.publicUrl?.trim() || `http://${this.host}:${this.port}`).replace(/\/+$/, "");
     this.pairTtlMs = Math.max(15_000, options.pairTtlMs ?? DEFAULT_PAIR_TTL_MS);
+    this.hiddenIcePrefixes = options.hiddenIcePrefixes ?? [];
     this.webrtcEnabled = options.webrtcEnabled ?? true;
     this.webrtcPortRange =
       options.webrtcPortRange === null
@@ -2684,6 +2687,7 @@ export class VisionRelayManager {
 
       const peer = new VisionRtcPeer({
         icePortRange: this.webrtcPortRange,
+        hiddenIcePrefixes: this.hiddenIcePrefixes,
         stunUrl: this.webrtcStunUrl,
         onOpen: () => {
           this.log(`WebRTC P2P active for user ${session.userId} in VC <#${session.voiceChannelId}>`);

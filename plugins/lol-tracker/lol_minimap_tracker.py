@@ -38,6 +38,21 @@ MAGIC_MAID_URL = os.environ.get("MAGIC_MAID_URL", "http://127.0.0.1:3847").rstri
 TETO_TOKEN = ""
 
 
+def read_setting(key: str) -> str | None:
+    """Environment variable first, then the project's .env file."""
+    if os.environ.get(key):
+        return os.environ[key]
+    try:
+        with open(os.path.join(SCRIPT_DIR, "..", "..", ".env"), encoding="utf-8-sig") as f:
+            for line in f:
+                name, sep, value = line.strip().partition("=")
+                if sep and name.strip() == key:
+                    return value.strip().strip("\"'") or None
+    except OSError:
+        pass
+    return None
+
+
 def claim_token(code: str) -> str:
     req = urllib.request.Request(
         f"{MAGIC_MAID_URL}/tracker/claim",
@@ -1151,8 +1166,8 @@ def main() -> None:
     p.add_argument("--announce-chat", action="store_true", help="Post silent zone transitions in Discord chat.")
     p.add_argument("--data-dir", default=None, help="Plugin .data directory (default: plugins/lol-tracker/.data).")
     p.add_argument("--roster", default=None, help="Optional pre-locked roster, e.g. 'SELF:Jinx;BLUE:Ahri,Thresh;RED:Lux,Caitlyn'.")
-    p.add_argument("--guild-id", default="100000000000000001", help="Discord guild ID for voice announcements.")
-    p.add_argument("--channel-id", default="100000000000000002", help="Discord channel ID for chat announcements.")
+    p.add_argument("--guild-id", default=read_setting("LOL_TRACKER_GUILD_ID"), help="Discord guild ID for voice announcements.")
+    p.add_argument("--channel-id", default=read_setting("LOL_TRACKER_CHANNEL_ID"), help="Discord channel ID for chat announcements.")
     p.add_argument("--claim-code", default=None, help="One-time code from Teto. Announcements need it, so start the tracker from Discord.")
     args = p.parse_args()
     if args.announce_voice or args.announce_chat:

@@ -18,6 +18,7 @@ export interface VisionRtcPeerOptions {
   stunUrl?: string | null;
   includeLoopback?: boolean;
   filterPrivateNatCandidates?: boolean;
+  hiddenIcePrefixes?: readonly string[];
   onOpen?: () => void;
   onClose?: () => void;
   onFrame: (frame: VisionRtcInboundFrame) => { ok: true; bytes: number } | { ok: false; error: string };
@@ -37,10 +38,10 @@ interface PendingFrameAssembly {
 }
 
 /**
- * Strips unreachable internal Hyper-V NAT & GPU server tunnel host candidates from the SDP answer
- * so browsers connect faster over LAN (192.168.0.x), WireGuard (10.0.2.x), loopback, or STUN srflx.
+ * Strips host candidates browsers can't reach (Docker/WSL ranges plus configured address prefixes, such
+ * as VM networks) from the SDP answer, so they connect faster over LAN, VPN, loopback, or STUN srflx.
  */
-export function filterAnswerSdpCandidates(sdp: string): string {
+export function filterAnswerSdpCandidates(sdp: string, hiddenPrefixes: readonly string[] = []): string {
   const lines = sdp.split(/\r?\n/);
   const kept = lines.filter((line) => {
     if (!line.startsWith("a=candidate:")) return true;
@@ -51,9 +52,7 @@ export function filterAnswerSdpCandidates(sdp: string): string {
     const candType = typIdx >= 0 ? (parts[typIdx + 1] ?? "") : "";
     if (candType !== "host") return true;
     if (
-      ip.startsWith("192.168.100.") ||
-      ip.startsWith("192.168.101.") ||
-      ip.startsWith("10.0.1.") ||
+      hiddenPrefixes.some((prefix) => ip.startsWith(prefix)) ||
       /^172\.(?:1[6-9]|2\d|3[01])\./.test(ip)
     ) {
       return false;
@@ -119,7 +118,7 @@ export class VisionRtcPeer {
     const sdp =
       this.options.filterPrivateNatCandidates === false
         ? localSdp
-        : filterAnswerSdpCandidates(localSdp);
+        : filterAnswerSdpCandidates(localSdp, this.options.hiddenIcePrefixes);
     return { type: "answer", sdp };
   }
 

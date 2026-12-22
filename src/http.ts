@@ -389,7 +389,8 @@ export async function startDiscordHttpServer(
     ? new VisionRelayManager({
         host: config.copilotBridge.visionHost ?? "127.0.0.1",
         port: config.copilotBridge.visionPort ?? 3849,
-        publicUrl: config.copilotBridge.visionPublicUrl ?? "https://teto.example.com",
+        publicUrl: config.copilotBridge.visionPublicUrl,
+        hiddenIcePrefixes: config.copilotBridge.visionHiddenIcePrefixes,
         stateFilePath: path.join(path.dirname(config.copilotBridge.sessionIdFilePath), "vision-session.json"),
         getActiveVcTarget: () => {
           const activeVc = voiceManager.getStatus().sessions[0];
@@ -532,7 +533,8 @@ export async function startDiscordHttpServer(
       acpDaemonToken: config.copilotBridge.acpDaemonToken ?? null,
       asrHealthUrl,
       elvenreaderPingUrl,
-      gpuQueueStatusUrl: "http://10.0.1.4:7777/queue/api/status",
+      gpuQueueStatusUrl: config.copilotBridge.gpuQueueStatusUrl ?? null,
+      gpuLabel: config.copilotBridge.gpuLabel,
       bannerFilePaths,
       bannerTextFilePath: config.copilotBridge.nukeBannerTextFilePath ?? null,
       onLog: log,
@@ -926,13 +928,9 @@ export async function startDiscordHttpServer(
       const bound = await visionRelay.start();
       if (config.copilotBridge.visionTunnelEnabled !== false) {
         visionTunnel = new VisionSshTunnel({
-          target: config.copilotBridge.visionTunnelTarget ?? "user@192.0.2.10",
-          keyPath:
-            config.copilotBridge.visionTunnelKeyPath ??
-            "C:\\keys\\web_ed25519",
-          knownHostsPath:
-            config.copilotBridge.visionTunnelKnownHostsPath ??
-            "C:\\keys\\known_hosts",
+          target: config.copilotBridge.visionTunnelTarget ?? "",
+          keyPath: config.copilotBridge.visionTunnelKeyPath ?? "",
+          knownHostsPath: config.copilotBridge.visionTunnelKnownHostsPath,
           localPort: bound.port,
           remotePort: config.copilotBridge.visionPort ?? bound.port,
           onLog: log,

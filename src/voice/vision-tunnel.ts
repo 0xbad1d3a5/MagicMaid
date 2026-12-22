@@ -1,14 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 
-export const DEFAULT_VISION_TUNNEL_TARGET = "user@192.0.2.10";
-export const DEFAULT_VISION_TUNNEL_KEY = "C:\\keys\\web_ed25519";
-export const DEFAULT_VISION_TUNNEL_KNOWN_HOSTS = "C:\\keys\\known_hosts";
-
 export interface VisionSshTunnelOptions {
   target: string;
   keyPath: string;
-  knownHostsPath: string;
+  knownHostsPath?: string;
   localPort: number;
   remotePort?: number;
   sshBinary?: string;
@@ -17,13 +13,13 @@ export interface VisionSshTunnelOptions {
 
 /**
  * Maintains a host-initiated reverse SSH tunnel (`-R 127.0.0.1:<remote>:127.0.0.1:<local>`)
- * into the isolated web VM so VM nginx can proxy https://teto.example.com to MagicMaid's
- * loopback vision relay without opening any VM->host ACL or Windows Firewall ports.
+ * into an isolated web server so its nginx can proxy the public camera page to MagicMaid's
+ * loopback vision relay without opening any server->host ACL or Windows Firewall ports.
  */
 export class VisionSshTunnel {
   private readonly target: string;
   private readonly keyPath: string;
-  private readonly knownHostsPath: string;
+  private readonly knownHostsPath: string | undefined;
   private readonly localPort: number;
   private readonly remotePort: number;
   private readonly sshBinary: string;
@@ -39,7 +35,7 @@ export class VisionSshTunnel {
   constructor(options: VisionSshTunnelOptions) {
     this.target = options.target.trim();
     this.keyPath = options.keyPath.trim();
-    this.knownHostsPath = options.knownHostsPath.trim();
+    this.knownHostsPath = options.knownHostsPath?.trim() || undefined;
     this.localPort = options.localPort;
     this.remotePort = options.remotePort ?? options.localPort;
     this.sshBinary = options.sshBinary?.trim() || (process.platform === "win32" ? "ssh.exe" : "ssh");
@@ -106,8 +102,7 @@ export class VisionSshTunnel {
       "ConnectTimeout=10",
       "-o",
       "StrictHostKeyChecking=accept-new",
-      "-o",
-      `UserKnownHostsFile=${this.knownHostsPath}`,
+      ...(this.knownHostsPath ? ["-o", `UserKnownHostsFile=${this.knownHostsPath}`] : []),
       "-R",
       `127.0.0.1:${this.remotePort}:127.0.0.1:${this.localPort}`,
       this.target,

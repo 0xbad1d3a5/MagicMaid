@@ -919,7 +919,7 @@ describe("VisionRelayManager & VC vision integration", () => {
       "a=candidate:7 1 udp 2122260217 127.0.0.1 3856 typ host",
       "a=candidate:8 1 udp 1686052607 203.0.113.134 3856 typ srflx raddr 192.168.0.10 rport 3854",
     ].join("\r\n");
-    const filtered = filterAnswerSdpCandidates(sampleSdp);
+    const filtered = filterAnswerSdpCandidates(sampleSdp, ["192.168.100.", "192.168.101.", "10.0.1."]);
     assert.doesNotMatch(filtered, /192\.168\.101\.1/);
     assert.doesNotMatch(filtered, /192\.168\.100\.1/);
     assert.doesNotMatch(filtered, /172\.20\.0\.1/);

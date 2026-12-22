@@ -106,6 +106,7 @@ export interface StatusDashboardOptions {
   asrHealthUrl?: string | null;
   elvenreaderPingUrl?: string | null;
   gpuQueueStatusUrl?: string | null;
+  gpuLabel?: string;
   bannerFilePaths?: readonly string[];
   bannerTextFilePath?: string | null;
   emojiDir?: string;
@@ -270,6 +271,7 @@ export class StatusDashboard {
   private readonly asrHealthUrl: string | null;
   private readonly elvenreaderPingUrl: string | null;
   private readonly gpuQueueStatusUrl: string | null;
+  private readonly gpuLabel: string;
   private readonly bannerFilePaths: string[];
   private readonly bannerTextFilePath: string | null;
   private readonly emojiDir?: string;
@@ -316,6 +318,7 @@ export class StatusDashboard {
     this.asrHealthUrl = options.asrHealthUrl?.trim() || null;
     this.elvenreaderPingUrl = options.elvenreaderPingUrl?.trim() || null;
     this.gpuQueueStatusUrl = options.gpuQueueStatusUrl?.trim() || null;
+    this.gpuLabel = options.gpuLabel?.trim() || "GPU server";
     this.bannerFilePaths = (options.bannerFilePaths ?? [])
       .map((p) => p.trim())
       .filter((p) => p.length > 0);
@@ -740,7 +743,7 @@ export class StatusDashboard {
           this.fetchFn(input, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${this.acpDaemonToken}` } })),
         window.probe("ASR", this.asrHealthUrl, asrHealth, this.fetchFn),
         window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
-        window.probe("GPU server", this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
+        window.probe(this.gpuLabel, this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
         this.collectModels(window),
         this.collectCopilotUsage(window, bridge, threads).then(async (usage) => ({
           usage,
@@ -839,9 +842,9 @@ export class StatusDashboard {
     const gpuLine = this.gpuQueueStatusUrl
       ? gpu.data
         ? runningModels
-          ? `🔵 **GPU server:** \`${runningModels}\` · queued \`${queued}\``
-          : `🟢 **GPU server:** idle · queued \`${queued}\``
-        : gpu.state === "unknown" ? "⚪ **GPU server:** unknown" : "🔴 **GPU server:** unreachable"
+          ? `🔵 **${this.gpuLabel}:** \`${runningModels}\` · queued \`${queued}\``
+          : `🟢 **${this.gpuLabel}:** idle · queued \`${queued}\``
+        : gpu.state === "unknown" ? `⚪ **${this.gpuLabel}:** unknown` : `🔴 **${this.gpuLabel}:** unreachable`
       : null;
     const gpuLines = [gpuLine].filter((x): x is string => Boolean(x));
 
