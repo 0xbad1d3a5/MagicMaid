@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -15,6 +15,8 @@ import type { JobExecutor } from "../dist/jobs/job-executors.js";
 import { PowerShellJobExecutor } from "../dist/jobs/job-executors.js";
 import type { JobRecord } from "../dist/jobs/job-types.js";
 import { backoffIntervalMs, parseCheckOutput } from "../dist/jobs/job-types.js";
+import { JobManager } from "../dist/jobs/job-manager.js";
+import { ChatTokens } from "../dist/access/chat-tokens.js";
 
 const BOT_ID = "999999999999999999";
 const USER = "111111111111111111";
@@ -130,6 +132,8 @@ class FakeExecutor implements JobExecutor {
   readonly launches: string[] = [];
   readonly done = new Map<string, number>();
   readonly checkOutputs: string[] = [];
+  /** Commands starting with "held" stay in their initial wait until this resolves. */
+  held: Promise<void> = Promise.resolve();
   checkRuns = 0;
 
   runDirFor(id: string) {
@@ -138,6 +142,7 @@ class FakeExecutor implements JobExecutor {
 
   async launch(job: { id: string; command: string }) {
     this.launches.push(job.command);
+    if (job.command.startsWith("held")) await this.held;
     if (job.command.startsWith("quick")) {
       if (job.command.includes("delayed")) await sleep(300);
       return { state: "completed" as const, exitCode: 0, stdout: "quick ok", stderr: "", pid: 1, runDir: "/x", leftoverProcesses: 0 };
@@ -364,8 +369,8 @@ describe("Background jobs end to end", () => {
       bridge.handleEvent(makeEvent("600000000000000013", "SLOW job please"), BOT_ID);
       await bridge.waitForIdle();
       bridge.handleEvent(makeEvent("600000000000000014", "!jobs"), BOT_ID);
-      await waitFor(() => discord.sent.some((m) => m.content.startsWith("**Background jobs")));
-      assert.match(discord.sent.find((m) => m.content.startsWith("**Background jobs"))!.content, /jslow001/);
+      await waitFor(() => discord.sent.some((m) => m.content.startsWith("**Active jobs (1)**")));
+      assert.match(discord.sent.find((m) => m.content.startsWith("**Active jobs"))!.content, /jslow001[\s\S]*Recent jobs \(1\)[\s\S]*remote suite run/);
       bridge.handleEvent(makeEvent("600000000000000015", "!stop"), BOT_ID);
       await waitFor(() => discord.sent.some((m) => m.content.startsWith("⏹ Stopped waiting")));
       assert.match(discord.sent.find((m) => m.content.startsWith("⏹ Stopped waiting"))!.content, /jslow001/);
@@ -375,6 +380,112 @@ describe("Background jobs end to end", () => {
       assert.equal(fake.done.get("jslow001"), 143);
     } finally {
       bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a command out of !jobs only while its own turn is still waiting on it", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-jobs-initial-wait-"));
+    const discord = fakeDiscord();
+    const fake = new FakeExecutor();
+    let releaseLaunch!: () => void;
+    fake.held = new Promise((resolve) => (releaseLaunch = resolve));
+    const runs: Array<Promise<unknown>> = [];
+    let bridge!: CopilotBridge;
+    const makeBridge = () =>
+      new CopilotBridge({
+        config: makeConfig(tmpDir),
+        client: discord.client,
+        cliRunner: async (req) => {
+          const prompt = req.args[req.args.indexOf("-p") + 1];
+          if (prompt.split("\n")[1]?.includes("INLINE")) {
+            runs.push(bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "held build", job_id: "jheld001" }));
+            await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+          }
+          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+        },
+        jobExecutorFactory: () => fake,
+        jobTickIntervalMs: 20,
+      });
+    let seq = 31;
+    const listJobs = async () => {
+      const id = `6000000000000000${seq++}`;
+      bridge.handleEvent(makeEvent(id, "!jobs"), BOT_ID);
+      await waitFor(() => discord.sent.some((m) => m.replyToMessageId === id));
+      return discord.sent.find((m) => m.replyToMessageId === id)!.content;
+    };
+    try {
+      bridge = makeBridge();
+      bridge.startJobs();
+      bridge.handleEvent(makeEvent("600000000000000030", "INLINE build it"), BOT_ID);
+      await waitFor(() => fake.launches.length === 1);
+      assert.match(await listJobs(), /^No background jobs/);
+
+      // The turn is interrupted, so nothing is waiting on the command any more.
+      bridge.handleEvent(makeEvent("600000000000000050", "something else"), BOT_ID);
+      await bridge.waitForIdle();
+      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001/);
+
+      // http.js restarts before the initial wait ends.
+      bridge.stop();
+      const stopped = bridge;
+      bridge = makeBridge();
+      bridge.startJobs();
+      assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001/);
+      stopped.stop();
+    } finally {
+      releaseLaunch();
+      await Promise.allSettled(runs);
+      bridge.stop();
+      await sleep(400);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("lists every active job, then as many recent ones as fit, and says how many are left out", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-jobs-list-"));
+    const now = Date.parse("2026-01-02T00:00:00.000Z");
+    const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    const job = (id: string, extra: Partial<JobRecord>): Partial<JobRecord> => ({
+      id, kind: "process", executor: "docker", ownerUserId: USER, laneKey: LANE, requestId: null, label: `Job ${id}`,
+      state: "succeeded", released: false, reported: true, createdAt: ago(600), finishedAt: ago(60), exitCode: 0, outcomeNote: null, ...extra,
+    });
+    const list = (jobs: Array<Partial<JobRecord>>) => {
+      const storeFilePath = path.join(tmpDir, "jobs.json");
+      writeFileSync(storeFilePath, JSON.stringify({ version: 1, requests: [], jobs, indicators: [] }));
+      const manager = new JobManager({
+        dataDir: tmpDir, tokens: new ChatTokens(tmpDir), now: () => now, log: () => {},
+      } as unknown as ConstructorParameters<typeof JobManager>[0]);
+      try {
+        return manager.describeJobs({ ownerUserId: USER, currentLaneKey: LANE });
+      } finally {
+        manager.stop();
+      }
+    };
+    try {
+      const running = { state: "running", finishedAt: null, exitCode: null } as const;
+      const mixed = list([
+        job("jold0001", { ...running, createdAt: ago(3_000) }),
+        job("jcheck01", { ...running, kind: "check" }),
+        job("jfailed1", { state: "failed", exitCode: 2, finishedAt: ago(5) }),
+        job("jstopped", { state: "stopped", finishedAt: ago(10), outcomeNote: "line one\nline two" }),
+        job("jexpired", { finishedAt: ago(25 * 60) }),
+      ]);
+      assert.match(mixed, /^\*\*Active jobs \(2\)\*\*\n.*jcheck01.*\n.*jold0001.*\n\n\*\*Recent jobs \(2\)\*\*.*\n.*jfailed1.*\n.*jstopped.*line one line two\n-# `!jobs log/);
+      assert.match(list([job("jdone001", {})]), /^\*\*Active jobs \(0\)\*\*\n\n\*\*Recent jobs \(1\)\*\*/);
+
+      const many = (count: number, prefix: string, extra: Partial<JobRecord>) =>
+        Array.from({ length: count }, (_, i) => job(`${prefix}${String(i).padStart(4, "0")}`, { label: "x".repeat(80), ...extra }));
+      const full = list([...many(40, "jdone", {}), job("jold0001", { ...running, createdAt: ago(3_000) })]);
+      assert.ok(full.length <= 2_000 && full.length > 1_700, `${full.length} characters`);
+      assert.match(full, /jold0001/);
+      const shown = full.match(/jdone\d+/g)!.length;
+      assert.match(full, new RegExp(`Recent jobs \\(40\\)[\\s\\S]*…and ${40 - shown} older not shown`));
+
+      const busy = list([...many(30, "jrun", running), ...many(3, "jdone", {})]);
+      assert.equal(busy.match(/jrun\d+/g)!.length, 30, "active jobs are never cut");
+      assert.match(busy, /Recent jobs \(3\)[\s\S]*…and 3 older not shown/);
+    } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -92,6 +92,8 @@ export class JobApiError extends Error {
   }
 }
 
+const DISCORD_MESSAGE_LIMIT = 2_000;
+
 interface TurnBinding {
   requestId: string;
   continuation: boolean;
@@ -169,6 +171,8 @@ export class JobManager {
   private readonly bindings = new Map<string, TurnBinding>();
   private readonly executors = new Map<string, JobExecutor>();
   private readonly waiters = new Map<string, AbortController>();
+  /** Commands still in their initial wait, with the turn that is waiting on them. */
+  private readonly launching = new Map<string, TurnBinding | undefined>();
   private readonly checksInFlight = new Set<string>();
   private readonly stopping = new Set<string>();
   private readonly orphanSince = new Map<string, number>();
@@ -1270,6 +1274,7 @@ export class JobManager {
     };
     // Track from launch so an interruption during the initial wait can't orphan the command.
     this.jobs.set(job.id, job);
+    this.launching.set(job.id, binding);
     this.save(true);
     let res;
     try {
@@ -1279,6 +1284,8 @@ export class JobManager {
       this.save(true);
       this.closeIfAbandoned(job.requestId);
       throw new JobApiError(err instanceof Error ? err.message : String(err), 500);
+    } finally {
+      this.launching.delete(job.id);
     }
     job.runDir = res.runDir;
     job.pid = res.pid;
@@ -1568,26 +1575,51 @@ export class JobManager {
     return this.jobs.get(id.trim()) ?? null;
   }
 
+  /**
+   * An ordinary command its turn is still waiting on, so not a background job yet. After an interrupted
+   * turn or a restart nothing waits on it, and it counts as one.
+   */
+  private inInitialWait(job: JobRecord): boolean {
+    const binding = this.launching.get(job.id);
+    return Boolean(binding && this.bindings.get(job.laneKey) === binding);
+  }
+
   /** `ownerUserId: null` lists everyone's. */
   describeJobs(options: { ownerUserId: string | null; currentLaneKey: string; onlyHere?: boolean }): string {
     const now = this.now();
     const jobs = Array.from(this.jobs.values())
       .filter((j) => options.ownerUserId === null || j.ownerUserId === options.ownerUserId)
-      .filter((j) => !options.onlyHere || j.laneKey === options.currentLaneKey)
-      .filter((j) => j.state === "running" || (j.finishedAt && now - Date.parse(j.finishedAt) < 24 * 3_600_000))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 15);
-    if (jobs.length === 0) return "No background jobs in the last 24 hours.";
-    const lines = jobs.map((j) => {
+      .filter((j) => !options.onlyHere || j.laneKey === options.currentLaneKey);
+    const active = jobs
+      .filter((j) => j.state === "running" && !this.inInitialWait(j))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const recent = jobs
+      .filter((j) => j.state !== "running" && j.finishedAt && now - Date.parse(j.finishedAt) < 24 * 3_600_000)
+      .sort((a, b) => b.finishedAt!.localeCompare(a.finishedAt!));
+    if (active.length === 0 && recent.length === 0) return "No background jobs are running or finished in the last 24 hours.";
+    const describe = (j: JobRecord) => {
       const channelId = j.laneKey.startsWith("thread:")
         ? j.laneKey.slice("thread:".length)
         : j.requestId && this.requests.get(j.requestId)?.channelId;
       const where = j.laneKey === options.currentLaneKey ? "" : ` · ${channelId ? `<#${channelId}>` : "main chat"}`;
       const owner = options.ownerUserId === null ? ` · <@${j.ownerUserId}>` : "";
       const released = j.released && j.state === "running" ? " *(released)*" : "";
-      return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${describeJobState(j, now)}${released}${where}${owner}`;
-    });
-    return [`**Background jobs (${jobs.length})**`, ...lines, "-# `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`"].join("\n");
+      const state = clampText(describeJobState(j, now).replace(/\s+/g, " "), 240);
+      return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${state}${released}${where}${owner}`;
+    };
+    const head = [`**Active jobs (${active.length})**`, ...active.map(describe), "", `**Recent jobs (${recent.length})** · last 24 hours`];
+    const footer = "-# `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`";
+    const omitted = (count: number) => `-# …and ${count} older not shown`;
+    // Active jobs are always listed in full, over several messages if needed. Recent ones only fill the space left.
+    let room = DISCORD_MESSAGE_LIMIT - [...head, omitted(recent.length), footer].join("\n").length;
+    const shown: string[] = [];
+    for (const line of recent.map(describe)) {
+      room -= line.length + 1;
+      if (room < 0) break;
+      shown.push(line);
+    }
+    const hidden = recent.length - shown.length;
+    return [...head, ...shown, ...(hidden > 0 ? [omitted(hidden)] : []), footer].join("\n");
   }
 
   async describeLog(job: JobRecord): Promise<string> {
