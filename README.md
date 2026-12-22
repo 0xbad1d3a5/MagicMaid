@@ -18,7 +18,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 MagicMaid/
 ├── assets/
 │   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context)
-│   ├── wakeword/          # Tracked first-party hey_teto.onnx classifier
+│   ├── wakeword/          # Your own hey_teto.onnx (git-ignored, optional)
 │   └── local/             # Git-ignored persona media: banner/, prompts/, gifs/
 ├── src/
 │   ├── index.ts           # Entrypoint: stdio MCP server
@@ -293,11 +293,29 @@ A Discord request isn't finished just because a Copilot turn ended. When tracked
 - **Tools.** Every worker gets a `teto` MCP server whose job tools are bound to its chat by an HMAC token: `background_job_wait`, `background_job_list`, `background_job_status`, `background_job_release`, `background_job_stop`, and `background_request_cancel`. Releasing a service (server, tunnel, VPN) stops waiting without stopping it.
 - **State.** Requests and jobs persist in `.data/jobs.json`. `!nuke` remaps them to the new channel or thread, `!reset` and thread deletion cancel them, and finished jobs are kept for 7 days.
 
-### Training “Hey Teto” with background noise
+### “Hey Teto” wake word model (optional)
 
-Run `python/train-wakeword.py` in the WSL `~/oww-train/venv` (pinned in `python/requirements-train.txt`; it reads the openWakeWord feature models from `.data/vendor/openwakeword/`) with `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only 16 kHz mono WAV at least 6.5 seconds long. The trainer mixes raw and high-pass-filtered noise into both labels, retains clean and synthetic-noise examples, and adds noise alone as a negative. The last 3.5 seconds of noise and last four clips per labeled voice-memo folder are reserved for testing.
+No trained wake word model is included. Without one, Teto listens for “Hey Teto” in the speech recognition text, which works but reacts a little later. To detect it directly from audio, train your own model and save it as `assets/wakeword/hey_teto.onnx` (gitignored), then restart Teto. The log says `Loaded local openWakeWord ONNX detector` when it's in use.
 
-Compare the candidate and current classifier on identical held-out mixes and clean recordings at the live 0.70 threshold before replacing `assets/wakeword/hey_teto.onnx`. Keep source recordings outside Git.
+**Train from scratch** (WSL or Linux with Python 3.12 and `ffmpeg`; a GPU helps but isn't required):
+
+1. Run `npm run setup` first. It downloads the openWakeWord feature models the trainer needs.
+2. Create the environment and download openWakeWord's background speech features:
+
+   ```bash
+   python3.12 -m venv ~/oww-train/venv
+   ~/oww-train/venv/bin/pip install -r python/requirements-train.txt
+   mkdir -p ~/oww-train/data
+   curl -L -o ~/oww-train/data/validation_set_features.npy \
+     https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/validation_set_features.npy
+   ```
+3. Run `~/oww-train/venv/bin/python python/train-wakeword.py`. It creates the training speech with Microsoft's online Edge voices, so it needs internet access, and writes the model to `assets/wakeword/hey_teto.onnx`.
+
+**Use your own voice (optional).** Add 16-bit WAV clips named `seg_*.wav`: “Hey Teto” in `.data/wake-capture/split_013120/`, and similar-sounding phrases that shouldn't trigger it in `.data/wake-capture/split_013249/`. The last four clips in each folder are kept for testing. A model trained on someone's voice is personal data, so keep it and the recordings out of Git.
+
+**Adapt to background noise (optional).** With an existing model, add `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only WAV at least 6.5 seconds long; its last 3.5 seconds are kept for testing. Compare the candidate with the current model on the same held-out clips at the live 0.70 threshold before replacing it.
+
+**Use another phrase.** Change `POSITIVE_PHRASES` and `HARD_NEGATIVE_PHRASES` in `python/train-wakeword.py`, and set `COPILOT_BRIDGE_VOICE_WAKE_WORDS` to match.
 
 ### Teto Vision on mobile
 

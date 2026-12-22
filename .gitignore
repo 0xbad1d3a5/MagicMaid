@@ -9,6 +9,9 @@ dist/
 plugins/*/.data/
 assets/local/
 
+# Trained wake word models can carry someone's voice; train your own (see README)
+*.onnx
+
 # Python bytecode
 __pycache__/
 *.py[cod]

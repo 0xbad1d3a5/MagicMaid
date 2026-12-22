@@ -1710,7 +1710,7 @@ export class DiscordVoiceManager {
       return this.wakeWordInitPromise;
     }
     if (!hasWakeWordModels()) {
-      this.log("Wake-word ONNX models missing (.data/vendor/openwakeword or assets/wakeword/hey_teto.onnx; run `npm run setup`); using ASR wake-word fallback.");
+      this.log("No wake-word model (assets/wakeword/hey_teto.onnx, or run `npm run setup` for .data/vendor/openwakeword); listening for the wake word in speech recognition text instead. See the README to train one.");
       return Promise.resolve(null);
     }
     this.wakeWordInitPromise = OpenWakeWordEngine.create({
