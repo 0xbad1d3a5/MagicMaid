@@ -957,9 +957,9 @@ export class StatusDashboard {
           `${dot} **Account Quota:** \`${bar}\` **${quotaPctUsed.toFixed(1)}%** (\`${formatCompactNumber(q.creditsUsed)} / ${formatCompactNumber(q.entitlement)} ${unit}\` · \`${formatCompactNumber(q.remaining)}\` left${overageSuffix})${resetSuffix}`,
         );
         const tetoUsed = computeMonthlyProjection(usage)?.tetoUsed ?? null;
-        if (tetoUsed !== null && q.entitlement > 0) {
+        if (tetoUsed !== null && q.creditsUsed > 0) {
           usageLines.push(
-            `✦ **Teto:** **${((tetoUsed / q.entitlement) * 100).toFixed(1)}%** / ${quotaPctUsed.toFixed(1)}% total (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
+            `✦ **Teto:** **${((tetoUsed / q.creditsUsed) * 100).toFixed(1)}%** of total usage (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
           );
         }
       }
