@@ -456,6 +456,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
       assert.match(quotaCard.description ?? "", /15\.6%/);
       assert.match(quotaCard.description ?? "", /156\.0k \/ 1\.00M AIC/);
+      assert.match(quotaCard.description ?? "", /\*\*Teto:\*\* \*\*[\d.]+%\*\* \/ 15\.6% total \(`[\d.]+k \/ 156\.0k AIC`\)/);
       assert.doesNotMatch(quotaCard.description ?? "", /Per-User Usage/);
       assert.doesNotMatch(quotaCard.description ?? "", /Local Today/);
       assert.doesNotMatch(quotaCard.description ?? "", /Local Month/);

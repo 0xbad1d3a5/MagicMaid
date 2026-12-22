@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 SCALE = 2
 W = 560 * SCALE
-H = 358 * SCALE
+H = 330 * SCALE
 
 # Discord dark palette
 BG_OUTER = (35, 37, 42, 255)      # #23252A
@@ -37,7 +37,6 @@ COL_PROJ_WARN = (254, 231, 92, 255)    # Discord amber
 COL_PROJ_DANGER = (237, 66, 69, 255)   # Discord coral red
 COL_QUOTA = (237, 66, 69, 230)         # Quota limit red
 COL_TODAY = (255, 255, 255, 95)
-COL_TETO = (240, 100, 125, 255)        # Teto's own share
 
 
 def load_font(candidates: list[str], size: int):
@@ -181,15 +180,6 @@ def render_chart(data: dict) -> bytes:
     header_text(f"Proj {fmt_short(proj_recent)} ", col_proj, F_HERO)
     header_text(usd_suffix(proj_recent), TXT_MUTED, F_USD)
 
-    # Teto's part of the quota next to everything used
-    teto_used = data.get("tetoUsed")
-    if teto_used is not None and entitlement:
-        header_x = pad_x
-        baseline = header_y + 29 * SCALE + F_SUB.getmetrics()[0]
-        header_text(f"Teto {float(teto_used) / entitlement * 100:.1f}%", COL_TETO, F_SUB)
-        header_text(" / ", TXT_MUTED, F_SUB)
-        header_text(f"{current_used / entitlement * 100:.1f}% total", COL_ACTUAL, F_SUB)
-
     rem_txt = f"{round(remaining_days)}d left" if remaining_days >= 2 else f"{remaining_days:.1f}d left"
     rw, _ = measure(draw, rem_txt, F_SUB)
     draw.text((W - pad_x - rw, header_y + 5 * SCALE), rem_txt, fill=TXT_MUTED, font=F_SUB)
@@ -197,7 +187,7 @@ def render_chart(data: dict) -> bytes:
     # --- Single Spacious Burn-Up Plot ---
     plot_l = 66 * SCALE
     plot_r = W - 20 * SCALE
-    plot_t = 82 * SCALE
+    plot_t = 54 * SCALE
     plot_b = H - 40 * SCALE
     plot_w = plot_r - plot_l
     plot_h = plot_b - plot_t

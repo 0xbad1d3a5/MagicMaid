@@ -718,7 +718,6 @@ export class StatusDashboard {
       e: projection.cycleEndIso.slice(0, 10),
       t: Math.floor(projection.elapsedDays * 4),
       u: Math.round(projection.currentUsed / 1000),
-      m: projection.tetoUsed === null ? null : Math.round(projection.tetoUsed / 1000),
       r: Math.round(projection.projectedEndRecent / 1000),
       q: projection.entitlement ?? 0,
       d: projection.dailyBars.length,
@@ -957,6 +956,12 @@ export class StatusDashboard {
         usageLines.push(
           `${dot} **Account Quota:** \`${bar}\` **${quotaPctUsed.toFixed(1)}%** (\`${formatCompactNumber(q.creditsUsed)} / ${formatCompactNumber(q.entitlement)} ${unit}\` · \`${formatCompactNumber(q.remaining)}\` left${overageSuffix})${resetSuffix}`,
         );
+        const tetoUsed = computeMonthlyProjection(usage)?.tetoUsed ?? null;
+        if (tetoUsed !== null && q.entitlement > 0) {
+          usageLines.push(
+            `🫖 **Teto:** **${((tetoUsed / q.entitlement) * 100).toFixed(1)}%** / ${quotaPctUsed.toFixed(1)}% total (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
+          );
+        }
       }
     } else {
       usageLines.push("⚪ **Account Quota:** unknown");
