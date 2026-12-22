@@ -959,7 +959,7 @@ export class StatusDashboard {
         const tetoUsed = computeMonthlyProjection(usage)?.tetoUsed ?? null;
         if (tetoUsed !== null && q.entitlement > 0) {
           usageLines.push(
-            `🫖 **Teto:** **${((tetoUsed / q.entitlement) * 100).toFixed(1)}%** / ${quotaPctUsed.toFixed(1)}% total (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
+            `⭐ **Teto:** **${((tetoUsed / q.entitlement) * 100).toFixed(1)}%** / ${quotaPctUsed.toFixed(1)}% total (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
           );
         }
       }
