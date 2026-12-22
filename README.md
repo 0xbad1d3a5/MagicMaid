@@ -28,6 +28,8 @@ MagicMaid/
 │   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
 │   ├── config.ts          # Environment & configuration parser
 │   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
+│   ├── access/            # Permission table, authorization check, signed chat tokens
+│   ├── commands/          # Discord command registry: parsing, routing, generated !help
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
 │   ├── mcp/               # MCP tool definitions & server registration
 │   ├── acp/               # Copilot ACP protocol, remote daemon client, session pruner
@@ -212,20 +214,19 @@ Characters missing from Meiryo fall back per glyph to installed Windows fonts: S
 Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_ONLY=false`):
 - A bare `@Bot` reply uses the replied-to message as the request. A bare `@Bot` that isn't a reply uses your own messages directly above it: the last one must be under a minute old, then Teto keeps collecting upward (paging through history as needed) until another author, a message that already mentioned the bot, or a pause of an hour or more, and treats them (oldest first) as if they had included the mention. If none qualify, it shows the usage hint.
 - If Discord history or a quoted message can't be loaded, Teto reports the failure and stops instead of acting on incomplete context. Resend the full request and mention the bot in the same message.
-- `@Bot !status` — Replies immediately with your role, sandbox/access summary, `session_id`, active model settings, busy state, queue length, and processed turn count.
-- `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets **your own** persisted model settings in `.data/copilot-bridge-settings.json`.
+- `@Bot !model` / `@Bot !model <model> [reasoning_effort] [context_tier]` / `@Bot !model reset` — Views, updates, or resets your persisted model settings in `.data/copilot-bridge-settings.json`.
   - Ordinary thread messages check the thread's own model and worker. An unavailable main model does not block a thread configured with an available model.
   - Before each message (and `!nuke`), Teto checks that chat's current Copilot model list. If the chat's model isn't on it, or Copilot rejects it, Teto replies once with the available models and runs nothing. There are no automatic retries or saved pauses; switch with `!model <name>` or re-check with `!model refresh`. Teto also confirms Copilot actually switched the chat to its model.
 - `@Bot !model refresh` — Deletes Copilot CLI's disposable account and enterprise-settings caches, restarts the current chat's (main or thread) Copilot ACP worker so the model list is fetched live, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it. Running workers also re-pull account settings hourly on their own.
-- `@Bot !stop` (or `!cancel`) — Cancels only your active turn and removes its `⏳` progress message. Pending messages continue in order. With no active turn, it stops waiting on the background request you replied to (or the most recent one); its processes keep running.
+- `@Bot !stop` (or `!cancel`) — Cancels only your active turn and removes its `⏳` progress message. Pending messages continue in order. With no active turn, it stops waiting on the background request you replied to (or the most recent one); its processes keep running. Admins can use `!stop user @someone` to stop all of that person's replies in progress.
 - `@Bot !queue <message>` — Appends a message without interrupting. It runs only after every request that was still open when you sent it is fully answered, including requests waiting on background jobs. Use whitespace (a space, tab, or newline) after `!queue`. Punctuation immediately after `!queue` makes it a normal message. By default a normal message interrupts the active turn and runs before pending messages, preserving their order. Queues are in memory and do not survive a restart or session reset.
 - `@Bot !queue list` — Shows your pending messages in this channel or thread, in order.
 - `@Bot !queue clear` — Removes those pending messages without stopping the active turn or cancelling scheduled tasks.
-- `@Bot !jobs` — Lists background jobs in this chat (running, plus finished in the last 24 hours). `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it.
+- `@Bot !jobs [here]` — Lists your background jobs from every chat, or only this one with `here` (running, plus finished in the last 24 hours). `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it. Admins can also use `!jobs all`.
 - `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes your custom system instructions. They apply to all your chats, threads included, wherever you run the command. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
-- `@Bot !schedule [list|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
+- `@Bot !schedule [list|here|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Lists yours by default; `here` shows only this channel's, and admins can use `all`. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
   - Scheduled prompts use the target chat's model. If it is missing or rejected, MagicMaid tries `auto` once for that run only. It does not replay a timed-out or cancelled prompt, or one that has already reported tool activity. Normal chat preferences are unchanged.
   - Scheduled prompts run in their original channel or thread without a trigger message, typing indicator, or progress updates. When a successful check returns `NO_REPLY`, Teto posts a short completion message with the run's start time in each viewer's local time zone. Mentions and notifications are disabled, and no result DM is sent. Empty output is a failure.
   - Results and every failure are posted as standalone messages, with an owner DM unless `dm_owner: false`. For recurring prompts, `!schedule list` shows pending or failed runs. Failed runs keep their normal next run time; `!schedule run <id>` retries manually.
@@ -234,16 +235,35 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
   - The current program, state hash, usage totals and three recent outcomes live in the schedule record. Deleting the schedule removes them. Programs select trusted operations, not arbitrary model-generated shell commands. The Python reader runs in the owner's Docker sandbox or the authorized admin workspace, never on the host for sandbox users.
   - Model reviews run in the same session after three more intervals, then six, twelve, etc., capped at one week and evaluated at the next scheduled run. Collector failures trigger diagnosis in that run, reset backoff and are reported even if repaired. The owner receives a DM on activation, repair or mode change even with result DMs disabled. These notices are silent when the check has nothing to report.
   - `!schedule inspect <id>` in the target chat shows mode, review time, recent execution durations, measured AI credits and estimated savings. Costs use local session usage for the run window; missing data is marked unavailable. `!schedule optimize <id>` runs a recurring prompt with immediate review without shifting the normal schedule.
-- `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions).
+- `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions). Main channels are admin-only; anyone can nuke their own thread.
 
 Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get_gateway_status` MCP tool under `copilot_bridge`.
+
+### Permissions
+
+Every command, camera reaction, voice request, and local schedule/job API call is checked against one table, `POLICY` in `src/access/policy.ts`:
+
+| Rule | Who |
+| --- | --- |
+| `own` | Only the person it belongs to |
+| `own+admin` | That person, or any admin |
+| `shared` | Every allowlisted user |
+| `admin` | Admins only |
+
+- **Acting for someone else.** Admins can add `user @someone` right after `!model`, `!instructions`, `!stop`, `!jobs`, or `!schedule`. Chats, queues, resets, and pins are `own`, so admins can't act on another person's.
+- **Private IDs.** Using someone else's job or schedule ID gives the same "not found" reply as an ID that doesn't exist.
+- **Camera.** Anyone in voice can pair one, but only its owner or an admin can disconnect it.
+- **Local API.** `/schedules` and the job API identify callers by the signed per-chat token Teto gives each worker, never by an ID in the request.
+- **Adding a command.** Add an entry to `src/commands/commands.ts` and name its action. An action missing from `POLICY` doesn't compile, and `!help` is generated from the same entries.
+
+This governs what people can ask Teto to do. What a user's model can touch is limited separately, by its Docker sandbox and tool flags.
 
 ### Custom Instructions
 
 Each user's `!instructions` text becomes part of the real system prompt in their main chat and all their threads (ACP mode only). Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
 
 - **Content.** Up to 8 KB, as text or one `.md`/`.txt` attachment (which also preserves indentation). Voice, `!ask`, and `!nuke` summaries don't use them.
-- **Permissions.** Users manage only their own. Admins can also use `!instructions user @someone …`. Instructions can't grant tools; those stay limited by the worker's flags.
+- **Permissions.** Users manage only their own; see [Permissions](#permissions). Instructions can't grant tools; those stay limited by the worker's flags.
 - **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current file and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the file are picked up too.
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 

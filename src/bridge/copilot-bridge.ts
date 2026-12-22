@@ -129,6 +129,9 @@ import {
 } from "../jobs/job-tools.js";
 import { ensureGitBoundary, InstructionsController, InstructionStore } from "./bridge-instructions.js";
 import { resolveDistEntrypoint } from "../paths.js";
+import { AccessDeniedError, can, execute, ItemNotFoundError, type Actor } from "../access/policy.js";
+import { ChatTokens } from "../access/chat-tokens.js";
+import { CommandRegistry, createCommands, type CommandCall, type CommandHost, type CommandMatch } from "../commands/commands.js";
 import type { AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
 export {
@@ -164,22 +167,6 @@ export {
 };
 
 const QUIET_SCHEDULE_POST = { silent: true, repliedUser: false, suppressEmbeds: true } as const;
-
-function parseQueueCommand(text: string) {
-  const prefix = /^!queue(?:\s|$)/i.exec(text);
-  if (!prefix) return null;
-  const message = text.slice(prefix[0].length).trim();
-  const action = message.toLowerCase();
-  return { message, control: action === "list" || action === "clear" ? action : null };
-}
-
-function isScheduleCreateRequest(argsText: string): { requestText: string } | null {
-  const match = /^create(?:\s+([\s\S]*))?$/i.exec(argsText.trim());
-  if (!match) {
-    return null;
-  }
-  return { requestText: (match[1] ?? "").trim() };
-}
 
 export class CopilotBridge {
   private readonly config: CopilotBridgeConfig;
@@ -220,6 +207,8 @@ export class CopilotBridge {
   private readonly nukeController: NukeController;
   private scheduler: Scheduler | null = null;
   private readonly jobs: JobManager | null;
+  private readonly chatTokens: ChatTokens | null;
+  private readonly commands: CommandRegistry;
   private readonly instructionStore: InstructionStore | null;
   private readonly instructions: InstructionsController | null;
   /** Restarts that never confirmed what they loaded, so such a worker isn't restarted every turn. */
@@ -316,10 +305,6 @@ export class CopilotBridge {
       ? new InstructionsController({
           store: this.instructionStore,
           fetchFn: this.fetchFn,
-          userRuntimes: this.userRuntimes,
-          reply: async (channelId, content, replyToMessageId, files) => {
-            await this.safeSendReply(channelId, content, replyToMessageId, files);
-          },
           log: (m) => this.log(m),
         })
       : null;
@@ -487,10 +472,14 @@ export class CopilotBridge {
       log: (m) => this.log(m),
     });
 
+    const jobsDataDir = path.dirname(this.config.jobsFilePath ?? this.config.sessionIdFilePath);
+    this.chatTokens = this.config.enabled ? new ChatTokens(jobsDataDir) : null;
+    this.commands = new CommandRegistry(createCommands(this.createCommandHost()));
     this.jobs =
-      this.config.enabled && this.config.jobsEnabled === true
+      this.chatTokens && this.config.jobsEnabled === true
         ? new JobManager({
-            dataDir: path.dirname(this.config.jobsFilePath ?? this.config.sessionIdFilePath),
+            dataDir: jobsDataDir,
+            tokens: this.chatTokens,
             storeFilePath:
               this.config.jobsFilePath ?? path.join(path.dirname(this.config.sessionIdFilePath), "jobs.json"),
             client: {
@@ -913,25 +902,11 @@ export class CopilotBridge {
       return;
     }
 
-    // Allow !help / !mute / !unmute / !say inside the active voice channel's built-in text chat
+    // Some commands also work in the active voice channel's built-in text chat
     if (this.voiceCoordinator.isActiveVoiceTextChannel(event.guild_id, event.channel_id)) {
-      const vcCleaned = stripBotMention(event.content, botUserId, botRoleIds);
-      const vcLower = vcCleaned.toLowerCase();
-      if (vcLower === "!help" || vcLower === "!commands") {
-        void this.safeSendReply(event.channel_id, this.buildHelpMessage(), event.id);
-        return;
-      }
-      if (
-        vcLower === "!mute" ||
-        vcLower === "!unmute" ||
-        vcLower === "!say" ||
-        vcLower.startsWith("!say ") ||
-        vcLower === "!camera" ||
-        vcLower.startsWith("!camera ") ||
-        vcLower === "!vision" ||
-        vcLower.startsWith("!vision ")
-      ) {
-        void this.voiceCoordinator.handleVoiceCommand(event, vcCleaned);
+      const match = this.commands.match(stripBotMention(event.content, botUserId, botRoleIds), false);
+      if (match?.command.inVoiceChat) {
+        this.runCommand(match, event, runtime, null, botUserId);
         return;
       }
       if (this.channelIds.size > 0 && !this.channelIds.has(event.channel_id)) {
@@ -961,7 +936,7 @@ export class CopilotBridge {
       return;
     }
     const ownerId = known.entry?.owner_user_id ?? known.gatewayInfo?.ownerId ?? null;
-    if (ownerId && ownerId !== event.author.id) {
+    if (ownerId && !can(this.actorOf(runtime), "thread.use", ownerId)) {
       void this.safeSendReply(
         event.channel_id,
         `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.`,
@@ -1003,7 +978,7 @@ export class CopilotBridge {
             return;
           }
           const ownerId = ch.owner_id ?? null;
-          if (ownerId && ownerId !== event.author.id) {
+          if (ownerId && !can(this.actorOf(runtime), "thread.use", ownerId)) {
             await this.safeSendReply(
               event.channel_id,
               `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.`,
@@ -1053,49 +1028,14 @@ export class CopilotBridge {
     threadEntry: PersistedThreadSession | null,
   ): void {
     const initialCleanedText = stripBotMention(event.content, botUserId, botRoleIds);
-    const initialLowerCmd = initialCleanedText.toLowerCase();
-    const isScheduleCmd =
-      initialLowerCmd === "!schedule" ||
-      initialLowerCmd.startsWith("!schedule ") ||
-      initialLowerCmd === "!schedules" ||
-      initialLowerCmd.startsWith("!schedules ");
-    const isDirectScheduleCmd =
-      isScheduleCmd &&
-      isScheduleCreateRequest(initialCleanedText.replace(/^!schedules?\b/i, "").trim()) === null;
-    const isExplicitControlCmd =
-      initialLowerCmd === "!help" ||
-      initialLowerCmd === "!commands" ||
-      initialLowerCmd === "!model" ||
-      initialLowerCmd.startsWith("!model ") ||
-      initialLowerCmd === "!models" ||
-      initialLowerCmd.startsWith("!models ") ||
-      initialLowerCmd === "!reset" ||
-      initialLowerCmd.startsWith("!reset ") ||
-      initialLowerCmd === "!stop" ||
-      initialLowerCmd === "!cancel" ||
-      initialLowerCmd === "!jobs" ||
-      initialLowerCmd.startsWith("!jobs ") ||
-      /^!instructions(?:\s|$)/.test(initialLowerCmd) ||
-      parseQueueCommand(initialCleanedText)?.control ||
-      initialLowerCmd === "!mute" ||
-      initialLowerCmd === "!unmute" ||
-      initialLowerCmd === "!say" ||
-      initialLowerCmd.startsWith("!say ") ||
-      initialLowerCmd === "!camera" ||
-      initialLowerCmd.startsWith("!camera ") ||
-      initialLowerCmd === "!vision" ||
-      initialLowerCmd.startsWith("!vision ") ||
-      initialLowerCmd === "!nuke" ||
-      initialLowerCmd.startsWith("!nuke ") ||
-      isDirectScheduleCmd ||
-      initialLowerCmd === "!sandbox reset" ||
-      initialLowerCmd === "!reset sandbox";
+    const initialMatch = this.commands.match(initialCleanedText, Boolean(threadEntry));
+    const usesQuotedMessage = !initialMatch || initialMatch.route?.usesQuotedMessage === true;
 
     // If replying to a message and Gateway didn't embed referenced_message, fetch it before dispatching
     if (
       event.reply_to_message_id &&
       !event.referenced_message &&
-      !isExplicitControlCmd &&
+      usesQuotedMessage &&
       this.client.getMessages
     ) {
       void this.resolveReferencedMessageAndDispatch(
@@ -1259,222 +1199,13 @@ export class CopilotBridge {
       }
     }
 
-    const lowerCmd = cleanedText.toLowerCase();
-
-    if (lowerCmd === "!help" || lowerCmd === "!commands") {
-      void this.safeSendReply(effectiveEvent.channel_id, this.buildHelpMessage(), effectiveEvent.id);
+    const match = this.commands.match(cleanedText, Boolean(threadEntry));
+    if (match) {
+      this.runCommand(match, effectiveEvent, runtime, threadEntry, botUserId);
       return;
     }
 
-    if (
-      lowerCmd === "!model" ||
-      lowerCmd.startsWith("!model ") ||
-      lowerCmd === "!models" ||
-      lowerCmd.startsWith("!models ")
-    ) {
-      this.modelController.handleModelCommand(effectiveEvent, runtime, cleanedText, threadEntry);
-      return;
-    }
-
-    if (lowerCmd === "!sandbox reset" || lowerCmd === "!reset sandbox") {
-      this.enqueue(runtime, { kind: "reset_sandbox", event: effectiveEvent });
-      return;
-    }
-
-    if (lowerCmd === "!reset" || lowerCmd.startsWith("!reset ")) {
-      const resetLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
-      const stillRunning = this.jobs?.cancelLane(resetLaneKey, "The conversation was reset with !reset.") ?? [];
-      if (stillRunning.length > 0) {
-        void this.safeSendReply(
-          effectiveEvent.channel_id,
-          `-# ⏳ Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
-          effectiveEvent.id,
-        );
-      }
-      if (threadEntry) {
-        const tr = this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id);
-        this.interruptActiveTurn(tr);
-        this.dropQueuedPrompts(tr);
-        this.enqueueThread(runtime, tr, {
-          kind: "reset",
-          event: effectiveEvent,
-          threadId: threadEntry.thread_id,
-        });
-      } else {
-        this.interruptActiveTurn(runtime);
-        this.dropQueuedPrompts(runtime);
-        this.enqueue(runtime, {
-          kind: "reset",
-          event: effectiveEvent,
-        });
-      }
-      return;
-    }
-
-    if (lowerCmd === "!stop" || lowerCmd === "!cancel") {
-      const lane = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : runtime;
-      if (!threadEntry) this.voiceCoordinator.stopSpeaking(effectiveEvent.guild_id);
-      const idle = threadEntry ? "Nothing is currently running in this thread." : "Nothing is currently running.";
-      const stopLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
-      const activeRequestId = lane?.activeTurn?.jobRequestId ?? null;
-      const runningNote = (ids: string[] | undefined) =>
-        ids && ids.length > 0
-          ? ` ${ids.length} background job${ids.length === 1 ? " is" : "s are"} still running (${ids.map((id) => `\`${id}\``).join(", ")}); \`!jobs stop <id>\` ends one.`
-          : "";
-      let reply: string;
-      if (lane && this.interruptActiveTurn(lane)) {
-        const cancelled = activeRequestId ? this.jobs?.cancelRequest(activeRequestId, "Stopped with !stop.") : null;
-        reply = `⏹ Stopped.${runningNote(cancelled?.runningJobIds)}`;
-      } else {
-        const target = this.jobs?.findStopTarget(stopLaneKey, effectiveEvent.reply_to_message_id);
-        const cancelled = target ? this.jobs?.cancelRequest(target.id, "Stopped with !stop.") : null;
-        reply = cancelled ? `⏹ Stopped waiting on that request.${runningNote(cancelled.runningJobIds)}` : idle;
-      }
-      void this.safeSendReply(effectiveEvent.channel_id, reply, effectiveEvent.id);
-      return;
-    }
-
-    if (lowerCmd === "!jobs" || lowerCmd.startsWith("!jobs ")) {
-      const jobsLaneKey = threadEntry ? laneKeyForThread(threadEntry.thread_id) : laneKeyForMain(runtime.userId);
-      if (!this.jobs) {
-        void this.safeSendReply(effectiveEvent.channel_id, "Background jobs are disabled on this MagicMaid instance.", effectiveEvent.id);
-        return;
-      }
-      const jobs = this.jobs;
-      void (async () => {
-        const text = await jobs
-          .handleJobsCommand({
-            laneKey: jobsLaneKey,
-            ownerUserId: runtime.userId,
-            isAdmin: runtime.role === "admin",
-            args: cleanedText.slice("!jobs".length),
-          })
-          .catch((err) => `⚠️ ${redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.())}`);
-        await this.postFinalChunks(
-          effectiveEvent.channel_id,
-          effectiveEvent.id,
-          null,
-          splitDiscordMessage(text, MAX_MESSAGE_LENGTH),
-        );
-      })();
-      return;
-    }
-
-    const queueCommand = parseQueueCommand(cleanedText);
-    if (queueCommand?.control) {
-      const lane = threadEntry ? this.threads.runtimes.get(threadEntry.thread_id) : runtime;
-      void this.manageQueuedMessages(effectiveEvent, lane, queueCommand.control === "clear");
-      return;
-    }
-
-    if (
-      lowerCmd === "!mute" ||
-      lowerCmd === "!unmute" ||
-      lowerCmd === "!say" ||
-      lowerCmd.startsWith("!say ") ||
-      lowerCmd === "!camera" ||
-      lowerCmd.startsWith("!camera ") ||
-      lowerCmd === "!vision" ||
-      lowerCmd.startsWith("!vision ")
-    ) {
-      void this.voiceCoordinator.handleVoiceCommand(effectiveEvent, cleanedText);
-      return;
-    }
-
-    if (/^!instructions(?:\s|$)/.test(lowerCmd)) {
-      if (!this.instructions) {
-        void this.safeSendReply(effectiveEvent.channel_id, "Custom instructions aren't available on this MagicMaid instance.", effectiveEvent.id);
-        return;
-      }
-      void this.instructions
-        .handleCommand(effectiveEvent, runtime, cleanedText.slice("!instructions".length))
-        .catch(async (err) => {
-          const detail = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.());
-          this.log(`!instructions failed: ${detail}`);
-          await this.safeSendReply(effectiveEvent.channel_id, `⚠️ Couldn't update the instructions: ${detail.slice(0, 300)}`, effectiveEvent.id);
-        });
-      return;
-    }
-
-    if (lowerCmd === "!pin" || lowerCmd === "!unpin") {
-      void this.threads.handlePinThreadCommand(effectiveEvent, threadEntry, lowerCmd === "!pin");
-      return;
-    }
-
-    if (
-      lowerCmd === "!ask" ||
-      lowerCmd.startsWith("!ask ") ||
-      lowerCmd === "!btw" ||
-      lowerCmd.startsWith("!btw ")
-    ) {
-      const question = cleanedText.replace(/^!(?:ask|btw)\b/i, "").trim();
-      const task = this.handleSideQuestionCommand(effectiveEvent, runtime, threadEntry, question);
-      this.activeSideQuestionPromises.add(task);
-      void task.finally(() => {
-        this.activeSideQuestionPromises.delete(task);
-        this.resolveIdleWaiters();
-      });
-      return;
-    }
-
-    let promptText = cleanedText;
-
-    if (
-      lowerCmd === "!schedule" ||
-      lowerCmd.startsWith("!schedule ") ||
-      lowerCmd === "!schedules" ||
-      lowerCmd.startsWith("!schedules ")
-    ) {
-      const rest = cleanedText.replace(/^!schedules?\b/i, "").trim();
-      const createReq = isScheduleCreateRequest(rest);
-      if (!createReq) {
-        void this.handleScheduleCommand(effectiveEvent, runtime, rest);
-        return;
-      }
-      if (!this.scheduler) {
-        void this.safeSendReply(
-          effectiveEvent.channel_id,
-          "⚠️ Scheduler is not enabled on this MagicMaid instance.",
-          effectiveEvent.id,
-        );
-        return;
-      }
-      if (!createReq.requestText) {
-        void this.safeSendReply(
-          effectiveEvent.channel_id,
-          "Usage: `!schedule create <request>` (e.g. `!schedule create ping me in 1 minute`).",
-          effectiveEvent.id,
-        );
-        return;
-      }
-      promptText =
-        `[Explicit !schedule create request — create the requested scheduled task for channel ${effectiveEvent.channel_id}` +
-        `${effectiveEvent.guild_id ? ` (guild ${effectiveEvent.guild_id})` : ""} using the schedule_create tool` +
-        ` (use action_kind="message" for simple reminders/pings, or action_kind="prompt" for tasks requiring Copilot to check/run something),` +
-        ` then confirm concisely with the schedule ID and next run time.]\n${createReq.requestText}`;
-    } else if (lowerCmd === "!nuke" || lowerCmd.startsWith("!nuke ")) {
-      const keepInstructions = cleanedText.slice("!nuke".length).trim();
-      void this.nukeController.handleNukeCommand(
-        effectiveEvent,
-        runtime,
-        botUserId,
-        keepInstructions || undefined,
-        threadEntry,
-      );
-      return;
-    } else if (queueCommand) {
-      promptText = queueCommand.message;
-      if (!promptText && effectiveEvent.attachments.length === 0) {
-        void this.safeSendReply(
-          effectiveEvent.channel_id,
-          "Usage: `!queue <message>` to queue without interrupting, `!queue list` to view pending messages, or `!queue clear` to remove them.",
-          effectiveEvent.id,
-        );
-        return;
-      }
-    }
-
-    if (!promptText && effectiveEvent.attachments.length === 0) {
+    if (!cleanedText && effectiveEvent.attachments.length === 0) {
       void this.safeSendReply(
         effectiveEvent.channel_id,
         "Mention me with a message (or create a Discord thread for a separate session), or run `!help` for the full command list.",
@@ -1482,25 +1213,308 @@ export class CopilotBridge {
       );
       return;
     }
+    if (!can(this.actorOf(runtime), "chat.send", threadEntry?.owner_user_id ?? runtime.userId)) return;
+    this.enqueueMessage(effectiveEvent, runtime, threadEntry, cleanedText, false);
+  }
 
+  private actorOf(runtime: UserRuntime): Actor {
+    return { userId: runtime.userId, role: runtime.role };
+  }
+
+  private runCommand(
+    match: CommandMatch,
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    threadEntry: PersistedThreadSession | null,
+    botUserId?: string | null,
+  ): void {
+    const call: CommandCall = {
+      botUserId,
+      actor: this.actorOf(runtime),
+      event,
+      runtime,
+      threadEntry,
+      args: match.args,
+      targetUserId: match.targetUserId ?? runtime.userId,
+      targeted: match.targetUserId !== null,
+    };
+    const fail = (err: unknown) => {
+      const known = err instanceof AccessDeniedError || err instanceof ItemNotFoundError;
+      const detail = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.());
+      this.log(`[user:${runtime.userId}] !${match.command.names[0]} ${known ? "refused" : "failed"}: ${detail}`);
+      void this.safeSendReply(event.channel_id, known ? detail : `⚠️ ${detail.slice(0, 1_500)}`, event.id);
+    };
+    if (!match.route) {
+      void this.safeSendReply(event.channel_id, match.usage ?? "", event.id);
+      return;
+    }
+    try {
+      const route = match.route;
+      const result = execute(call.actor, { ...route, run: (c: CommandCall) => {
+        if (c.targeted && !this.userRuntimes.has(c.targetUserId)) throw new Error("That user isn't set up in Teto.");
+        return route.run(c);
+      } }, call);
+      if (result) void result.catch(fail);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  /** Command results that name other people don't ping them. */
+  private async replyToCommand(call: CommandCall, text: string, files?: RenderedTableFile[]): Promise<void> {
+    const chunks = splitDiscordMessage(text, MAX_MESSAGE_LENGTH);
+    for (const [i, chunk] of chunks.entries()) {
+      await this.safeSendReply(call.event.channel_id, chunk, call.event.id, i === chunks.length - 1 ? files : undefined, false);
+    }
+  }
+
+  private createCommandHost(): CommandHost {
+    const laneOf = (call: CommandCall) =>
+      call.threadEntry ? this.threads.runtimes.get(call.threadEntry.thread_id) : call.runtime;
+    const laneKeyFor = (call: CommandCall) =>
+      call.threadEntry ? laneKeyForThread(call.threadEntry.thread_id) : laneKeyForMain(call.runtime.userId);
+    const firstWord = (call: CommandCall) => call.args.split(/\s+/)[0];
+    const requireScheduler = () => {
+      if (!this.scheduler) throw new Error("Scheduler is not enabled on this MagicMaid instance.");
+      return this.scheduler;
+    };
+    const requireJobs = () => {
+      if (!this.jobs) throw new Error("Background jobs are disabled on this MagicMaid instance.");
+      return this.jobs;
+    };
+    const jobFor = (call: CommandCall) => {
+      const job = requireJobs().getJob(firstWord(call));
+      if (!job) throw new ItemNotFoundError("background job");
+      return job;
+    };
+
+    return {
+      jobOwner: (id) => this.jobs?.getJob(id)?.ownerUserId ?? null,
+      scheduleOwner: (id) => this.scheduler?.getTask(id)?.owner_user_id ?? null,
+      cameraOwner: (guildId) => this.voiceCoordinator.cameraOwner(guildId),
+
+      help: (call) => void this.safeSendReply(call.event.channel_id, this.commands.help(call.actor), call.event.id),
+
+      model: (call) => {
+        const target = this.userRuntimes.get(call.targetUserId)!;
+        const label = call.targeted ? `👤 <@${target.userId}>'s main chat\n` : "";
+        this.modelController.handleModelCommand(
+          call.event,
+          target,
+          `!model ${call.args}`,
+          call.targeted ? null : call.threadEntry,
+          (text) => void this.replyToCommand(call, `${label}${text}`),
+        );
+      },
+
+      instructions: async (call, action) => {
+        if (!this.instructions) throw new Error("Custom instructions aren't available on this MagicMaid instance.");
+        await this.instructions.handle(call, action, (text, files) => this.replyToCommand(call, text, files));
+      },
+
+      stop: (call) => (call.targeted ? this.stopEverythingFor(call) : this.stopChat(call, laneOf(call), laneKeyFor(call))),
+
+      reset: (call) => {
+        const { event, runtime, threadEntry } = call;
+        const stillRunning = this.jobs?.cancelLane(laneKeyFor(call), "The conversation was reset with !reset.") ?? [];
+        if (stillRunning.length > 0) {
+          void this.safeSendReply(
+            event.channel_id,
+            `-# ⏳ Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
+            event.id,
+          );
+        }
+        const tr = threadEntry ? this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id) : null;
+        this.interruptActiveTurn(tr ?? runtime);
+        this.dropQueuedPrompts(tr ?? runtime);
+        if (tr) this.enqueueThread(runtime, tr, { kind: "reset", event, threadId: tr.threadId });
+        else this.enqueue(runtime, { kind: "reset", event });
+      },
+
+      resetSandbox: (call) => this.enqueue(call.runtime, { kind: "reset_sandbox", event: call.event }),
+
+      ask: (call) => {
+        const task = this.handleSideQuestionCommand(call.event, call.runtime, call.threadEntry, call.args);
+        this.activeSideQuestionPromises.add(task);
+        void task.finally(() => {
+          this.activeSideQuestionPromises.delete(task);
+          this.resolveIdleWaiters();
+        });
+      },
+
+      queueMessage: (call) => {
+        if (!call.args && call.event.attachments.length === 0) {
+          void this.safeSendReply(
+            call.event.channel_id,
+            "Usage: `!queue <message>` to queue without interrupting, `!queue list` to view pending messages, or `!queue clear` to remove them.",
+            call.event.id,
+          );
+          return;
+        }
+        this.enqueueMessage(call.event, call.runtime, call.threadEntry, call.args, true);
+      },
+      manageQueue: (call, clear) => this.manageQueuedMessages(call.event, laneOf(call), clear),
+
+      listJobs: (call, scope) =>
+        this.replyToCommand(
+          call,
+          requireJobs().describeJobs({
+            currentLaneKey: laneKeyFor(call),
+            ownerUserId: scope === "all" ? null : call.targetUserId,
+            onlyHere: scope === "here",
+          }),
+        ),
+      jobLog: async (call) => this.replyToCommand(call, await requireJobs().describeLog(jobFor(call))),
+      releaseJob: async (call) => {
+        const job = jobFor(call);
+        requireJobs().releaseJob(job);
+        await this.replyToCommand(
+          call,
+          job.kind === "process" && job.state === "running"
+            ? `Released \`${job.id}\`. Teto stopped waiting for it; the process keeps running.`
+            : `Released \`${job.id}\`.`,
+        );
+      },
+      stopJob: async (call) => {
+        const job = jobFor(call);
+        const outcome = await requireJobs().stopJob(job, "Stopped with !jobs stop.");
+        await this.replyToCommand(call, `\`${job.id}\`: ${outcome}.`);
+      },
+
+      createSchedule: (call) => {
+        requireScheduler();
+        const { event } = call;
+        if (!call.args) {
+          void this.safeSendReply(
+            event.channel_id,
+            "Usage: `!schedule create <request>` (e.g. `!schedule create ping me in 1 minute`).",
+            event.id,
+          );
+          return;
+        }
+        this.enqueueMessage(
+          event,
+          call.runtime,
+          call.threadEntry,
+          `[Explicit !schedule create request — create the requested scheduled task for channel ${event.channel_id}` +
+            `${event.guild_id ? ` (guild ${event.guild_id})` : ""}${call.targeted ? ` owned by owner_user_id ${call.targetUserId}` : ""} using the schedule_create tool` +
+            ` (use action_kind="message" for simple reminders/pings, or action_kind="prompt" for tasks requiring Copilot to check/run something),` +
+            ` then confirm concisely with the schedule ID and next run time.]\n${call.args}`,
+          false,
+        );
+      },
+      listSchedules: async (call, scope) => {
+        const tasks = requireScheduler().listTasks(call.actor, {
+          owner_user_id: scope === "all" ? undefined : call.targetUserId,
+          channel_id: scope === "here" ? call.event.channel_id : undefined,
+        });
+        const heading =
+          scope === "all"
+            ? "**⏰ All Active Schedules**"
+            : call.targeted
+              ? `**⏰ <@${call.targetUserId}>'s Active Schedules**`
+              : scope === "here"
+                ? `**⏰ Active Schedules in <#${call.event.channel_id}>**`
+                : "**⏰ Your Active Schedules**";
+        await this.replyToCommand(call, formatSchedulesListForDiscord(tasks, { heading, includeOwner: scope === "all" }));
+      },
+      inspectSchedule: async (call) => {
+        const task = requireScheduler().getTask(firstWord(call));
+        if (!task || (task.channel_id !== call.event.channel_id && task.thread_id !== call.event.channel_id)) {
+          throw new Error("Use `!schedule inspect <id>` in the schedule's channel or thread.");
+        }
+        await this.replyToCommand(
+          call,
+          task.action_kind === "prompt" && task.schedule_kind !== "once"
+            ? describeAutomation(task)
+            : "This task does not use recurring prompt optimization.",
+        );
+      },
+      runSchedule: async (call, optimize) => {
+        const task = await requireScheduler().runTaskNow(firstWord(call), call.actor, optimize);
+        await this.replyToCommand(call, `▶️ Triggered schedule **${task.name}** (\`${task.id}\`).`);
+      },
+      deleteSchedule: async (call) => {
+        const removed = requireScheduler().deleteTask(firstWord(call), call.actor);
+        await this.replyToCommand(call, `🗑️ Deleted schedule **${removed.name}** (\`${removed.id}\`).`);
+      },
+
+      pin: (call, pin) => this.threads.handlePinThreadCommand(call.event, call.threadEntry, pin),
+      nuke: (call) =>
+        this.nukeController.handleNukeCommand(call.event, call.runtime, call.botUserId, call.args || undefined, call.threadEntry),
+      voice: (call, command) => this.voiceCoordinator.handleVoiceCommand(call.event, command),
+    };
+  }
+
+  private stopChat(call: CommandCall, lane: ExecutionLane | undefined, laneKey: string): void {
+    const { event, threadEntry } = call;
+    if (!threadEntry) this.voiceCoordinator.stopSpeaking(event.guild_id);
+    const activeRequestId = lane?.activeTurn?.jobRequestId ?? null;
+    const runningNote = (ids: string[] | undefined) =>
+      ids && ids.length > 0
+        ? ` ${ids.length} background job${ids.length === 1 ? " is" : "s are"} still running (${ids.map((id) => `\`${id}\``).join(", ")}); \`!jobs stop <id>\` ends one.`
+        : "";
+    let reply: string;
+    if (lane && this.interruptActiveTurn(lane)) {
+      const cancelled = activeRequestId ? this.jobs?.cancelRequest(activeRequestId, "Stopped with !stop.") : null;
+      reply = `⏹ Stopped.${runningNote(cancelled?.runningJobIds)}`;
+    } else {
+      const target = this.jobs?.findStopTarget(laneKey, event.reply_to_message_id);
+      const cancelled = target ? this.jobs?.cancelRequest(target.id, "Stopped with !stop.") : null;
+      reply = cancelled
+        ? `⏹ Stopped waiting on that request.${runningNote(cancelled.runningJobIds)}`
+        : threadEntry
+          ? "Nothing is currently running in this thread."
+          : "Nothing is currently running.";
+    }
+    void this.safeSendReply(event.channel_id, reply, event.id);
+  }
+
+  /** `!stop user @name`: stops every reply in progress for that person, since admins can't enter their threads. */
+  private stopEverythingFor(call: CommandCall): void {
+    const lanes: ExecutionLane[] = [this.userRuntimes.get(call.targetUserId)!];
+    for (const tr of this.threads.runtimes.values()) if (tr.userId === call.targetUserId) lanes.push(tr);
+    let stopped = 0;
+    for (const lane of lanes) {
+      const requestId = lane.activeTurn?.jobRequestId;
+      if (!this.interruptActiveTurn(lane)) continue;
+      stopped += 1;
+      if (requestId) this.jobs?.cancelRequest(requestId, "Stopped by an admin.");
+    }
+    void this.replyToCommand(
+      call,
+      stopped > 0
+        ? `⏹ Stopped ${stopped} repl${stopped === 1 ? "y" : "ies"} in progress for <@${call.targetUserId}>. Background jobs keep running.`
+        : `Nothing is currently running for <@${call.targetUserId}>.`,
+    );
+  }
+
+  /** Sends a message to the chat's model, either interrupting the current turn or waiting behind it. */
+  private enqueueMessage(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    threadEntry: PersistedThreadSession | null,
+    promptText: string,
+    queued: boolean,
+  ): void {
     const tr = threadEntry ? this.threads.getOrCreateThreadRuntime(runtime, threadEntry.thread_id) : null;
     if ((tr ?? runtime).queue.length + ((tr ?? runtime).deferred?.length ?? 0) >= this.config.maxQueueSize) {
       void this.safeSendReply(
-        effectiveEvent.channel_id,
+        event.channel_id,
         `${tr ? "Thread" : "Bridge"} queue is full (${this.config.maxQueueSize} pending). Wait for a slot or use \`!queue clear\`.`,
-        effectiveEvent.id,
+        event.id,
       );
       return;
     }
 
-    const queueMode = queueCommand || this.config.interruptOnNewMessage === false ? "queued" : "interrupt";
+    const queueMode = queued || this.config.interruptOnNewMessage === false ? "queued" : "interrupt";
     const waitForRequests =
       queueMode === "queued" && this.jobs
         ? this.jobs.openRequestIds(this.laneKeyOf(runtime, tr))
         : [];
     const item: QueueItem = {
       kind: "prompt",
-      event: effectiveEvent,
+      event,
       cleanedText: promptText,
       threadId: threadEntry?.thread_id,
       queueMode,
@@ -1531,9 +1545,22 @@ export class CopilotBridge {
     return Boolean(this.jobs);
   }
 
-  /** Lane-bound token the `teto`/`sandbox` MCP servers use (also used by tests). */
-  jobsTokenFor(laneKey: string, ownerUserId: string): string | null {
-    return this.jobs?.tokenFor(laneKey, ownerUserId) ?? null;
+  /** Token the chat's `teto` and `sandbox` MCP servers identify themselves with. */
+  chatTokenFor(laneKey: string, ownerUserId: string): string | null {
+    return this.chatTokens?.issue(laneKey, ownerUserId) ?? null;
+  }
+
+  /** Who a chat token belongs to, or null if it's invalid, outdated or its owner was removed. */
+  actorForToken(token: string | undefined): Actor | null {
+    const identity = this.chatTokens?.verify(token);
+    if (!identity || !this.laneBelongsTo(identity.laneKey, identity.ownerUserId)) return null;
+    return this.actorFor(identity.ownerUserId);
+  }
+
+  /** Null for anyone who isn't on the allowlist. */
+  actorFor(userId: string): Actor | null {
+    const runtime = this.userRuntimes.get(userId);
+    return runtime ? this.actorOf(runtime) : null;
   }
 
   async settleJobIndicators(): Promise<void> {
@@ -1778,7 +1805,7 @@ export class CopilotBridge {
     if (!entry) {
       throw new Error(`Unknown thread session: ${params.threadId}`);
     }
-    if (entry.owner_user_id !== params.ownerUserId && runtime.role !== "admin") {
+    if (!can(this.actorOf(runtime), "thread.handoff", entry.owner_user_id)) {
       throw new Error(`User ${params.ownerUserId} cannot hand off to thread ${params.threadId}.`);
     }
     if (entry.archived && this.client.updateThread) {
@@ -1965,127 +1992,6 @@ export class CopilotBridge {
       ]);
     } finally {
       this.activeSideQuestionAborts.delete(abortController);
-    }
-  }
-
-  private async handleScheduleCommand(
-    event: DiscordEventRecord,
-    runtime: UserRuntime,
-    argsText: string,
-  ): Promise<void> {
-    if (!this.scheduler) {
-      await this.safeSendReply(
-        event.channel_id,
-        "⚠️ Scheduler is not enabled on this MagicMaid instance.",
-        event.id,
-      );
-      return;
-    }
-
-    const actor = { userId: runtime.userId, role: runtime.role };
-    const tokens = argsText.trim().split(/\s+/).filter(Boolean);
-    const sub = (tokens[0] ?? "list").toLowerCase();
-
-    try {
-      if (sub === "help") {
-        await this.safeSendReply(
-          event.channel_id,
-          [
-            "**⏰ Schedule Commands**",
-            "• `!schedule` *(or `!schedule list`)* — List your active schedules (`!schedule list here` for this channel/thread, `!schedule list all` for admins)",
-            "• `!schedule create <request>` — Create a schedule in natural language (e.g. `!schedule create ping me in 1 minute`, `!schedule create every weekday at 8am check server status`)",
-            "• `!schedule delete <id>` *(aliases: `cancel`, `rm`)* — Delete a schedule (auto-unpins thread when last schedule is removed)",
-            "• `!schedule run <id>` — Trigger a schedule immediately",
-            "• `!schedule inspect <id>` — Show automation, recent runs and inference cost",
-            "• `!schedule optimize <id>` — Run and review a recurring prompt now",
-          ].join("\n"),
-          event.id,
-        );
-        return;
-      }
-
-      if (sub === "list") {
-        const scope = (tokens[1] ?? "").toLowerCase();
-        const showAll = scope === "all" && runtime.role === "admin";
-        const hereOnly = scope === "here";
-        const tasks = this.scheduler.listTasks(actor, {
-          owner_user_id: showAll ? undefined : runtime.userId,
-          channel_id: hereOnly ? event.channel_id : undefined,
-        });
-        const heading = showAll
-          ? "**⏰ All Active Schedules**"
-          : hereOnly
-            ? `**⏰ Active Schedules in <#${event.channel_id}>**`
-            : "**⏰ Your Active Schedules**";
-        const formatted = formatSchedulesListForDiscord(tasks, {
-          heading,
-          includeOwner: showAll,
-        });
-        for (const chunk of splitDiscordMessage(formatted, MAX_MESSAGE_LENGTH)) {
-          await this.safeSendReply(event.channel_id, chunk, event.id);
-        }
-        return;
-      }
-
-      if (sub === "delete" || sub === "cancel" || sub === "remove" || sub === "rm") {
-        const id = tokens[1];
-        if (!id) {
-          await this.safeSendReply(
-            event.channel_id,
-            "Usage: `!schedule delete <schedule_id>` (run `!schedule list` to see IDs).",
-            event.id,
-          );
-          return;
-        }
-        const removed = this.scheduler.deleteTask(id, actor);
-        await this.safeSendReply(
-          event.channel_id,
-          `🗑️ Deleted schedule **${removed.name}** (\`${removed.id}\`).`,
-          event.id,
-        );
-        return;
-      }
-
-      if (sub === "inspect") {
-        const task = this.scheduler.listTasks(actor, { channel_id: event.channel_id })
-          .find((t) => t.id === tokens[1]);
-        if (!task) throw new Error("Use `!schedule inspect <id>` in the schedule's channel or thread.");
-        await this.safeSendReply(event.channel_id,
-          task.action_kind === "prompt" && task.schedule_kind !== "once"
-            ? describeAutomation(task) : "This task does not use recurring prompt optimization.", event.id);
-        return;
-      }
-
-      if (sub === "run" || sub === "optimize") {
-        const id = tokens[1];
-        if (!id) {
-          await this.safeSendReply(
-            event.channel_id,
-            `Usage: \`!schedule ${sub} <schedule_id>\` (run \`!schedule list\` to see IDs).`,
-            event.id,
-          );
-          return;
-        }
-        const task = await this.scheduler.runTaskNow(id, actor, sub === "optimize");
-        await this.safeSendReply(
-          event.channel_id,
-          `▶️ Triggered schedule **${task.name}** (\`${task.id}\`).`,
-          event.id,
-        );
-        return;
-      }
-
-      await this.safeSendReply(
-        event.channel_id,
-        `Unknown \`!schedule\` subcommand \`${sub}\`. Use \`!schedule help\` for available commands.`,
-        event.id,
-      );
-    } catch (err) {
-      await this.safeSendReply(
-        event.channel_id,
-        `⚠️ ${err instanceof Error ? err.message : String(err)}`,
-        event.id,
-      );
     }
   }
 
@@ -2457,24 +2363,25 @@ export class CopilotBridge {
         { name: "TETO_INSTRUCTIONS_LOADED_FILE", value: this.instructionStore.loadedPathFor(laneKey) },
       );
     }
-    if (!this.jobs || !this.config.httpBaseUrl?.trim()) {
+    const apiUrl = this.config.httpBaseUrl?.trim();
+    if (!this.chatTokens || !apiUrl) {
       addTetoServer();
       return { mcpServers, availableTools, allowTools, denyTools };
     }
-    const token = this.jobs.tokenFor(laneKey, runtime.userId);
-    const apiUrl = this.config.httpBaseUrl.trim();
+    const token = this.chatTokens.issue(laneKey, runtime.userId);
     for (const server of mcpServers) {
       if (server.name === "sandbox") {
-        server.env = server.env.filter((e) => e.name !== "MAGIC_MAID_JOBS_TOKEN" && e.name !== "MAGIC_MAID_API_URL");
-        server.env.push({ name: "MAGIC_MAID_API_URL", value: apiUrl }, { name: "MAGIC_MAID_JOBS_TOKEN", value: token });
+        server.env = server.env.filter((e) => e.name !== "MAGIC_MAID_API_URL");
+        server.env.push({ name: "MAGIC_MAID_API_URL", value: apiUrl }, { name: "MAGIC_MAID_CHAT_TOKEN", value: token });
+        if (this.jobs) server.env.push({ name: "MAGIC_MAID_JOBS_ENABLED", value: "true" });
       }
     }
     const isAdmin = runtime.role === "admin";
-    const canRunJobs = isAdmin || (perms.sandboxMode === "docker" && Boolean(perms.sandbox));
+    const canRunJobs = this.jobs !== null && (isAdmin || (perms.sandboxMode === "docker" && Boolean(perms.sandbox)));
     if (canRunJobs) {
       tetoEnv.push(
         { name: "MAGIC_MAID_API_URL", value: apiUrl },
-        { name: "MAGIC_MAID_JOBS_TOKEN", value: token },
+        { name: "MAGIC_MAID_CHAT_TOKEN", value: token },
         { name: "MAGIC_MAID_JOBS_ROLE", value: isAdmin ? "admin" : "user" },
       );
       if (availableTools && availableTools.length > 0) {
@@ -2792,38 +2699,6 @@ export class CopilotBridge {
       }
     }
     this.store.persistSettings(usersPayload);
-  }
-
-  private buildHelpMessage(): string {
-    return [
-      "**✦ MagicMaid Commands** *(mention me with any command or message)*",
-      "",
-      "**Chat & Sessions**",
-      "• `!model [name] [effort] [tier]` — View or switch model **for this chat** (main chat = default for new threads)",
-      "  *Examples:* `!model neon high default` · `!model opus` · `!model reset` · `!model refresh` *(re-fetch available models)*",
-      "• `!stop` *(or `!cancel`)* — Stop the active turn or background wait; keep the queue",
-      "• `!queue <msg>` — Run after the current request is fully answered",
-      "• `!queue list` / `!queue clear` — View or clear your pending messages in this chat",
-      "• `!jobs [log|release|stop <id>]` — Background jobs: list, output, stop waiting, terminate",
-      "• `!instructions [set <text>|clear]` — Custom system instructions for all your chats",
-      "• `!ask <question>` *(alias: `!btw`)* — Quick tool-free side question, without interrupting or adding to history",
-      "• `!reset` — Start a fresh Copilot session in this chat",
-      "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",
-      "",
-      "**Threads & Cleanup**",
-      "• Create a **Discord thread** for an isolated session *(strictly creator-only)*",
-      "• `!pin` / `!unpin` — Pin or unpin a thread (`⚲` prefix, auto-unarchives, survives `!nuke`; scheduled threads auto-pin until done)",
-      "• `!schedule list | create <request> | delete <id> | run <id> | inspect <id> | optimize <id>` — Manage reminders and recurring tasks",
-      "  *Examples:* `!schedule create ping me in 1 minute` · `!schedule list` · `!schedule delete sch_1234` · `!schedule run sch_1234`",
-      "• `!nuke [instructions]` — Recreate & clear this channel or thread with a Maid's Report summary",
-      "  *Example:* `!nuke keep the final config screenshot`",
-      "",
-      "**Voice** *(auto-joins & auto-leaves VC)*",
-      "• `!mute` / `!unmute` — Silence or re-enable spoken TTS replies in VC (still listens)",
-      "• `!say <text>` *(VC chat only)* — Speak text verbatim in VC without calling the LLM",
-      "  *Example:* `!say Testing one two`",
-      "• `!camera` / `!camera stop` — Show `teto.example.com` pairing link or disconnect camera",
-    ].join("\n");
   }
 
   private insertQueueItem(lane: ExecutionLane, item: QueueItem): void {
@@ -4481,10 +4356,12 @@ export class CopilotBridge {
     content: string,
     replyToMessageId?: string,
     files?: RenderedTableFile[],
+    pingMentions = true,
   ): Promise<string | null> {
     try {
       const sent = await this.client.sendMessage(channelId, content, {
         replyToMessageId,
+        ...(pingMentions ? {} : { repliedUser: false }),
         suppressEmbeds: true,
         files: files && files.length > 0 ? files : undefined,
       });

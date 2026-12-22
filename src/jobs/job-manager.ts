@@ -1,6 +1,7 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
+import type { ChatTokens } from "../access/chat-tokens.js";
 import { redactToken } from "../config.js";
 import { DockerSandbox } from "../bridge/docker-sandbox.js";
 import type { RolePermissionProfile } from "../bridge/bridge-roles.js";
@@ -62,6 +63,7 @@ export interface JobDiscordClient {
 export interface JobManagerDeps {
   dataDir: string;
   storeFilePath?: string;
+  tokens: ChatTokens;
   client: JobDiscordClient;
   tokenProvider?: () => string | undefined;
   getOwner(userId: string): JobOwnerContext | null;
@@ -126,10 +128,6 @@ function shortId(prefix: string): string {
   return `${prefix}${randomBytes(5).toString("hex").slice(0, 7)}`;
 }
 
-function b64url(text: string): string {
-  return Buffer.from(text, "utf8").toString("base64url");
-}
-
 function isFailure(job: JobRecord): boolean {
   return job.state === "failed" || job.state === "lost";
 }
@@ -177,7 +175,6 @@ export class JobManager {
   private readonly checkAborts = new Map<string, AbortController>();
   private readonly indicatorChains = new Map<string, Promise<void>>();
   private readonly lastIndicatorRefresh = new Map<string, number>();
-  private readonly secret: Buffer;
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private disposed = false;
@@ -187,7 +184,6 @@ export class JobManager {
   constructor(deps: JobManagerDeps) {
     this.deps = deps;
     mkdirSync(deps.dataDir, { recursive: true });
-    this.secret = this.loadSecret();
     this.store = new JobStore(deps.storeFilePath ?? path.join(deps.dataDir, "jobs.json"), (m) => deps.log(m));
     const data = this.store.load();
     for (const r of data.requests) this.requests.set(r.id, r);
@@ -202,21 +198,6 @@ export class JobManager {
 
   private iso(ms = this.now()): string {
     return new Date(ms).toISOString();
-  }
-
-  private loadSecret(): Buffer {
-    const secretPath = path.join(this.deps.dataDir, "jobs-secret");
-    try {
-      if (existsSync(secretPath)) {
-        const raw = readFileSync(secretPath, "utf8").trim();
-        if (/^[0-9a-f]{64}$/i.test(raw)) return Buffer.from(raw, "hex");
-      }
-    } catch {
-      // Regenerate below
-    }
-    const fresh = randomBytes(32);
-    writeFileSync(secretPath, fresh.toString("hex"), { encoding: "utf8", mode: 0o600 });
-    return fresh;
   }
 
   private snapshot(): JobStoreData {
@@ -239,31 +220,6 @@ export class JobManager {
   private save(immediate = false): void {
     if (immediate) this.store.flush();
     else this.store.scheduleSave();
-  }
-
-  // ---------------------------------------------------------------- tokens
-
-  tokenFor(laneKey: string, ownerUserId: string): string {
-    const mac = createHmac("sha256", this.secret).update(`${laneKey}|${ownerUserId}`).digest("base64url");
-    return `tj1.${b64url(laneKey)}.${ownerUserId}.${mac}`;
-  }
-
-  verifyToken(token: string | undefined | null): { laneKey: string; ownerUserId: string } | null {
-    if (!token) return null;
-    const parts = token.trim().split(".");
-    if (parts.length !== 4 || parts[0] !== "tj1" || !/^\d{17,22}$/.test(parts[2])) return null;
-    let laneKey: string;
-    try {
-      laneKey = Buffer.from(parts[1], "base64url").toString("utf8");
-    } catch {
-      return null;
-    }
-    const expected = Buffer.from(
-      createHmac("sha256", this.secret).update(`${laneKey}|${parts[2]}`).digest("base64url"),
-    );
-    const given = Buffer.from(parts[3]);
-    if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
-    return { laneKey, ownerUserId: parts[2] };
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -1174,7 +1130,7 @@ export class JobManager {
   // ---------------------------------------------------------------- tool API
 
   private authorize(token: string | undefined | null): { laneKey: string; ownerUserId: string; owner: JobOwnerContext } {
-    const auth = this.verifyToken(token);
+    const auth = this.deps.tokens.verify(token);
     if (!auth) throw new JobApiError("Invalid or missing background job token.", 401);
     const owner = this.deps.getOwner(auth.ownerUserId);
     if (!owner) throw new JobApiError("This user is no longer allowed to use Teto.", 403);
@@ -1608,57 +1564,45 @@ export class JobManager {
 
   // ---------------------------------------------------------------- !jobs command
 
-  async handleJobsCommand(params: {
-    laneKey: string;
-    ownerUserId: string;
-    isAdmin: boolean;
-    args: string;
-  }): Promise<string> {
-    const [sub = "list", rawId = ""] = params.args.trim().split(/\s+/);
-    const action = sub.toLowerCase();
-    const visible = (j: JobRecord) => j.ownerUserId === params.ownerUserId || params.isAdmin;
-    if (action === "list" || action === "") {
-      const now = this.now();
-      const jobs = Array.from(this.jobs.values())
-        .filter((j) => visible(j) && (j.laneKey === params.laneKey || params.isAdmin))
-        .filter((j) => j.state === "running" || (j.finishedAt && now - Date.parse(j.finishedAt) < 24 * 3_600_000))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        .slice(0, 15);
-      if (jobs.length === 0) return "No background jobs in the last 24 hours.";
-      const lines = jobs.map((j) => {
-        const req = j.requestId ? this.requests.get(j.requestId) : undefined;
-        const where = j.laneKey !== params.laneKey ? ` · <#${req?.channelId ?? j.laneKey.split(":")[1]}>` : "";
-        return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${describeJobState(j, now)}${j.released && j.state === "running" ? " *(released)*" : ""}${where}`;
-      });
-      return [`**Background jobs (${jobs.length})**`, ...lines, "-# `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`"].join("\n");
+  getJob(id: string): JobRecord | null {
+    return this.jobs.get(id.trim()) ?? null;
+  }
+
+  /** `ownerUserId: null` lists everyone's. */
+  describeJobs(options: { ownerUserId: string | null; currentLaneKey: string; onlyHere?: boolean }): string {
+    const now = this.now();
+    const jobs = Array.from(this.jobs.values())
+      .filter((j) => options.ownerUserId === null || j.ownerUserId === options.ownerUserId)
+      .filter((j) => !options.onlyHere || j.laneKey === options.currentLaneKey)
+      .filter((j) => j.state === "running" || (j.finishedAt && now - Date.parse(j.finishedAt) < 24 * 3_600_000))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 15);
+    if (jobs.length === 0) return "No background jobs in the last 24 hours.";
+    const lines = jobs.map((j) => {
+      const channelId = j.laneKey.startsWith("thread:")
+        ? j.laneKey.slice("thread:".length)
+        : j.requestId && this.requests.get(j.requestId)?.channelId;
+      const where = j.laneKey === options.currentLaneKey ? "" : ` · ${channelId ? `<#${channelId}>` : "main chat"}`;
+      const owner = options.ownerUserId === null ? ` · <@${j.ownerUserId}>` : "";
+      const released = j.released && j.state === "running" ? " *(released)*" : "";
+      return `• \`${j.id}\` ${clampText(j.label.replace(/`/g, "'"), 60)} — ${describeJobState(j, now)}${released}${where}${owner}`;
+    });
+    return [`**Background jobs (${jobs.length})**`, ...lines, "-# `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`"].join("\n");
+  }
+
+  async describeLog(job: JobRecord): Promise<string> {
+    const token = this.deps.tokenProvider?.();
+    let body: string;
+    if (job.kind === "process") {
+      const executor = this.executorFor(job.ownerUserId);
+      const out = executor ? await executor.readOutput(job, 1_500).catch(() => ({ stdout: "", stderr: "" })) : { stdout: "", stderr: "" };
+      body = [out.stdout.trim() && `stdout:\n${tailText(out.stdout.trim(), 1_200)}`, out.stderr.trim() && `stderr:\n${tailText(out.stderr.trim(), 500)}`]
+        .filter(Boolean)
+        .join("\n") || "(no output yet)";
+    } else {
+      body = job.lastCheckOutput || "(no check output yet)";
     }
-    const job = this.jobs.get(rawId.trim());
-    if (!job || !visible(job)) return `Unknown job \`${clampText(rawId.replace(/`/g, ""), 20)}\`. Use \`!jobs\` to list them.`;
-    if (action === "log" || action === "logs") {
-      const token = this.deps.tokenProvider?.();
-      let body: string;
-      if (job.kind === "process") {
-        const executor = this.executorFor(job.ownerUserId);
-        const out = executor ? await executor.readOutput(job, 1_500).catch(() => ({ stdout: "", stderr: "" })) : { stdout: "", stderr: "" };
-        body = [out.stdout.trim() && `stdout:\n${tailText(out.stdout.trim(), 1_200)}`, out.stderr.trim() && `stderr:\n${tailText(out.stderr.trim(), 500)}`]
-          .filter(Boolean)
-          .join("\n") || "(no output yet)";
-      } else {
-        body = job.lastCheckOutput || "(no check output yet)";
-      }
-      const safe = redactToken(body, token).replace(/```/g, "'''").replace(/@(everyone|here)/g, "@\u200b$1");
-      return `**\`${job.id}\`** ${clampText(job.label.replace(/`/g, "'"), 80)} — ${describeJobState(job, this.now())}\n\`\`\`\n${tailText(safe, 1_700)}\n\`\`\``;
-    }
-    if (action === "release") {
-      this.releaseJob(job);
-      return job.kind === "process" && job.state === "running"
-        ? `Released \`${job.id}\`. Teto stopped waiting for it; the process keeps running.`
-        : `Released \`${job.id}\`.`;
-    }
-    if (action === "stop" || action === "kill") {
-      const outcome = await this.stopJob(job, "Stopped with !jobs stop.");
-      return `\`${job.id}\`: ${outcome}.`;
-    }
-    return "Usage: `!jobs` · `!jobs log <id>` · `!jobs release <id>` · `!jobs stop <id>`";
+    const safe = redactToken(body, token).replace(/```/g, "'''").replace(/@(everyone|here)/g, "@\u200b$1");
+    return `**\`${job.id}\`** ${clampText(job.label.replace(/`/g, "'"), 80)} — ${describeJobState(job, this.now())}\n\`\`\`\n${tailText(safe, 1_700)}\n\`\`\``;
   }
 }

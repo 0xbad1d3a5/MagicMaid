@@ -19,6 +19,7 @@ import { readTurnCredits } from "../dist/dashboard/copilot-usage.js";
 import {
   computeNextRunIso,
   Scheduler,
+  SchedulerNotFoundError,
   SchedulerPermissionError,
   SchedulerValidationError,
   type ScheduledTask,
@@ -510,7 +511,7 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
       // Non-admin cannot delete admin's task
       assert.throws(
         () => scheduler.deleteTask(adminTask.id, { userId: USER_ID, role: "user" }),
-        SchedulerPermissionError,
+        SchedulerNotFoundError,
       );
 
       // Admin sees both and can delete either
@@ -1312,7 +1313,7 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
 });
 
 describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => {
-  it("supports CRUD + run via /schedules with actor header role enforcement", async () => {
+  it("identifies the caller by chat token and keeps users to their own schedules", async () => {
     const tmpDir = makeTempDir("magic-maid-http-sched-");
     const bridgeCfg = createBridgeConfig(tmpDir, { enabled: true });
     const config: DiscordMcpConfig = {
@@ -1332,13 +1333,14 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
     const server = await startDiscordHttpServer({ config, onLog: () => {} });
     try {
       const future = new Date(Date.now() + 3600_000).toISOString();
+      const authorization = `Bearer ${server.copilotBridge.chatTokenFor(`main:${USER_ID}`, USER_ID)}`;
 
-      // User creates their own schedule via actor header (mirrors sandbox-mcp)
+      // User creates their own schedule (mirrors sandbox-mcp)
       const createRes = await fetch(`${server.url}/schedules`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-magic-maid-actor-user-id": USER_ID,
+          authorization,
         },
         body: JSON.stringify({
           name: "User cron",
@@ -1358,7 +1360,7 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-magic-maid-actor-user-id": USER_ID,
+          authorization,
         },
         body: JSON.stringify({
           name: "Spoof",
@@ -1372,10 +1374,10 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
       });
       assert.equal(spoofRes.status, 403);
 
-      // No actor header: rejected outright instead of acting as the admin
+      // Claiming an ID without a token is rejected
       const anonymousRes = await fetch(`${server.url}/schedules`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-magic-maid-actor-user-id": ADMIN_ID },
         body: JSON.stringify({
           name: "Anonymous",
           channel_id: CHANNEL_ID,
@@ -1385,7 +1387,7 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
           run_at: future,
         }),
       });
-      assert.equal(anonymousRes.status, 400);
+      assert.equal(anonymousRes.status, 401);
 
       // /health exposes scheduler status
       const health = (await (await fetch(server.healthUrl)).json()) as {
@@ -1397,7 +1399,7 @@ describe("HTTP /schedules API (admin + non-admin sandbox actor scoping)", () => 
       // Delete works for owner
       const delRes = await fetch(`${server.url}/schedules/${created.id}`, {
         method: "DELETE",
-        headers: { "x-magic-maid-actor-user-id": USER_ID },
+        headers: { authorization },
       });
       assert.equal(delRes.status, 200);
     } finally {

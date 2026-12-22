@@ -1573,7 +1573,7 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("supports !nuke for all allowlisted users, preserves channel allowlist mapping, and reports 403 cleanly", async () => {
+  it("supports !nuke, preserves channel allowlist mapping, and reports 403 cleanly", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-"));
     try {
       const { client, calls } = createFakeDiscordClient();
@@ -1635,12 +1635,11 @@ describe("CopilotBridge behavior", () => {
       assert.match(errMsg.content, /Manage Channels/i);
       assert.match(errMsg.content, /Manage Roles/i);
 
-      // 2. Non-admin allowlisted user can !nuke, posts silent auto-deleting notice in NEW_CHANNEL, and updates channelIds allowlist
+      // 2. !nuke posts silent auto-deleting notice in NEW_CHANNEL, and updates channelIds allowlist
       failForbidden = false;
       bridge.handleEvent(
         makeEvent({
           id: "600000000000000303",
-          author: { id: OTHER_USER, username: "guest", global_name: "Guest", bot: false },
           content: `<@${BOT_ID}> !nuke`,
         }),
         BOT_ID,
@@ -1688,7 +1687,7 @@ describe("CopilotBridge behavior", () => {
       const blockingBridge = new CopilotBridge({
         config: makeConfig(tmpDir, {
           allowedUserIds: [ALLOWED_USER, OTHER_USER],
-          userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
+          userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "admin" },
         }),
         client,
         cliRunner: () =>

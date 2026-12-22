@@ -1,3 +1,4 @@
+import { can } from "../access/policy.js";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -786,7 +787,7 @@ export class VoiceCoordinator {
       return;
     }
     const runtime = this.deps.userRuntimes.get(transcript.userId);
-    if (!runtime) {
+    if (!runtime || !can({ userId: runtime.userId, role: runtime.role }, "voice.speak")) {
       return;
     }
     if (this.deps.channelIds.size > 0 && !this.deps.channelIds.has(transcript.textChannelId)) {
@@ -1329,12 +1330,15 @@ export class VoiceCoordinator {
           await indicator.clear();
           return;
         }
-        const had = this.visionRelay?.revokeGuild(transcript.guildId, "Disconnected by voice command") ?? false;
-        const spokenStop =
-          directive.spokenReply ||
-          (had
-            ? "Camera disconnected and cleared, Goshujin-sama."
-            : "No camera was connected, Goshujin-sama.");
+        const cameraOwner = this.cameraOwner(transcript.guildId);
+        const allowed = can({ userId: runtime.userId, role: runtime.role }, "camera.disconnect", cameraOwner ?? runtime.userId);
+        const had = allowed && (this.visionRelay?.revokeGuild(transcript.guildId, "Disconnected by voice command") ?? false);
+        const spokenStop = !allowed
+          ? "That camera belongs to someone else, so only they or an admin can disconnect it."
+          : directive.spokenReply ||
+            (had
+              ? "Camera disconnected and cleared, Goshujin-sama."
+              : "No camera was connected, Goshujin-sama.");
         await indicator.clear();
         this.postVoiceAudit(
           transcript.voiceChannelId,
@@ -1557,6 +1561,12 @@ export class VoiceCoordinator {
         void this.flushPendingVoiceBatch(runtime);
       }
     }
+  }
+
+  /** Whose camera is connected in this server, or null when there is none. */
+  cameraOwner(guildId: string): string | null {
+    const session = this.visionRelay?.getStatus().active_session;
+    return session?.guild_id === guildId ? session.user_id : null;
   }
 
   async handleVoiceCommand(

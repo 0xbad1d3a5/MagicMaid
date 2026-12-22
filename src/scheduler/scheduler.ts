@@ -1,3 +1,4 @@
+import { can, type Actor } from "../access/policy.js";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { Cron } from "croner";
@@ -70,10 +71,7 @@ export interface CreateScheduleInput {
   misfire_policy?: ScheduleMisfirePolicy;
 }
 
-export interface ScheduleActor {
-  userId: string;
-  role: UserRole;
-}
+export type ScheduleActor = Actor;
 
 export interface ScheduleChannelResolution {
   guildId: string | null;
@@ -593,13 +591,13 @@ export class Scheduler {
       throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
     }
 
-    const effectiveRole = actorRole;
+    const verified: Actor = { userId: actor.userId, role: actorRole };
     const requestedOwner = input.owner_user_id?.trim() || actor.userId;
     if (!SNOWFLAKE_RE.test(requestedOwner)) {
       throw new SchedulerValidationError("`owner_user_id` must be a valid Discord snowflake ID.");
     }
-    if (effectiveRole !== "admin" && requestedOwner !== actor.userId) {
-      throw new SchedulerPermissionError("Non-admin users can only create schedules for themselves.");
+    if (!can(verified, "schedule.create", requestedOwner)) {
+      throw new SchedulerPermissionError("You can only create schedules for yourself.");
     }
     const ownerRole = this.getUserRole(requestedOwner);
     if (!ownerRole) {
@@ -662,7 +660,7 @@ export class Scheduler {
       );
     }
     if (isThread && channelInfo?.ownerUserId && channelInfo.ownerUserId !== requestedOwner) {
-      if (effectiveRole !== "admin") {
+      if (!can(verified, "schedule.create", channelInfo.ownerUserId)) {
         throw new SchedulerPermissionError(
           `Thread ${channelId} is owned by another user and cannot be scheduled by ${actor.userId}.`,
         );
@@ -748,7 +746,7 @@ export class Scheduler {
     }
 
     const effectiveOwnerFilter =
-      actorRole === "admin" ? filter.owner_user_id?.trim() || undefined : actor.userId;
+      can({ userId: actor.userId, role: actorRole }, "schedule.viewAll") ? filter.owner_user_id?.trim() || undefined : actor.userId;
     const channelFilter = filter.channel_id?.trim() || undefined;
 
     const results: ScheduledTask[] = [];
@@ -777,11 +775,8 @@ export class Scheduler {
     }
 
     const task = this.tasks.get(id.trim());
-    if (!task) {
+    if (!task || !can({ userId: actor.userId, role: actorRole }, "schedule.delete", task.owner_user_id)) {
       throw new SchedulerNotFoundError(`Schedule "${id}" not found.`);
-    }
-    if (actorRole !== "admin" && task.owner_user_id !== actor.userId) {
-      throw new SchedulerPermissionError("You can only delete your own schedules.");
     }
 
     this.tasks.delete(task.id);
@@ -804,11 +799,8 @@ export class Scheduler {
     }
 
     const task = this.tasks.get(id.trim());
-    if (!task) {
+    if (!task || !can({ userId: actor.userId, role: actorRole }, "schedule.run", task.owner_user_id)) {
       throw new SchedulerNotFoundError(`Schedule "${id}" not found.`);
-    }
-    if (actorRole !== "admin" && task.owner_user_id !== actor.userId) {
-      throw new SchedulerPermissionError("You can only run your own schedules.");
     }
 
     if (this.inFlightIds.has(task.id)) {

@@ -1,3 +1,4 @@
+import { can } from "../access/policy.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { splitDiscordMessage, type PersistedProgressEntry } from "./bridge-format.js";
@@ -383,15 +384,6 @@ export class NukeController {
     keepInstructions?: string,
     threadEntry?: PersistedThreadSession | null,
   ): Promise<void> {
-    if (!runtime.permissions.canNukeChannel) {
-      await this.deps.safeSendReply(
-        event.channel_id,
-        "⛔ Your role does not have permission to nuke a channel.",
-        event.id,
-      );
-      return;
-    }
-
     // Running !nuke inside a thread recreates and clears that thread just like channel !nuke,
     // preserving its Copilot session, pin state, Maid's Report, and optional carry-over items.
     if (threadEntry) {
@@ -1915,7 +1907,8 @@ export class NukeController {
                 ...(reposted.attachments.length > 0 ? { attachments: reposted.attachments } : {}),
               }
             : deferred.event;
-          if (entry.owner_user_id && entry.owner_user_id !== effectiveEvent.author.id) {
+          const actor = { userId: deferred.runtime.userId, role: deferred.runtime.role };
+          if (entry.owner_user_id && !can(actor, "thread.use", entry.owner_user_id)) {
             void this.deps.safeSendReply(
               entry.thread_id,
               `⛔ Only the thread creator (<@${entry.owner_user_id}>) can access this thread's Copilot session.`,

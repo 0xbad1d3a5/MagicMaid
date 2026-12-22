@@ -290,7 +290,8 @@ export class ModelController {
     event: DiscordEventRecord,
     runtime: UserRuntime,
     cleanedText: string,
-    threadEntry?: PersistedThreadSession | null,
+    threadEntry: PersistedThreadSession | null,
+    reply: (text: string) => void,
   ): void {
     const tokens = cleanedText.trim().split(/\s+/);
     const args = tokens.slice(1);
@@ -309,22 +310,11 @@ export class ModelController {
       if (modelLines.length > 0) {
         lines.push("", ...modelLines);
       }
-      if (runtime.permissions.canManageModel) {
-        lines.push(
-          "",
-          `Usage: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\``,
-        );
-      }
-      void this.deps.safeSendReply(event.channel_id, lines.join("\n").slice(0, 2000), event.id);
-      return;
-    }
-
-    if (!runtime.permissions.canManageModel) {
-      void this.deps.safeSendReply(
-        event.channel_id,
-        "⛔ Your role does not have permission to change Copilot model settings.",
-        event.id,
+      lines.push(
+        "",
+        `Usage: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\``,
       );
+      reply(lines.join("\n").slice(0, 2000));
       return;
     }
 
@@ -334,10 +324,8 @@ export class ModelController {
         : null;
       const lane = tr ?? runtime;
       if (lane.busy || lane.queue.length > 0) {
-        void this.deps.safeSendReply(
-          event.channel_id,
+        reply(
           `⏳ Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`,
-          event.id,
         );
       }
       if (tr) {
@@ -368,7 +356,7 @@ export class ModelController {
           `- Reasoning effort: \`${resetSettings.reasoningEffort ?? "CLI default"}\``,
           `- Context tier: \`${resetSettings.contextTier ?? "CLI default"}\``,
         ];
-        void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+        reply(lines.join("\n"));
         return;
       }
 
@@ -390,15 +378,13 @@ export class ModelController {
         `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
         `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
       ];
-      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      reply(lines.join("\n"));
       return;
     }
 
     if (args.length > 3) {
-      void this.deps.safeSendReply(
-        event.channel_id,
+      reply(
         `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\`.`,
-        event.id,
       );
       return;
     }
@@ -407,21 +393,17 @@ export class ModelController {
     const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
     const resolved = resolveModelFromCatalog(rawModelInput, catalog);
     if (resolved.status === "ambiguous") {
-      void this.deps.safeSendReply(
-        event.channel_id,
+      reply(
         `❌ Model \`${rawModelInput}\` is ambiguous. Did you mean one of: ${resolved.candidates
           .map((m) => `\`${m}\``)
           .join(", ")}?`,
-        event.id,
       );
       return;
     }
     if (resolved.status === "not_found") {
       const list = resolved.available.map((m) => `\`${m}\``).join(", ");
-      void this.deps.safeSendReply(
-        event.channel_id,
+      reply(
         `❌ Unknown model \`${rawModelInput}\` (not in Copilot's available model catalog).\nAvailable models: ${list}`,
-        event.id,
       );
       return;
     }
@@ -441,29 +423,23 @@ export class ModelController {
       } else if (parsedContext) {
         nextContext = parsedContext;
       } else {
-        void this.deps.safeSendReply(
-          event.channel_id,
+        reply(
           `Invalid option \`${args[1]}\`. Valid \`reasoning_effort\`: ${VALID_REASONING_EFFORTS.join(", ")}. Valid \`context_tier\`: ${VALID_CONTEXT_TIERS.join(", ")}.`,
-          event.id,
         );
         return;
       }
     } else if (args.length === 3) {
       const parsedEffort = parseReasoningEffort(args[1]);
       if (!parsedEffort) {
-        void this.deps.safeSendReply(
-          event.channel_id,
+        reply(
           `Invalid \`reasoning_effort\` \`${args[1]}\`. Valid values: ${VALID_REASONING_EFFORTS.join(", ")}.`,
-          event.id,
         );
         return;
       }
       const parsedContext = parseContextTier(args[2]);
       if (!parsedContext) {
-        void this.deps.safeSendReply(
-          event.channel_id,
+        reply(
           `Invalid \`context_tier\` \`${args[2]}\`. Valid values: ${VALID_CONTEXT_TIERS.join(", ")}.`,
-          event.id,
         );
         return;
       }
@@ -489,7 +465,7 @@ export class ModelController {
         `- Reasoning effort: \`${nextEffort ?? "CLI default"}\``,
         `- Context tier: \`${nextContext ?? "CLI default"}\``,
       ];
-      void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+      reply(lines.join("\n"));
       return;
     }
 
@@ -512,7 +488,7 @@ export class ModelController {
       `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
       `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
     ];
-    void this.deps.safeSendReply(event.channel_id, lines.join("\n"), event.id);
+    reply(lines.join("\n"));
   }
 
   async executeApplySettings(

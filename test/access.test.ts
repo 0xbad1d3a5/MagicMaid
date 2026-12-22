@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { AccessDeniedError, can, execute, ItemNotFoundError, POLICY, type Action, type Actor } from "../dist/access/policy.js";
+import { ChatTokens } from "../dist/access/chat-tokens.js";
+import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
+import { CopilotBridge, type CopilotBridgeDiscordClient, type CopilotCliRunRequest } from "../dist/bridge/copilot-bridge.js";
+import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { Scheduler } from "../dist/scheduler/scheduler.js";
+
+const BOT_ID = "999999999999999999";
+const ADMIN = "111111111111111111";
+const USER = "222222222222222222";
+const GUILD_ID = "333333333333333333";
+const CHANNEL_ID = "444444444444444444";
+const THREAD_ID = "555555555555555555";
+
+const admin: Actor = { userId: ADMIN, role: "admin" };
+const user: Actor = { userId: USER, role: "user" };
+
+/** Allowed for: a user on their own things, a user on someone else's, an admin on someone else's. */
+const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: boolean]> = {
+  "help.view": [true, true, true],
+  "thread.use": [true, false, false],
+  "thread.pin": [true, false, false],
+  "thread.nuke": [true, false, false],
+  "thread.handoff": [true, false, true],
+  "channel.nuke": [false, false, true],
+  "chat.send": [true, false, false],
+  "chat.ask": [true, false, false],
+  "chat.queue": [true, false, false],
+  "chat.reset": [true, false, false],
+  "chat.stop": [true, false, true],
+  "sandbox.reset": [true, false, false],
+  "model.view": [true, false, true],
+  "model.change": [true, false, true],
+  "instructions.view": [true, false, true],
+  "instructions.change": [true, false, true],
+  "jobs.view": [true, false, true],
+  "jobs.viewAll": [false, false, true],
+  "jobs.release": [true, false, true],
+  "jobs.stop": [true, false, true],
+  "schedule.create": [true, false, true],
+  "schedule.view": [true, false, true],
+  "schedule.viewAll": [false, false, true],
+  "schedule.run": [true, false, true],
+  "schedule.delete": [true, false, true],
+  "voice.speak": [true, true, true],
+  "voice.mute": [true, true, true],
+  "voice.say": [true, true, true],
+  "camera.status": [true, true, true],
+  "camera.pair": [true, true, true],
+  "camera.disconnect": [true, false, true],
+};
+
+function fakeHost(ran: string[]): CommandHost {
+  const owners: Record<string, string> = { jadmin1: ADMIN, juser01: USER, sch_admin: ADMIN, sch_user: USER };
+  const log = (name: string) => () => void ran.push(name);
+  const later = (name: string) => async () => void ran.push(name);
+  return {
+    help: log("help"), model: log("model"), stop: log("stop"), reset: log("reset"), resetSandbox: log("resetSandbox"),
+    ask: log("ask"), queueMessage: log("queueMessage"), createSchedule: log("createSchedule"),
+    instructions: async (_c, action) => void ran.push(`instructions:${action}`),
+    manageQueue: async (_c, clear) => void ran.push(clear ? "queue:clear" : "queue:list"),
+    listJobs: async (_c, scope) => void ran.push(`jobs:${scope}`),
+    listSchedules: async (_c, scope) => void ran.push(`schedules:${scope}`),
+    jobLog: later("jobLog"), releaseJob: later("releaseJob"), stopJob: later("stopJob"),
+    inspectSchedule: later("inspectSchedule"), deleteSchedule: later("deleteSchedule"),
+    runSchedule: async (_c, optimize) => void ran.push(optimize ? "optimize" : "run"),
+    pin: async (_c, pin) => void ran.push(pin ? "pin" : "unpin"),
+    nuke: async (c) => void ran.push(c.threadEntry ? "nuke:thread" : "nuke:channel"),
+    voice: async (_c, command) => void ran.push(command),
+    jobOwner: (id) => owners[id] ?? null,
+    scheduleOwner: (id) => owners[id] ?? null,
+    cameraOwner: () => ADMIN,
+  };
+}
+
+/** Runs a command the way the bridge does and says what happened. */
+function attempt(actor: Actor, text: string, thread = false): string {
+  const ran: string[] = [];
+  const match = new CommandRegistry(createCommands(fakeHost(ran))).match(text, thread);
+  if (!match) return "message";
+  if (!match.route) return "usage";
+  const call = {
+    actor,
+    event: { guild_id: GUILD_ID },
+    threadEntry: thread ? { owner_user_id: actor.userId } : null,
+    args: match.args,
+    targetUserId: match.targetUserId ?? actor.userId,
+    targeted: match.targetUserId !== null,
+  } as unknown as CommandCall;
+  try {
+    void execute(actor, match.route, call);
+    return ran[0];
+  } catch (err) {
+    if (err instanceof AccessDeniedError) return "denied";
+    if (err instanceof ItemNotFoundError) return "not found";
+    throw err;
+  }
+}
+
+describe("Permission policy", () => {
+  it("gives every action the expected result for owners, other users and admins", () => {
+    assert.deepEqual(Object.keys(EXPECTED).sort(), Object.keys(POLICY).sort());
+    for (const [action, expected] of Object.entries(EXPECTED) as Array<[Action, boolean[]]>) {
+      const actual = [can(user, action, USER), can(user, action, ADMIN), can(admin, action, USER)];
+      assert.deepEqual(actual, expected, action);
+    }
+    assert.equal(can(user, "jobs.stop", null), false, "an unknown owner is never the caller");
+  });
+
+  it("rejects forged, altered and foreign chat tokens", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "teto-tokens-"));
+    const other = mkdtempSync(path.join(os.tmpdir(), "teto-tokens-"));
+    try {
+      const tokens = new ChatTokens(dir);
+      const token = tokens.issue(`main:${USER}`, USER);
+      assert.deepEqual(new ChatTokens(dir).verify(token), { laneKey: `main:${USER}`, ownerUserId: USER });
+      for (const bad of [undefined, "", USER, token.replace(USER, ADMIN), `${token}x`, new ChatTokens(other).issue(`main:${USER}`, USER)]) {
+        assert.equal(tokens.verify(bad), null);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Commands", () => {
+  it("applies the policy to every command, on your own things and on someone else's", () => {
+    const cases: Array<[text: string, asUser: string, asAdmin: string, thread?: boolean]> = [
+      ["!help", "help", "help"],
+      ["!model", "model", "model"],
+      ["!MODEL opus high", "model", "model"],
+      ["!instructions set Be brief", "instructions:set", "instructions:set"],
+      ["!stop", "stop", "stop"],
+      ["!reset", "reset", "reset"],
+      ["!reset sandbox", "resetSandbox", "resetSandbox"],
+      ["!sandbox reset", "resetSandbox", "resetSandbox"],
+      ["!ask what is this?", "ask", "ask"],
+      ["!queue next task", "queueMessage", "queueMessage"],
+      ["!queue list", "queue:list", "queue:list"],
+      ["!queue clear", "queue:clear", "queue:clear"],
+      ["!pin", "pin", "pin", true],
+      ["!unpin", "unpin", "unpin", true],
+      ["!nuke keep the logs", "nuke:thread", "nuke:thread", true],
+      ["!nuke", "denied", "nuke:channel"],
+      ["!mute", "!mute", "!mute"],
+      ["!say hello there", "!say hello there", "!say hello there"],
+      ["!camera", "!camera", "!camera"],
+      ["!camera stop", "denied", "!camera stop"],
+      ["!jobs", "jobs:own", "jobs:own"],
+      ["!jobs here", "jobs:here", "jobs:here"],
+      ["!jobs all", "denied", "jobs:all"],
+      ["!jobs list all", "denied", "jobs:all"],
+      ["!schedule", "schedules:own", "schedules:own"],
+      ["!schedule list here", "schedules:here", "schedules:here"],
+      ["!schedule list all", "denied", "schedules:all"],
+      ["!schedule create ping me", "createSchedule", "createSchedule"],
+    ];
+    for (const [text, asUser, asAdmin, thread] of cases) {
+      assert.deepEqual([attempt(user, text, thread), attempt(admin, text, thread)], [asUser, asAdmin], text);
+    }
+
+    const aimed: Array<[text: string, asAdmin: string]> = [
+      ["!model user <@ID> opus", "model"],
+      ["!stop user <@!ID>", "stop"],
+      ["!instructions user <@ID> clear", "instructions:clear"],
+      ["!jobs user <@ID>", "jobs:own"],
+      ["!schedule user <@ID> list", "schedules:own"],
+      ["!schedule user <@ID> create ping them", "createSchedule"],
+      ["!reset user <@ID>", "denied"],
+      ["!sandbox user <@ID> reset", "denied"],
+    ];
+    for (const [text, asAdmin] of aimed) {
+      assert.equal(attempt(user, text.replace("ID", ADMIN)), "denied", text);
+      assert.equal(attempt(admin, text.replace("ID", USER)), asAdmin, text);
+    }
+
+    for (const [prefix, ran] of [
+      ["!jobs log", "jobLog"], ["!jobs release", "releaseJob"], ["!jobs stop", "stopJob"],
+      ["!schedule inspect", "inspectSchedule"], ["!schedule run", "run"], ["!schedule optimize", "optimize"], ["!schedule delete", "deleteSchedule"],
+    ]) {
+      const [mine, theirs] = prefix.startsWith("!jobs") ? ["juser01", "jadmin1"] : ["sch_user", "sch_admin"];
+      assert.equal(attempt(user, `${prefix} ${mine}`), ran);
+      assert.equal(attempt(user, `${prefix} ${theirs}`), "not found", "someone else's item looks nonexistent");
+      assert.equal(attempt(user, `${prefix} missing`), "not found");
+      assert.equal(attempt(admin, `${prefix} ${mine}`), ran);
+      assert.equal(attempt(user, prefix), "usage");
+    }
+  });
+
+  it("leaves ordinary messages alone", () => {
+    for (const text of ["!stop doing that", "!mute the alerts in my script", "!unknown", "!queue, later", "please !stop", "!constructor"]) {
+      assert.equal(attempt(user, text), "message", text);
+    }
+    assert.equal(attempt(user, "!queue list the files"), "queueMessage");
+    assert.equal(attempt(user, `!ask user <@${ADMIN}> what?`), "ask", "free text may start with a mention");
+    for (const text of [`!mute user <@${ADMIN}>`, `!pin user <@${ADMIN}>`]) assert.equal(attempt(user, text, true), "message", text);
+  });
+
+  it("runs nothing when text is left over or the target is misplaced", () => {
+    for (const text of [
+      "!instructions clear the second rule", `!instructions clear user <@${USER}>`, `!instructions set user <@${USER}> hi`,
+      `!jobs list user <@${USER}>`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
+    ]) {
+      assert.equal(attempt(admin, text), "usage", text);
+    }
+  });
+
+  it("shows each role only what it can use, in one Discord message", () => {
+    const registry = new CommandRegistry(createCommands(fakeHost([])));
+    const [forUser, forAdmin] = [registry.help(user), registry.help(admin)];
+    for (const text of [forUser, forAdmin]) assert.ok(text.length <= 2_000, `${text.length} characters`);
+    assert.doesNotMatch(forUser, /admin|user @name|!jobs all/i);
+    assert.match(forAdmin, /user @name[\s\S]*!jobs all/);
+  });
+});
+
+describe("Permissions in the bridge", () => {
+  async function setup() {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-access-"));
+    const sent: Array<{ content: string; reply?: string; pinged: boolean }> = [];
+    const nuked: string[] = [];
+    const message = (content: string) => ({
+      id: `5000000000000${String(sent.length).padStart(5, "0")}`,
+      channel_id: CHANNEL_ID,
+      author: { id: BOT_ID, username: "Bot", global_name: "Bot", bot: true },
+      content,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      edited_timestamp: null,
+      reply_to_message_id: null,
+      attachments: [],
+      embed_count: 0,
+      reactions: [],
+    });
+    const client = {
+      sendMessage: async (_c: string, content: string, opts?: { replyToMessageId?: string; repliedUser?: boolean }) => {
+        sent.push({ content, reply: opts?.replyToMessageId, pinged: opts?.repliedUser !== false });
+        return message(content);
+      },
+      editMessage: async (_c: string, _id: string, content: string) => message(content),
+      deleteMessage: async () => ({ deleted: true }),
+      addReaction: async () => ({ added: true }),
+      triggerTyping: async () => {},
+      nukeChannel: async (id: string) => {
+        nuked.push(id);
+        throw new Error("stop here");
+      },
+    } as unknown as CopilotBridgeDiscordClient;
+    const runs: Array<{ prompt: string; model?: string; aborted: boolean }> = [];
+    const bridge = new CopilotBridge({
+      client,
+      cliRunner: async (req: CopilotCliRunRequest) => {
+        const run = { prompt: req.args[req.args.indexOf("-p") + 1], model: req.args[req.args.indexOf("--model") + 1], aborted: false };
+        runs.push(run);
+        if (run.prompt.includes("HOLD")) {
+          await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+          run.aborted = true;
+        }
+        return { stdout: "done", stderr: "", exitCode: 0, timedOut: false };
+      },
+      config: {
+        enabled: true,
+        mode: "cli",
+        allowedUserIds: [ADMIN, USER],
+        userRoles: { [ADMIN]: "admin", [USER]: "user" },
+        sandboxMode: "none",
+        channelIds: [CHANNEL_ID],
+        mentionsOnly: true,
+        sessionIdFilePath: path.join(tmpDir, "session-id"),
+        settingsFilePath: path.join(tmpDir, "settings.json"),
+        cwd: tmpDir,
+        model: "default-model",
+        allowAll: false,
+        allowAllTools: true,
+        timeoutMs: 0,
+        progressIntervalMs: 0,
+        maxQueueSize: 10,
+      },
+    });
+    const scheduler = new Scheduler({
+      storeFilePath: path.join(tmpDir, "schedules.json"),
+      getUserRole: (id) => bridge.getUserRole(id),
+      isChannelAllowed: () => true,
+      executeMessage: async () => {},
+      executePrompt: async () => ({ queuedPromptId: "p" }),
+    });
+    bridge.attachScheduler(scheduler);
+    bridge.handleThreadCreate({
+      id: THREAD_ID, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: USER, name: "thread", type: 11,
+      archived: false, locked: false, autoArchiveDuration: 1440,
+    });
+    let seq = 0;
+    const say = (userId: string, text: string, extra: Partial<DiscordEventRecord> = {}) => {
+      const id = `6000000000000${String(++seq).padStart(5, "0")}`;
+      bridge.handleEvent({
+        id, guild_id: GUILD_ID, channel_id: CHANNEL_ID,
+        author: { id: userId, username: "tester", global_name: null, bot: false },
+        content: `<@${BOT_ID}> ${text}`, timestamp: "2026-01-01T00:00:00.000Z", reply_to_message_id: null,
+        mentions_bot: true, attachments: [], embed_count: 0, ...extra,
+      }, BOT_ID);
+      return id;
+    };
+    const until = async (done: () => boolean) => {
+      for (let i = 0; !done(); i++) {
+        if (i > 500) throw new Error("timed out");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const ask = async (userId: string, text: string, extra?: Partial<DiscordEventRecord>) => {
+      const id = say(userId, text, extra);
+      await until(() => sent.some((m) => m.reply === id));
+      return sent.find((m) => m.reply === id)!;
+    };
+    const cleanup = () => {
+      scheduler.stop();
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    };
+    return { bridge, scheduler, sent, nuked, runs, say, ask, until, cleanup };
+  }
+
+  it("keeps the main channel safe from a user's !nuke and other people's threads closed", async () => {
+    const t = await setup();
+    try {
+      assert.equal((await t.ask(USER, "!nuke")).content, "⛔ Only admins can do that.");
+      assert.deepEqual(t.nuked, []);
+      t.say(ADMIN, "!nuke");
+      await t.until(() => t.nuked.length === 1);
+      assert.match((await t.ask(ADMIN, "!stop", { channel_id: THREAD_ID })).content, /Only the thread creator/);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("lets an admin change a user's model and stop their replies everywhere, but not the reverse", async () => {
+    const t = await setup();
+    try {
+      const changed = await t.ask(ADMIN, `!model user <@${USER}> other-model`);
+      assert.match(changed.content, new RegExp(`<@${USER}>'s main chat[\\s\\S]*other-model`));
+      assert.equal(changed.pinged, false);
+      assert.match((await t.ask(USER, `!model user <@${ADMIN}> other-model`)).content, /^⛔/);
+
+      t.say(USER, "HOLD main");
+      t.say(USER, "HOLD thread", { channel_id: THREAD_ID });
+      t.say(ADMIN, "HOLD admin");
+      await t.until(() => t.runs.length === 3);
+      assert.deepEqual(t.runs.map((r) => r.model), ["other-model", "default-model", "default-model"], "threads keep their own model");
+
+      assert.match((await t.ask(USER, `!stop user <@${ADMIN}>`)).content, /^⛔/);
+      assert.match((await t.ask(ADMIN, `!stop user <@${USER}>`)).content, /Stopped 2 replies/);
+      await t.until(() => t.runs.filter((r) => r.aborted).length === 2);
+      assert.deepEqual(t.runs.map((r) => r.aborted), [true, true, false]);
+      assert.match((await t.ask(ADMIN, "!stop user <@777777777777777777>")).content, /isn't set up in Teto/);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("never reveals another person's schedule, while admins can list and delete it", async () => {
+    const t = await setup();
+    try {
+      const create = (actor: Actor) =>
+        t.scheduler.createTask({
+          name: `task of ${actor.role}`, channel_id: CHANNEL_ID, action_kind: "message", payload: "hi",
+          schedule_kind: "once", run_at: new Date(Date.now() + 3_600_000).toISOString(),
+        }, actor);
+      const [adminTask, userTask] = [await create(admin), await create(user)];
+      const refused = await t.ask(USER, `!schedule delete ${adminTask.id}`);
+      assert.equal(refused.content, (await t.ask(USER, "!schedule delete sch_missing")).content);
+      const own = (await t.ask(USER, "!schedule")).content;
+      assert.ok(own.includes(userTask.id) && !own.includes(adminTask.id));
+      const all = await t.ask(ADMIN, "!schedule all");
+      assert.ok(all.content.includes(userTask.id) && all.content.includes(adminTask.id));
+      assert.equal(all.pinged, false, "listing other people doesn't ping them");
+      assert.match((await t.ask(ADMIN, `!schedule delete ${userTask.id}`)).content, /Deleted schedule/);
+      assert.equal(t.scheduler.getTask(userTask.id), null);
+    } finally {
+      t.cleanup();
+    }
+  });
+});

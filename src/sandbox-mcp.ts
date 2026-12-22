@@ -39,10 +39,11 @@ export const SANDBOX_MCP_TOOL_NAMES = [
 ] as const;
 
 export interface SandboxMcpScheduleOptions {
-  userId?: string;
   magicMaidApiUrl?: string;
-  /** Lane-bound token for Teto's tracked command API (enables background promotion). */
-  jobsToken?: string;
+  /** Identifies this chat and its owner to Teto's local API. */
+  chatToken?: string;
+  /** Run commands as tracked jobs that move to the background when they take long. */
+  jobsEnabled?: boolean;
   fetchFn?: typeof fetch;
 }
 
@@ -83,7 +84,7 @@ export function createSandboxMcpServer(
 
   const jobsApi = createJobsApiClient({
     apiUrl: options.magicMaidApiUrl,
-    token: options.jobsToken,
+    token: options.jobsEnabled ? options.chatToken : undefined,
     fetchFn: options.fetchFn,
   });
 
@@ -198,7 +199,7 @@ export function createSandboxMcpServer(
   );
 
   const apiBase = options.magicMaidApiUrl?.trim().replace(/\/+$/, "");
-  const boundUserId = options.userId?.trim();
+  const chatToken = options.chatToken?.trim();
   const fetchFn = options.fetchFn ?? fetch;
 
   const callSchedulerApi = async (
@@ -206,11 +207,11 @@ export function createSandboxMcpServer(
     urlPath: string,
     body?: Record<string, unknown>,
   ): Promise<unknown> => {
-    if (!apiBase || !boundUserId) {
+    if (!apiBase || !chatToken) {
       throw new Error("Scheduling API is not configured for this sandbox session.");
     }
     const headers: Record<string, string> = {
-      "x-magic-maid-actor-user-id": boundUserId,
+      authorization: `Bearer ${chatToken}`,
     };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
@@ -391,9 +392,9 @@ async function main(): Promise<void> {
   });
 
   const server = createSandboxMcpServer(sandbox, {
-    userId,
     magicMaidApiUrl: process.env.MAGIC_MAID_API_URL?.trim() || undefined,
-    jobsToken: process.env.MAGIC_MAID_JOBS_TOKEN?.trim() || undefined,
+    chatToken: process.env.MAGIC_MAID_CHAT_TOKEN?.trim() || undefined,
+    jobsEnabled: process.env.MAGIC_MAID_JOBS_ENABLED === "true",
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

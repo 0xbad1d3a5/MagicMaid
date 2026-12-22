@@ -217,7 +217,7 @@ describe("Background jobs end to end", () => {
         return { stdout: "Final comparison: model X 32/34, suite B 5/6", stderr: "", exitCode: 0, timedOut: false };
       }
       if (prompt.includes("BENCHMARK")) {
-        const res = await bridge.handleJobsApi(bridge.jobsTokenFor(LANE, USER)!, "run", {
+        const res = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", {
           command: "bench model-x --suite extended",
           label: "Model X extended benchmark",
           job_id: "jbench01",
@@ -313,7 +313,7 @@ describe("Background jobs end to end", () => {
         return { stdout: "Status reply", stderr: "", exitCode: 0, timedOut: false };
       }
       if (prompt.includes("REMOTE")) {
-        const res = await bridge.handleJobsApi(bridge.jobsTokenFor(LANE, USER)!, "wait", {
+        const res = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "wait", {
           note: "Report the suite score when the remote run finishes.",
           status_text: "Benchmarking on the GPU host…",
           checks: [{ command: "ssh gpu-host check", label: "remote suite run" }],
@@ -322,7 +322,7 @@ describe("Background jobs end to end", () => {
         return { stdout: "Started on the GPU host.", stderr: "", exitCode: 0, timedOut: false };
       }
       if (prompt.includes("SLOW")) {
-        await bridge.handleJobsApi(bridge.jobsTokenFor(LANE, USER)!, "run", { command: "slow thing", job_id: "jslow001" });
+        await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "slow thing", job_id: "jslow001" });
         return { stdout: "Started slow thing.", stderr: "", exitCode: 0, timedOut: false };
       }
       return { stdout: "Status reply", stderr: "", exitCode: 0, timedOut: false };
@@ -351,7 +351,7 @@ describe("Background jobs end to end", () => {
       assert.match(statusPrompt, /remote suite run/);
       assert.ok(discord.sent.some((m) => m.content === "Status reply\n-# ⏳ 1 background job still running"));
 
-      const list = await bridge.handleJobsApi(bridge.jobsTokenFor(LANE, USER)!, "list", {});
+      const list = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "list", {});
       assert.equal((list.body as { jobs: unknown[] }).jobs.length, 1);
       assert.equal((await bridge.handleJobsApi("tj1.forged.token.x", "list", {})).status, 401);
 
@@ -391,7 +391,7 @@ describe("Background jobs end to end", () => {
       prompts.push(prompt);
       // Later prompts quote pending requests, so match only the user's own message line.
       if (prompt.split("\n")[1]?.includes("INLINE")) {
-        runFinished = bridge.handleJobsApi(bridge.jobsTokenFor(LANE, USER)!, "run", { command: "quick delayed build" });
+        runFinished = bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "quick delayed build" });
         await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
         return { stdout: "", stderr: "aborted", exitCode: 1, timedOut: false };
       }

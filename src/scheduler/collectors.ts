@@ -78,7 +78,7 @@ export async function runCollector(
   if (program.source === "catalog") {
     const model = program.model.toLowerCase();
     const named = model.split("-").join(" ");
-    if (!ctx.permissions.canManageModel || !/\b(?:models?|copilot|catalog)\b/i.test(task.payload) ||
+    if (!/\b(?:models?|copilot|catalog)\b/i.test(task.payload) ||
         !(explicitlyNamed(task.payload.toLowerCase(), model) || explicitlyNamed(task.payload.toLowerCase(), named))) {
       throw new Error("The requested model is not in the original task.");
     }

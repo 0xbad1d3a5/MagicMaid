@@ -16,6 +16,8 @@ import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js
 import { DiscordClient } from "./discord/discord.js";
 import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
+import { bearerToken } from "./access/chat-tokens.js";
+import { can } from "./access/policy.js";
 import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/server.js";
 import { StatusDashboard } from "./dashboard/status-dashboard.js";
 import {
@@ -262,7 +264,8 @@ export async function startDiscordHttpServer(
         );
       },
       onReactionAdd: (reaction) => {
-        visionRelay?.handleReactionConfirm(reaction);
+        const actor = copilotBridge.actorFor(reaction.userId);
+        if (actor && can(actor, "camera.pair")) visionRelay?.handleReactionConfirm(reaction);
       },
       onThreadCreate: (thread) => {
         if (statusDashboard?.handleThreadCreate(thread)) {
@@ -750,9 +753,7 @@ export async function startDiscordHttpServer(
         return;
       }
       const action = pathname.slice("/jobs/".length);
-      const rawAuth = req.headers.authorization;
-      const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
-      const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+      const token = bearerToken(req.headers.authorization);
       (async () => {
         const bodyResult = await readJsonBody(req);
         if (!bodyResult.ok) {
@@ -775,19 +776,11 @@ export async function startDiscordHttpServer(
       }
       const reqUrl = new URL(req.url ?? "/schedules", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();
-      const rawActorHeader = req.headers["x-magic-maid-actor-user-id"];
-      const headerActor = Array.isArray(rawActorHeader) ? rawActorHeader[0] : rawActorHeader;
-      const actorUserId = headerActor?.trim() ?? "";
-      if (!/^\d{17,22}$/.test(actorUserId)) {
-        sendJson(res, 400, { error: "x-magic-maid-actor-user-id header with the caller's Discord user ID is required." });
+      const actor = copilotBridge.actorForToken(bearerToken(req.headers.authorization));
+      if (!actor) {
+        sendJson(res, 401, { error: "A valid chat token is required." });
         return;
       }
-      const actorRole = copilotBridge.getUserRole(actorUserId);
-      if (!actorRole) {
-        sendJson(res, 403, { error: "Actor user is not allowlisted for scheduling." });
-        return;
-      }
-      const actor = { userId: actorUserId, role: actorRole };
 
       const handleScheduleError = (err: unknown): void => {
         const msg = redactToken(err instanceof Error ? err.message : String(err));

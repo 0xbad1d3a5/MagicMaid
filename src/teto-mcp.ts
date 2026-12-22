@@ -136,7 +136,7 @@ export function createTetoMcpServer(
 async function main(): Promise<void> {
   const api = createJobsApiClient({
     apiUrl: process.env.MAGIC_MAID_API_URL,
-    token: process.env.MAGIC_MAID_JOBS_TOKEN,
+    token: process.env.MAGIC_MAID_CHAT_TOKEN,
   });
   const role = process.env.MAGIC_MAID_JOBS_ROLE === "admin" ? "admin" : "user";
   const userText = readInstructionsFile(process.env.TETO_USER_INSTRUCTIONS_FILE);

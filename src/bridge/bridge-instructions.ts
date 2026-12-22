@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { atomicWriteFileSync } from "../fs-utils.js";
 import type { DiscordEventRecord } from "../discord/events.js";
-import type { UserRuntime } from "./bridge-helpers.js";
+import type { CommandCall } from "../commands/commands.js";
 import type { RenderedTableFile } from "./bridge-tables.js";
 
 export const MAX_INSTRUCTIONS_BYTES = 8 * 1024;
@@ -66,27 +66,6 @@ export function formatInstructions(userText: string | null): string | null {
   );
 }
 
-export interface InstructionsCommand {
-  /** Someone else's instructions (admins only). Null means the caller's own. */
-  userId: string | null;
-  action: "show" | "set" | "clear";
-  text: string;
-}
-
-export function parseInstructionsCommand(argsText: string): InstructionsCommand | null {
-  let rest = argsText.trim();
-  const targeted = /^user\s+<@!?(\d{17,22})>(?=\s|$)/i.exec(rest);
-  const userId = targeted?.[1] ?? null;
-  if (targeted) rest = rest.slice(targeted[0].length).trim();
-  if (!rest) return { userId, action: "show", text: "" };
-  const match = /^(show|set|clear)(?:\s+([\s\S]*))?$/i.exec(rest);
-  if (!match) return null;
-  const action = match[1].toLowerCase() as InstructionsCommand["action"];
-  const text = (match[2] ?? "").trim();
-  if (action !== "set" && text) return null;
-  return { userId, action, text };
-}
-
 const USAGE = [
   "**Custom instructions** become part of the system prompt in all your chats, threads included.",
   "• `!instructions` — Show yours",
@@ -99,47 +78,37 @@ const APPLIES = "This takes effect with the next message, and the conversation i
 export interface InstructionsControllerDeps {
   readonly store: InstructionStore;
   readonly fetchFn: typeof fetch;
-  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
-  reply(channelId: string, content: string, replyToMessageId: string, files?: RenderedTableFile[]): Promise<void>;
   log(message: string): void;
 }
 
 export class InstructionsController {
   constructor(private readonly deps: InstructionsControllerDeps) {}
 
-  async handleCommand(
-    event: DiscordEventRecord,
-    runtime: UserRuntime,
-    argsText: string,
+  async handle(
+    call: CommandCall,
+    action: "show" | "set" | "clear",
+    reply: (content: string, files?: RenderedTableFile[]) => Promise<void>,
   ): Promise<void> {
-    const reply = (content: string, files?: RenderedTableFile[]) =>
-      this.deps.reply(event.channel_id, content, event.id, files);
-    const command = parseInstructionsCommand(argsText);
-    if (!command) return reply(USAGE);
+    const userId = call.targetUserId;
+    const actorId = call.actor.userId;
+    const label = userId === actorId ? "all your chats" : `all of <@${userId}>'s chats`;
 
-    const userId = command.userId ?? runtime.userId;
-    if (runtime.role !== "admin" && userId !== runtime.userId) {
-      return reply("⛔ You can only manage your own instructions.");
-    }
-    if (!this.deps.userRuntimes.has(userId)) return reply("❌ That user isn't set up in Teto.");
-    const label = userId === runtime.userId ? "all your chats" : `all of <@${userId}>'s chats`;
+    if (action === "show") return this.show(reply, label, this.deps.store.read(userId));
 
-    if (command.action === "show") return this.show(reply, label, this.deps.store.read(userId));
-
-    if (command.action === "clear") {
+    if (action === "clear") {
       if (!this.deps.store.clear(userId)) return reply(`There are no instructions set for ${label}.`);
-      this.deps.log(`[user:${runtime.userId}] Cleared instructions for ${userId}`);
+      this.deps.log(`[user:${actorId}] Cleared instructions for ${userId}`);
       return reply(`🗑️ Cleared the instructions for ${label}. ${APPLIES}`);
     }
 
-    const resolved = await this.resolveText(event, command.text);
+    const resolved = await this.resolveText(call.event, call.args);
     if ("error" in resolved) return reply(resolved.error);
     const bytes = Buffer.byteLength(resolved.text, "utf8");
     if (bytes > MAX_INSTRUCTIONS_BYTES) {
       return reply(`❌ That's ${(bytes / 1024).toFixed(1)} KB. The limit is ${MAX_INSTRUCTIONS_BYTES / 1024} KB. Nothing was changed.`);
     }
     this.deps.store.write(userId, resolved.text);
-    this.deps.log(`[user:${runtime.userId}] Set instructions for ${userId} (${bytes} bytes)`);
+    this.deps.log(`[user:${actorId}] Set instructions for ${userId} (${bytes} bytes)`);
     return reply(`📝 Saved the instructions for ${label}. ${APPLIES}`);
   }
 

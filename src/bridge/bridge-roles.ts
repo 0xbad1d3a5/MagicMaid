@@ -60,9 +60,6 @@ export interface RolePermissionProfile extends CopilotAcpRestrictionOptions {
   allowAll: boolean;
   allowAllTools: boolean;
   autoApprovePermissions: boolean;
-  canManageModel: boolean;
-  canViewAllUsers: boolean;
-  canNukeChannel: boolean;
   /** Copilot instruction folder(s) this role may load. Never set for sandboxed users. */
   customInstructionsDir?: string;
   cwd: string;
@@ -85,9 +82,6 @@ export function resolveRolePermissions(
       allowAll: config.allowAll,
       allowAllTools: config.allowAllTools,
       autoApprovePermissions: config.allowAll || config.allowAllTools,
-      canManageModel: true,
-      canViewAllUsers: true,
-      canNukeChannel: true,
       restricted: false,
       disallowTempDir: false,
       noCustomInstructions: false,
@@ -189,9 +183,6 @@ export function resolveRolePermissions(
       allowAll: false,
       allowAllTools: false,
       autoApprovePermissions: false,
-      canManageModel: true,
-      canViewAllUsers: false,
-      canNukeChannel: true,
       restricted: true,
       disallowTempDir: true,
       noCustomInstructions: true,
@@ -211,9 +202,6 @@ export function resolveRolePermissions(
     allowAll: false,
     allowAllTools: false,
     autoApprovePermissions: false,
-    canManageModel: true,
-    canViewAllUsers: false,
-    canNukeChannel: true,
     restricted: true,
     disallowTempDir: true,
     noCustomInstructions: true,
