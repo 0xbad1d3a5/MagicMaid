@@ -23,6 +23,7 @@ const USER = "111111111111111111";
 const GUILD_ID = "333333333333333333";
 const CHANNEL_ID = "444444444444444444";
 const LANE = `main:${USER}`;
+const HOURGLASS = "<a:hourglass:123456789012345678>";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -121,6 +122,7 @@ function makeConfig(tmpDir: string): CopilotBridgeConfig {
     progressIntervalMs: 0,
     maxQueueSize: 20,
     jobsEnabled: true,
+    progressEmoji: HOURGLASS,
     jobsFilePath: path.join(tmpDir, "jobs.json"),
     httpBaseUrl: "http://127.0.0.1:3847",
   };
@@ -251,11 +253,11 @@ describe("Background jobs end to end", () => {
       await bridge.waitForIdle();
       await bridge.settleJobIndicators();
 
-      const interim = discord.sent.find((m) => m.content.startsWith("-# ⏳ Progress update"));
+      const interim = discord.sent.find((m) => m.content.startsWith(`-# ${HOURGLASS} Progress update`));
       assert.ok(interim, "partial results are posted as a progress update");
       assert.match(interim.content, /Short suites done/);
       assert.equal(interim.replyToMessageId, "600000000000000001");
-      const indicator = discord.sent.find((m) => /^⏳ .*Waiting for 1 background job/.test(m.content));
+      const indicator = discord.sent.find((m) => m.content.startsWith(HOURGLASS) && m.content.includes("Waiting for 1 background job"));
       assert.ok(indicator, "a waiting indicator replaces the hourglass");
       assert.equal(indicator.replyToMessageId, "600000000000000001");
 
@@ -346,7 +348,7 @@ describe("Background jobs end to end", () => {
       await bridge.waitForIdle();
       await waitFor(() => fake.checkRuns >= 1);
       await bridge.settleJobIndicators();
-      assert.ok(discord.sent.some((m) => m.content.startsWith("⏳ Benchmarking on the GPU host…")));
+      assert.ok(discord.sent.some((m) => m.content.startsWith(`${HOURGLASS} Benchmarking on the GPU host…`)));
 
       // An unrelated message is answered now, with the pending work in its context and a footer.
       bridge.handleEvent(makeEvent("600000000000000012", "how is it going?"), BOT_ID);
@@ -354,7 +356,7 @@ describe("Background jobs end to end", () => {
       const statusPrompt = prompts.find((p) => p.includes("how is it going?"))!;
       assert.match(statusPrompt, /Background work still pending/);
       assert.match(statusPrompt, /remote suite run/);
-      assert.ok(discord.sent.some((m) => m.content === "Status reply\n-# ⏳ 1 background job still running"));
+      assert.ok(discord.sent.some((m) => m.content === `Status reply\n-# ${HOURGLASS} 1 background job still running`));
 
       const list = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "list", {});
       assert.equal((list.body as { jobs: unknown[] }).jobs.length, 1);
@@ -528,7 +530,7 @@ describe("Background jobs end to end", () => {
       await bridge.settleJobIndicators();
       const repliesToAbandoned = discord.sent.filter((m) => m.replyToMessageId === "600000000000000021");
       // Only the transient waiting indicator may have pointed at it, and it is gone now.
-      assert.ok(repliesToAbandoned.every((m) => m.content.startsWith("⏳") && discord.deleted.includes(m.id)));
+      assert.ok(repliesToAbandoned.every((m) => m.content.startsWith(HOURGLASS) && discord.deleted.includes(m.id)));
       assert.ok(discord.sent.some((m) => m.content.startsWith("New topic reply")));
     } finally {
       bridge.stop();

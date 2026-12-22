@@ -493,6 +493,7 @@ export class CopilotBridge {
                 ? (channelId, messageId) => this.client.deleteMessage!(channelId, messageId)
                 : undefined,
             },
+            waitingEmoji: this.config.progressEmoji,
             tokenProvider: this.tokenProvider,
             getOwner: (userId) => {
               const rt = this.userRuntimes.get(userId);
@@ -1323,7 +1324,7 @@ export class CopilotBridge {
         if (stillRunning.length > 0) {
           void this.safeSendReply(
             event.channel_id,
-            `-# ⏳ Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
+            `-# ${this.config.progressEmoji?.trim() || "⏳"} Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
             event.id,
           );
         }
@@ -3521,7 +3522,7 @@ export class CopilotBridge {
       }
       await this.deliverPromptOutcome({
         ...outcome,
-        rawOutput: `-# ⏳ Progress update · still working on this request\n${text}`,
+        rawOutput: `-# ${this.config.progressEmoji?.trim() || "⏳"} Progress update · still working on this request\n${text}`,
         footer: null,
       });
       return;

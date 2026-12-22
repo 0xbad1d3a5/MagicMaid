@@ -76,6 +76,8 @@ export interface JobManagerDeps {
   laneQueuedCount(laneKey: string): number;
   powershellPath?: string;
   executorFactory?: (userId: string, owner: JobOwnerContext) => JobExecutor | null;
+  /** Shown in front of waiting messages. */
+  waitingEmoji?: string;
   tickIntervalMs?: number;
   indicatorRefreshMs?: number;
   now?: () => number;
@@ -194,6 +196,10 @@ export class JobManager {
     for (const j of data.jobs) this.jobs.set(j.id, j);
     for (const i of data.indicators) this.indicators.set(i.laneKey, i);
     this.store.bind(() => this.snapshot());
+  }
+
+  private get waitingEmoji(): string {
+    return this.deps.waitingEmoji?.trim() || "⏳";
   }
 
   private now(): number {
@@ -506,7 +512,7 @@ export class JobManager {
   finalFooter(laneKey: string, excludeRequestId?: string | null): string | null {
     const running = this.runningJobCount(laneKey, excludeRequestId);
     if (running === 0) return null;
-    return `-# ⏳ ${running} background job${running === 1 ? "" : "s"} still running`;
+    return `-# ${this.waitingEmoji} ${running} background job${running === 1 ? "" : "s"} still running`;
   }
 
   private describeRequestLine(req: JobRequestRecord, now: number): string {
@@ -618,7 +624,7 @@ export class JobManager {
     } else {
       waitText = "Waiting";
     }
-    const lines = [`⏳ ${title} · ${waitText} (${elapsed})`];
+    const lines = [`${this.waitingEmoji} ${title} · ${waitText} (${elapsed})`];
     const progress = this.waitedJobs(anchor.id).find((j) => j.state === "running" && j.lastProgress)?.lastProgress;
     if (progress) lines.push(`-# ${clampText(redactToken(progress, this.deps.tokenProvider?.()).replace(/\s+/g, " "), 180)}`);
     const extras: string[] = [];
