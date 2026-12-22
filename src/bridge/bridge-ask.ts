@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { AcpWorkerSpec } from "../acp/acp-daemon-protocol.js";
 import {
   DEFAULT_USER_DENY_TOOLS,
   DEFAULT_USER_DISABLED_MCPS,
@@ -173,6 +174,39 @@ export function buildSideQuestionPrompt(
   }
   parts.push(`Side question: ${question.trim()}`);
   return parts.join("\n\n");
+}
+
+/** A tool-free Copilot process in the manager that answers one `!ask`. */
+export function buildSideQuestionWorkerSpec(options: {
+  invocation: { command: string; prefixArgs: string[] };
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  disableMcpServers: readonly string[];
+  denyTools?: readonly string[];
+  logLabel: string;
+}): AcpWorkerSpec {
+  return {
+    command: options.invocation.command,
+    prefixArgs: [...options.invocation.prefixArgs, "--available-tools="],
+    cwd: options.cwd,
+    env: Object.fromEntries(Object.entries(options.env).filter((e): e is [string, string] => typeof e[1] === "string")),
+    allowAll: false,
+    allowAllTools: false,
+    autoApprovePermissions: false,
+    mcpServers: [],
+    restricted: true,
+    disallowTempDir: true,
+    noCustomInstructions: true,
+    disableBuiltinMcps: true,
+    disableMcpServers: options.disableMcpServers,
+    denyTools: options.denyTools ?? DEFAULT_USER_DENY_TOOLS,
+    initialModel: options.model,
+    initialReasoningEffort: options.reasoningEffort,
+    initialContextTier: "default",
+    logLabel: options.logLabel,
+  };
 }
 
 export function buildSideQuestionCliArgs(options: {

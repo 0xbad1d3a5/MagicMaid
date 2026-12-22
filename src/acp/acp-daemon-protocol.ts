@@ -40,6 +40,8 @@ export interface AcpTurnMetadata {
   jobRequestId?: string | null;
   /** The request text, so a request first persisted mid-turn can be rebuilt after a restart. */
   jobSummary?: string | null;
+  /** An `!ask`, which runs in its own temporary worker instead of the chat's. */
+  sideQuestion?: boolean;
 }
 
 export interface AcpPromptOptions {

@@ -6,10 +6,12 @@ import type {
   AcpTurnMetadata,
   AcpTurnSummary,
   AcpWorkerSpec,
+  AcpWorkerState,
 } from "../acp/acp-daemon-protocol.js";
 import {
   buildSideQuestionCliArgs,
   buildSideQuestionPrompt,
+  buildSideQuestionWorkerSpec,
   extractRecentSessionContext,
   resolveSideQuestionDisabledMcpServers,
 } from "./bridge-ask.js";
@@ -84,7 +86,7 @@ import type {
   VoiceTranscriptEvent,
 } from "../voice/bridge-voice.js";
 import type { VisionRelayManager } from "../voice/vision-relay.js";
-import type { AcpImageAttachment } from "../acp/copilot-acp.js";
+import type { AcpImageAttachment, AcpPromptResult } from "../acp/copilot-acp.js";
 import {
   redactToken,
   type CopilotBridgeConfig,
@@ -201,6 +203,9 @@ export class CopilotBridge {
   private readonly lastSideAnswers = new Map<string, string>();
   private readonly activeSideQuestionAborts = new Set<AbortController>();
   private readonly activeSideQuestionPromises = new Set<Promise<void>>();
+  /** `!ask` questions the Copilot manager hasn't received yet. */
+  private readonly startingSideQuestions = new Set<string>();
+  private readonly sideQuestionClients = new Set<RemoteAcpClient>();
   private progressIntroBag: string[] = [];
   private lastProgressIntroText: string | null = null;
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -1385,12 +1390,12 @@ export class CopilotBridge {
       resetSandbox: (call) => this.enqueue(call.runtime, { kind: "reset_sandbox", event: call.event }),
 
       ask: (call) => {
-        const task = this.handleSideQuestionCommand(call.event, call.runtime, call.threadEntry, call.args);
-        this.activeSideQuestionPromises.add(task);
-        void task.finally(() => {
-          this.activeSideQuestionPromises.delete(task);
-          this.resolveIdleWaiters();
-        });
+        const { event, runtime } = call;
+        this.trackSideQuestion(
+          this.handleSideQuestionCommand(event, runtime, call.threadEntry, call.args)
+            .catch((err) => this.postSideFailure({ userId: runtime.userId, channelId: event.channel_id, triggerMessageId: event.id }, err))
+            .finally(() => this.startingSideQuestions.delete(event.id)),
+        );
       },
 
       queueMessage: (call) => {
@@ -1619,7 +1624,7 @@ export class CopilotBridge {
     } else if (news.kind === "cancelled") {
       text = `⚠️ **The restart was cancelled** because ${news.reason}. You can send requests as usual.`;
     } else {
-      text = `✅ **Teto restarted successfully.**${news.mode === "full" ? " You can send requests as usual." : ""}`;
+      text = `✅ **Teto restarted successfully.** Messages sent within a few seconds of <t:${Math.floor(Date.now() / 1000)}:T> may have been lost.`;
     }
     return (await this.safeSendReply(channelId, text)) !== null;
   }
@@ -1956,6 +1961,16 @@ export class CopilotBridge {
     };
   }
 
+  private trackSideQuestion(task: Promise<void>): void {
+    this.activeSideQuestionPromises.add(task);
+    void task
+      .catch((err) => this.log(`!ask failed: ${err instanceof Error ? err.message : String(err)}`))
+      .finally(() => {
+        this.activeSideQuestionPromises.delete(task);
+        this.resolveIdleWaiters();
+      });
+  }
+
   private async handleSideQuestionCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
@@ -1981,6 +1996,7 @@ export class CopilotBridge {
       return;
     }
 
+    if (this.acpDaemonClient) this.startingSideQuestions.add(event.id);
     const effective = this.modelController.getEffectiveModelSettings(
       runtime,
       threadEntry ?? undefined,
@@ -2015,78 +2031,132 @@ export class CopilotBridge {
     );
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
     const disableMcpServers = resolveSideQuestionDisabledMcpServers(this.config);
-    const cliArgs = [
-      ...invocation.prefixArgs,
-      ...buildSideQuestionCliArgs({
-        prompt,
-        model: effective.model,
-        reasoningEffort: effective.reasoningEffort,
-        disableMcpServers,
-        denyTools: this.config.userDenyTools,
-      }),
-    ];
     const childEnv = buildSanitizedChildEnv(this.baseEnv, {
       copilotGithubToken: this.config.copilotGithubToken,
     });
+    // 0 means no limit for normal replies, but a side question should be quick.
+    const timeoutMs = this.config.timeoutMs > 0 ? Math.min(Math.max(15_000, this.config.timeoutMs), 120_000) : 120_000;
+    const target = { userId: runtime.userId, channelId: event.channel_id, triggerMessageId: event.id, progressMessageId };
+
+    if (this.acpDaemonClient) {
+      const client = this.createSideQuestionClient(
+        runtime.userId,
+        `ask:${event.id}`,
+        buildSideQuestionWorkerSpec({
+          invocation,
+          cwd,
+          env: childEnv,
+          model: effective.model,
+          reasoningEffort: effective.reasoningEffort,
+          disableMcpServers,
+          denyTools: this.config.userDenyTools,
+          logLabel: `user:${runtime.userId}/ask`,
+        }),
+      );
+      let turnId: string | null = null;
+      await this.followSideQuestion(target, client, () => turnId, () =>
+        client.prompt(prompt, {
+          timeoutMs,
+          turnMetadata: { ...target, sideQuestion: true },
+          onTurnStarted: (id) => {
+            turnId = id;
+            this.startingSideQuestions.delete(event.id);
+          },
+        }),
+      );
+      return;
+    }
 
     const abortController = new AbortController();
     this.activeSideQuestionAborts.add(abortController);
     try {
       const result = await this.runOneOff(runtime.userId, {
         command: invocation.command,
-        args: cliArgs,
+        args: [
+          ...invocation.prefixArgs,
+          ...buildSideQuestionCliArgs({
+            prompt,
+            model: effective.model,
+            reasoningEffort: effective.reasoningEffort,
+            disableMcpServers,
+            denyTools: this.config.userDenyTools,
+          }),
+        ],
         cwd,
         env: childEnv,
-        timeoutMs: Math.min(Math.max(15_000, this.config.timeoutMs), 120_000),
+        timeoutMs,
         signal: abortController.signal,
         preferStdin: true,
       });
-
       if (this.disposed || abortController.signal.aborted) {
         if (progressMessageId && this.client.deleteMessage) {
           await this.client.deleteMessage(event.channel_id, progressMessageId).catch(() => {});
         }
         return;
       }
-
-      if (result.timedOut) {
-        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
-          "⚠️ Side question timed out.",
-        ]);
-        return;
+      if (result.exitCode !== 0 && !result.timedOut && !result.stdout.trim()) {
+        throw new Error(result.stderr.trim() || `exit ${result.exitCode}`);
       }
-
-      if (result.exitCode !== 0 && !result.stdout.trim()) {
-        const errSnippet = redactToken(result.stderr.trim(), this.tokenProvider?.()).slice(0, 400);
-        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
-          `⚠️ Side question failed (exit ${result.exitCode})${errSnippet ? `: ${errSnippet}` : "."}`,
-        ]);
-        return;
-      }
-
-      const answer = redactToken(result.stdout.trim(), this.tokenProvider?.());
-      if (!answer) {
-        await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
-          "*(No text output for side question.)*",
-        ]);
-        return;
-      }
-
-      this.lastSideAnswers.set(cacheKey, answer);
-      const formatted = `-# 💬 Side question (\`!ask\` · not added to session)\n\n${answer}`;
-      const chunks = splitDiscordMessage(formatted, MAX_MESSAGE_LENGTH);
-      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, chunks);
+      await this.postSideAnswer(target, result.timedOut ? null : result.stdout);
     } catch (err) {
-      const msg = redactToken(
-        err instanceof Error ? err.message : String(err),
-        this.tokenProvider?.(),
-      ).slice(0, 300);
-      await this.postFinalChunks(event.channel_id, event.id, progressMessageId, [
-        `⚠️ Side question failed: ${msg}`,
-      ]);
+      await this.postSideFailure(target, err);
     } finally {
       this.activeSideQuestionAborts.delete(abortController);
     }
+  }
+
+  private createSideQuestionClient(userId: string, workerKey: string, spec: AcpWorkerSpec): RemoteAcpClient {
+    return new RemoteAcpClient({
+      daemon: this.acpDaemonClient!,
+      workerKey,
+      spec,
+      onSessionIdChanged: (sessionId) => this.store.rememberSessions([[userId, sessionId]]),
+      onLog: (msg) => this.log(`[user:${userId}/ask] ${msg}`),
+    });
+  }
+
+  /** Posts the answer to an `!ask` running in the Copilot manager. If Teto restarts first, the next process does. */
+  private async followSideQuestion(
+    target: AcpTurnMetadata,
+    client: RemoteAcpClient,
+    turnId: () => string | null,
+    run: () => Promise<AcpPromptResult>,
+  ): Promise<void> {
+    this.sideQuestionClients.add(client);
+    try {
+      const outcome = await run().then(
+        (result) => ({ result }),
+        (err: unknown) => ({ err }),
+      );
+      if (this.disposed) return;
+      if ("err" in outcome) await this.postSideFailure(target, outcome.err);
+      else await this.postSideAnswer(target, outcome.result.timedOut ? null : outcome.result.text);
+      const id = turnId();
+      if (id) await this.acpDaemonClient?.ackTurn(id).catch(() => {});
+      client.destroy();
+    } finally {
+      this.sideQuestionClients.delete(client);
+    }
+  }
+
+  /** `null` means it took too long. */
+  private async postSideAnswer(target: AcpTurnMetadata, text: string | null): Promise<void> {
+    const answer = text === null ? "" : redactToken(text.trim(), this.tokenProvider?.());
+    if (answer) this.lastSideAnswers.set(`${target.userId}:${target.channelId}`, answer);
+    const chunks =
+      text === null
+        ? ["⚠️ Side question timed out."]
+        : answer
+          ? splitDiscordMessage(`-# 💬 Side question (\`!ask\` · not added to session)\n\n${answer}`, MAX_MESSAGE_LENGTH)
+          : ["*(No text output for side question.)*"];
+    await this.postFinalChunks(target.channelId, target.triggerMessageId, target.progressMessageId ?? null, chunks);
+  }
+
+  private async postSideFailure(target: AcpTurnMetadata, err: unknown): Promise<void> {
+    const reason = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.()).slice(0, 400);
+    await this.postFinalChunks(target.channelId, target.triggerMessageId, target.progressMessageId ?? null, [
+      `⚠️ Side question failed: ${reason}`,
+    ]);
   }
 
   handleGuildVoiceStatesLoaded(
@@ -2121,7 +2191,7 @@ export class CopilotBridge {
     if (!this.acpDaemonClient) return;
     const deadline = Date.now() + timeoutMs;
     const lanes = () => [...this.userRuntimes.values(), ...this.threads.runtimes.values()];
-    while (lanes().some((lane) => lane.starting) && Date.now() < deadline) {
+    while ((lanes().some((lane) => lane.starting) || this.startingSideQuestions.size > 0) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
@@ -2247,6 +2317,7 @@ export class CopilotBridge {
       abort.abort();
     }
     this.activeSideQuestionAborts.clear();
+    for (const client of this.sideQuestionClients) client.stop();
     this.threads.stopAllRuntimes(detachOnly);
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
@@ -4000,8 +4071,9 @@ export class CopilotBridge {
       return 0;
     }
 
+    let workers: AcpWorkerState[];
     try {
-      const workers = await this.acpDaemonClient.listWorkers();
+      workers = await this.acpDaemonClient.listWorkers();
       for (const w of workers) {
         if (w.workerKey.startsWith("main:")) {
           const userId = w.workerKey.slice("main:".length);
@@ -4050,6 +4122,13 @@ export class CopilotBridge {
       return 0;
     }
 
+    for (const { workerKey } of workers) {
+      // An `!ask` that was answered right before the restart.
+      if (workerKey.startsWith("ask:") && !pending.some((turn) => turn.workerKey === workerKey)) {
+        void this.acpDaemonClient.deleteWorker(workerKey).catch(() => {});
+      }
+    }
+
     let reattached = 0;
     for (const turn of pending) {
       // Turns started since then belong to this process, which is already following them.
@@ -4072,6 +4151,17 @@ export class CopilotBridge {
 
       this.reattachedTurnIds.add(turn.turnId);
       reattached += 1;
+
+      if (meta.sideQuestion) {
+        // The worker already exists, so its spec isn't needed again.
+        const client = this.createSideQuestionClient(meta.userId, turn.workerKey, {} as AcpWorkerSpec);
+        this.trackSideQuestion(
+          this.followSideQuestion(meta, client, () => turn.turnId, () => client.attachTurn(turn.turnId)).finally(() => {
+            this.reattachedTurnIds.delete(turn.turnId);
+          }),
+        );
+        continue;
+      }
 
       if (meta.progressMessageId) {
         // Protect this turn's progress message from cleanupStrandedProgressMessages()

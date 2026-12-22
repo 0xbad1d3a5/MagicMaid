@@ -259,6 +259,62 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
     }
   });
 
+  it("answers every !ask once when Teto restarts, and leaves nothing behind", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-ask-restart-"));
+    const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
+    const { client, sent } = createFakeDiscordClient();
+    const makeBridge = () =>
+      new CopilotBridge({
+        client,
+        config: {
+          enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
+          allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID], mentionsOnly: true,
+          sessionIdFilePath: path.join(tmpDir, "sid"), sessionsFilePath: path.join(tmpDir, "sessions.json"),
+          settingsFilePath: path.join(tmpDir, "settings.json"), cliPath: writeMockAcpScript(tmpDir), cwd: tmpDir,
+          model: "gemini-4-neon", allowAll: true, allowAllTools: true, timeoutMs: 0, progressIntervalMs: 0, maxQueueSize: 10,
+        },
+      });
+    const until = async (what: string, done: () => boolean) => {
+      for (let i = 0; !done(); i++) {
+        if (i > 600) throw new Error(`Timed out: ${what}`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const asks = () => daemon.getHealth().workers.filter((w) => w.workerKey.startsWith("ask:"));
+    const [before, during, across] = ["830000000000000001", "830000000000000002", "830000000000000003"];
+    let bridge = makeBridge();
+    const ask = (id: string, text: string) => bridge.handleEvent(makeEvent(id, `<@${BOT_ID}> !ask ${text}`), BOT_ID);
+    const answers = (id: string) => sent.filter((m) => m.replyToMessageId === id && !m.silent && /Side question[\s\S]*SURVIVED/.test(m.content)).length;
+    try {
+      ask(before, "quick one");
+      await until("an answer without a restart", () => answers(before) === 1 && asks().length === 0);
+
+      ask(during, "DELAY_100MS");
+      ask(across, "DELAY_1500MS");
+      // Restart before either question has reached the manager.
+      await bridge.pauseQueues();
+      assert.equal(daemon.getHealth().running_turns, 2);
+      assert.equal(bridge.canRestartFully(), false);
+      await bridge.gracefulStop();
+      await until("one answer while Teto is gone", () => daemon.getHealth().running_turns === 1);
+      assert.deepEqual([answers(during), answers(across)], [0, 0]);
+
+      bridge = makeBridge();
+      await bridge.warmUp();
+      assert.equal(bridge.canRestartFully(), false, "a full restart would still cut one off");
+      await bridge.waitForIdle();
+      assert.deepEqual([before, during, across].map(answers), [1, 1, 1]);
+      await until("the temporary workers to be removed", () => asks().length === 0);
+      assert.equal(daemon.getHealth().pending_turns, 0);
+      const sessions = sent.map((m) => /SURVIVED.*sid=(\S+)/.exec(m.content)?.[1]).filter(Boolean);
+      assert.deepEqual(new Set(bridge.getSessionsByUser()[ALLOWED_USER].filter((s) => sessions.includes(s))).size, 3, "all count for whoever asked");
+    } finally {
+      bridge.stop();
+      await daemon.close();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   it("keeps in-flight turns alive across CopilotBridge restart and delivers replies whether finished during restart or still running", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-daemon-"));
     const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });

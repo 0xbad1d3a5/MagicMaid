@@ -414,7 +414,7 @@ describe("Permissions in the bridge", () => {
       assert.deepEqual([back.channel, back.pinged], [CHANNEL_ID, true]);
       for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "about 9 hours", `<t:${Math.floor(since / 1000)}:f>`]) assert.ok(back.content.includes(text), text);
       assert.match(cancelled, /cancelled.*because chats stayed busy/);
-      for (const text of done) assert.match(text, /restarted successfully/);
+      for (const text of done) assert.match(text, /restarted successfully.*<t:\d+:T> may have been lost/);
     } finally {
       t.cleanup();
     }
