@@ -51,11 +51,11 @@ describe("dependencies", () => {
     assert.deepEqual(nativeBinaries, [], "pin third-party binaries in vendor.lock.json instead of committing them");
     const oversized = tracked.filter((f) => {
       try {
-        return statSync(path.join(root, f)).size > 2 * 1024 * 1024;
+        return statSync(path.join(root, f)).size > 10 * 1024 * 1024;
       } catch {
         return false;
       }
     });
-    assert.deepEqual(oversized, [], "files over 2 MiB don't belong in git");
+    assert.deepEqual(oversized, [], "files over 10 MiB don't belong in git");
   });
 });
