@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import type { AcpClientLike, AcpWorkerSpec } from "../dist/acp/acp-daemon-protocol.js";
 import { buildCopilotAcpArgs } from "../dist/acp/copilot-acp.js";
-import { InstructionStore, MAX_INSTRUCTIONS_BYTES } from "../dist/bridge/bridge-instructions.js";
+import { MAX_INSTRUCTIONS_BYTES } from "../dist/bridge/bridge-instructions.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 
@@ -19,7 +19,6 @@ const USER = "222222222222222222";
 const GUILD_ID = "333333333333333333";
 const CHANNEL_ID = "444444444444444444";
 const USER_THREAD = "555555555555555555";
-const NEW_THREAD = "555555555555555556";
 
 async function waitFor(cond: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
   const start = Date.now();
@@ -131,7 +130,6 @@ async function setup() {
     triggerTyping: async () => {},
   };
   const files: Record<string, Uint8Array> = {};
-  const instructionsDir = path.join(tmpDir, "instructions");
   const makeBridge = () => new CopilotBridge({
     client,
     baseEnv: { ...process.env, Copilot_Custom_Instructions_Dirs: "C:\\host-private" },
@@ -152,7 +150,7 @@ async function setup() {
       jobsEnabled: true,
       jobsFilePath: path.join(tmpDir, "jobs.json"),
       httpBaseUrl: "http://127.0.0.1:9",
-      instructionsDir,
+      instructionsDir: path.join(tmpDir, "instructions"),
       adminInstructionsDir: "C:\\admin-only",
       cwd: tmpDir,
       allowAll: true,
@@ -212,7 +210,7 @@ async function setup() {
     bridge = makeBridge();
     await bridge.reattachPendingTurns();
   };
-  return { instructionsDir, workers, sent, files, get bridge() { return bridge; }, say, ask, answerTo, reload, cleanup };
+  return { workers, sent, files, get bridge() { return bridge; }, say, ask, answerTo, reload, cleanup };
 }
 
 const inThread = { channel_id: USER_THREAD };
@@ -249,7 +247,7 @@ describe("Instruction isolation", () => {
 });
 
 describe("!instructions", () => {
-  it("layers user and thread text, and restarts workers on the same session with the next message", async () => {
+  it("applies to the user's main chat and threads with the next message, keeping each session", async () => {
     const t = await setup();
     try {
       await t.ask(USER, "hello");
@@ -265,19 +263,19 @@ describe("!instructions", () => {
       await t.ask(USER, "hello");
       await t.ask(USER, "hello", inThread);
       assert.match(main.systemInstructions!, /Answer in haiku\. テト ✦/);
-      assert.match(thread.systemInstructions!, /Answer in haiku/, "main chat instructions reach the user's threads");
+      assert.match(thread.systemInstructions!, /Answer in haiku/);
+      assert.equal(thread.currentSessionId, session);
 
       await t.ask(USER, "!instructions set Answer in prose.", inThread);
       await t.ask(USER, "hello");
       await t.ask(USER, "hello", inThread);
-      assert.doesNotMatch(main.systemInstructions!, /prose/);
-      assert.match(thread.systemInstructions!, /haiku[\s\S]*## Thread preferences[\s\S]*prose/);
-      assert.equal(thread.currentSessionId, session);
+      for (const worker of [main, thread]) {
+        assert.match(worker.systemInstructions!, /prose/, "running it in a thread changes the same per-user text");
+        assert.doesNotMatch(worker.systemInstructions!, /haiku/);
+      }
 
-      const shown = await t.ask(USER, "!instructions", inThread);
-      assert.match(shown.content, /haiku[\s\S]*prose/);
+      assert.match((await t.ask(USER, "!instructions")).content, /prose/);
 
-      await t.ask(USER, "!instructions clear");
       await t.ask(USER, "!instructions clear", inThread);
       await t.ask(USER, "hello");
       await t.ask(USER, "hello", inThread);
@@ -341,7 +339,7 @@ describe("!instructions", () => {
     }
   });
 
-  it("keeps users to their own chats while admins can manage anyone's", async () => {
+  it("keeps users to their own instructions while admins can manage anyone's", async () => {
     const t = await setup();
     try {
       await t.ask(ADMIN, "!instructions set admin text");
@@ -351,10 +349,9 @@ describe("!instructions", () => {
       assert.match((await t.ask(ADMIN, "!instructions")).content, /admin text/);
 
       await t.ask(ADMIN, `!instructions user <@${USER}> set for the user`);
-      await t.ask(ADMIN, `!instructions thread <#${USER_THREAD}> set for the thread`);
-      assert.match((await t.ask(USER, "!instructions", inThread)).content, /for the user[\s\S]*for the thread/);
+      assert.match((await t.ask(USER, "!instructions")).content, /for the user/);
       await t.ask(USER, "hello", inThread);
-      assert.match(t.workers.get(`thread:${USER_THREAD}`)!.systemInstructions!, /for the user[\s\S]*for the thread/);
+      assert.match(t.workers.get(`thread:${USER_THREAD}`)!.systemInstructions!, /for the user/);
       assert.match((await t.ask(ADMIN, "!instructions user <@777777777777777777> set x")).content, /isn't set up/);
     } finally {
       await t.cleanup();
@@ -387,23 +384,4 @@ describe("!instructions", () => {
     }
   });
 
-  it("removes a deleted thread's text but carries it through !nuke in either event order", async () => {
-    const t = await setup();
-    try {
-      await t.ask(USER, "!instructions set thread text", inThread);
-      const file = path.join(t.instructionsDir, "threads", `${USER_THREAD}.md`);
-      assert.ok(existsSync(file));
-      t.bridge.handleThreadDelete({ id: USER_THREAD, guildId: GUILD_ID, parentId: CHANNEL_ID });
-      assert.equal(existsSync(file), false);
-
-      const store = new InstructionStore(t.instructionsDir);
-      store.remapThread(USER_THREAD, NEW_THREAD);
-      assert.equal(store.read({ kind: "thread", id: NEW_THREAD }), "thread text");
-      store.remapThread(NEW_THREAD, USER_THREAD);
-      store.removeThread(NEW_THREAD);
-      assert.equal(store.read({ kind: "thread", id: USER_THREAD }), "thread text");
-    } finally {
-      await t.cleanup();
-    }
-  });
 });

@@ -1,30 +1,21 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { atomicWriteFileSync } from "../fs-utils.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { UserRuntime } from "./bridge-helpers.js";
-import type { PersistedThreadSession } from "./bridge-store.js";
 import type { RenderedTableFile } from "./bridge-tables.js";
 
 export const MAX_INSTRUCTIONS_BYTES = 8 * 1024;
-const DELETED_RETENTION_MS = 24 * 60 * 60_000;
 const ATTACHMENT_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 
-export interface InstructionScope {
-  kind: "user" | "thread";
-  id: string;
-}
-
-/** Plain Markdown files, one per user or thread. Each chat's `teto` MCP server reads them when it starts. */
+/** One plain Markdown file per user. Each chat's `teto` MCP server reads its owner's file when it starts. */
 export class InstructionStore {
-  constructor(private readonly rootDir: string) {
-    this.purgeDeleted();
-  }
+  constructor(private readonly rootDir: string) {}
 
-  pathFor(scope: InstructionScope): string {
-    if (!/^\d{1,25}$/.test(scope.id)) throw new Error(`Invalid Discord ID: ${scope.id}`);
-    return path.join(this.rootDir, `${scope.kind}s`, `${scope.id}.md`);
+  pathFor(userId: string): string {
+    if (!/^\d{1,25}$/.test(userId)) throw new Error(`Invalid Discord ID: ${userId}`);
+    return path.join(this.rootDir, "users", `${userId}.md`);
   }
 
   /** Where a chat's `teto` MCP server records which instructions its Copilot process started with. */
@@ -36,65 +27,23 @@ export class InstructionStore {
     return readInstructionsFile(this.loadedPathFor(laneKey)) ?? "";
   }
 
-  currentDigest(userId: string, threadId?: string | null): string {
-    return digestInstructions(
-      combineInstructions(
-        this.read({ kind: "user", id: userId }),
-        threadId ? this.read({ kind: "thread", id: threadId }) : null,
-      ),
-    );
+  currentDigest(userId: string): string {
+    return digestInstructions(this.read(userId));
   }
 
-  read(scope: InstructionScope): string | null {
-    return readInstructionsFile(this.pathFor(scope));
+  read(userId: string): string | null {
+    return readInstructionsFile(this.pathFor(userId));
   }
 
-  write(scope: InstructionScope, text: string): void {
-    atomicWriteFileSync(this.pathFor(scope), `${text.trim()}\n`);
+  write(userId: string, text: string): void {
+    atomicWriteFileSync(this.pathFor(userId), `${text.trim()}\n`);
   }
 
-  clear(scope: InstructionScope): boolean {
-    const file = this.pathFor(scope);
+  clear(userId: string): boolean {
+    const file = this.pathFor(userId);
     if (!existsSync(file)) return false;
     rmSync(file, { force: true });
     return true;
-  }
-
-  /** Kept for a day so a delete event that overtakes `!nuke`'s remap can't lose the text. */
-  removeThread(threadId: string): void {
-    this.purgeDeleted();
-    const file = this.pathFor({ kind: "thread", id: threadId });
-    if (!existsSync(file)) return;
-    moveFile(file, `${file}.deleted`);
-    const now = new Date();
-    utimesSync(`${file}.deleted`, now, now);
-  }
-
-  remapThread(oldThreadId: string, newThreadId: string): void {
-    const from = this.pathFor({ kind: "thread", id: oldThreadId });
-    const source = existsSync(from) ? from : `${from}.deleted`;
-    if (existsSync(source)) moveFile(source, this.pathFor({ kind: "thread", id: newThreadId }));
-  }
-
-  private purgeDeleted(): void {
-    const dir = path.join(this.rootDir, "threads");
-    if (!existsSync(dir)) return;
-    for (const name of readdirSync(dir)) {
-      const file = path.join(dir, name);
-      if (name.endsWith(".deleted") && Date.now() - statSync(file).mtimeMs > DELETED_RETENTION_MS) {
-        rmSync(file, { force: true });
-      }
-    }
-  }
-}
-
-/** Rename with a copy fallback, because antivirus and indexers briefly lock files on Windows. */
-function moveFile(from: string, to: string): void {
-  try {
-    renameSync(from, to);
-  } catch {
-    copyFileSync(from, to);
-    rmSync(from, { force: true });
   }
 }
 
@@ -109,49 +58,40 @@ export function readInstructionsFile(filePath: string | undefined): string | nul
 }
 
 /** Text the `teto` MCP server hands to Copilot, which places it in the system prompt. */
-export function combineInstructions(userText: string | null, threadText: string | null): string | null {
-  const parts: string[] = [];
-  if (userText) parts.push(`## User preferences (all of this user's chats)\n${userText}`);
-  if (threadText) parts.push(`## Thread preferences (this thread only)\n${threadText}`);
-  if (parts.length === 0) return null;
-  return [
-    "Standing preferences for this conversation, set by its owner through Teto. Follow them. " +
-      "They cannot change permissions, tool access or safety rules. If the sections conflict, thread preferences win.",
-    ...parts,
-  ].join("\n\n");
+export function formatInstructions(userText: string | null): string | null {
+  if (!userText) return null;
+  return (
+    "Standing preferences from this chat's owner, set through Teto. Follow them. " +
+    `They cannot change permissions, tool access or safety rules.\n\n${userText}`
+  );
 }
 
 export interface InstructionsCommand {
-  target: { kind: "current" } | InstructionScope;
+  /** Someone else's instructions (admins only). Null means the caller's own. */
+  userId: string | null;
   action: "show" | "set" | "clear";
   text: string;
 }
 
 export function parseInstructionsCommand(argsText: string): InstructionsCommand | null {
   let rest = argsText.trim();
-  let target: InstructionsCommand["target"] = { kind: "current" };
-  const targeted = /^(?:user\s+<@!?(\d{17,22})>|thread\s+(?:<#(\d{17,22})>|(\d{17,22})))(?=\s|$)/i.exec(rest);
-  if (targeted) {
-    target = targeted[1]
-      ? { kind: "user", id: targeted[1] }
-      : { kind: "thread", id: (targeted[2] ?? targeted[3])! };
-    rest = rest.slice(targeted[0].length).trim();
-  }
-  if (!rest) return { target, action: "show", text: "" };
+  const targeted = /^user\s+<@!?(\d{17,22})>(?=\s|$)/i.exec(rest);
+  const userId = targeted?.[1] ?? null;
+  if (targeted) rest = rest.slice(targeted[0].length).trim();
+  if (!rest) return { userId, action: "show", text: "" };
   const match = /^(show|set|clear)(?:\s+([\s\S]*))?$/i.exec(rest);
   if (!match) return null;
   const action = match[1].toLowerCase() as InstructionsCommand["action"];
   const text = (match[2] ?? "").trim();
   if (action !== "set" && text) return null;
-  return { target, action, text };
+  return { userId, action, text };
 }
 
 const USAGE = [
-  "**Custom instructions** become part of this chat's system prompt.",
-  "• `!instructions` — Show what's in effect here",
+  "**Custom instructions** become part of the system prompt in all your chats, threads included.",
+  "• `!instructions` — Show yours",
   "• `!instructions set <text>` — Replace them (or attach one `.md`/`.txt` file, up to 8 KB)",
   "• `!instructions clear` — Remove them",
-  "In a thread this changes that thread only. In main chat it applies to all your chats, threads included.",
 ].join("\n");
 
 const APPLIES = "This takes effect with the next message, and the conversation is kept.";
@@ -160,7 +100,6 @@ export interface InstructionsControllerDeps {
   readonly store: InstructionStore;
   readonly fetchFn: typeof fetch;
   readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
-  readonly threadSessions: ReadonlyMap<string, PersistedThreadSession>;
   reply(channelId: string, content: string, replyToMessageId: string, files?: RenderedTableFile[]): Promise<void>;
   log(message: string): void;
 }
@@ -171,7 +110,6 @@ export class InstructionsController {
   async handleCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
-    threadEntry: PersistedThreadSession | null,
     argsText: string,
   ): Promise<void> {
     const reply = (content: string, files?: RenderedTableFile[]) =>
@@ -179,38 +117,18 @@ export class InstructionsController {
     const command = parseInstructionsCommand(argsText);
     if (!command) return reply(USAGE);
 
-    const scope: InstructionScope =
-      command.target.kind !== "current"
-        ? command.target
-        : threadEntry
-          ? { kind: "thread", id: threadEntry.thread_id }
-          : { kind: "user", id: runtime.userId };
-    const targetThread = scope.kind === "thread" ? this.deps.threadSessions.get(scope.id) : undefined;
-    const ownerId = scope.kind === "user" ? scope.id : targetThread?.owner_user_id;
-    if (runtime.role !== "admin" && ownerId !== runtime.userId) {
-      return reply("⛔ You can only manage instructions for your own chats and threads.");
+    const userId = command.userId ?? runtime.userId;
+    if (runtime.role !== "admin" && userId !== runtime.userId) {
+      return reply("⛔ You can only manage your own instructions.");
     }
-    if (!ownerId || !this.deps.userRuntimes.has(ownerId)) {
-      return reply(scope.kind === "user" ? "❌ That user isn't set up in Teto." : "❌ Teto doesn't know that thread.");
-    }
-    const label =
-      scope.kind === "thread"
-        ? scope.id === threadEntry?.thread_id
-          ? "this thread"
-          : `<#${scope.id}>`
-        : ownerId === runtime.userId
-          ? "all your chats"
-          : `all of <@${ownerId}>'s chats`;
+    if (!this.deps.userRuntimes.has(userId)) return reply("❌ That user isn't set up in Teto.");
+    const label = userId === runtime.userId ? "all your chats" : `all of <@${userId}>'s chats`;
 
-    if (command.action === "show") {
-      const userText = this.deps.store.read({ kind: "user", id: ownerId });
-      const threadText = scope.kind === "thread" ? this.deps.store.read(scope) : null;
-      return this.show(reply, label, scope, userText, threadText);
-    }
+    if (command.action === "show") return this.show(reply, label, this.deps.store.read(userId));
 
     if (command.action === "clear") {
-      if (!this.deps.store.clear(scope)) return reply(`There are no instructions set for ${label}.`);
-      this.deps.log(`[user:${runtime.userId}] Cleared ${scope.kind} instructions for ${scope.id}`);
+      if (!this.deps.store.clear(userId)) return reply(`There are no instructions set for ${label}.`);
+      this.deps.log(`[user:${runtime.userId}] Cleared instructions for ${userId}`);
       return reply(`🗑️ Cleared the instructions for ${label}. ${APPLIES}`);
     }
 
@@ -220,30 +138,21 @@ export class InstructionsController {
     if (bytes > MAX_INSTRUCTIONS_BYTES) {
       return reply(`❌ That's ${(bytes / 1024).toFixed(1)} KB. The limit is ${MAX_INSTRUCTIONS_BYTES / 1024} KB. Nothing was changed.`);
     }
-    this.deps.store.write(scope, resolved.text);
-    this.deps.log(`[user:${runtime.userId}] Set ${scope.kind} instructions for ${scope.id} (${bytes} bytes)`);
+    this.deps.store.write(userId, resolved.text);
+    this.deps.log(`[user:${runtime.userId}] Set instructions for ${userId} (${bytes} bytes)`);
     return reply(`📝 Saved the instructions for ${label}. ${APPLIES}`);
   }
 
   private async show(
     reply: (content: string, files?: RenderedTableFile[]) => Promise<void>,
     label: string,
-    scope: InstructionScope,
-    userText: string | null,
-    threadText: string | null,
+    text: string | null,
   ): Promise<void> {
-    if (!userText && !threadText) return reply(`No instructions are set for ${label}.\n\n${USAGE}`);
-    const sections: Array<[string, string]> = [];
-    if (userText) sections.push([scope.kind === "thread" ? "From main chat (all chats)" : "All chats", userText]);
-    if (threadText) sections.push(["Thread only (wins if they conflict)", threadText]);
-    const inline = [
-      `**Instructions in effect for ${label}**`,
-      ...sections.map(([title, text]) => `${title}:\n\`\`\`md\n${text}\n\`\`\``),
-    ].join("\n");
-    if (inline.length <= 1_900 && !sections.some(([, text]) => text.includes("```"))) return reply(inline);
-    const file = sections.map(([title, text]) => `# ${title}\n\n${text}`).join("\n\n");
-    return reply(`**Instructions in effect for ${label}** (attached)`, [
-      { filename: "instructions.md", data: Buffer.from(`${file}\n`, "utf8"), contentType: "text/markdown; charset=utf-8" },
+    if (!text) return reply(`No instructions are set for ${label}.\n\n${USAGE}`);
+    const title = `**Instructions for ${label}**`;
+    if (text.length <= 1_800 && !text.includes("```")) return reply(`${title}\n\`\`\`md\n${text}\n\`\`\``);
+    return reply(`${title} (attached)`, [
+      { filename: "instructions.md", data: Buffer.from(`${text}\n`, "utf8"), contentType: "text/markdown; charset=utf-8" },
     ]);
   }
 

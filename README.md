@@ -222,7 +222,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !queue list` — Shows your pending messages in this channel or thread, in order.
 - `@Bot !queue clear` — Removes those pending messages without stopping the active turn or cancelling scheduled tasks.
 - `@Bot !jobs` — Lists background jobs in this chat (running, plus finished in the last 24 hours). `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it.
-- `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes custom system instructions. In a thread it changes that thread only; in main chat it applies to all your chats, threads included. See [Custom Instructions](#custom-instructions).
+- `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes your custom system instructions. They apply to all your chats, threads included, wherever you run the command. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
 - `@Bot !schedule [list|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
@@ -240,12 +240,12 @@ Bridge status is also exposed in `GET http://127.0.0.1:3847/health` and the `get
 
 ### Custom Instructions
 
-`!instructions` text becomes part of the chat's real system prompt (ACP mode only). Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
+Each user's `!instructions` text becomes part of the real system prompt in their main chat and all their threads (ACP mode only). Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
 
-- **Scopes.** User text applies to that user's main chat and all their threads. Thread text is added after it and wins on conflict. Each is capped at 8 KB and accepts one `.md` or `.txt` attachment, which also preserves indentation. Voice, `!ask`, and `!nuke` summaries don't use them.
-- **Permissions.** Users manage their own chats and threads. Admins can also use `!instructions user @someone …` and `!instructions thread #thread …`. Instructions can't grant tools; those stay limited by the worker's flags.
-- **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current files and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the files are picked up too.
-- **Storage.** Plain Markdown in `.data/instructions/users/<id>.md` and `.data/instructions/threads/<id>.md`. `!reset` keeps them, `!nuke` moves them to the new thread, and deleting a thread removes its file.
+- **Content.** Up to 8 KB, as text or one `.md`/`.txt` attachment (which also preserves indentation). Voice, `!ask`, and `!nuke` summaries don't use them.
+- **Permissions.** Users manage only their own. Admins can also use `!instructions user @someone …`. Instructions can't grant tools; those stay limited by the worker's flags.
+- **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current file and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the file are picked up too.
+- **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 
 **Host instructions stay private.** Copilot ignores `--no-custom-instructions` in ACP mode, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
 
@@ -366,7 +366,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
 | `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Sends an immediate `⏳ Working…` reply and edits it every N ms with a 1–2 sentence progress update (`0` disables). |
 | `COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE` | No | `true` | Interrupts a user's in-flight turn when they send a new message and deletes the interrupted progress message (`!queue <msg>` queues without interrupting; `!stop` cancels). |
-| `COPILOT_BRIDGE_INSTRUCTIONS_DIR` | No | `.data/instructions` | Per-user and per-thread `!instructions` files. |
+| `COPILOT_BRIDGE_INSTRUCTIONS_DIR` | No | `.data/instructions` | Per-user `!instructions` files. |
 | `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` | No | *(none)* | Copilot instruction folder(s), comma-separated, loaded by admin workers only. |
 | `COPILOT_BRIDGE_JOBS_ENABLED` | No | `true` | Background jobs: keep requests open while tracked work runs and resume them automatically. |
 | `COPILOT_BRIDGE_JOBS_FILE` | No | `.data/jobs.json` | Durable background request/job ledger. |

@@ -13,12 +13,12 @@ import {
   runToolCall,
   type JobsApiClient,
 } from "./jobs/job-tools.js";
-import { combineInstructions, digestInstructions, readInstructionsFile } from "./bridge/bridge-instructions.js";
+import { digestInstructions, formatInstructions, readInstructionsFile } from "./bridge/bridge-instructions.js";
 import { atomicWriteFileSync } from "./fs-utils.js";
 
 const jobIdSchema = z.string().trim().regex(/^j[a-z0-9]{5,16}$/, "Job IDs look like 'jab12cd'.");
 
-/** Per-chat server: carries the chat's `!instructions` and, when available, its background job tools. */
+/** Per-chat server: carries its owner's `!instructions` and, when available, its background job tools. */
 export function createTetoMcpServer(
   api: JobsApiClient,
   options: { role: "admin" | "user"; instructions?: string | null },
@@ -139,19 +139,16 @@ async function main(): Promise<void> {
     token: process.env.MAGIC_MAID_JOBS_TOKEN,
   });
   const role = process.env.MAGIC_MAID_JOBS_ROLE === "admin" ? "admin" : "user";
-  const instructions = combineInstructions(
-    readInstructionsFile(process.env.TETO_USER_INSTRUCTIONS_FILE),
-    readInstructionsFile(process.env.TETO_THREAD_INSTRUCTIONS_FILE),
-  );
+  const userText = readInstructionsFile(process.env.TETO_USER_INSTRUCTIONS_FILE);
   const loadedFile = process.env.TETO_INSTRUCTIONS_LOADED_FILE;
   if (loadedFile) {
     try {
-      atomicWriteFileSync(loadedFile, `${digestInstructions(instructions)}\n`);
+      atomicWriteFileSync(loadedFile, `${digestInstructions(userText)}\n`);
     } catch (err) {
       process.stderr.write(`[teto-mcp] Couldn't record loaded instructions: ${err instanceof Error ? err.message : String(err)}\n`);
     }
   }
-  const server = createTetoMcpServer(api, { role, instructions });
+  const server = createTetoMcpServer(api, { role, instructions: formatInstructions(userText) });
   await server.connect(new StdioServerTransport());
 }
 

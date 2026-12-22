@@ -295,7 +295,6 @@ export class CopilotBridge {
         if (this.nukeController.isNuking(tid)) return;
         this.scheduler?.handleThreadDeleted(tid);
         this.jobs?.cancelLane(laneKeyForThread(tid), "The thread was deleted.");
-        this.withInstructionFiles((store) => store.removeThread(tid));
       },
       isDisposed: () => this.disposed,
       isCarryingOverParent: (parentId) => this.nukeController.isCarryingOverParent(parentId),
@@ -318,7 +317,6 @@ export class CopilotBridge {
           store: this.instructionStore,
           fetchFn: this.fetchFn,
           userRuntimes: this.userRuntimes,
-          threadSessions: this.threads.sessions,
           reply: async (channelId, content, replyToMessageId, files) => {
             await this.safeSendReply(channelId, content, replyToMessageId, files);
           },
@@ -442,7 +440,6 @@ export class CopilotBridge {
       onThreadRemapped: (oldThreadId, newThreadId, newParentChannelId) => {
         this.scheduler?.remapThread(oldThreadId, newThreadId, newParentChannelId);
         this.jobs?.remapThread(oldThreadId, newThreadId);
-        this.withInstructionFiles((store) => store.remapThread(oldThreadId, newThreadId));
       },
       isDisposed: () => this.disposed,
       isAcceptingNewEvents: () => this.acceptingNewEvents,
@@ -1390,7 +1387,7 @@ export class CopilotBridge {
         return;
       }
       void this.instructions
-        .handleCommand(effectiveEvent, runtime, threadEntry, cleanedText.slice("!instructions".length))
+        .handleCommand(effectiveEvent, runtime, cleanedText.slice("!instructions".length))
         .catch(async (err) => {
           const detail = redactToken(err instanceof Error ? err.message : String(err), this.tokenProvider?.());
           this.log(`!instructions failed: ${detail}`);
@@ -2424,7 +2421,7 @@ export class CopilotBridge {
 
   /**
    * Per-conversation MCP servers and tool policy. Workers get a `teto` server bound to their own
-   * conversation: it carries the chat's `!instructions` and, with background jobs enabled, the job
+   * conversation: it carries the owner's `!instructions` and, with background jobs enabled, the job
    * tools (authenticated by token). Sandbox commands then become tracked too.
    */
   private lanePolicy(
@@ -2455,16 +2452,10 @@ export class CopilotBridge {
       tetoEnv.push(
         {
           name: "TETO_USER_INSTRUCTIONS_FILE",
-          value: this.instructionStore.pathFor({ kind: "user", id: runtime.userId }),
+          value: this.instructionStore.pathFor(runtime.userId),
         },
         { name: "TETO_INSTRUCTIONS_LOADED_FILE", value: this.instructionStore.loadedPathFor(laneKey) },
       );
-      if (laneKey.startsWith("thread:")) {
-        tetoEnv.push({
-          name: "TETO_THREAD_INSTRUCTIONS_FILE",
-          value: this.instructionStore.pathFor({ kind: "thread", id: laneKey.slice("thread:".length) }),
-        });
-      }
     }
     if (!this.jobs || !this.config.httpBaseUrl?.trim()) {
       addTetoServer();
@@ -2713,16 +2704,6 @@ export class CopilotBridge {
     }
   }
 
-  /** Instruction files are secondary to thread lifecycle work, so file errors are only logged. */
-  private withInstructionFiles(action: (store: InstructionStore) => void): void {
-    if (!this.instructionStore) return;
-    try {
-      action(this.instructionStore);
-    } catch (err) {
-      this.log(`Instruction file update failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
   /**
    * Copilot reads instructions only when a session starts or resumes, so a chat whose process started
    * with different ones is restarted on the same session. Comparing against what the process recorded
@@ -2736,7 +2717,7 @@ export class CopilotBridge {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
     const sessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
     try {
-      const wanted = store.currentDigest(runtime.userId, threadRuntime?.threadId);
+      const wanted = store.currentDigest(runtime.userId);
       const isCurrent = () => store.loadedDigest(laneKey) === wanted;
       // The MCP server records what it loaded as it starts, slightly after the session may be ready.
       const settles = async () => {
@@ -2824,7 +2805,7 @@ export class CopilotBridge {
       "• `!queue <msg>` — Run after the current request is fully answered",
       "• `!queue list` / `!queue clear` — View or clear your pending messages in this chat",
       "• `!jobs [log|release|stop <id>]` — Background jobs: list, output, stop waiting, terminate",
-      "• `!instructions [set <text>|clear]` — Custom system instructions for this thread, or all your chats from main",
+      "• `!instructions [set <text>|clear]` — Custom system instructions for all your chats",
       "• `!ask <question>` *(alias: `!btw`)* — Quick tool-free side question, without interrupting or adding to history",
       "• `!reset` — Start a fresh Copilot session in this chat",
       "• `!sandbox reset` — Reset your Docker sandbox workspace *(sandboxed users)*",

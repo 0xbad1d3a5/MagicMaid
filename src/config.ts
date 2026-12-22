@@ -97,7 +97,7 @@ export interface CopilotBridgeConfig {
   /** "augment" adds Teto's tracked run_command next to the built-in shell; "replace" also denies the built-in shell. */
   jobsAdminShell?: "augment" | "replace";
   jobsPowershellPath?: string;
-  /** Per-user and per-thread `!instructions` files (feature is off when unset). */
+  /** Per-user `!instructions` files (feature is off when unset). */
   instructionsDir?: string;
   /** Extra Copilot instruction folder(s) loaded by admin workers only. */
   adminInstructionsDir?: string;
