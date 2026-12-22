@@ -1602,13 +1602,9 @@ export class CopilotBridge {
     return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
   }
 
-  /**
-   * Full restarts and long downtime concern everyone, so they go to the main channel; a quick restart only
-   * to where it was asked for. Returns false if the message couldn't be sent.
-   */
+  /** Posts in the main channel. Returns false if the message couldn't be sent. */
   async announceRestart(news: RestartNews): Promise<boolean> {
-    const quick = news.kind === "done" && news.mode === "quick";
-    const channelId = quick ? news.channelId : (this.mainChannelId() ?? news.channelId);
+    const channelId = this.mainChannelId() ?? news.channelId;
     if (!channelId) return true;
     const everyone = [...this.userRuntimes.keys()].map((id) => `<@${id}>`).join(" ");
     let text: string;
@@ -1623,7 +1619,7 @@ export class CopilotBridge {
     } else if (news.kind === "cancelled") {
       text = `⚠️ **The restart was cancelled** because ${news.reason}. You can send requests as usual.`;
     } else {
-      text = `✅ **Teto restarted successfully.**${quick ? "" : " You can send requests as usual."}`;
+      text = `✅ **Teto restarted successfully.**${news.mode === "full" ? " You can send requests as usual." : ""}`;
     }
     return (await this.safeSendReply(channelId, text)) !== null;
   }

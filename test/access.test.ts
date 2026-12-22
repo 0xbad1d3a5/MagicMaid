@@ -403,9 +403,8 @@ describe("Permissions in the bridge", () => {
       await t.bridge.announceRestart({ kind: "waiting", until: 1_800_000_000_000, channelId });
       await t.bridge.announceRestart({ kind: "cancelled", reason: "chats stayed busy", channelId });
       await t.bridge.announceRestart({ kind: "done", mode: "full", channelId });
-      await t.bridge.announceRestart({ kind: "done", mode: "quick", channelId });
       await t.bridge.announceRestart({ kind: "done", mode: "quick" });
-      assert.deepEqual(t.sent.map((m) => m.channel), [CHANNEL_ID, CHANNEL_ID, CHANNEL_ID, THREAD_ID]);
+      assert.deepEqual(t.sent.map((m) => m.channel), Array(4).fill(CHANNEL_ID));
       const [waiting, cancelled, ...done] = t.sent.map((m) => m.content);
       for (const text of [`<@${ADMIN}>`, `<@${USER}>`, "<t:1800000000:t>"]) assert.ok(waiting.includes(text), text);
       assert.equal(t.sent[0].pinged, true);
