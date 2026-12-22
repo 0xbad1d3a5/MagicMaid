@@ -22,7 +22,8 @@ import {
   REPOSTER_WEBHOOK_NAME,
   withThreadPinPrefix,
   type CopilotBridgeDiscordClient,
-  type CopilotCliRunner,
+  type CopilotCliRunRequest,
+  type CopilotCliRunResult,
   type ExecutionLane,
   type NukeCarryOverPost,
   type NukeSnapshotMessage,
@@ -51,7 +52,8 @@ export interface NukeControllerDeps {
   readonly config: CopilotBridgeConfig;
   readonly client: CopilotBridgeDiscordClient;
   readonly store: BridgeStore;
-  readonly cliRunner: CopilotCliRunner;
+  /** Runs Copilot once, counting the credits for `userId`. */
+  readonly runOneOff: (userId: string, request: CopilotCliRunRequest) => Promise<CopilotCliRunResult>;
   readonly tokenProvider?: () => string | undefined;
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly fetchFn: typeof fetch;
@@ -700,6 +702,7 @@ export class NukeController {
       if (keepInstructions && snapshotMessages.length > 0) {
         try {
           carryOverPosts = await this.prepareNukeCarryOverPosts(
+            runtime.userId,
             snapshotMessages,
             keepInstructions,
             event.reply_to_message_id,
@@ -742,7 +745,7 @@ export class NukeController {
             if (!summaryTranscript.trim()) {
               await this.deps.client.sendMessage(
                 newChannelId,
-                await this.buildNukeSummaryMessage(""),
+                await this.buildNukeSummaryMessage(runtime.userId, ""),
                 { silent: true },
               );
             } else {
@@ -1000,7 +1003,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
+          const summaryMessage = await this.buildNukeSummaryMessage(runtime.userId, summaryTranscript);
           await this.deps.client.editMessage(
             result.new_channel_id,
             summaryPlaceholderId,
@@ -1154,6 +1157,7 @@ export class NukeController {
       if (keepInstructions && snapshotMessages.length > 0) {
         try {
           carryOverPosts = await this.prepareNukeCarryOverPosts(
+            runtime.userId,
             snapshotMessages,
             keepInstructions,
             event.reply_to_message_id,
@@ -1232,7 +1236,7 @@ export class NukeController {
           if (!summaryTranscript.trim()) {
             await this.deps.client.sendMessage(
               created.id,
-              await this.buildNukeSummaryMessage(""),
+              await this.buildNukeSummaryMessage(runtime.userId, ""),
               { silent: true },
             );
           } else {
@@ -1344,7 +1348,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(summaryTranscript);
+          const summaryMessage = await this.buildNukeSummaryMessage(runtime.userId, summaryTranscript);
           await this.deps.client.editMessage(created.id, summaryPlaceholderId, summaryMessage);
         } catch (err) {
           this.deps.log(
@@ -2055,6 +2059,7 @@ export class NukeController {
   }
 
   private async prepareNukeCarryOverPosts(
+    userId: string,
     messages: NukeSnapshotMessage[],
     keepInstructions: string,
     replyToMessageId: string | null,
@@ -2144,7 +2149,7 @@ export class NukeController {
     }> = [];
     let extractedNotes = "";
 
-    const res = await this.deps.cliRunner({
+    const res = await this.deps.runOneOff(userId, {
       command: invocation.command,
       args: cliArgs,
       cwd: this.deps.config.cwd,
@@ -2277,7 +2282,7 @@ export class NukeController {
     return posts;
   }
 
-  private async buildNukeSummaryMessage(transcript: string): Promise<string> {
+  private async buildNukeSummaryMessage(userId: string, transcript: string): Promise<string> {
     if (!transcript.trim()) {
       return `${NUKE_SUMMARY_HEADER}\nWelcome back, Goshujin-sama! All clean and fresh—nothing much happened since the last tidy-up, so I just kept the parlor spotless and the tea warm for you. 🫖✨`;
     }
@@ -2338,7 +2343,7 @@ export class NukeController {
         copilotGithubToken: this.deps.config.copilotGithubToken,
       });
 
-      const res = await this.deps.cliRunner({
+      const res = await this.deps.runOneOff(userId, {
         command: invocation.command,
         args: cliArgs,
         cwd: this.deps.config.cwd,

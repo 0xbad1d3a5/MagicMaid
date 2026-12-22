@@ -2034,6 +2034,7 @@ describe("CopilotBridge behavior", () => {
         return created;
       };
 
+      const usedSessions: string[] = [];
       const seenPrompts: string[] = [];
       const bridge = new CopilotBridge({
         config: makeConfig(tmpDir, {
@@ -2046,6 +2047,7 @@ describe("CopilotBridge behavior", () => {
         cliRunner: async (req) => {
           const prompt = req.args[req.args.indexOf("-p") + 1] ?? "";
           seenPrompts.push(prompt);
+          usedSessions.push(req.args[req.args.indexOf("--session-id") + 1]);
           if (prompt.includes("<keep_instructions>")) {
             return {
               stdout: JSON.stringify({
@@ -2102,6 +2104,9 @@ describe("CopilotBridge behavior", () => {
       assert.match(carriedFileMsg.content, /Clean one-pass Teto PNG/);
       const notesMsg = newMsgs.find((m) => m.content.includes("./deployment/deploy.ps1"));
       assert.ok(notesMsg);
+      assert.equal(new Set(usedSessions).size, 2, "picking what to keep, and the report");
+      const counted = bridge.getSessionsByUser()[ALLOWED_USER];
+      assert.ok(usedSessions.every((id) => counted.includes(id)));
 
       bridge.stop();
     } finally {
@@ -4219,6 +4224,8 @@ describe("CopilotBridge behavior", () => {
       assert.ok(seenSideArgs[0].includes("--available-tools="));
       assert.ok(seenSideArgs[0].includes("--disable-builtin-mcps"));
       assert.equal(seenSideArgs[0].includes("--resume"), false);
+      const sideSession = seenSideArgs[0][seenSideArgs[0].indexOf("--session-id") + 1];
+      assert.ok(bridge.getSessionsByUser()[ALLOWED_USER].includes(sideSession), "!ask counts for whoever asked");
       assert.ok(
         calls.sent.some(
           (m) =>

@@ -415,7 +415,7 @@ export class CopilotBridge {
       config: this.config,
       client: this.client,
       store: this.store,
-      cliRunner: this.cliRunner,
+      runOneOff: (userId, request) => this.runOneOff(userId, request),
       tokenProvider: this.tokenProvider,
       baseEnv: this.baseEnv,
       fetchFn: this.fetchFn,
@@ -850,6 +850,13 @@ export class CopilotBridge {
 
   attachThreads(threadGateway: BridgeThreadGateway): void {
     this.threads.attachGateway(threadGateway);
+  }
+
+  /** Runs Copilot outside any chat (`!ask`, `!nuke` reports), with the credits counted for whoever asked. */
+  private runOneOff(userId: string, request: CopilotCliRunRequest): Promise<CopilotCliRunResult> {
+    const sessionId = randomUUID();
+    this.store.rememberSessions([[userId, sessionId]]);
+    return this.cliRunner({ ...request, args: [...request.args, "--session-id", sessionId] });
   }
 
   /** Every Copilot session each person has used through Teto, including reset and deleted chats. */
@@ -1996,7 +2003,7 @@ export class CopilotBridge {
     const abortController = new AbortController();
     this.activeSideQuestionAborts.add(abortController);
     try {
-      const result = await this.cliRunner({
+      const result = await this.runOneOff(runtime.userId, {
         command: invocation.command,
         args: cliArgs,
         cwd,
