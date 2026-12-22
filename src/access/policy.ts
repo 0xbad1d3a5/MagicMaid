@@ -17,6 +17,8 @@ export const POLICY = {
   "help.view": "shared",
 
   "thread.use": "own",
+  /** Commands with `user @name` inside someone else's thread. */
+  "thread.manage": "admin",
   "thread.pin": "own",
   "thread.nuke": "own",
   "thread.handoff": "own+admin",
@@ -25,6 +27,8 @@ export const POLICY = {
   "chat.send": "own",
   "chat.ask": "own",
   "chat.queue": "own",
+  "queue.view": "own+admin",
+  "queue.clear": "own+admin",
   "chat.reset": "own",
   "chat.stop": "own+admin",
   "sandbox.reset": "own",

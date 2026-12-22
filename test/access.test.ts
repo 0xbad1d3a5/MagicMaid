@@ -27,6 +27,7 @@ const user: Actor = { userId: USER, role: "user" };
 const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: boolean]> = {
   "help.view": [true, true, true],
   "thread.use": [true, false, false],
+  "thread.manage": [false, false, true],
   "thread.pin": [true, false, false],
   "thread.nuke": [true, false, false],
   "thread.handoff": [true, false, true],
@@ -34,6 +35,8 @@ const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: bool
   "chat.send": [true, false, false],
   "chat.ask": [true, false, false],
   "chat.queue": [true, false, false],
+  "queue.view": [true, false, true],
+  "queue.clear": [true, false, true],
   "chat.reset": [true, false, false],
   "chat.stop": [true, false, true],
   "sandbox.reset": [true, false, false],
@@ -212,6 +215,9 @@ describe("Commands", () => {
     const aimed: Array<[text: string, asAdmin: string]> = [
       ["!model user <@ID> opus", "model"],
       ["!stop user <@!ID>", "stop"],
+      ["!queue user <@ID>", "queue:list"],
+      ["!queue user <@ID> list", "queue:list"],
+      ["!queue user <@ID> clear", "queue:clear"],
       ["!instructions user <@ID> clear", "instructions:clear"],
       ["!jobs user <@ID>", "jobs:own"],
       ["!schedule user <@ID> list", "schedules:own"],
@@ -249,7 +255,7 @@ describe("Commands", () => {
   it("runs nothing when text is left over or the target is misplaced", () => {
     for (const text of [
       "!instructions clear the second rule", `!instructions clear user <@${USER}>`, `!instructions set user <@${USER}> hi`,
-      `!jobs list user <@${USER}>`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
+      `!queue user <@${USER}> do this next`, `!jobs list user <@${USER}>`, "!jobs stop juser01 and restart", "!schedule list tomorrow", "!camera stop later", "!jobs constructor",
     ]) {
       assert.equal(attempt(admin, text), "usage", text);
     }
@@ -375,7 +381,10 @@ describe("Permissions in the bridge", () => {
       assert.deepEqual(t.nuked, []);
       t.say(ADMIN, "!nuke");
       await t.until(() => t.nuked.length === 1);
-      assert.match((await t.ask(ADMIN, "!stop", { channel_id: THREAD_ID })).content, /Only the thread creator/);
+      for (const text of ["!stop", "!queue do this", "hello"]) {
+        assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*user @name/, text);
+      }
+      assert.deepEqual(t.runs, []);
     } finally {
       t.cleanup();
     }
@@ -411,6 +420,34 @@ describe("Permissions in the bridge", () => {
       await t.until(() => t.runs.filter((r) => r.aborted).length === 2);
       assert.deepEqual(t.runs.map((r) => r.aborted), [true, true, false]);
       assert.match((await t.ask(ADMIN, "!stop user <@777777777777777777>")).content, /isn't set up in Teto/);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("lets an admin see and clear a user's queue from inside the user's thread, but not the reverse", async () => {
+    const t = await setup();
+    try {
+      const inThread = { channel_id: THREAD_ID };
+      t.say(USER, "HOLD thread", inThread);
+      t.say(USER, "HOLD main");
+      t.say(ADMIN, "HOLD admin");
+      await t.until(() => t.runs.length === 3);
+      t.say(USER, "!queue thread task", inThread);
+      t.say(USER, "!queue main task");
+      t.say(ADMIN, "!queue admin task");
+
+      const list = await t.ask(ADMIN, `!queue user <@${USER}>`, inThread);
+      for (const part of [`Queued messages from <@${USER}> (2)`, `main task\` in <#${CHANNEL_ID}>`, `thread task\` in <#${THREAD_ID}>`]) assert.ok(list.content.includes(part), part);
+      assert.equal(list.pinged, false);
+      assert.match((await t.ask(USER, `!queue user <@${ADMIN}>`)).content, /^⛔/);
+      assert.match((await t.ask(USER, `!queue user <@${ADMIN}> clear`)).content, /^⛔/);
+
+      assert.match((await t.ask(ADMIN, `!queue user <@${USER}> clear`, inThread)).content, /Cleared 2 queued messages/);
+      assert.match((await t.ask(USER, "!queue list", inThread)).content, /empty/);
+      assert.match((await t.ask(ADMIN, "!queue list")).content, /admin task/);
+      assert.match((await t.ask(ADMIN, `!stop user <@${USER}>`, inThread)).content, /Stopped 2 replies/);
+      assert.equal(t.runs.length, 3, "nothing cleared ever runs");
     } finally {
       t.cleanup();
     }

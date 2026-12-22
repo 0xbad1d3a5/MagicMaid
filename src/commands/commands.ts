@@ -34,7 +34,7 @@ export interface Command {
   /** Also works in the text chat of the voice channel Teto is in. */
   inVoiceChat?: boolean;
   routes: readonly CommandRoute[];
-  pick(args: string, inThread: boolean): Picked;
+  pick(args: string, inThread: boolean, targeted: boolean): Picked;
 }
 
 export interface CommandMatch {
@@ -148,8 +148,8 @@ export function createCommands(host: CommandHost): Command[] {
   const resetSandbox = route("sandbox.reset", (c) => host.resetSandbox(c));
   const queue = {
     send: route("chat.queue", (c) => host.queueMessage(c), { usesQuotedMessage: true }),
-    list: route("chat.queue", (c) => host.manageQueue(c, false)),
-    clear: route("chat.queue", (c) => host.manageQueue(c, true)),
+    list: route("queue.view", (c) => host.manageQueue(c, false)),
+    clear: route("queue.clear", (c) => host.manageQueue(c, true)),
   };
   const jobs = {
     list: route("jobs.view", (c) => host.listJobs(c, c.args.toLowerCase() === "here" ? "here" : "own")),
@@ -183,8 +183,8 @@ export function createCommands(host: CommandHost): Command[] {
   /** `list all` and `all` mean the same thing. */
   const withListAll = (base: Pick<Command, "routes" | "pick">, all: CommandRoute) => ({
     routes: base.routes,
-    pick: (args: string, inThread: boolean): Picked =>
-      /^list\s+all$/i.test(args) ? { route: all, args: "" } : base.pick(args, inThread),
+    pick: (args: string, inThread: boolean, targeted: boolean): Picked =>
+      /^list\s+all$/i.test(args) ? { route: all, args: "" } : base.pick(args, inThread, targeted),
   });
 
   return [
@@ -226,15 +226,17 @@ export function createCommands(host: CommandHost): Command[] {
     },
     {
       names: ["queue"],
+      targetable: true,
       help: {
         section: "chat",
         action: "chat.queue",
         text: "`!queue <msg>` — Run after the current request is fully answered. `!queue list` · `!queue clear`",
       },
       routes: Object.values(queue),
-      pick: (args) => {
-        const word = args.toLowerCase();
+      pick: (args, _inThread, targeted) => {
+        const word = args.toLowerCase() || (targeted ? "list" : "");
         if (word === "list" || word === "clear") return { route: queue[word], args: "" };
+        if (targeted) return { usage: "Usage: `!queue user @name` · `!queue user @name clear`. You can't add to someone else's queue." };
         return { route: queue.send, args };
       },
     },
@@ -393,7 +395,7 @@ export class CommandRegistry {
         args = args.slice(targeted[0].length).trim();
       }
     }
-    const picked = command.pick(args, inThread);
+    const picked = command.pick(args, inThread, targetUserId !== null);
     if (picked === "message") return null;
     if ("usage" in picked) return { command, route: null, usage: picked.usage, args, targetUserId };
     return { command, route: picked.route, usage: null, args: picked.args, targetUserId };
@@ -419,7 +421,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — `user @name` after `!model`, `!stop`, `!instructions`, `!jobs` or `!schedule` acts on that person. `!jobs all` · `!schedule all` · `!restart [full]`"]
+        ? ["", "**Admin** — `user @name` after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` acts on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full]`"]
         : []),
     ].join("\n");
   }

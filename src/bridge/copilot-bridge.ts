@@ -941,11 +941,7 @@ export class CopilotBridge {
     }
     const ownerId = known.entry?.owner_user_id ?? known.gatewayInfo?.ownerId ?? null;
     if (ownerId && !can(this.actorOf(runtime), "thread.use", ownerId)) {
-      void this.safeSendReply(
-        event.channel_id,
-        `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.`,
-        event.id,
-      );
+      this.handleForeignThread(event, runtime, ownerId, botUserId, botRoleIds);
       return;
     }
     const threadEntry =
@@ -963,6 +959,31 @@ export class CopilotBridge {
         },
       );
     this.proceedAfterChannelResolution(event, runtime, botUserId, botRoleIds, threadEntry);
+  }
+
+  /** In someone else's thread, admins can use commands that name a person; everything else is refused. */
+  private handleForeignThread(
+    event: DiscordEventRecord,
+    runtime: UserRuntime,
+    ownerId: string,
+    botUserId?: string | null,
+    botRoleIds?: readonly string[],
+  ): void {
+    const canManage = can(this.actorOf(runtime), "thread.manage");
+    const match = canManage ? this.commands.match(stripBotMention(event.content, botUserId, botRoleIds), true) : null;
+    if (match?.targetUserId) {
+      this.runCommand(match, event, runtime, null, botUserId);
+      return;
+    }
+    void this.safeSendReply(
+      event.channel_id,
+      `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.${
+        canManage ? " Admin commands with `user @name` do work here, e.g. `!queue user @name`." : ""
+      }`,
+      event.id,
+      undefined,
+      false,
+    );
   }
 
   private async resolveChannelAndDispatch(
@@ -983,11 +1004,7 @@ export class CopilotBridge {
           }
           const ownerId = ch.owner_id ?? null;
           if (ownerId && !can(this.actorOf(runtime), "thread.use", ownerId)) {
-            await this.safeSendReply(
-              event.channel_id,
-              `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.`,
-              event.id,
-            );
+            this.handleForeignThread(event, runtime, ownerId, botUserId, botRoleIds);
             return;
           }
           threadEntry = this.threads.ensureThreadSession(
@@ -1277,6 +1294,11 @@ export class CopilotBridge {
       call.threadEntry ? this.threads.runtimes.get(call.threadEntry.thread_id) : call.runtime;
     const laneKeyFor = (call: CommandCall) =>
       call.threadEntry ? laneKeyForThread(call.threadEntry.thread_id) : laneKeyForMain(call.runtime.userId);
+    /** The other person's chat that the command was sent in. */
+    const targetLaneKeyFor = (call: CommandCall) =>
+      this.threads.sessions.has(call.event.channel_id)
+        ? laneKeyForThread(call.event.channel_id)
+        : laneKeyForMain(call.targetUserId);
     const firstWord = (call: CommandCall) => call.args.split(/\s+/)[0];
     const requireScheduler = () => {
       if (!this.scheduler) throw new Error("Scheduler is not enabled on this MagicMaid instance.");
@@ -1357,13 +1379,13 @@ export class CopilotBridge {
         }
         this.enqueueMessage(call.event, call.runtime, call.threadEntry, call.args, true);
       },
-      manageQueue: (call, clear) => this.manageQueuedMessages(call.event, laneOf(call), clear),
+      manageQueue: (call, clear) => this.manageQueuedMessages(call, call.targeted ? this.lanesOf(call.targetUserId) : [laneOf(call)], clear),
 
       listJobs: (call, scope) =>
         this.replyToCommand(
           call,
           requireJobs().describeJobs({
-            currentLaneKey: laneKeyFor(call),
+            currentLaneKey: call.targeted ? targetLaneKeyFor(call) : laneKeyFor(call),
             ownerUserId: scope === "all" ? null : call.targetUserId,
             onlyHere: scope === "here",
           }),
@@ -1479,12 +1501,15 @@ export class CopilotBridge {
     void this.safeSendReply(event.channel_id, reply, event.id);
   }
 
+  /** Someone's main chat and all their threads. */
+  private lanesOf(userId: string): ExecutionLane[] {
+    return [this.userRuntimes.get(userId)!, ...Array.from(this.threads.runtimes.values()).filter((tr) => tr.userId === userId)];
+  }
+
   /** `!stop user @name`: stops every reply in progress for that person, since admins can't enter their threads. */
   private stopEverythingFor(call: CommandCall): void {
-    const lanes: ExecutionLane[] = [this.userRuntimes.get(call.targetUserId)!];
-    for (const tr of this.threads.runtimes.values()) if (tr.userId === call.targetUserId) lanes.push(tr);
     let stopped = 0;
-    for (const lane of lanes) {
+    for (const lane of this.lanesOf(call.targetUserId)) {
       const requestId = lane.activeTurn?.jobRequestId;
       if (!this.interruptActiveTurn(lane)) continue;
       stopped += 1;
@@ -2119,36 +2144,37 @@ export class CopilotBridge {
   }
 
   private async manageQueuedMessages(
-    event: DiscordEventRecord,
-    lane: ExecutionLane | undefined,
+    call: CommandCall,
+    lanes: Array<ExecutionLane | undefined>,
     clear: boolean,
   ): Promise<void> {
+    const { event, targeted } = call;
+    const whose = targeted ? ` from <@${call.targetUserId}>` : "";
     const isPendingQueued = (item: QueueItem): item is Extract<QueueItem, { kind: "prompt" }> =>
-      item.kind === "prompt" && item.queueMode === "queued" && item.event.channel_id === event.channel_id;
-    const pending = lane ? [...(lane.deferred ?? []), ...lane.queue].filter(isPendingQueued) : [];
-    if (!lane || !pending.length) {
-      await this.safeSendReply(event.channel_id, "Your queue is empty in this chat.", event.id);
+      item.kind === "prompt" && item.queueMode === "queued" && (targeted || item.event.channel_id === event.channel_id);
+    const pending = lanes.flatMap((lane) => [...(lane?.deferred ?? []), ...(lane?.queue ?? [])].filter(isPendingQueued));
+    if (!pending.length) {
+      await this.replyToCommand(call, targeted ? `No queued messages${whose}.` : "Your queue is empty in this chat.");
       return;
     }
     if (clear) {
       const remove = new Set<QueueItem>(pending);
-      lane.queue = lane.queue.filter((item) => !remove.has(item));
-      if (lane.deferred) lane.deferred = lane.deferred.filter((item) => !remove.has(item));
-      await this.safeSendReply(
-        event.channel_id,
-        `Cleared ${pending.length} queued message${pending.length === 1 ? "" : "s"}.`,
-        event.id,
-      );
+      for (const lane of lanes) {
+        if (!lane) continue;
+        lane.queue = lane.queue.filter((item) => !remove.has(item));
+        if (lane.deferred) lane.deferred = lane.deferred.filter((item) => !remove.has(item));
+      }
+      await this.replyToCommand(call, `Cleared ${pending.length} queued message${pending.length === 1 ? "" : "s"}${whose}.`);
       return;
     }
     const lines = pending.map((item, i) => {
       const text = item.cleanedText || item.event.attachments.map((a) => a.filename).join(", ");
       const preview = redactToken(text, this.tokenProvider?.()).replace(/\s+/g, " ").replace(/`/g, "'");
       const waiting = this.isPromptBlocked(item) ? " *(waits for the current request to finish)*" : "";
-      return `${i + 1}. \`${preview.length > 100 ? preview.slice(0, 99) + "…" : preview}\`${waiting}`;
+      const where = targeted ? ` in <#${item.event.channel_id}>` : "";
+      return `${i + 1}. \`${preview.length > 100 ? preview.slice(0, 99) + "…" : preview}\`${where}${waiting}`;
     });
-    const content = `**Queued messages (${pending.length})**\n${lines.join("\n")}`;
-    await this.postFinalChunks(event.channel_id, event.id, null, splitDiscordMessage(content, MAX_MESSAGE_LENGTH));
+    await this.replyToCommand(call, `**Queued messages${whose} (${pending.length})**\n${lines.join("\n")}`);
   }
 
   private dropQueuedPrompts(lane: ExecutionLane): number {
