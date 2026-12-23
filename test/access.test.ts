@@ -413,7 +413,7 @@ describe("Permissions in the bridge", () => {
         `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Please hold off on new requests until it's done. Cancels at <t:1800000000:t> if chats are still busy`,
         `⚠️ **Full restart cancelled**\n${reasonLine}\n-# Chats stayed busy`,
         `✅ **Full restart done**\n${reasonLine}\n-# Messages sent around <now> may be lost`,
-        "✅ **Teto restarted**\n-# Messages sent around <now> may be lost",
+        "✅ **Teto quick restarted**\n-# Messages sent around <now> may be lost",
         `🔌 **Teto is back online** · ${everyone}\n-# Offline for about 9 hours, since <t:${Math.floor(since / 1000)}:f>. If a message didn't get an answer, please send it again`,
       ]);
     } finally {

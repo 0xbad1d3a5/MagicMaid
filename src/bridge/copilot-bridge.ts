@@ -1627,7 +1627,7 @@ export class CopilotBridge {
       title = "⚠️ **Full restart cancelled**";
       details = news.cause;
     } else {
-      title = news.mode === "full" ? "✅ **Full restart done**" : "✅ **Teto restarted**";
+      title = news.mode === "full" ? "✅ **Full restart done**" : "✅ **Teto quick restarted**";
       details = `Messages sent around ${time(Date.now(), "T")} may be lost`;
     }
     // The invisible space after "@" keeps a reason from pinging anyone.
