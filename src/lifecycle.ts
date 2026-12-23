@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -30,6 +30,8 @@ export type RestartMode = "quick" | "full";
 interface Handover {
   key?: string;
   managerUrl?: string;
+  /** Fingerprint of the code the manager was started with. */
+  managerCode?: string;
   /** Messages that were still queued. */
   queues?: unknown;
   /** A full restart that was still waiting for chats to finish. */
@@ -215,6 +217,21 @@ function logSize(name: string): number {
   }
 }
 
+/** Fingerprint of a script and every project file it loads. */
+export function codeFingerprint(script: string): string {
+  const contents = new Map<string, string>();
+  const visit = (file: string): void => {
+    if (contents.has(file)) return;
+    const code = readFileSync(file, "utf8");
+    contents.set(file, code);
+    for (const [, target] of code.matchAll(/^(?:import|export)\b[^;]*?"(\.{1,2}\/[^"]+)"/gm)) visit(path.resolve(path.dirname(file), target));
+  };
+  visit(path.resolve(script));
+  const hash = createHash("sha256");
+  for (const file of [...contents.keys()].sort()) hash.update(`${path.basename(file)}\0${contents.get(file)}\0`);
+  return hash.digest("hex");
+}
+
 async function startManager(token: string): Promise<string> {
   const child = spawnDetached(resolveDistEntrypoint("acp-daemon.js"), "acp-daemon-stderr.log", process.env, true);
   child.send({ token });
@@ -325,6 +342,8 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
 
   let link: ManagerLink | null = null;
   let manager: MainServices["manager"] = null;
+  const managerScript = resolveDistEntrypoint("acp-daemon.js");
+  const managerCode = handover?.managerUrl ? handover.managerCode : usesManager ? codeFingerprint(managerScript) : undefined;
   if (usesManager) {
     const token = tokens.issueService("manager");
     const url = handover?.managerUrl ?? (await startManager(token));
@@ -362,7 +381,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
       link?.close();
       const next: Handover = {
         queues: server.takeQueues(),
-        ...(mode === "quick" ? { key: key.toString("base64"), managerUrl: manager?.url } : {}),
+        ...(mode === "quick" ? { key: key.toString("base64"), managerUrl: manager?.url, managerCode } : {}),
         ...(mode === "quick" && fullRestart ? { fullRestart } : {}),
         restarted: { mode, ...request },
       };
@@ -432,7 +451,12 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
       }
       // Leaves time for this answer to be delivered first.
       setTimeout(() => void switchTo(child, "quick", request), 2_000);
-      return { message: "Restarting now. Replies in progress continue, and queued messages are kept." };
+      const outdated = usesManager && managerCode !== codeFingerprint(managerScript);
+      return {
+        message:
+          "Restarting now. Replies in progress continue, and queued messages are kept." +
+          (outdated ? "\n⚠️ The ACP daemon still runs older code. Use `!restart full` to update it." : ""),
+      };
     },
   };
 

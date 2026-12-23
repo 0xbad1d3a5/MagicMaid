@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import { watchDowntime } from "../dist/downtime.js";
+import { codeFingerprint } from "../dist/lifecycle.js";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures-main.mjs", import.meta.url));
 
@@ -96,7 +97,8 @@ describe("Teto lifecycle", () => {
     try {
       assert.equal((await fetch(`${teto.first.managerUrl}/health`)).status, 401);
 
-      await teto.get("/restart?mode=quick");
+      const upToDate = { message: "Restarting now. Replies in progress continue, and queued messages are kept." };
+      assert.deepEqual(await teto.get("/restart?mode=quick"), upToDate);
       const second = await teto.replaced(teto.first);
       assert.deepEqual([second.manager, second.key], [teto.first.manager, teto.first.key]);
       assert.deepEqual(second.queues, [`${teto.first.pid} paused=true`], "queued messages move to the new process");
@@ -112,7 +114,7 @@ describe("Teto lifecycle", () => {
 
       // A queued full restart waits for busy chats, also across a quick restart.
       writeFileSync(path.join(teto.dir, "BUSY"), "");
-      await teto.get("/restart?mode=quick");
+      assert.deepEqual(await teto.get("/restart?mode=quick"), upToDate, "the next process still knows the manager's code");
       const toCancel = await teto.replaced(second);
       await teto.get("/restart?mode=full&reason=broken");
       writeFileSync(path.join(teto.dir, "BROKEN"), "");
@@ -158,6 +160,26 @@ describe("Teto lifecycle", () => {
       assert.throws(teto.crashLog, /ENOENT/, "planned restarts aren't crashes");
     } finally {
       teto.cleanup();
+    }
+  });
+
+  it("fingerprints a script together with everything it loads", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "teto-fingerprint-"));
+    try {
+      mkdirSync(path.join(dir, "sub"));
+      const write = (file: string, code: string) => writeFileSync(path.join(dir, file), code);
+      write("main.js", 'import fs from "node:fs";\nimport {\n  a,\n} from "./sub/a.js";\n');
+      write("sub/a.js", 'export * from "../b.js";\nexport const a = 1;\n');
+      write("b.js", 'import "./main.js";\n');
+      write("other.js", "");
+      const current = () => codeFingerprint(path.join(dir, "main.js"));
+      const before = current();
+      write("other.js", "changed");
+      assert.equal(current(), before);
+      write("b.js", 'import "./main.js";\nexport const b = 2;\n');
+      assert.notEqual(current(), before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
