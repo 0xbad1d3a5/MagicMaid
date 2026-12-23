@@ -222,6 +222,7 @@ export class CopilotBridge {
   private readonly jobs: JobManager | null;
   private readonly chatTokens: ChatTokens | null;
   private lifecycle: TetoLifecycle | null = null;
+  private modelIcons: (() => ReadonlyMap<string, string>) | null = null;
   private readonly commands: CommandRegistry;
   private readonly instructionStore: InstructionStore | null;
   private readonly instructions: InstructionsController | null;
@@ -325,6 +326,7 @@ export class CopilotBridge {
 
     this.modelController = new ModelController({
       config: this.config,
+      modelIcons: () => this.modelIcons?.(),
       tokenProvider: this.tokenProvider,
       clearCopilotCaches: () => {
         if (options.copilotCacheDir !== null) clearCopilotCliCaches(options.copilotCacheDir);
@@ -1596,6 +1598,10 @@ export class CopilotBridge {
 
   attachVision(visionRelay: VisionRelayManager): void {
     this.voiceCoordinator.attachVision(visionRelay);
+  }
+
+  attachModelIcons(icons: () => ReadonlyMap<string, string>): void {
+    this.modelIcons = icons;
   }
 
   attachLifecycle(lifecycle: TetoLifecycle): void {

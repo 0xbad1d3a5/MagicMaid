@@ -541,6 +541,8 @@ export async function startDiscordHttpServer(
       bannerTextFilePath: config.copilotBridge.nukeBannerTextFilePath ?? null,
       onLog: log,
     });
+    const dashboard = statusDashboard;
+    copilotBridge.attachModelIcons(() => dashboard.modelIcons);
   }
 
   const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor, laneKey: string): Promise<void> => {

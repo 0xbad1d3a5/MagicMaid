@@ -276,6 +276,8 @@ export interface CopilotModel {
   type: string;
   /** Listed in Copilot's model picker (what `!model` can switch to). */
   picker: boolean;
+  /** Reasoning efforts the model supports. */
+  efforts?: string[];
 }
 
 /** Every model Copilot's API offers this account; null when they couldn't be listed. */

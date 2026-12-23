@@ -319,8 +319,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         modelsProvider: async () => {
           modelCalls++;
           return [
-            { id: "claude-opus-5.5", type: "chat", picker: true },
-            { id: "grok-4.7", type: "chat", picker: true },
+            { id: "claude-opus-5.5", type: "chat", picker: true, efforts: ["max", "low"] },
+            { id: "grok-4.7", type: "chat", picker: true, efforts: ["none", "low"] },
             { id: "gpt-4o", type: "chat", picker: false },
             { id: "gpt-image-2.5-flare", type: "image", picker: false },
           ];
@@ -448,7 +448,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(embeds[2].title, "Available Models (4)");
       assert.equal(
         embeds[2].description,
-        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**Model options**\n`!model <name> [reasoning] [context]`\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n-# Some models don't have all of these\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
       const quotaCard = embeds[3];
       assert.equal(quotaCard.title, "Usage & Quota");
@@ -1076,5 +1076,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     assert.ok(grouped.some((l) => l.includes("**Gemini:**") && l.includes("**`gemini-4-neon`**")));
     assert.ok(grouped.some((l) => l.includes("**Claude:**") && l.includes("`claude-opus-5.5`")));
     assert.ok(grouped.some((l) => l.includes("**OpenAI:**") && l.includes("`gpt-6.3-astra`")));
+    const icons = new Map([["co_openai", "<:co_openai:1>"]]);
+    assert.deepEqual(formatAvailableModelsList(["gpt-6.3-astra", "grok-4.7"], null, icons).slice(1), [
+      "- <:co_openai:1> **OpenAI:** `gpt-6.3-astra`",
+      "- **xAI:** `grok-4.7`",
+    ]);
   });
 });

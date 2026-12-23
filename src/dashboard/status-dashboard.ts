@@ -3,7 +3,8 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { z } from "zod";
 import type { PersistedThreadSession } from "../bridge/bridge-store.js";
-import { formatAvailableModelsList } from "../bridge/bridge-models.js";
+import { formatAvailableModelsList, formatModelOptions } from "../bridge/bridge-models.js";
+import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../config.js";
 import { atomicWriteFileSync } from "../fs-utils.js";
 import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
 import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
@@ -146,7 +147,7 @@ const MODEL_TYPE_LABELS: Record<string, string> = {
   decisions: "Decisions",
 };
 
-function buildModelsCard(models: readonly CopilotModel[] | null): DiscordEmbed {
+function buildModelsCard(models: readonly CopilotModel[] | null, icons: ReadonlyMap<string, string>): DiscordEmbed {
   if (!models || models.length === 0) {
     return {
       title: "Available Models",
@@ -155,8 +156,9 @@ function buildModelsCard(models: readonly CopilotModel[] | null): DiscordEmbed {
     };
   }
   const unique = [...new Map(models.map((m) => [m.id.toLowerCase(), m])).values()];
-  const pickerModels = unique.filter((m) => m.picker && m.type === "chat").map((m) => m.id);
-  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels, null);
+  const pickerModels = unique.filter((m) => m.picker && m.type === "chat");
+  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels.map((m) => m.id), null, icons);
+  const efforts = VALID_REASONING_EFFORTS.filter((effort) => pickerModels.some((m) => m.efforts?.includes(effort)));
   const apiOnly = new Map<string, string[]>();
   for (const m of unique) {
     if (m.picker && m.type === "chat") continue;
@@ -164,7 +166,10 @@ function buildModelsCard(models: readonly CopilotModel[] | null): DiscordEmbed {
     apiOnly.set(label, [...(apiOnly.get(label) ?? []), `\`${m.id}\``]);
   }
   const lines: string[] = [];
-  if (pickerGroups.length > 0) lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
+  if (pickerGroups.length > 0) {
+    lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
+    lines.push(...formatModelOptions("Model options", efforts, VALID_CONTEXT_TIERS), "-# Some models don't have all of these");
+  }
   if (apiOnly.size > 0) {
     const count = unique.length - pickerModels.length;
     lines.push(`**API only (${count})**`, ...[...apiOnly].map(([label, ids]) => `- **${label}:** ${ids.join(" · ")}`));
@@ -515,6 +520,10 @@ export class StatusDashboard {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+  }
+
+  get modelIcons(): ReadonlyMap<string, string> {
+    return this.modelEmojiMap;
   }
 
   async syncModelEmojis(): Promise<void> {
@@ -1031,7 +1040,7 @@ export class StatusDashboard {
       },
     ];
 
-    embeds.push(buildModelsCard(models));
+    embeds.push(buildModelsCard(models, this.modelEmojiMap));
 
     embeds.push({
       title: "Usage & Quota",

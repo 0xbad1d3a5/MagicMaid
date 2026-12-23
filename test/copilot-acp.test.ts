@@ -704,6 +704,16 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.ok(afterModelReply.includes(`PID=${firstPid}`));
         assert.ok(afterModelReply.includes("MODEL=claude-opus-5.5/xhigh/long_context"));
 
+        // Bare !model shows company icons and the options this model reports, not every option Teto knows
+        bridge.attachModelIcons(() => new Map([["co_claude", "<:co_claude:1>"]]));
+        bridge.handleEvent(makeEvent("710000000000000007", `<@${BOT_ID}> !model`), BOT_ID);
+        const picker = sent[sent.length - 1].content;
+        assert.match(picker, /- <:co_claude:1> \*\*Claude:\*\* `claude-sonnet-5\.5`/);
+        assert.match(
+          picker,
+          /\*\*Options for `claude-opus-5\.5`\*\*\n`!model <name> \[reasoning\] \[context\]`\n- \*\*Reasoning:\*\* `low` · `medium` · `high` · `xhigh`\n- \*\*Context:\*\* `default` · `long_context`\n/,
+        );
+
         // 4. Live !reset opens a brand-new session on the SAME warm PID & re-applies active model/effort/context
         bridge.handleEvent(makeEvent("710000000000000005", `<@${BOT_ID}> !reset`), BOT_ID);
         await bridge.waitForIdle();

@@ -161,15 +161,39 @@ export interface ModelControllerDeps {
   ): Promise<string | null>;
   editMessage(channelId: string, messageId: string, content: string): Promise<boolean>;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
+  /** Company icons by emoji name, once Discord has them. */
+  modelIcons?(): ReadonlyMap<string, string> | undefined;
   log(message: string): void;
+}
+
+const PROVIDER_ICONS: Record<string, string> = {
+  Gemini: "co_gemini",
+  Claude: "co_claude",
+  OpenAI: "co_openai",
+  Microsoft: "co_mai",
+  xAI: "co_grok",
+  Other: "co_unknown",
+};
+
+/** What can follow the model name in `!model`. */
+export function formatModelOptions(title: string, efforts: readonly string[], contextTiers: readonly string[]): string[] {
+  const list = (values: readonly string[]) => values.map((v) => `\`${v}\``).join(" · ");
+  return [
+    `**${title}**`,
+    "`!model <name> [reasoning] [context]`",
+    ...(efforts.length > 0 ? [`- **Reasoning:** ${list(efforts)}`] : []),
+    ...(contextTiers.length > 0 ? [`- **Context:** ${list(contextTiers)}`] : []),
+  ];
 }
 
 /**
  * Groups an ACP available-models list cleanly by provider for Discord `!model` output.
+ * `icons` maps emoji names to Discord emoji.
  */
 export function formatAvailableModelsList(
   catalog: readonly string[],
   activeModel?: string | null,
+  icons?: ReadonlyMap<string, string>,
 ): string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -211,7 +235,8 @@ export function formatAvailableModelsList(
   const lines: string[] = [`**Available Models (${unique.length})**`];
   for (const [group, items] of buckets.entries()) {
     if (items.length === 0) continue;
-    lines.push(`- **${group}:** ${items.join(" · ")}`);
+    const icon = icons?.get(PROVIDER_ICONS[group]);
+    lines.push(`- ${icon ? `${icon} ` : ""}**${group}:** ${items.join(" · ")}`);
   }
   return lines;
 }
@@ -286,6 +311,18 @@ export class ModelController {
     return [];
   }
 
+  /** The options Copilot offers for this chat's model, or all of them when its process hasn't said. */
+  private getModelOptions(runtime: UserRuntime, threadEntry: PersistedThreadSession | null, model: string | null) {
+    const acp = threadEntry ? this.deps.threadRuntimes.get(threadEntry.thread_id)?.acpClient : runtime.acpClient;
+    const reported = acp?.currentConfigOptions ?? [];
+    const values = (id: string) =>
+      (reported.find((o) => o.id === id)?.options ?? []).map((o) => (typeof o === "string" ? o : o.value));
+    const known = model !== null && reported.some((o) => o.id === "model" && o.currentValue === model);
+    return known
+      ? { known, efforts: values("reasoning_effort"), contextTiers: values("contextTier") }
+      : { known, efforts: VALID_REASONING_EFFORTS, contextTiers: VALID_CONTEXT_TIERS };
+  }
+
   handleModelCommand(
     event: DiscordEventRecord,
     runtime: UserRuntime,
@@ -306,13 +343,16 @@ export class ModelController {
         `- Context tier: \`${current.contextTier ?? "CLI default"}\``,
       ];
       const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
-      const modelLines = formatAvailableModelsList(catalog, current.model);
+      const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelIcons?.());
       if (modelLines.length > 0) {
         lines.push("", ...modelLines);
       }
+      const options = this.getModelOptions(runtime, threadEntry, current.model);
       lines.push(
         "",
-        `Usage: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\``,
+        ...formatModelOptions(options.known ? `Options for \`${current.model}\`` : "Options", options.efforts, options.contextTiers),
+        "",
+        "`!model reset` · `!model refresh`",
       );
       reply(lines.join("\n").slice(0, 2000));
       return;
@@ -696,7 +736,7 @@ export class ModelController {
 
     const notRun =
       actionKind === "nuke" ? "`!nuke` was **not** run (channel untouched)" : "nothing was run";
-    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null);
+    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null, this.deps.modelIcons?.());
     const text = [
       `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}**, so ${notRun}.`,
       "- Copilot isn't offering this model to this account right now (policy change or retirement).",
@@ -807,7 +847,7 @@ export class ModelController {
       lines.push(`- ⚠️ Also set to unavailable models: ${stale.join(" · ")}`);
     }
 
-    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model));
+    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model, this.deps.modelIcons?.()));
     await this.replaceStatusMessage(event.channel_id, event.id, statusMessageId, lines.join("\n"));
   }
 
