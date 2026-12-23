@@ -106,14 +106,19 @@ export class ChatCommands {
 
   private createHost(): CommandHost {
     const { outbox, chats, threads } = this.deps;
-    const openChat = (call: CommandCall) => chats.ifOpen(call.person.userId, call.threadEntry);
-    const laneKeyFor = (call: CommandCall) =>
-      call.threadEntry ? laneKeyForThread(call.threadEntry.thread_id) : laneKeyForMain(call.person.userId);
-    /** The other person's chat that the command was sent in. */
-    const targetLaneKeyFor = (call: CommandCall) =>
-      threads.sessions.has(call.event.channel_id)
-        ? laneKeyForThread(call.event.channel_id)
-        : laneKeyForMain(call.targetUserId);
+    /** The thread a command is about. Naming someone inside their own thread means that thread. */
+    const threadOf = (call: CommandCall): PersistedThreadSession | null => {
+      if (!call.targeted) return call.threadEntry;
+      const here = threads.sessions.get(call.event.channel_id);
+      return here?.owner_user_id === call.targetUserId ? here : null;
+    };
+    const openChat = (call: CommandCall) => chats.ifOpen(call.targetUserId, threadOf(call));
+    const laneKeyFor = (call: CommandCall) => {
+      const thread = threadOf(call);
+      return thread ? laneKeyForThread(thread.thread_id) : laneKeyForMain(call.targetUserId);
+    };
+    /** Naming someone outside their threads can be about all their chats. */
+    const isAboutAllChats = (call: CommandCall) => call.targeted && !threadOf(call);
     const firstWord = (call: CommandCall) => call.args.split(/\s+/)[0];
     const requireScheduler = () => {
       const scheduler = this.deps.scheduler();
@@ -140,12 +145,11 @@ export class ChatCommands {
 
       model: (call) => {
         const { person } = chats.main(call.targetUserId);
-        const here = threads.sessions.get(call.event.channel_id);
-        const theirs = here?.owner_user_id === person.userId ? here : null;
-        const label = call.targeted ? `👤 <@${person.userId}>'s ${theirs ? "thread" : "main chat"}\n` : "";
+        const thread = threadOf(call);
+        const label = call.targeted ? `👤 <@${person.userId}>'s ${thread ? "thread" : "main chat"}\n` : "";
         this.deps.models.handleModelCommand(
           call.event,
-          { person, thread: call.targeted ? theirs : call.threadEntry },
+          { person, thread },
           call.args,
           (text) => void this.reply(call, `${label}${text}`),
         );
@@ -157,7 +161,8 @@ export class ChatCommands {
         await instructions.handle(call, action, (text, files) => this.reply(call, text, files));
       },
 
-      stop: (call) => (call.targeted ? this.stopEverythingFor(call) : this.stopChat(call, openChat(call), laneKeyFor(call))),
+      stop: (call) =>
+        isAboutAllChats(call) ? this.stopEverythingFor(call) : this.stopChat(call, openChat(call), threadOf(call), laneKeyFor(call)),
 
       reset: (call) => {
         const { event, person, threadEntry } = call;
@@ -190,13 +195,13 @@ export class ChatCommands {
         }
         this.sendMessage(call.event, call.person, call.threadEntry, call.args, true);
       },
-      manageQueue: (call, clear) => this.manageQueue(call, call.targeted ? chats.of(call.targetUserId) : [openChat(call)], clear),
+      manageQueue: (call, clear) => this.manageQueue(call, isAboutAllChats(call) ? chats.of(call.targetUserId) : [openChat(call)], clear),
 
       listJobs: (call, scope) =>
         this.reply(
           call,
           requireJobs().describeJobs({
-            currentLaneKey: call.targeted ? targetLaneKeyFor(call) : laneKeyFor(call),
+            currentLaneKey: laneKeyFor(call),
             ownerUserId: scope === "all" ? null : call.targetUserId,
             onlyHere: scope === "here",
           }),
@@ -290,10 +295,10 @@ export class ChatCommands {
     };
   }
 
-  private stopChat(call: CommandCall, chat: Chat | undefined, laneKey: string): void {
-    const { event, threadEntry } = call;
+  private stopChat(call: CommandCall, chat: Chat | undefined, thread: PersistedThreadSession | null, laneKey: string): void {
+    const { event } = call;
     const jobs = this.deps.jobs();
-    if (!threadEntry) this.deps.voice.stopSpeaking(event.guild_id);
+    if (!thread) this.deps.voice.stopSpeaking(event.guild_id);
     const activeRequestId = chat?.activeTurn?.jobRequestId ?? null;
     const runningNote = (ids: string[] | undefined) =>
       ids && ids.length > 0
@@ -308,14 +313,14 @@ export class ChatCommands {
       const cancelled = target ? jobs?.cancelRequest(target.id, "Stopped with !stop.") : null;
       reply = cancelled
         ? `⏹ Stopped waiting on that request.${runningNote(cancelled.runningJobIds)}`
-        : threadEntry
+        : thread
           ? "Nothing is currently running in this thread."
           : "Nothing is currently running.";
     }
     void this.deps.outbox.send(event.channel_id, reply, event.id);
   }
 
-  /** `!stop @name`: stops every reply in progress for that person, since admins can't enter their threads. */
+  /** `!stop @name` outside that person's threads: stops every reply they have in progress. */
   private stopEverythingFor(call: CommandCall): void {
     let stopped = 0;
     for (const chat of this.deps.chats.of(call.targetUserId)) {

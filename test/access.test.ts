@@ -513,16 +513,25 @@ describe("Permissions in the bridge", () => {
       t.say(USER, "!queue main task");
       t.say(ADMIN, "!queue admin task");
 
-      const list = await t.ask(ADMIN, `!queue user <@${USER}>`, inThread);
+      const here = await t.ask(ADMIN, `!queue <@${USER}>`, inThread);
+      assert.match(here.content, /\(1\)\*\*\n1\. `thread task`/, "inside their thread it's only about that thread");
+      const list = await t.ask(ADMIN, `!queue user <@${USER}>`);
       for (const part of [`Queued messages from <@${USER}> (2)`, `main task\` in <#${CHANNEL_ID}>`, `thread task\` in <#${THREAD_ID}>`]) assert.ok(list.content.includes(part), part);
       assert.equal(list.pinged, false);
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}>`)).content, /^⛔/);
       assert.match((await t.ask(USER, `!queue user <@${ADMIN}> clear`)).content, /^⛔/);
 
-      assert.match((await t.ask(ADMIN, `!queue <@${USER}> clear`, inThread)).content, /Cleared 2 queued messages/);
+      assert.match((await t.ask(ADMIN, `!queue <@${USER}> clear`, inThread)).content, /Cleared 1 queued message /);
       assert.match((await t.ask(USER, "!queue list", inThread)).content, /empty/);
+      assert.match((await t.ask(USER, "!queue list")).content, /main task/);
+      assert.match((await t.ask(ADMIN, `!queue <@${USER}> clear`)).content, /Cleared 1 queued message /);
       assert.match((await t.ask(ADMIN, "!queue list")).content, /admin task/);
-      assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /Stopped 2 replies/);
+      const holds = (text: string) => t.runs.find((r) => r.prompt.includes(text))!;
+      assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /^⏹ Stopped\./);
+      await t.until(() => holds("HOLD thread").aborted);
+      assert.equal(holds("HOLD main").aborted, false);
+      assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /Nothing is currently running in this thread/);
+      assert.match((await t.ask(ADMIN, `!stop <@${USER}>`)).content, /Stopped 1 reply/);
       assert.equal(t.runs.length, 3, "nothing cleared ever runs");
     } finally {
       t.cleanup();
