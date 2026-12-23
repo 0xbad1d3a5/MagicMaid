@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { resolvePythonExecutable, resolvePythonHelperPath } from "../paths.js";
-import { DockerSandbox } from "../bridge/docker-sandbox.js";
-import type { RolePermissionProfile } from "../bridge/bridge-roles.js";
+import { resolvePythonExecutable, resolvePythonHelperPath } from "../core/paths.js";
+import { DockerSandbox } from "../sandbox/docker-sandbox.js";
+import type { RolePermissionProfile } from "../access/roles.js";
 import type { ScheduledTask } from "./scheduler.js";
 import {
   automationFor, parseReview, reviewInstructions, SCHEDULE_NO_REPLY, type Observation, type Program, type ScheduledRun,

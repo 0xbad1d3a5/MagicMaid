@@ -13,8 +13,8 @@ import {
   runToolCall,
   type JobsApiClient,
 } from "./jobs/job-tools.js";
-import { digestInstructions, formatInstructions, readInstructionsFile } from "./bridge/bridge-instructions.js";
-import { atomicWriteFileSync } from "./fs-utils.js";
+import { digestInstructions, formatInstructions, readInstructionsFile } from "./bridge/instructions.js";
+import { atomicWriteFileSync } from "./core/fs-utils.js";
 
 const jobIdSchema = z.string().trim().regex(/^j[a-z0-9]{5,16}$/, "Job IDs look like 'jab12cd'.");
 

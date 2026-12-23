@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import { resolvePythonExecutable, resolvePythonHelperPath } from "../paths.js";
+import { resolvePythonExecutable, resolvePythonHelperPath } from "../core/paths.js";
 
 const execFileAsync = promisify(execFile);
 

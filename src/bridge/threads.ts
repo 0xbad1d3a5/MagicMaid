@@ -1,6 +1,6 @@
 import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
-import type { CopilotBridgeConfig } from "../config.js";
-import { DiscordApiError } from "../discord/discord.js";
+import type { CopilotBridgeConfig } from "../core/config.js";
+import { DiscordApiError } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
 import {
@@ -12,8 +12,8 @@ import {
   type ExecutionLane,
   type ThreadRuntime,
   type UserRuntime,
-} from "./bridge-helpers.js";
-import type { BridgeStore, PersistedThreadSession } from "./bridge-store.js";
+} from "./helpers.js";
+import type { BridgeStore, PersistedThreadSession } from "./store.js";
 
 export interface ThreadControllerDeps {
   readonly config: CopilotBridgeConfig;

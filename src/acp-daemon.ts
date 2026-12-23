@@ -15,8 +15,8 @@ import type {
 } from "./acp/acp-daemon-protocol.js";
 import { bearerToken, sameSecret } from "./access/chat-tokens.js";
 import { isLocalRequest } from "./access/local-api.js";
-import { loadConfig, redactToken } from "./config.js";
-import { crash, installCrashLog, listenWhenFree, receiveFromParent } from "./lifecycle.js";
+import { loadConfig, redactToken } from "./core/config.js";
+import { crash, installCrashLog, listenWhenFree, receiveFromParent } from "./service/lifecycle.js";
 import {
   CopilotAcpClient,
   type AcpImageAttachment,

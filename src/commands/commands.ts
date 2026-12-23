@@ -1,6 +1,6 @@
 import type { DiscordEventRecord } from "../discord/events.js";
-import type { UserRuntime } from "../bridge/bridge-helpers.js";
-import type { PersistedThreadSession } from "../bridge/bridge-store.js";
+import type { UserRuntime } from "../bridge/helpers.js";
+import type { PersistedThreadSession } from "../bridge/store.js";
 import { can, type Action, type Actor, type Operation } from "../access/policy.js";
 
 export interface CommandCall {

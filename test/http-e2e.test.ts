@@ -8,7 +8,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { DiscordMcpConfig } from "../dist/config.js";
+import type { DiscordMcpConfig } from "../dist/core/config.js";
 import { GATEWAY_OP } from "../dist/discord/gateway.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { startDiscordHttpServer, type RunningDiscordHttpServer } from "../dist/http.js";

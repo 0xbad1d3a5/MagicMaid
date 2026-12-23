@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { getProjectRoot } from "./paths.js";
+import { getProjectRoot } from "../core/paths.js";
 
 type FileState = "ok" | "missing" | "mismatch";
 

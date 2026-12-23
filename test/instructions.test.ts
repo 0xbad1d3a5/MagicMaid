@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import type { AcpClientLike, AcpWorkerSpec } from "../dist/acp/acp-daemon-protocol.js";
 import { buildCopilotAcpArgs } from "../dist/acp/copilot-acp.js";
-import { MAX_INSTRUCTIONS_BYTES } from "../dist/bridge/bridge-instructions.js";
+import { MAX_INSTRUCTIONS_BYTES } from "../dist/bridge/instructions.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
-import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS, type ContextTier, type ReasoningEffort } from "../config.js";
-import { atomicWriteFileSync } from "../fs-utils.js";
+import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS, type ContextTier, type ReasoningEffort } from "../core/config.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 
 export interface ModelOptions {
   efforts: ReasoningEffort[];

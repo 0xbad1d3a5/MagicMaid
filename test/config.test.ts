@@ -12,13 +12,13 @@ import {
   loadConfig,
   parseEnvFile,
   redactToken,
-} from "../dist/config.js";
+} from "../dist/core/config.js";
 import {
   getProjectRoot,
   resolveAssetsPath,
   resolveDistEntrypoint,
   resolvePythonHelperPath,
-} from "../dist/paths.js";
+} from "../dist/core/paths.js";
 
 describe("parseEnvFile", () => {
   it("parses comments, quotes, export prefix, inline comments, and CRLF", () => {

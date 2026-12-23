@@ -2,8 +2,8 @@ import { can, type Actor } from "../access/policy.js";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { Cron } from "croner";
-import type { UserRole } from "../config.js";
-import { atomicWriteFileSync } from "../fs-utils.js";
+import type { UserRole } from "../core/config.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 import {
   automationFor, automationMode, automationSchema, recordRun, reviewDue,
   type Automation, type RunMetric, type ScheduledRun,

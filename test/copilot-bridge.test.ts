@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { CopilotBridgeConfig } from "../dist/config.js";
+import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
-import { extractRecentSessionContext } from "../dist/bridge/bridge-ask.js";
+import { extractRecentSessionContext } from "../dist/bridge/ask.js";
 import {
   buildSanitizedChildEnv,
   formatFairNukeTranscript,
@@ -16,7 +16,7 @@ import {
   type NukeSnapshotMessage,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
-import { createTestBridge, until, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
+import { createTestBridge, until, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";

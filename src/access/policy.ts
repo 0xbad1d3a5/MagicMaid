@@ -1,4 +1,4 @@
-import type { UserRole } from "../config.js";
+import type { UserRole } from "../core/config.js";
 
 /**
  * - `own`: only the owner of the chat or item
@@ -11,7 +11,7 @@ export type Rule = "own" | "own+admin" | "shared" | "admin";
 /**
  * Who may do what with Teto. Every command, voice action, reaction and API route names one of these
  * actions, and there are no other role checks. What a user's *model* can touch is separate: the sandbox
- * container and Copilot's tool flags limit that (see bridge-roles.ts).
+ * container and Copilot's tool flags limit that (see roles.ts).
  */
 export const POLICY = {
   "help.view": "shared",

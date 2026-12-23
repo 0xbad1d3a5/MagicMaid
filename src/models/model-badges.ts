@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { shortenModelName } from "../bridge/bridge-models.js";
-import type { DiscordApplicationEmoji } from "../discord/discord.js";
-import { atomicWriteFileSync } from "../fs-utils.js";
-import { resolveAssetsPath } from "../paths.js";
+import { shortenModelName } from "./model-controller.js";
+import type { DiscordApplicationEmoji } from "../discord/rest-client.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
+import { resolveAssetsPath } from "../core/paths.js";
 
 export interface ModelEmojiDiscordClient {
   listApplicationEmojis?: (applicationId: string) => Promise<DiscordApplicationEmoji[]>;

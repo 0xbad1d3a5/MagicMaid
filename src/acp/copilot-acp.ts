@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { redactToken, type ContextTier, type ReasoningEffort } from "../config.js";
+import { redactToken, type ContextTier, type ReasoningEffort } from "../core/config.js";
 import {
   pruneSessionEventsIfNeeded,
   resolveCopilotSessionStateDir,

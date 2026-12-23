@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { runMain } from "../dist/lifecycle.js";
+import { runMain } from "../../dist/service/lifecycle.js";
 
 if (existsSync(path.join(process.env.TETO_LOG_DIR, "BROKEN"))) throw new Error("this build is broken");
 

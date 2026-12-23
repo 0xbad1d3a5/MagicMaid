@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { resolveDistEntrypoint } from "../paths.js";
+import { resolveDistEntrypoint } from "../core/paths.js";
 import {
   DEFAULT_USER_AVAILABLE_TOOLS,
   DEFAULT_USER_DENY_TOOLS,
@@ -10,7 +10,7 @@ import {
   type SandboxMode,
   type SandboxWorkspaceMode,
   type UserRole,
-} from "../config.js";
+} from "../core/config.js";
 import {
   type AcpMcpServerSpec,
   type CopilotAcpRestrictionOptions,
@@ -29,7 +29,7 @@ import {
   DEFAULT_SANDBOX_WSL_DOCKER_HOST,
   getSandboxContainerName,
   sanitizeSandboxUserId,
-} from "./docker-sandbox.js";
+} from "../sandbox/docker-sandbox.js";
 import { SANDBOX_MCP_SERVER_NAME, SANDBOX_MCP_TOOL_NAMES } from "../sandbox-mcp.js";
 
 export interface RoleSandboxConfig {

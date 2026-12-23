@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import * as ort from "onnxruntime-node";
-import { resolveAssetsPath, resolveVendorPath } from "../paths.js";
+import { resolveAssetsPath, resolveVendorPath } from "../core/paths.js";
 
 const SAMPLE_RATE = 16_000;
 const CHUNK_SAMPLES = 1_280; // 80 ms @ 16 kHz (official openWakeWord step)

@@ -6,9 +6,9 @@ import {
   measureCompactTableWidth,
   renderTablesToPngs,
   type ParsedMarkdownTable,
-} from "../dist/bridge/bridge-tables.js";
+} from "../dist/replies/tables.js";
 
-describe("bridge-tables (mobile compact box vs dark-mode PNG)", () => {
+describe("tables (mobile compact box vs dark-mode PNG)", () => {
   it("computes monospace display width accurately for ASCII, CJK, and emojis", () => {
     assert.equal(getMonospaceWidth("hello"), 5);
     assert.equal(getMonospaceWidth("魔法メイド"), 10);

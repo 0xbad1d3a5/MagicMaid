@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { checkDependencies } from "../dist/dependencies.js";
-import { getProjectRoot } from "../dist/paths.js";
+import { checkDependencies } from "../dist/service/dependencies.js";
+import { getProjectRoot } from "../dist/core/paths.js";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 

@@ -1,13 +1,13 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import type { PersistedProgressEntry } from "./bridge-format.js";
+import type { PersistedProgressEntry } from "../replies/format.js";
 import {
   parseContextTier,
   parseReasoningEffort,
   type ContextTier,
   type ReasoningEffort,
-} from "../config.js";
-import { atomicWriteFileSync } from "../fs-utils.js";
+} from "../core/config.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 
 export { atomicWriteFileSync };
 

@@ -2,9 +2,9 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { ChatTokens } from "../access/chat-tokens.js";
-import { redactToken } from "../config.js";
-import { DockerSandbox } from "../bridge/docker-sandbox.js";
-import type { RolePermissionProfile } from "../bridge/bridge-roles.js";
+import { redactToken } from "../core/config.js";
+import { DockerSandbox } from "../sandbox/docker-sandbox.js";
+import type { RolePermissionProfile } from "../access/roles.js";
 import {
   DockerJobExecutor,
   PowerShellJobExecutor,

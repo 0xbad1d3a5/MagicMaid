@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { launchMain } from "./lifecycle.js";
+import { launchMain } from "./service/lifecycle.js";
 
 launchMain().then(
   () => {

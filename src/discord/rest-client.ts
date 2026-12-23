@@ -2,7 +2,7 @@ import {
   DEFAULT_DISCORD_API_BASE_URL,
   DEFAULT_REQUEST_TIMEOUT_MS,
   redactToken,
-} from "../config.js";
+} from "../core/config.js";
 
 export const MAX_MESSAGE_LENGTH = 2000;
 export const DEFAULT_USER_AGENT = "DiscordBot (https://github.com/local/magic-maid, 1.0.0)";

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { atomicWriteFileSync } from "../fs-utils.js";
-import { assertSnowflake } from "./discord.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
+import { assertSnowflake } from "./rest-client.js";
 
 export interface DiscordEventAttachment {
   id: string;

@@ -1,6 +1,6 @@
-import { redactToken, type SandboxMode, type UserRole } from "../config.js";
+import { redactToken, type SandboxMode, type UserRole } from "../core/config.js";
 import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
-import { MAX_MESSAGE_LENGTH, type DiscordClient } from "../discord/discord.js";
+import { MAX_MESSAGE_LENGTH, type DiscordClient } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 

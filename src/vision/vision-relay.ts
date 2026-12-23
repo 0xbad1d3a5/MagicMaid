@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { atomicWriteFileSync } from "../fs-utils.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 import {
   DEFAULT_WEBRTC_PORT_RANGE,
   DEFAULT_WEBRTC_STUN_URL,

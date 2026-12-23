@@ -4,9 +4,9 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSyn
 import http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ChatTokens } from "./access/chat-tokens.js";
-import { loadConfig, redactToken } from "./config.js";
-import { getProjectRoot, resolveDistEntrypoint } from "./paths.js";
+import { ChatTokens } from "../access/chat-tokens.js";
+import { loadConfig, redactToken } from "../core/config.js";
+import { getProjectRoot, resolveDistEntrypoint } from "../core/paths.js";
 
 /**
  * Main Teto (http.js) starts the Copilot manager (acp-daemon.js) and replaces itself for updates.
@@ -329,7 +329,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
   // Loading the settings before saying "ready" keeps a broken update from replacing a working Teto.
   const config = loadConfig();
   const usesManager = config.copilotBridge.enabled;
-  if (usesManager) await import("./acp-daemon.js");
+  if (usesManager) await import("../acp-daemon.js");
   const handover = await receiveFromParent<Handover>(true);
   if (handover) process.disconnect();
   else if (!(await isPortFree(config.httpHost, config.httpPort))) {

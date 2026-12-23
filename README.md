@@ -25,22 +25,24 @@ MagicMaid/
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
 │   ├── acp-daemon.ts      # Entrypoint: Copilot manager, started by http.js (:3848)
 │   ├── launch.ts          # Entrypoint: starts http.js in the background and waits for it
-│   ├── downtime.ts        # Notices when Teto was offline for long
-│   ├── lifecycle.ts       # Startup, planned restarts, key handover, crash handling
-│   ├── lol-tracker.ts     # Starts the LoL tracker and gives it its token
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
 │   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
-│   ├── config.ts          # Environment & configuration parser
-│   ├── paths.ts           # Depth-independent repo root, dist, asset & Python helper resolver
-│   ├── access/            # Permission table, local API route rules, signed tokens
+│   ├── core/              # Settings, project paths, file helpers
+│   ├── service/           # Startup checks, planned restarts, crash handling, LoL tracker process
+│   ├── access/            # Roles, permission table, local API route rules, signed tokens
 │   ├── commands/          # Discord command registry: parsing, routing, generated !help
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
-│   ├── mcp/               # MCP tool definitions & server registration
-│   ├── acp/               # Copilot ACP protocol, remote daemon client, session pruner
-│   ├── bridge/            # Discord <-> Copilot bridge, nuke/banners, models, roles, tables, sandbox
+│   ├── bridge/            # Discord <-> Copilot: chats, threads, queues, !ask, !nuke, saved state
+│   ├── replies/           # Splitting, progress messages, tables
+│   ├── acp/               # Copilot ACP protocol, client for the manager, session pruner
+│   ├── models/            # Model choice, options, outages, icons
+│   ├── sandbox/           # Per-user Docker sandboxes
 │   ├── jobs/              # Background jobs: request ledger, wake timing, Docker/PowerShell executors
-│   ├── voice/             # Discord VC audio, local ASR, ElvenReader TTS, wake-word coordinator
-│   └── dashboard/         # Optional locked #status channel, Copilot usage/quota, emoji badges
+│   ├── scheduler/         # Scheduled messages and prompts, checks that run before them
+│   ├── voice/             # Discord VC audio, local ASR, TTS, wake word
+│   ├── vision/            # Live camera page, tunnel, WebRTC
+│   ├── mcp/               # MCP tool definitions & server registration
+│   └── dashboard/         # Optional locked #status channel, Copilot usage/quota
 ├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer, vendor fetcher)
 ├── plugins/lol-tracker/   # Standalone out-of-process LoL minimap tracker plugin
 ├── docker/                # sandbox.Dockerfile and qwen3-asr container

@@ -13,8 +13,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { DockerSandbox } from "../bridge/docker-sandbox.js";
-import { resolveDistEntrypoint } from "../paths.js";
+import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
+import { resolveDistEntrypoint } from "../core/paths.js";
 import type { JobExecutorKind, JobRecord } from "./job-types.js";
 
 export interface ManagedLaunchResult {

@@ -10,14 +10,14 @@ import type {
   PromptVoiceContext,
   QueueItem,
   UserRuntime,
-} from "../bridge/bridge-helpers.js";
-import { stripThreadPinPrefix } from "../bridge/bridge-helpers.js";
-import type { PersistedThreadSession } from "../bridge/bridge-store.js";
+} from "../bridge/helpers.js";
+import { stripThreadPinPrefix } from "../bridge/helpers.js";
+import type { PersistedThreadSession } from "../bridge/store.js";
 import {
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
   type RolePermissionProfile,
-} from "../bridge/bridge-roles.js";
+} from "../access/roles.js";
 import {
   DEFAULT_VOICE_WAKE_WORDS,
   isCameraLinkRequest,
@@ -27,11 +27,11 @@ import {
   parseVoiceDelegateDirective,
   type VoiceTranscribeStateEvent,
   type VoiceTranscriptEvent,
-} from "./bridge-voice.js";
+} from "./voice-manager.js";
 import {
   buildUntrustedVisionPromptNotice,
   type VisionRelayManager,
-} from "./vision-relay.js";
+} from "../vision/vision-relay.js";
 import type { AcpImageAttachment } from "../acp/copilot-acp.js";
 import {
   DEFAULT_USER_DENY_TOOLS,
@@ -39,8 +39,8 @@ import {
   redactToken,
   type CopilotBridgeConfig,
   type ReasoningEffort,
-} from "../config.js";
-import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
+} from "../core/config.js";
+import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
 import { AcpDaemonClient, RemoteAcpClient } from "../acp/remote-acp-client.js";

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { atomicWriteFileSync } from "../fs-utils.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 import type { JobRecord, JobRequestRecord, JobStoreData, WaitIndicatorRecord } from "./job-types.js";
 
 /** Durable request/job ledger kept separate from schedules (`.data\jobs.json`). */

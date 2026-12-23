@@ -1,7 +1,7 @@
 import { can } from "../access/policy.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { splitDiscordMessage, type PersistedProgressEntry } from "./bridge-format.js";
+import { splitDiscordMessage, type PersistedProgressEntry } from "../replies/format.js";
 import {
   decodeSnowflakeTimestampMs,
   DEFAULT_NUKE_SUMMARY_SYSTEM_PROMPT,
@@ -29,21 +29,21 @@ import {
   type PendingThreadBannerInit,
   type ThreadRuntime,
   type UserRuntime,
-} from "./bridge-helpers.js";
-import { isModelUnavailableError, isModelUnavailableReplyText } from "./bridge-model-health.js";
+} from "./helpers.js";
+import { isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import type {
   BridgeStore,
   PersistedBannerVideoRef,
   PersistedPendingNuke,
   PersistedThreadSession,
-} from "./bridge-store.js";
-import { redactToken, type CopilotBridgeConfig } from "../config.js";
+} from "./store.js";
+import { redactToken, type CopilotBridgeConfig } from "../core/config.js";
 import {
   DiscordApiError,
   MAX_MESSAGE_LENGTH,
   type DiscordClient,
   type MessageSummary,
-} from "../discord/discord.js";
+} from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 
 export interface NukeControllerDeps {

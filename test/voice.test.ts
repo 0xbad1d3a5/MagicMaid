@@ -22,7 +22,7 @@ import {
   transcribeWavBuffer,
   wavToPcm48kStereo,
   type VoiceSessionStatus,
-} from "../dist/voice/bridge-voice.js";
+} from "../dist/voice/voice-manager.js";
 import {
   OpenWakeWordEngine,
   hasWakeWordModels,
@@ -35,7 +35,7 @@ import {
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
-import { createTestBridge } from "./fake-copilot.ts";
+import { createTestBridge } from "./support/fake-copilot.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -63,7 +63,7 @@ function makeMessageEvent(
   };
 }
 
-describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
+describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
   it("downsamples 48kHz stereo PCM to 16kHz mono PCM, measures RMS, and wraps valid WAV headers", () => {
     // 300 stereo frames at 48kHz -> 100 mono samples at 16kHz, constant amplitude 1200
     const stereo = Buffer.alloc(300 * 4);

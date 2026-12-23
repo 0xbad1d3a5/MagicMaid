@@ -18,7 +18,7 @@ import {
   DockerSandbox,
   type SandboxDockerBackendType,
   type SandboxWorkspaceModeType,
-} from "./bridge/docker-sandbox.js";
+} from "./sandbox/docker-sandbox.js";
 import {
   RUN_COMMAND_GUIDANCE,
   createJobsApiClient,

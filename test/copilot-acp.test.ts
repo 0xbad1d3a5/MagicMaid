@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { CopilotBridgeConfig } from "../dist/config.js";
+import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import {
   buildCopilotAcpArgs,
@@ -20,7 +20,7 @@ import {
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
-import { createTestBridge, removeTestDir } from "./fake-copilot.ts";
+import { createTestBridge, removeTestDir } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";

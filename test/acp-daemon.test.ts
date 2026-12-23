@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import { AcpDaemonClient } from "../dist/acp/remote-acp-client.js";
-import type { CopilotBridgeConfig } from "../dist/config.js";
+import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 

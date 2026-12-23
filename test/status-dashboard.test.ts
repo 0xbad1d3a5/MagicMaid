@@ -7,19 +7,19 @@ import {
   formatAvailableModelsList,
   resolveModelFromCatalog,
   shortenModelName,
-} from "../dist/bridge/bridge-models.js";
+} from "../dist/models/model-controller.js";
 import {
   CopilotUsageWorker,
   computeMonthlyProjection,
   renderCopilotUsageChart,
   type CopilotModel,
 } from "../dist/dashboard/copilot-usage.js";
-import { DiscordApiError, type DiscordEmbed } from "../dist/discord/discord.js";
+import { DiscordApiError, type DiscordEmbed } from "../dist/discord/rest-client.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import {
   formatModelBadge,
   syncModelApplicationEmojis,
-} from "../dist/dashboard/model-badges.js";
+} from "../dist/models/model-badges.js";
 import {
   computeLockdownOverwrites,
   formatAge,

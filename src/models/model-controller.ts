@@ -1,16 +1,16 @@
 import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
 import type { AcpModelSettings } from "../acp/copilot-acp.js";
-import { splitDiscordMessage } from "./bridge-format.js";
+import { splitDiscordMessage } from "../replies/format.js";
 import {
   type QueueItem,
   type ThreadRuntime,
   type UserRuntime,
-} from "./bridge-helpers.js";
+} from "../bridge/helpers.js";
 import {
   isModelUnavailableError,
   isModelUnavailableReplyText,
-} from "./bridge-model-health.js";
-import type { PersistedThreadSession } from "./bridge-store.js";
+} from "./model-health.js";
+import type { PersistedThreadSession } from "../bridge/store.js";
 import { closestOption, type ModelOptions, type ModelOptionsStore } from "./model-options.js";
 import {
   parseContextTier,
@@ -21,8 +21,8 @@ import {
   type ContextTier,
   type CopilotBridgeConfig,
   type ReasoningEffort,
-} from "../config.js";
-import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
+} from "../core/config.js";
+import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 
 function titleCaseToken(token: string): string {

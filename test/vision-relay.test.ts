@@ -10,13 +10,13 @@ import {
   buildUntrustedVisionPromptNotice,
   formatCodeForSpeech,
   verifyImageMagicBytes,
-} from "../dist/voice/vision-relay.js";
-import { filterAnswerSdpCandidates } from "../dist/voice/vision-webrtc.js";
+} from "../dist/vision/vision-relay.js";
+import { filterAnswerSdpCandidates } from "../dist/vision/vision-webrtc.js";
 import {
   isCameraLinkRequest,
   isVisualLookupIntent,
   parseVoiceDelegateDirective,
-} from "../dist/voice/bridge-voice.js";
+} from "../dist/voice/voice-manager.js";
 import type { AcpImageAttachment, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
   type BridgeVoiceController,
@@ -24,7 +24,7 @@ import {
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
-import { createTestBridge } from "./fake-copilot.ts";
+import { createTestBridge } from "./support/fake-copilot.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";

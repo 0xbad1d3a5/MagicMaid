@@ -8,7 +8,7 @@ import type {
   AcpPromptResult,
   CopilotAcpRestrictionOptions,
 } from "./copilot-acp.js";
-import type { ContextTier, ReasoningEffort } from "../config.js";
+import type { ContextTier, ReasoningEffort } from "../core/config.js";
 import type { ScheduledRun } from "../scheduler/automation.js";
 
 export interface AcpScheduledContext {

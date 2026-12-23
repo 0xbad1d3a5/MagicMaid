@@ -7,12 +7,12 @@ import { describe, it } from "node:test";
 import { AccessDeniedError, can, execute, ItemNotFoundError, POLICY, type Action, type Actor } from "../dist/access/policy.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { LOCAL_ROUTES, refuseRoute, type ApiCaller } from "../dist/access/local-api.js";
-import { LolTracker } from "../dist/lol-tracker.js";
+import { LolTracker } from "../dist/service/lol-tracker.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
 import { type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
-import { createTestBridge, type FakePrompt } from "./fake-copilot.ts";
+import { createTestBridge, type FakePrompt } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN = "111111111111111111";

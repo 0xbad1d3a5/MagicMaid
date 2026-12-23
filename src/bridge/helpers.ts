@@ -2,24 +2,24 @@ import type { ChatTokens } from "../access/chat-tokens.js";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
 import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
-import type { TurnProgressTracker } from "./bridge-format.js";
-import type { RolePermissionProfile } from "./bridge-roles.js";
-import type { TablePngRenderer } from "./bridge-tables.js";
+import type { TurnProgressTracker } from "../replies/format.js";
+import type { RolePermissionProfile } from "../access/roles.js";
+import type { TablePngRenderer } from "../replies/tables.js";
 import type {
   DiscordVoiceManager,
   VoiceDebugRecording,
   VoiceSessionStatus,
   VoiceTranscriptEvent,
-} from "../voice/bridge-voice.js";
-import type { VisionRelayManager } from "../voice/vision-relay.js";
+} from "../voice/voice-manager.js";
+import type { VisionRelayManager } from "../vision/vision-relay.js";
 import type {
   ContextTier,
   CopilotBridgeConfig,
   ReasoningEffort,
   UserRole,
-} from "../config.js";
+} from "../core/config.js";
 import type { AcpImageAttachment } from "../acp/copilot-acp.js";
-import type { DiscordClient } from "../discord/discord.js";
+import type { DiscordClient } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
 import type { JobManagerDeps } from "../jobs/job-manager.js";

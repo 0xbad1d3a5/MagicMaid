@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { atomicWriteFileSync } from "../fs-utils.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { CommandCall } from "../commands/commands.js";
-import type { RenderedTableFile } from "./bridge-tables.js";
+import type { RenderedTableFile } from "../replies/tables.js";
 
 export const MAX_INSTRUCTIONS_BYTES = 8 * 1024;
 const ATTACHMENT_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);

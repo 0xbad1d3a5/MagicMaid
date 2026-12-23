@@ -3,8 +3,8 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { sameSecret, type ChatTokens } from "./access/chat-tokens.js";
-import { getProjectRoot } from "./paths.js";
+import { sameSecret, type ChatTokens } from "../access/chat-tokens.js";
+import { getProjectRoot } from "../core/paths.js";
 
 const TASK_NAME = "MagicMaid-LoL-Tracker";
 const CLAIM_WINDOW_MS = 30_000;

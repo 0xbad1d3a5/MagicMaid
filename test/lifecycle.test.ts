@@ -7,10 +7,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
-import { watchDowntime } from "../dist/downtime.js";
-import { codeFingerprint } from "../dist/lifecycle.js";
+import { watchDowntime } from "../dist/service/downtime.js";
+import { codeFingerprint } from "../dist/service/lifecycle.js";
 
-const FIXTURE = fileURLToPath(new URL("./fixtures-main.mjs", import.meta.url));
+const FIXTURE = fileURLToPath(new URL("./support/fake-main.mjs", import.meta.url));
 
 interface Info {
   pid: number;

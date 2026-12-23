@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { CopilotBridgeConfig, DiscordMcpConfig } from "../dist/config.js";
+import type { CopilotBridgeConfig, DiscordMcpConfig } from "../dist/core/config.js";
 import {
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
@@ -11,7 +11,7 @@ import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { startDiscordHttpServer } from "../dist/http.js";
 import { automationFor, parseReview, recordRun, reviewDue } from "../dist/scheduler/automation.js";
 import { runCollector } from "../dist/scheduler/collectors.js";
-import { resolveRolePermissions } from "../dist/bridge/bridge-roles.js";
+import { resolveRolePermissions } from "../dist/access/roles.js";
 import { readTurnCredits } from "../dist/dashboard/copilot-usage.js";
 import {
   computeNextRunIso,
@@ -21,7 +21,7 @@ import {
   SchedulerValidationError,
   type ScheduledTask,
 } from "../dist/scheduler/scheduler.js";
-import { createTestBridge, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
+import { createTestBridge, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN_ID = "111111111111111111";

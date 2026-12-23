@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { CopilotBridgeConfig } from "../dist/config.js";
+import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import {
   CopilotBridge,
   type CopilotBridgeDiscordClient,
@@ -15,7 +15,7 @@ import type { JobRecord } from "../dist/jobs/job-types.js";
 import { backoffIntervalMs, parseCheckOutput } from "../dist/jobs/job-types.js";
 import { JobManager } from "../dist/jobs/job-manager.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
-import { createTestBridge, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
+import { createTestBridge, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const USER = "111111111111111111";

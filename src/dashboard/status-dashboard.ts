@@ -2,11 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { z } from "zod";
-import type { PersistedThreadSession } from "../bridge/bridge-store.js";
-import { formatAvailableModelsList, formatModelOptions, type ModelDisplay } from "../bridge/bridge-models.js";
-import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../config.js";
-import { atomicWriteFileSync } from "../fs-utils.js";
-import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
+import type { PersistedThreadSession } from "../bridge/store.js";
+import { formatAvailableModelsList, formatModelOptions, type ModelDisplay } from "../models/model-controller.js";
+import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../core/config.js";
+import { atomicWriteFileSync } from "../core/fs-utils.js";
+import type { VoiceManagerStatus } from "../voice/voice-manager.js";
 import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {
   computeMonthlyProjection,
@@ -21,10 +21,10 @@ import {
   type GitHubCopilotQuota,
   type MonthlyUsageProjection,
 } from "./copilot-usage.js";
-import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/discord.js";
+import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
-import { formatModelBadge, syncModelApplicationEmojis } from "./model-badges.js";
+import { formatModelBadge, syncModelApplicationEmojis } from "../models/model-badges.js";
 import { RefreshWindow } from "./refresh-window.js";
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;

@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { after } from "node:test";
-import { startAcpDaemonServer, type RunningAcpDaemonServer } from "../dist/acp-daemon.js";
-import type { AcpClientLike, AcpPromptOptions, AcpWorkerSpec } from "../dist/acp/acp-daemon-protocol.js";
-import type { AcpModelSettings, AcpPromptResult } from "../dist/acp/copilot-acp.js";
-import { CopilotBridge } from "../dist/bridge/copilot-bridge.js";
+import { startAcpDaemonServer, type RunningAcpDaemonServer } from "../../dist/acp-daemon.js";
+import type { AcpClientLike, AcpPromptOptions, AcpWorkerSpec } from "../../dist/acp/acp-daemon-protocol.js";
+import type { AcpModelSettings, AcpPromptResult } from "../../dist/acp/copilot-acp.js";
+import { CopilotBridge } from "../../dist/bridge/copilot-bridge.js";
 
 type BridgeOptions = ConstructorParameters<typeof CopilotBridge>[0];
 

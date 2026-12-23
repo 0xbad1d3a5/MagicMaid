@@ -7,7 +7,7 @@ import {
   DEFAULT_USER_DISABLED_MCPS,
   type CopilotBridgeConfig,
   type ReasoningEffort,
-} from "../config.js";
+} from "../core/config.js";
 
 const BRIDGE_HEADER_RE = /^\[Discord message in channel \d+ from [^\n]+\]\r?\n/;
 const BRIDGE_FOOTER_RE =

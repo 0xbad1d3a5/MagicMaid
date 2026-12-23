@@ -13,7 +13,7 @@ import {
   buildSideQuestionWorkerSpec,
   extractRecentSessionContext,
   resolveSideQuestionDisabledMcpServers,
-} from "./bridge-ask.js";
+} from "./ask.js";
 import {
   collectPrecedingUserMessages,
   extractConciseSentences,
@@ -24,7 +24,7 @@ import {
   TurnProgressTracker,
   type PersistedProgressEntry,
   type ProgressState,
-} from "./bridge-format.js";
+} from "../replies/format.js";
 import {
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
@@ -49,15 +49,15 @@ import {
   type QueueItem,
   type ThreadRuntime,
   type UserRuntime,
-} from "./bridge-helpers.js";
+} from "./helpers.js";
 import {
   clearCopilotCliCaches,
   isModelUnavailableError,
   isModelUnavailableReplyText,
-} from "./bridge-model-health.js";
-import { ModelController, type ModelDisplay } from "./bridge-models.js";
-import { ModelOptionsStore, readModelOptions } from "./model-options.js";
-import { NukeController } from "./bridge-nuke.js";
+} from "../models/model-health.js";
+import { ModelController, type ModelDisplay } from "../models/model-controller.js";
+import { ModelOptionsStore, readModelOptions } from "../models/model-options.js";
+import { NukeController } from "./nuke.js";
 import {
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
@@ -65,35 +65,35 @@ import {
   resolveSandboxMcpScriptPath,
   type RolePermissionProfile,
   type RoleSandboxConfig,
-} from "./bridge-roles.js";
+} from "../access/roles.js";
 import {
   BridgeStore,
   type PersistedThreadSession,
   type PersistedUserModelSettings,
-} from "./bridge-store.js";
+} from "./store.js";
 import {
   formatDiscordTables,
   type RenderedTableFile,
   type TablePngRenderer,
-} from "./bridge-tables.js";
-import { ThreadController } from "./bridge-threads.js";
+} from "../replies/tables.js";
+import { ThreadController } from "./threads.js";
 import type {
   VoiceTranscribeStateEvent,
   VoiceTranscriptEvent,
-} from "../voice/bridge-voice.js";
-import type { VisionRelayManager } from "../voice/vision-relay.js";
+} from "../voice/voice-manager.js";
+import type { VisionRelayManager } from "../vision/vision-relay.js";
 import type { AcpImageAttachment, AcpPromptResult } from "../acp/copilot-acp.js";
 import {
   redactToken,
   type CopilotBridgeConfig,
   type UserRole,
-} from "../config.js";
+} from "../core/config.js";
 import {
   isThreadChannelType,
   MAX_MESSAGE_LENGTH,
   type MessageSummary,
-} from "../discord/discord.js";
-import { DockerSandbox } from "./docker-sandbox.js";
+} from "../discord/rest-client.js";
+import { DockerSandbox } from "../sandbox/docker-sandbox.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type {
   GatewayThreadInfo,
@@ -126,11 +126,11 @@ import {
   TETO_MCP_SERVER_NAME,
 } from "../jobs/job-tools.js";
 import { DISCORD_MCP_SERVER_NAME } from "../mcp/server.js";
-import { ensureGitBoundary, InstructionsController, InstructionStore } from "./bridge-instructions.js";
-import { resolveDistEntrypoint } from "../paths.js";
+import { ensureGitBoundary, InstructionsController, InstructionStore } from "./instructions.js";
+import { resolveDistEntrypoint } from "../core/paths.js";
 import { AccessDeniedError, can, execute, ItemNotFoundError, type Actor } from "../access/policy.js";
 import { ChatTokens } from "../access/chat-tokens.js";
-import type { RestartNews, TetoLifecycle } from "../lifecycle.js";
+import type { RestartNews, TetoLifecycle } from "../service/lifecycle.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost, type CommandMatch } from "../commands/commands.js";
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
