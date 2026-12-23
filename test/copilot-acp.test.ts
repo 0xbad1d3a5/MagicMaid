@@ -616,6 +616,60 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     assert.equal(args[args.indexOf("--context") + 1], "long_context");
   });
 
+  it("lowers !model options to what the model has, says so, and remembers what each model offers", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-options-"));
+    const optionsFile = path.join(tmpDir, "model-options.json");
+    const { client, sent } = createFakeDiscordClient();
+    const bridge = new CopilotBridge({
+      client,
+      config: {
+        enabled: true, mode: "acp", allowedUserIds: [ALLOWED_USER], channelIds: [], mentionsOnly: true, voiceEnabled: false,
+        sessionIdFilePath: path.join(tmpDir, "copilot-session-id"), settingsFilePath: path.join(tmpDir, "settings.json"),
+        cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "claude-opus-5.5", reasoningEffort: "xhigh", contextTier: "long_context",
+        allowAll: true, allowAllTools: true, timeoutMs: 10_000, progressIntervalMs: 0, maxQueueSize: 20,
+      },
+    });
+    let seq = 0;
+    const model = async (args: string) => {
+      bridge.handleEvent(makeEvent(`72000000000000000${++seq}`, `<@${BOT_ID}> !model ${args}`), BOT_ID);
+      await bridge.waitForIdle();
+      return sent[sent.length - 1].content.split("\n").slice(2);
+    };
+    try {
+      await bridge.warmUp();
+      bridge.trackModelOptions();
+      await bridge.refreshModelOptions();
+      const learned = JSON.parse(readFileSync(optionsFile, "utf8")).models;
+      assert.deepEqual(Object.keys(learned), ["claude-sonnet-5.5", "claude-opus-5.5", "gpt-5"]);
+      assert.deepEqual(learned["gpt-5"], { efforts: ["low", "medium", "high", "xhigh"], contextTiers: ["default", "long_context"] });
+
+      writeFileSync(optionsFile, JSON.stringify({
+        checkedAt: Date.now(),
+        models: {
+          "claude-opus-5.5": { efforts: ["low", "high", "max"], contextTiers: ["default", "long_context"] },
+          "claude-sonnet-5.5": { efforts: ["medium", "high"], contextTiers: ["default"] },
+          "gpt-5": { efforts: [], contextTiers: [] },
+        },
+      }));
+      bridge.trackModelOptions();
+      const unavailable = (used: string, wanted: string) => `\`${used}\` (\`${wanted}\` isn't available for this model)`;
+      assert.deepEqual(await model("claude-opus-5.5 xhigh"), [`- Reasoning effort: ${unavailable("high", "xhigh")}`, "- Context tier: `long_context`"]);
+      assert.deepEqual(await model("claude-sonnet-5.5 none"), [
+        `- Reasoning effort: ${unavailable("medium", "none")}`,
+        `- Context tier: ${unavailable("default", "long_context")}`,
+      ]);
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const before = JSON.parse(readFileSync(statePath, "utf8")).configCalls.length;
+      assert.deepEqual(await model("gpt-5"), ["- Reasoning effort: not available for this model", "- Context tier: not available for this model"]);
+      const calls = JSON.parse(readFileSync(statePath, "utf8")).configCalls.slice(before);
+      assert.deepEqual(calls.map((c: { value: string }) => c.value), ["gpt-5", "claude-sonnet-5.5", "gpt-5"], "clears the old effort");
+      assert.deepEqual(await model("claude-opus-5.5 max"), ["- Reasoning effort: `max`", "- Context tier: `CLI default`"]);
+    } finally {
+      bridge.stop();
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   it("reuses one warm ACP process across turns, !model, !reset, auto-approves permissions, and recovers from crashes", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-e2e-"));
     try {

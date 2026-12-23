@@ -11,6 +11,7 @@ import {
   isModelUnavailableReplyText,
 } from "./bridge-model-health.js";
 import type { PersistedThreadSession } from "./bridge-store.js";
+import { closestOption, type ModelOptions, type ModelOptionsStore } from "./model-options.js";
 import {
   parseContextTier,
   parseReasoningEffort,
@@ -162,6 +163,7 @@ export interface ModelControllerDeps {
   editMessage(channelId: string, messageId: string, content: string): Promise<boolean>;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   modelDisplay?(): ModelDisplay | undefined;
+  modelOptions?(): Pick<ModelOptionsStore, "get" | "refreshIfNeeded"> | undefined;
   log(message: string): void;
 }
 
@@ -281,7 +283,7 @@ export class ModelController {
     contextTier: ContextTier | null;
   } {
     if (threadEntry && threadEntry.model !== undefined) {
-      return {
+      return this.fitSettings({
         model: threadEntry.model,
         reasoningEffort:
           threadEntry.reasoning_effort !== undefined
@@ -291,13 +293,40 @@ export class ModelController {
           threadEntry.context_tier !== undefined
             ? threadEntry.context_tier
             : runtime.activeContextTier,
-      };
+      });
     }
-    return {
+    return this.fitSettings({
       model: runtime.activeModel,
       reasoningEffort: runtime.activeReasoningEffort,
       contextTier: runtime.activeContextTier,
+    });
+  }
+
+  /** Copilot won't start a session with an option its model doesn't have, so use the closest one it does have. */
+  private fitSettings(settings: AcpModelSettings): AcpModelSettings {
+    const options = this.deps.modelOptions?.()?.get(settings.model);
+    if (!options) return settings;
+    return {
+      model: settings.model,
+      reasoningEffort: closestOption(settings.reasoningEffort, options.efforts, VALID_REASONING_EFFORTS),
+      contextTier: closestOption(settings.contextTier, options.contextTiers, VALID_CONTEXT_TIERS),
     };
+  }
+
+  /** The settings that apply, noting where they differ from what was wanted. */
+  private describeSettings(wanted: AcpModelSettings, modelNote = ""): string[] {
+    const used = this.fitSettings(wanted);
+    const options = this.deps.modelOptions?.()?.get(used.model);
+    const line = (label: string, want: string | null, use: string | null, supported: readonly string[] | undefined) => {
+      if (supported?.length === 0) return `- ${label}: not available for this model`;
+      const note = want !== use ? ` (\`${want}\` isn't available for this model)` : "";
+      return `- ${label}: \`${use ?? "CLI default"}\`${note}`;
+    };
+    return [
+      `- Model: \`${used.model ?? "CLI default"}\`${modelNote}`,
+      line("Reasoning effort", wanted.reasoningEffort, used.reasoningEffort, options?.efforts),
+      line("Context tier", wanted.contextTier, used.contextTier, options?.contextTiers),
+    ];
   }
 
   /**
@@ -336,7 +365,13 @@ export class ModelController {
   }
 
   /** The options Copilot offers for this chat's model, or all of them when its process hasn't said. */
-  private getModelOptions(runtime: UserRuntime, threadEntry: PersistedThreadSession | null, model: string | null) {
+  private getModelOptions(
+    runtime: UserRuntime,
+    threadEntry: PersistedThreadSession | null,
+    model: string | null,
+  ): { [K in keyof ModelOptions]: readonly string[] } {
+    const remembered = this.deps.modelOptions?.()?.get(model);
+    if (remembered) return remembered;
     const acp = threadEntry ? this.deps.threadRuntimes.get(threadEntry.thread_id)?.acpClient : runtime.acpClient;
     const reported = acp?.currentConfigOptions ?? [];
     const values = (id: string) =>
@@ -358,15 +393,11 @@ export class ModelController {
     const args = tokens.slice(1);
     const scopeLabel = threadEntry ? "this thread" : "main chat";
     const current = this.getEffectiveModelSettings(runtime, threadEntry);
+    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+    void this.deps.modelOptions?.()?.refreshIfNeeded(catalog);
 
     if (args.length === 0) {
-      const lines = [
-        `**Copilot Model Settings (${scopeLabel})**`,
-        `- Model: \`${current.model ?? "CLI default"}\``,
-        `- Reasoning effort: \`${current.reasoningEffort ?? "CLI default"}\``,
-        `- Context tier: \`${current.contextTier ?? "CLI default"}\``,
-      ];
-      const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+      const lines = [`**Copilot Model Settings (${scopeLabel})**`, ...this.describeSettings(current)];
       const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelDisplay?.());
       if (modelLines.length > 0) {
         lines.push("", ...modelLines);
@@ -405,28 +436,25 @@ export class ModelController {
         threadEntry.reasoning_effort = runtime.activeReasoningEffort;
         threadEntry.context_tier = runtime.activeContextTier;
         this.deps.persistThreadSessions();
-        const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
-        if (tr?.acpClient) {
-          this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
-        }
-        const resetSettings = this.getEffectiveModelSettings(runtime, threadEntry);
+        this.applyToThread(runtime, threadEntry);
         this.deps.log(
           `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Reset thread model settings to user default`,
         );
         const lines = [
           "Reset **this thread's** Copilot model settings to your user default (main chat):",
-          `- Model: \`${resetSettings.model ?? "CLI default"}\``,
-          `- Reasoning effort: \`${resetSettings.reasoningEffort ?? "CLI default"}\``,
-          `- Context tier: \`${resetSettings.contextTier ?? "CLI default"}\``,
+          ...this.describeSettings(this.getEffectiveModelSettings(runtime, threadEntry)),
         ];
         reply(lines.join("\n"));
         return;
       }
 
       this.freezeLegacyThreadModels(runtime);
-      runtime.activeModel = this.deps.config.model ?? null;
-      runtime.activeReasoningEffort = this.deps.config.reasoningEffort ?? null;
-      runtime.activeContextTier = this.deps.config.contextTier ?? null;
+      const wanted = {
+        model: this.deps.config.model ?? null,
+        reasoningEffort: this.deps.config.reasoningEffort ?? null,
+        contextTier: this.deps.config.contextTier ?? null,
+      };
+      this.setMainSettings(runtime, this.fitSettings(wanted));
       runtime.hasCustomSettings = false;
       this.deps.persistAllSettings();
       if (runtime.acpClient) {
@@ -437,9 +465,7 @@ export class ModelController {
       );
       const lines = [
         "Reset **main chat** (and default for new threads) to environment defaults:",
-        `- Model: \`${runtime.activeModel ?? "CLI default"}\``,
-        `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
-        `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
+        ...this.describeSettings(wanted),
       ];
       reply(lines.join("\n"));
       return;
@@ -453,7 +479,6 @@ export class ModelController {
     }
 
     const rawModelInput = args[0].trim();
-    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
     const resolved = resolveModelFromCatalog(rawModelInput, catalog);
     if (resolved.status === "ambiguous") {
       reply(
@@ -510,32 +535,27 @@ export class ModelController {
       nextContext = parsedContext;
     }
 
+    const wanted = { model: nextModel, reasoningEffort: nextEffort, contextTier: nextContext };
+    const next = this.fitSettings(wanted);
     if (threadEntry) {
-      threadEntry.model = nextModel;
-      threadEntry.reasoning_effort = nextEffort;
-      threadEntry.context_tier = nextContext;
+      threadEntry.model = next.model;
+      threadEntry.reasoning_effort = next.reasoningEffort;
+      threadEntry.context_tier = next.contextTier;
       this.deps.persistThreadSessions();
-      const tr = this.deps.threadRuntimes.get(threadEntry.thread_id);
-      if (tr?.acpClient) {
-        this.deps.enqueueThread(runtime, tr, { kind: "apply_settings" });
-      }
+      this.applyToThread(runtime, threadEntry);
       this.deps.log(
-        `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Updated thread model settings: model=${nextModel}, reasoning_effort=${nextEffort ?? "default"}, context_tier=${nextContext ?? "default"}`,
+        `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Updated thread model settings: model=${next.model}, reasoning_effort=${next.reasoningEffort ?? "default"}, context_tier=${next.contextTier ?? "default"}`,
       );
       const lines = [
         "Updated **this thread's** Copilot model settings (persisted):",
-        `- Model: \`${nextModel}\`${resolvedNote}`,
-        `- Reasoning effort: \`${nextEffort ?? "CLI default"}\``,
-        `- Context tier: \`${nextContext ?? "CLI default"}\``,
+        ...this.describeSettings(wanted, resolvedNote),
       ];
       reply(lines.join("\n"));
       return;
     }
 
     this.freezeLegacyThreadModels(runtime);
-    runtime.activeModel = nextModel;
-    runtime.activeReasoningEffort = nextEffort;
-    runtime.activeContextTier = nextContext;
+    this.setMainSettings(runtime, next);
     runtime.hasCustomSettings = true;
     this.deps.persistAllSettings();
     if (runtime.acpClient) {
@@ -547,11 +567,28 @@ export class ModelController {
 
     const lines = [
       "Updated **main chat** (and default for new threads; existing threads unchanged):",
-      `- Model: \`${runtime.activeModel}\`${resolvedNote}`,
-      `- Reasoning effort: \`${runtime.activeReasoningEffort ?? "CLI default"}\``,
-      `- Context tier: \`${runtime.activeContextTier ?? "CLI default"}\``,
+      ...this.describeSettings(wanted, resolvedNote),
     ];
     reply(lines.join("\n"));
+  }
+
+  private setMainSettings(runtime: UserRuntime, settings: AcpModelSettings): void {
+    runtime.activeModel = settings.model;
+    runtime.activeReasoningEffort = settings.reasoningEffort;
+    runtime.activeContextTier = settings.contextTier;
+  }
+
+  private hasNoEfforts(model: string | null): boolean {
+    return this.deps.modelOptions?.()?.get(model)?.efforts.length === 0;
+  }
+
+  private applyToThread(runtime: UserRuntime, threadEntry: PersistedThreadSession): void {
+    const running = this.deps.threadRuntimes.get(threadEntry.thread_id);
+    if (running?.acpClient) {
+      this.deps.enqueueThread(runtime, running, { kind: "apply_settings" });
+    } else if (this.hasNoEfforts(this.getEffectiveModelSettings(runtime, threadEntry).model)) {
+      this.deps.enqueueThread(runtime, this.deps.getOrCreateThreadRuntime(runtime, threadEntry.thread_id), { kind: "apply_settings" });
+    }
   }
 
   async executeApplySettings(
@@ -562,12 +599,16 @@ export class ModelController {
     if (!acpClient) {
       return;
     }
-    const effective = this.getEffectiveModelSettings(runtime, threadEntry);
-    await acpClient.applyModelSettings({
-      model: effective.model,
-      reasoningEffort: effective.reasoningEffort,
-      contextTier: effective.contextTier,
-    });
+    const settings = this.getEffectiveModelSettings(runtime, threadEntry);
+    await acpClient.applyModelSettings(settings);
+    if (!this.hasNoEfforts(settings.model)) return;
+    // A saved session keeps its old effort when it resumes with a model that has none, and Copilot then
+    // rejects every message. Selecting another model in between clears it for good.
+    await acpClient.ensureReady(threadEntry ? threadEntry.session_id : runtime.sessionId);
+    const other = acpClient.getAvailableModels().find((m) => m !== settings.model);
+    if (!other) return;
+    await acpClient.applyModelSettings({ model: other, reasoningEffort: null, contextTier: null });
+    await acpClient.applyModelSettings(settings);
   }
 
   /** Confirms the chat's worker offers and actually selected its model before a prompt runs. */

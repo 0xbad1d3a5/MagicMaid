@@ -61,6 +61,7 @@ import {
   isModelUnavailableReplyText,
 } from "./bridge-model-health.js";
 import { ModelController, type ModelDisplay } from "./bridge-models.js";
+import { ModelOptionsStore, readModelOptions } from "./model-options.js";
 import { NukeController } from "./bridge-nuke.js";
 import {
   buildSanitizedChildEnv,
@@ -223,6 +224,7 @@ export class CopilotBridge {
   private readonly chatTokens: ChatTokens | null;
   private lifecycle: TetoLifecycle | null = null;
   private modelDisplay: (() => ModelDisplay) | null = null;
+  private modelOptions: ModelOptionsStore | null = null;
   private readonly commands: CommandRegistry;
   private readonly instructionStore: InstructionStore | null;
   private readonly instructions: InstructionsController | null;
@@ -327,6 +329,7 @@ export class CopilotBridge {
     this.modelController = new ModelController({
       config: this.config,
       modelDisplay: () => this.modelDisplay?.(),
+      modelOptions: () => this.modelOptions ?? undefined,
       tokenProvider: this.tokenProvider,
       clearCopilotCaches: () => {
         if (options.copilotCacheDir !== null) clearCopilotCliCaches(options.copilotCacheDir);
@@ -1600,6 +1603,36 @@ export class CopilotBridge {
     this.voiceCoordinator.attachVision(visionRelay);
   }
 
+  /** Learns which options each model has, using a short-lived Copilot process without tools. */
+  trackModelOptions(): void {
+    const file = path.join(path.dirname(this.config.settingsFilePath), "model-options.json");
+    this.modelOptions = new ModelOptionsStore(
+      file,
+      async () => {
+        const client = new CopilotAcpClient({
+          ...buildSideQuestionWorkerSpec({
+            invocation: resolveCopilotCliInvocation(this.config.cliPath, process.platform, this.baseEnv),
+            cwd: this.config.cwd,
+            env: buildSanitizedChildEnv(this.baseEnv, { copilotGithubToken: this.config.copilotGithubToken }),
+            disableMcpServers: resolveSideQuestionDisabledMcpServers(this.config),
+            logLabel: "model-options",
+          }),
+        });
+        try {
+          return await readModelOptions(client);
+        } finally {
+          client.stop();
+        }
+      },
+      (message) => this.log(message),
+    );
+  }
+
+  async refreshModelOptions(): Promise<void> {
+    const primary = this.primaryUserId ? this.userRuntimes.get(this.primaryUserId) : undefined;
+    if (primary) await this.modelOptions?.refreshIfNeeded(this.modelController.getAvailableModelCatalog(primary));
+  }
+
   attachModelDisplay(display: () => ModelDisplay): void {
     this.modelDisplay = display;
   }
@@ -2685,6 +2718,7 @@ export class CopilotBridge {
     );
     const cwd = this.ensureUserWorkingDir(runtime.permissions);
     const policy = this.lanePolicy(runtime, laneKeyForMain(runtime.userId));
+    const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime);
 
     return new CopilotAcpClient({
       command: invocation.command,
@@ -2707,9 +2741,9 @@ export class CopilotBridge {
       availableTools: policy.availableTools,
       allowTools: policy.allowTools,
       denyTools: policy.denyTools,
-      initialModel: runtime.activeModel,
-      initialReasoningEffort: runtime.activeReasoningEffort,
-      initialContextTier: runtime.activeContextTier,
+      initialModel: effectiveSettings.model,
+      initialReasoningEffort: effectiveSettings.reasoningEffort,
+      initialContextTier: effectiveSettings.contextTier,
       tokenProvider: this.tokenProvider,
       onSessionIdChanged: (newSessionId) => {
         runtime.sessionId = newSessionId;

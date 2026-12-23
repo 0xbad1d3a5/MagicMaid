@@ -996,9 +996,13 @@ export async function startDiscordHttpServer(
   startWslKeepAlive();
 
   // Pre-warm Copilot ACP AFTER HTTP server is listening on /mcp so ACP can connect back to it
-  void copilotBridge.warmUp().catch((err) => {
-    log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);
-  });
+  if (services) copilotBridge.trackModelOptions();
+  void copilotBridge
+    .warmUp()
+    .then(() => copilotBridge.refreshModelOptions())
+    .catch((err) => {
+      log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);
+    });
 
   const close = async (closeOptions: { drainTimeoutMs?: number } = {}): Promise<void> => {
     if (closed) {
