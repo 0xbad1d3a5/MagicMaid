@@ -73,9 +73,10 @@ const MAX_STOP_CHECK_MS = 2_500; // Upper bound for quick bare-"stop" check whil
 const STOP_ABORT_REASON = Symbol("voice-stop");
 const VOICE_JOIN_TIMEOUT_MS = 15_000;
 const VOICE_RECONNECT_GRACE_MS = 5_000;
-const MAX_DEBUG_RECORDING_FILES = 24;
-// Missed wake words have their own quota so ordinary chatter can't push out the other recordings.
-const MAX_MISSED_WAKE_RECORDING_FILES = 40;
+const DEBUG_RECORDING_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const DEBUG_RECORDING_PRUNE_INTERVAL_MS = 60 * 60_000;
+const DEBUG_RECORDING_FILE = /_(?:tts_raw|tts_pcm48k|asr_in|ww_trigger|ww_miss)(?:_[\w-]+)?\.wav$/;
+const MAX_LISTED_RECORDINGS = 24;
 const MAX_MISSED_WAKE_RECORDING_MS = 6_000;
 
 export const DEFAULT_VOICE_WAKE_WORDS = [
@@ -304,7 +305,6 @@ export interface VoiceManagerStatus {
   asr_model: string;
   tts_model: string;
   tts_voice: string;
-  debug_recording: boolean;
   debug_dir: string | null;
   recent_recordings: number;
   sessions: VoiceSessionStatus[];
@@ -337,7 +337,6 @@ export interface DiscordVoiceManagerOptions {
   acousticWakeWordEnabled?: boolean;
   acousticWakeWordThreshold?: number;
   ttsCacheDir?: string;
-  debugRecordEnabled?: boolean;
   debugRecordDir?: string;
   fetchFn?: typeof fetch;
   onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
@@ -1177,9 +1176,9 @@ export class DiscordVoiceManager {
   private readonly prewarmQueue: string[] = [];
   private readonly prewarmQueuedKeys = new Set<string>();
   private prewarmingNow = false;
-  private debugRecordEnabled: boolean;
   private readonly debugRecordDir: string | null;
   private readonly recentRecordings: VoiceDebugRecording[] = [];
+  private readonly debugPruneTimer: ReturnType<typeof setInterval>;
   private readonly fetchFn: typeof fetch;
   private readonly onTranscribeState?: (event: VoiceTranscribeStateEvent) => void;
   private readonly onNoWakeAudio?: (event: VoiceNoWakeAudioEvent) => void;
@@ -1243,7 +1242,6 @@ export class DiscordVoiceManager {
         ? options.acousticWakeWordThreshold
         : DEFAULT_WAKEWORD_THRESHOLD;
     this.ttsCacheDir = options.ttsCacheDir?.trim() || null;
-    this.debugRecordEnabled = options.debugRecordEnabled ?? true;
     this.debugRecordDir = options.debugRecordDir?.trim() || null;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onTranscribeState = options.onTranscribeState;
@@ -1252,6 +1250,11 @@ export class DiscordVoiceManager {
     this.onTranscript = options.onTranscript;
     this.onLeave = options.onLeave;
     this.onLog = options.onLog;
+
+    // Runs on a timer so recordings expire even when nobody uses voice.
+    this.pruneDebugRecordings();
+    this.debugPruneTimer = setInterval(() => this.pruneDebugRecordings(), DEBUG_RECORDING_PRUNE_INTERVAL_MS);
+    this.debugPruneTimer.unref();
 
     // Pre-load openWakeWord ONNX sessions at startup so first VC join has 0ms model-load lag.
     if (this.enabled && this.acousticWakeWordEnabled) {
@@ -1265,7 +1268,7 @@ export class DiscordVoiceManager {
     text: string,
     tag?: string,
   ): void {
-    if (!this.debugRecordEnabled || !this.debugRecordDir) {
+    if (!this.debugRecordDir) {
       return;
     }
     try {
@@ -1283,35 +1286,30 @@ export class DiscordVoiceManager {
         timestamp: new Date().toISOString(),
         bytes: wavBuf.byteLength,
       });
-      const isMiss = kind === "ww_miss";
-      const maxFiles = isMiss ? MAX_MISSED_WAKE_RECORDING_FILES : MAX_DEBUG_RECORDING_FILES;
-      const sameQuota = this.recentRecordings.filter((r) => (r.kind === "ww_miss") === isMiss);
-      if (sameQuota.length > maxFiles) {
-        this.recentRecordings.splice(this.recentRecordings.indexOf(sameQuota[0]), 1);
-      }
-      const wavFiles = readdirSync(this.debugRecordDir)
-        .filter((f) => f.endsWith(".wav") && f.includes("_ww_miss") === isMiss)
-        .map((f) => ({
-          name: f,
-          full: path.join(this.debugRecordDir!, f),
-          mtime: statSync(path.join(this.debugRecordDir!, f)).mtimeMs,
-        }))
-        .sort((a, b) => b.mtime - a.mtime);
-      for (const stale of wavFiles.slice(maxFiles)) {
-        try {
-          unlinkSync(stale.full);
-        } catch {
-          // Ignore prune errors
-        }
+      if (this.recentRecordings.length > MAX_LISTED_RECORDINGS) {
+        this.recentRecordings.shift();
       }
     } catch (err) {
       this.log(`Debug recording write failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  setDebugRecording(enabled: boolean): boolean {
-    this.debugRecordEnabled = enabled;
-    return this.debugRecordEnabled;
+  private pruneDebugRecordings(): void {
+    if (!this.debugRecordDir || !existsSync(this.debugRecordDir)) return;
+    const cutoff = Date.now() - DEBUG_RECORDING_RETENTION_MS;
+    try {
+      for (const name of readdirSync(this.debugRecordDir)) {
+        if (!DEBUG_RECORDING_FILE.test(name)) continue;
+        const full = path.join(this.debugRecordDir, name);
+        try {
+          if (statSync(full).mtimeMs < cutoff) unlinkSync(full);
+        } catch {
+          // Retried on the next pass
+        }
+      }
+    } catch (err) {
+      this.log(`Debug recording cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   setVoiceId(voiceId: string): string {
@@ -1555,7 +1553,6 @@ export class DiscordVoiceManager {
       asr_model: this.asrModel,
       tts_model: this.ttsModel,
       tts_voice: this.ttsVoice,
-      debug_recording: this.debugRecordEnabled,
       debug_dir: this.debugRecordDir,
       recent_recordings: this.getRecentRecordings(8).length,
       sessions: Array.from(this.sessions.values()).map((s) => ({
@@ -2105,7 +2102,7 @@ export class DiscordVoiceManager {
             } else {
               pcmOut.write(stereoChunk);
             }
-            if ((this.debugRecordEnabled && this.debugRecordDir) || this.ttsCacheDir) {
+            if (this.debugRecordDir || this.ttsCacheDir) {
               recordedChunks.push(stereoChunk);
             }
             totalStereoBytes += stereoChunk.length;
@@ -2129,7 +2126,7 @@ export class DiscordVoiceManager {
       if (completedCleanly && recordedChunks.length > 0 && totalStereoBytes > 0) {
         const fullStereo = Buffer.concat(recordedChunks, totalStereoBytes);
         this.putCachedPcm48k(text, fullStereo);
-        if (this.debugRecordEnabled && this.debugRecordDir) {
+        if (this.debugRecordDir) {
           this.saveDebugRecording(
             "tts_pcm48k",
             encodePcm16ToWav(fullStereo, DISCORD_SAMPLE_RATE, DISCORD_CHANNELS),
@@ -2604,7 +2601,7 @@ export class DiscordVoiceManager {
                 speakingCheckChunks.push(pcm16k);
                 speakingCheckBytes += pcm16k.length;
               }
-              if (this.debugRecordEnabled && missedWakeBytes < maxMissedWakeBytes) {
+              if (this.debugRecordDir && missedWakeBytes < maxMissedWakeBytes) {
                 missedWakeChunks.push(pcm16k);
                 missedWakeBytes += pcm16k.length;
               }
@@ -2958,6 +2955,7 @@ export class DiscordVoiceManager {
 
   dispose(): void {
     this.disposed = true;
+    clearInterval(this.debugPruneTimer);
     for (const guildId of Array.from(this.sessions.keys())) {
       this.leave(guildId);
     }

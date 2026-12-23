@@ -320,7 +320,7 @@ No trained wake word model is included. Without one, Teto listens for “Hey Tet
 
 **Use your own voice (optional).** Add 16-bit WAV clips named `seg_*.wav`: “Hey Teto” in `.data/wake-capture/split_013120/`, and similar-sounding phrases that shouldn't trigger it in `.data/wake-capture/split_013249/`. The last four clips in each folder are kept for testing. A model trained on someone's voice is personal data, so keep it and the recordings out of Git.
 
-**Debug missed wake words.** Audio that doesn't trigger the model is saved in `.data/voice-debug/` as `<time>_ww_miss_<user>_<score>pct.wav`: the first 6 seconds of each clip, for allowlisted users only. The newest 40 are kept, separately from the 24 other voice recordings. This can include ordinary conversation in the voice channel. Set `COPILOT_BRIDGE_VOICE_DEBUG_RECORD=false` to turn off all voice recordings.
+**Debug missed wake words.** Audio that doesn't trigger the model is saved in `.data/voice-debug/` as `<time>_ww_miss_<user>_<score>pct.wav`: the first 6 seconds of each clip, for allowlisted users only. All voice recordings are deleted after 7 days. This can include ordinary conversation in the voice channel.
 
 **Adapt to background noise (optional).** With an existing model, add `--cached-only --noise /path/to/background.wav --adapt-from assets/wakeword/hey_teto.onnx --output ~/oww-train/candidate.onnx`. Use a noise-only WAV at least 6.5 seconds long; its last 3.5 seconds are kept for testing. Compare the candidate with the current model on the same held-out clips at the live 0.70 threshold before replacing it.
 

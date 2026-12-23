@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -2483,10 +2483,19 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
     }
   });
 
-  it("saves audio that missed the wake word without evicting other recordings", async () => {
+  it("saves audio that missed the wake word and deletes recordings by age, not count", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "ww-miss-"));
-    for (let i = 0; i < 24; i += 1) writeFileSync(path.join(dir, `old${i}_asr_in.wav`), "x");
-    for (let i = 0; i < 40; i += 1) writeFileSync(path.join(dir, `old${i}_ww_miss.wav`), "x");
+    const writeAged = (name: string, days: number) => {
+      const file = path.join(dir, name);
+      writeFileSync(file, "x");
+      const at = new Date(Date.now() - days * 86_400_000);
+      utimesSync(file, at, at);
+    };
+    for (let i = 0; i < 60; i += 1) writeAged(`recent${i}_asr_in_000001.wav`, 6.9);
+    writeAged("old_asr_in_000001.wav", 7.1);
+    writeAged("old_tts_pcm48k.wav", 7.1);
+    writeAged("old_ww_miss_000001_5pct.wav", 7.1);
+    writeAged("my-own-song.wav", 30);
 
     const encoder = new OpusScript(48_000, 2, OpusScript.Application.AUDIO);
     const frame = Buffer.alloc(960 * 4);
@@ -2536,8 +2545,9 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       const files = readdirSync(dir);
       const saved = files.filter((f) => f.endsWith("_34pct.wav"));
       assert.equal(saved.length, 1);
-      assert.equal(files.filter((f) => f.includes("_ww_miss")).length, 40);
-      assert.equal(files.filter((f) => f.endsWith("_asr_in.wav")).length, 24);
+      assert.equal(files.filter((f) => f.startsWith("recent")).length, 60);
+      assert.deepEqual(files.filter((f) => f.startsWith("old")), []);
+      assert.ok(files.includes("my-own-song.wav"));
       // 40 frames of 20 ms as 16 kHz mono 16-bit PCM after a 44-byte header
       assert.equal(readFileSync(path.join(dir, saved[0])).length, 44 + 40 * 640);
     } finally {

@@ -164,7 +164,6 @@ export interface BridgeVoiceController {
   stopSpeaking(guildId?: string): void;
   setSpeakReplies(guildId: string, enabled: boolean): boolean;
   setVoiceId?(voiceId: string): string;
-  setDebugRecording?(enabled: boolean): boolean;
   getRecentRecordings?(limit?: number): VoiceDebugRecording[];
   getSessionStatus(guildId: string): VoiceSessionStatus | null;
   dispose(): void;

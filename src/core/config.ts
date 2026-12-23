@@ -170,7 +170,6 @@ export interface CopilotBridgeConfig {
   voiceCoalesceMs?: number;
   voiceAutoJoin?: boolean;
   voiceAutoLeaveDelayMs?: number;
-  voiceDebugRecordEnabled?: boolean;
   voiceDebugRecordDir?: string;
   voiceTtsCacheDir?: string;
   voiceModel?: string;
@@ -887,10 +886,6 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     voiceAutoLeaveDelayMs: parseNonNegativeInt(
       readSetting("COPILOT_BRIDGE_VOICE_AUTO_LEAVE_DELAY_MS"),
       2_000,
-    ),
-    voiceDebugRecordEnabled: parseBoolean(
-      readSetting("COPILOT_BRIDGE_VOICE_DEBUG_RECORD"),
-      true,
     ),
     voiceDebugRecordDir: (() => {
       const raw = readSetting("COPILOT_BRIDGE_VOICE_DEBUG_DIR")?.trim();

@@ -343,7 +343,6 @@ export async function startDiscordHttpServer(
     speakRepliesDefault: config.copilotBridge.voiceSpeakReplies ?? true,
     acousticWakeWordEnabled: config.copilotBridge.voiceWakeWordEnabled !== false,
     ttsCacheDir: config.copilotBridge.voiceTtsCacheDir,
-    debugRecordEnabled: config.copilotBridge.voiceDebugRecordEnabled ?? true,
     debugRecordDir: config.copilotBridge.voiceDebugRecordDir,
     onTranscribeState: (stateEvent) => {
       copilotBridge.handleVoiceTranscribeState(stateEvent);
