@@ -188,7 +188,7 @@ export class CopilotBridge {
   private reattachInFlight: Promise<number> | null = null;
   private daemonReattachSynced = false;
   private queuesPaused = false;
-  /** A full restart is waiting for running replies, so everything new stays queued until after it. */
+  /** A full restart is waiting for running replies, so `!queue` messages and automatic work wait until after it. */
   private holding = false;
   private readonly createdAtMs = Date.now();
   private heldQueues: HeldQueues = [];
@@ -1622,7 +1622,7 @@ export class CopilotBridge {
       details = `Offline for about ${Math.round((Date.now() - news.since) / 3_600_000)} hours, since ${time(news.since, "f")}. If a message didn't get an answer, please send it again`;
     } else if (news.kind === "waiting") {
       title = `🔄 **Full restart waiting** · ${everyone}`;
-      details = `Replies in progress finish first. New messages are answered after the restart. Cancels at ${time(news.until, "t")} if a reply is still running`;
+      details = `Replies in progress finish first. You can keep chatting, but \`!queue\` messages run after the restart. Cancels at ${time(news.until, "t")} if a reply is still running`;
     } else if (news.kind === "cancelled") {
       title = "⚠️ **Full restart cancelled**";
       details = news.cause;
@@ -2189,7 +2189,7 @@ export class CopilotBridge {
     return this.voiceCoordinator.handleVoiceTranscript(transcript);
   }
 
-  /** While on, running replies finish but nothing new starts. */
+  /** While on, only messages people send directly still start. */
   setHolding(on: boolean): void {
     this.holding = on;
     if (on) return;
@@ -2963,16 +2963,6 @@ export class CopilotBridge {
   }
 
   private insertQueueItem(lane: ExecutionLane, item: QueueItem): void {
-    if (this.holding) {
-      // Interrupting would throw away the running reply without starting the new one.
-      const later = lane.queue.findIndex((p) => p.kind === "continuation" || (p.kind === "prompt" && p.queueMode === "queued"));
-      if (later === -1 || (item.kind === "prompt" && item.queueMode === "queued")) lane.queue.push(item);
-      else lane.queue.splice(later, 0, item);
-      if ("event" in item && !(item.kind === "prompt" && (item.scheduledContext || item.voiceContext))) {
-        void this.safeSendReply(item.event.channel_id, "-# 🔄 Saved. Teto will get to this right after the restart", item.event.id, undefined, false);
-      }
-      return;
-    }
     if (item.kind === "prompt" && item.queueMode === "interrupt") {
       if (this.interruptActiveTurn(lane)) {
         this.log(`[user:${item.event.author.id}] Interrupted turn in ${item.event.channel_id} with message ${item.event.id}`);
@@ -3007,6 +2997,15 @@ export class CopilotBridge {
     }
   }
 
+  private takeNext(lane: ExecutionLane): QueueItem | undefined {
+    if (this.disposed || this.queuesPaused) return undefined;
+    if (!this.holding) return lane.queue.shift();
+    const next = lane.queue.findIndex(
+      (item) => item.kind !== "continuation" && !(item.kind === "prompt" && (item.queueMode === "queued" || item.scheduledContext)),
+    );
+    return next === -1 ? undefined : lane.queue.splice(next, 1)[0];
+  }
+
   private async drainUserQueue(runtime: UserRuntime): Promise<void> {
     if (runtime.draining) {
       return;
@@ -3014,8 +3013,7 @@ export class CopilotBridge {
     runtime.draining = true;
 
     try {
-      while (!this.disposed && !this.queuesPaused && !this.holding && runtime.queue.length > 0) {
-        const item = runtime.queue.shift()!;
+      for (let item = this.takeNext(runtime); item; item = this.takeNext(runtime)) {
         if (this.isPromptBlocked(item)) {
           (runtime.deferred ??= []).push(item);
           this.jobs?.refreshIndicator(laneKeyForMain(runtime.userId));
@@ -3074,8 +3072,7 @@ export class CopilotBridge {
     tr.draining = true;
 
     try {
-      while (!this.disposed && !this.queuesPaused && !this.holding && tr.queue.length > 0) {
-        const item = tr.queue.shift()!;
+      for (let item = this.takeNext(tr); item; item = this.takeNext(tr)) {
         if (this.isPromptBlocked(item)) {
           (tr.deferred ??= []).push(item);
           this.jobs?.refreshIndicator(laneKeyForThread(tr.threadId));

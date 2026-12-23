@@ -66,14 +66,14 @@ export interface MainServices {
   lifecycle: TetoLifecycle;
   /** What `takeQueues` returned in the process this one replaces. */
   queues?: unknown;
-  /** A full restart is waiting, so nothing new may start. */
+  /** A full restart is waiting, so queued and automatic work may not start. */
   holding?: boolean;
 }
 
 export interface MainServer {
   /** No reply is running. Queued work doesn't count, because it is handed over. */
   isIdle(): boolean;
-  /** Queues new work instead of starting it, or lets the queues run again. */
+  /** Stops queued and automatic work from starting, or lets it run again. Direct messages still run. */
   hold(on: boolean): void;
   /** Starts nothing new, and waits for anything that couldn't survive a restart yet. */
   pause(): Promise<void>;
@@ -420,7 +420,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
         server.hold(true);
         if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
         void restartWhenIdle(fullRestart);
-        return { message: "Full restart queued. It happens as soon as the replies in progress are done. New messages are answered afterwards." };
+        return { message: "Full restart queued. It happens as soon as the replies in progress are done. `!queue` messages run afterwards." };
       }
       committing = true;
       let child: ChildProcess;
