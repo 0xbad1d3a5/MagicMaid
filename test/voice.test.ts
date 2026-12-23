@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import OpusScript from "opusscript";
 import {
   DEFAULT_ASR_FALLBACK_URL,
   DEFAULT_TTS_URL,
@@ -2478,6 +2480,70 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       assert.deepEqual(transcripts, [{ text: "Stop.", interruptedSpeaking: true }]);
     } finally {
       vm.dispose();
+    }
+  });
+
+  it("saves audio that missed the wake word without evicting other recordings", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "ww-miss-"));
+    for (let i = 0; i < 24; i += 1) writeFileSync(path.join(dir, `old${i}_asr_in.wav`), "x");
+    for (let i = 0; i < 40; i += 1) writeFileSync(path.join(dir, `old${i}_ww_miss.wav`), "x");
+
+    const encoder = new OpusScript(48_000, 2, OpusScript.Application.AUDIO);
+    const frame = Buffer.alloc(960 * 4);
+    for (let i = 0; i < 960; i += 1) {
+      const v = Math.round(8_000 * Math.sin((2 * Math.PI * 440 * i) / 48_000));
+      frame.writeInt16LE(v, i * 4);
+      frame.writeInt16LE(v, i * 4 + 2);
+    }
+    const packet = Buffer.from(encoder.encode(frame, 960));
+
+    let reported: (ev: { peakScore: number }) => void = () => {};
+    const miss = new Promise<{ peakScore: number }>((resolve) => (reported = resolve));
+    const vm = new DiscordVoiceManager({
+      enabled: true,
+      allowedUserIds: [USER_ID],
+      debugRecordDir: dir,
+      onNoWakeAudio: (ev) => reported(ev),
+    });
+    try {
+      const audio = Object.assign(new EventEmitter(), { destroy() {} });
+      const internals = vm as unknown as {
+        acousticWakeWordEnabled: boolean;
+        wakeWordEngine: unknown;
+        attachReceiver: (session: unknown) => void;
+      };
+      internals.acousticWakeWordEnabled = true;
+      internals.wakeWordEngine = {
+        createStream: () => ({
+          warmSilence: async () => {},
+          feedPcm16k: async () => ({ triggered: false, score: 0.34, maxScore: 0.34 }),
+        }),
+      };
+      internals.attachReceiver({
+        guildId: GUILD_ID,
+        voiceChannelId: VOICE_CHANNEL_ID,
+        textChannelId: TEXT_CHANNEL_ID,
+        connection: { receiver: { subscribe: () => audio, speaking: new EventEmitter() } },
+        activeStreams: new Set<string>(),
+        listenerCleanups: new Map<string, () => void>(),
+        speakingNow: false,
+        destroyed: false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 40; i += 1) audio.emit("data", packet);
+
+      assert.equal((await miss).peakScore, 0.34);
+      const files = readdirSync(dir);
+      const saved = files.filter((f) => f.endsWith("_34pct.wav"));
+      assert.equal(saved.length, 1);
+      assert.equal(files.filter((f) => f.includes("_ww_miss")).length, 40);
+      assert.equal(files.filter((f) => f.endsWith("_asr_in.wav")).length, 24);
+      // 40 frames of 20 ms as 16 kHz mono 16-bit PCM after a 44-byte header
+      assert.equal(readFileSync(path.join(dir, saved[0])).length, 44 + 40 * 640);
+    } finally {
+      vm.dispose();
+      encoder.delete();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

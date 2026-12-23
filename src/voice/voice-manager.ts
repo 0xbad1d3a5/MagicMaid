@@ -74,6 +74,9 @@ const STOP_ABORT_REASON = Symbol("voice-stop");
 const VOICE_JOIN_TIMEOUT_MS = 15_000;
 const VOICE_RECONNECT_GRACE_MS = 5_000;
 const MAX_DEBUG_RECORDING_FILES = 24;
+// Missed wake words have their own quota so ordinary chatter can't push out the other recordings.
+const MAX_MISSED_WAKE_RECORDING_FILES = 40;
+const MAX_MISSED_WAKE_RECORDING_MS = 6_000;
 
 export const DEFAULT_VOICE_WAKE_WORDS = [
   "hey teto",
@@ -287,7 +290,7 @@ export interface VoiceSessionStatus {
 }
 
 export interface VoiceDebugRecording {
-  kind: "tts_raw" | "tts_pcm48k" | "asr_in" | "ww_trigger";
+  kind: "tts_raw" | "tts_pcm48k" | "asr_in" | "ww_trigger" | "ww_miss";
   filename: string;
   filePath: string;
   text: string;
@@ -1280,19 +1283,21 @@ export class DiscordVoiceManager {
         timestamp: new Date().toISOString(),
         bytes: wavBuf.byteLength,
       });
-      while (this.recentRecordings.length > MAX_DEBUG_RECORDING_FILES) {
-        this.recentRecordings.shift();
+      const isMiss = kind === "ww_miss";
+      const maxFiles = isMiss ? MAX_MISSED_WAKE_RECORDING_FILES : MAX_DEBUG_RECORDING_FILES;
+      const sameQuota = this.recentRecordings.filter((r) => (r.kind === "ww_miss") === isMiss);
+      if (sameQuota.length > maxFiles) {
+        this.recentRecordings.splice(this.recentRecordings.indexOf(sameQuota[0]), 1);
       }
-      // Prune old wav files on disk beyond MAX_DEBUG_RECORDING_FILES
       const wavFiles = readdirSync(this.debugRecordDir)
-        .filter((f) => f.endsWith(".wav"))
+        .filter((f) => f.endsWith(".wav") && f.includes("_ww_miss") === isMiss)
         .map((f) => ({
           name: f,
           full: path.join(this.debugRecordDir!, f),
           mtime: statSync(path.join(this.debugRecordDir!, f)).mtimeMs,
         }))
         .sort((a, b) => b.mtime - a.mtime);
-      for (const stale of wavFiles.slice(MAX_DEBUG_RECORDING_FILES)) {
+      for (const stale of wavFiles.slice(maxFiles)) {
         try {
           unlinkSync(stale.full);
         } catch {
@@ -1341,7 +1346,11 @@ export class DiscordVoiceManager {
             ? "tts_pcm48k"
             : f.includes("asr_in")
               ? "asr_in"
-              : "tts_raw";
+              : f.includes("ww_miss")
+                ? "ww_miss"
+                : f.includes("ww_trigger")
+                  ? "ww_trigger"
+                  : "tts_raw";
           return {
             kind,
             filename: f,
@@ -2307,6 +2316,9 @@ export class DiscordVoiceManager {
       let wwDebugRingBytes = 0;
       let speakingCheckChunks: Buffer[] = [];
       let speakingCheckBytes = 0;
+      let missedWakeChunks: Buffer[] = [];
+      let missedWakeBytes = 0;
+      const maxMissedWakeBytes = (ASR_SAMPLE_RATE * 2 * MAX_MISSED_WAKE_RECORDING_MS) / 1000;
       const maxStopCheckBytes = (ASR_SAMPLE_RATE * 2 * MAX_STOP_CHECK_MS) / 1000;
       let idleVoicedMs = 0;
       let idlePeakScore = 0;
@@ -2434,6 +2446,8 @@ export class DiscordVoiceManager {
         }
         speakingCheckChunks = [];
         speakingCheckBytes = 0;
+        missedWakeChunks = [];
+        missedWakeBytes = 0;
         wakeInterruptedSpeaking = session.speakingNow;
         if (session.speakingNow) {
           this.stopSpeakingSession(session);
@@ -2561,6 +2575,8 @@ export class DiscordVoiceManager {
                 idlePeakScore = 0;
                 speakingCheckChunks = [];
                 speakingCheckBytes = 0;
+                missedWakeChunks = [];
+                missedWakeBytes = 0;
                 wwDebugRing = [];
                 wwDebugRingBytes = 0;
                 armSilenceTimer(flushAcousticCommand);
@@ -2587,6 +2603,10 @@ export class DiscordVoiceManager {
               if (session.speakingNow && speakingCheckBytes < maxStopCheckBytes) {
                 speakingCheckChunks.push(pcm16k);
                 speakingCheckBytes += pcm16k.length;
+              }
+              if (this.debugRecordEnabled && missedWakeBytes < maxMissedWakeBytes) {
+                missedWakeChunks.push(pcm16k);
+                missedWakeBytes += pcm16k.length;
               }
               const activeStream = wwStream;
               void activeStream
@@ -2623,10 +2643,13 @@ export class DiscordVoiceManager {
                     const peak = idlePeakScore;
                     const stopChunks = speakingCheckChunks;
                     const stopBytes = speakingCheckBytes;
+                    const missedPcm = Buffer.concat(missedWakeChunks, missedWakeBytes);
                     idleVoicedMs = 0;
                     idlePeakScore = 0;
                     speakingCheckChunks = [];
                     speakingCheckBytes = 0;
+                    missedWakeChunks = [];
+                    missedWakeBytes = 0;
 
                     if (
                       session.speakingNow &&
@@ -2644,20 +2667,7 @@ export class DiscordVoiceManager {
                       return;
                     }
 
-                    if (durMs >= MIN_UTTERANCE_MS) {
-                      try {
-                        this.onNoWakeAudio?.({
-                          guildId: session.guildId,
-                          voiceChannelId: session.voiceChannelId,
-                          textChannelId: session.textChannelId,
-                          userId,
-                          durationSeconds: dur,
-                          peakScore: peak,
-                        });
-                      } catch {
-                        // Ignore callback errors
-                      }
-                    }
+                    this.reportMissedWake(session, userId, missedPcm, dur, peak);
                   })
                   .catch(() => {});
               }, WW_GAP_FLUSH_MS);
@@ -2770,6 +2780,36 @@ export class DiscordVoiceManager {
     });
   }
 
+  private reportMissedWake(
+    session: GuildVoiceSession,
+    userId: string,
+    pcm16k: Buffer,
+    durationSeconds: number,
+    peakScore: number,
+  ): void {
+    if (durationSeconds * 1000 < MIN_UTTERANCE_MS) return;
+    if (pcm16k.length > 0) {
+      this.saveDebugRecording(
+        "ww_miss",
+        encodePcm16ToWav(pcm16k, ASR_SAMPLE_RATE, 1),
+        `score=${peakScore.toFixed(3)}`,
+        `${userId.slice(-6)}_${Math.round(peakScore * 100)}pct`,
+      );
+    }
+    try {
+      this.onNoWakeAudio?.({
+        guildId: session.guildId,
+        voiceChannelId: session.voiceChannelId,
+        textChannelId: session.textChannelId,
+        userId,
+        durationSeconds,
+        peakScore,
+      });
+    } catch {
+      // Ignore callback errors
+    }
+  }
+
   private async checkSpeakingStopCommand(
     session: GuildVoiceSession,
     userId: string,
@@ -2778,21 +2818,7 @@ export class DiscordVoiceManager {
     peakScore: number,
   ): Promise<void> {
     if (session.destroyed || this.disposed) return;
-    const emitNoWake = () => {
-      if (durationSeconds * 1000 < MIN_UTTERANCE_MS) return;
-      try {
-        this.onNoWakeAudio?.({
-          guildId: session.guildId,
-          voiceChannelId: session.voiceChannelId,
-          textChannelId: session.textChannelId,
-          userId,
-          durationSeconds,
-          peakScore,
-        });
-      } catch {
-        // Ignore callback errors
-      }
-    };
+    const emitNoWake = () => this.reportMissedWake(session, userId, pcm16k, durationSeconds, peakScore);
 
     const rms = computePcm16Rms(pcm16k);
     if (rms < MIN_SPEECH_RMS) {
