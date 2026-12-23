@@ -288,7 +288,13 @@ describe("DiscordGateway", () => {
       };
       for (const d of [forward, reply]) sockets[0].emitPayload({ op: GATEWAY_OP.DISPATCH, s: 3, t: "MESSAGE_CREATE", d: { ...d, guild_id: GUILD_ID } });
       const forwarded = [
-        { link: `https://discord.com/channels/${GUILD_ID}/444000000000000001/300000000000000000`, content: "status?", attachments: [] },
+        {
+          id: forward.id,
+          original_channel_id: "444000000000000001",
+          original_message_id: "300000000000000000",
+          content: "status?",
+          attachments: [],
+        },
       ];
       const [quoting, direct] = eventStore.query({ after_message_id: "300000000000000001" });
       assert.deepEqual([direct.reply_to_message_id, direct.forwarded], [null, forwarded]);

@@ -184,26 +184,30 @@ interface MessageSnapshot {
 
 const FORWARD_REFERENCE = 1;
 
-/** The text of a forward. Discord doesn't say who wrote it, and leaves the message that carries it empty. */
+/** A forward. Discord doesn't say who wrote the original, and leaves the message that carries it empty. */
 export interface ForwardedMessage {
-  link: string;
+  /** The message that carries it. */
+  id: string;
+  original_channel_id: string | null;
+  original_message_id: string | null;
   content: string;
   attachments: MessageSummary["attachments"];
 }
 
 /** What a message points to: the message it replies to, or the ones it forwards. */
-export function readReference(msg: { message_reference?: MessageReference; message_snapshots?: MessageSnapshot[] }): {
+export function readReference(msg: { id: string; message_reference?: MessageReference; message_snapshots?: MessageSnapshot[] }): {
   reply_to_message_id: string | null;
   forwarded?: ForwardedMessage[];
 } {
   const ref = msg.message_reference;
   if (ref?.type !== FORWARD_REFERENCE) return { reply_to_message_id: ref?.message_id ?? null };
-  const link = `https://discord.com/channels/${ref.guild_id ?? "@me"}/${ref.channel_id}/${ref.message_id}`;
   const snapshots = msg.message_snapshots?.length ? msg.message_snapshots : [{}];
   return {
     reply_to_message_id: null,
     forwarded: snapshots.map(({ message }) => ({
-      link,
+      id: msg.id,
+      original_channel_id: ref.channel_id ?? null,
+      original_message_id: ref.message_id ?? null,
       content: message?.content ?? "",
       attachments: (message?.attachments ?? []).map((att) => ({
         id: att.id,

@@ -21,7 +21,7 @@ function cleanBridgeUserContent(raw: string): string {
   const { request, quote } = saved;
   if (!quote) return request;
   const text = quote.text.length > 500 ? `${quote.text.slice(0, 500)}…` : quote.text;
-  return `${request || "(only mentioned Teto)"}\n(in reply to ${quote.from}: "${text}")`;
+  return `${request || "(only mentioned Teto)"}\n(about a message from ${quote.from}${text ? `: "${text}"` : ""})`;
 }
 
 export interface SessionContextOptions {
