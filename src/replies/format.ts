@@ -382,6 +382,11 @@ export class TurnProgressTracker {
     }, this.intervalMs);
   }
 
+  /** The posted progress message, if there is one. */
+  get messageId(): string | null {
+    return this.progressMessageId;
+  }
+
   record(update: AcpProgressUpdate): void {
     if (this.stopped) {
       return;

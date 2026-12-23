@@ -1,7 +1,11 @@
 import { can } from "../access/policy.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { splitDiscordMessage, type PersistedProgressEntry } from "../replies/format.js";
+import { splitDiscordMessage } from "../replies/format.js";
+import type { Outbox } from "../replies/outbox.js";
+import type { ModelController } from "../models/model-controller.js";
+import type { Person } from "./chat.js";
+import { actorOf, type Chats } from "./chats.js";
 import {
   decodeSnowflakeTimestampMs,
   DEFAULT_NUKE_SUMMARY_SYSTEM_PROMPT,
@@ -23,12 +27,9 @@ import {
   withThreadPinPrefix,
   type CopilotBridgeDiscordClient,
   type OneOffRequest,
-  type ExecutionLane,
   type NukeCarryOverPost,
   type NukeSnapshotMessage,
   type PendingThreadBannerInit,
-  type ThreadRuntime,
-  type UserRuntime,
 } from "./helpers.js";
 import { isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import type {
@@ -50,55 +51,34 @@ export interface NukeControllerDeps {
   readonly config: CopilotBridgeConfig;
   readonly client: CopilotBridgeDiscordClient;
   readonly store: BridgeStore;
-  /** Runs Copilot once, counting the credits for `userId`. */
-  /** Resolves to null when it takes too long. */
+  /** Runs Copilot once, counting the credits for `userId`. Resolves to null when it takes too long. */
   readonly runOneOff: (userId: string, request: OneOffRequest) => Promise<string | null>;
   readonly tokenProvider?: () => string | undefined;
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly fetchFn: typeof fetch;
   readonly threadBannerOpeningWaitMs: number;
   readonly channelIds: Set<string>;
-  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
+  readonly chats: Chats;
   readonly threadSessions: Map<string, PersistedThreadSession>;
-  readonly threadRuntimes: ReadonlyMap<string, ThreadRuntime>;
-  readonly activeProgressEntries: Map<string, PersistedProgressEntry>;
+  readonly models: ModelController;
+  readonly outbox: Outbox;
   hasActiveScheduleForThread?: (threadId: string) => boolean;
   onChannelNuked?: (oldChannelId: string, newChannelId: string) => void;
   onThreadRemapped?: (oldThreadId: string, newThreadId: string, newParentChannelId?: string) => void;
   isDisposed(): boolean;
   isAcceptingNewEvents(): boolean;
   isChildThreadOf(channelId: string, parentChannelId: string): boolean;
-  interruptActiveTurn(lane: ExecutionLane): boolean;
-  dropQueuedPrompts(lane: ExecutionLane): number;
-  disposeThreadRuntime(threadId: string, reason: string): void;
   persistThreadSessions(): void;
-  persistActiveProgressEntries(): void;
-  scheduleNoticeAutoDelete(channelId: string, messageId: string): void;
-  resolveIdleWaiters(): void;
-  proceedAfterChannelResolution(
+  /** No thread is being set up any more. */
+  settled(): void;
+  /** Handles a message that was held back while its thread was set up. */
+  receive(
     event: DiscordEventRecord,
-    runtime: UserRuntime,
+    person: Person,
     botUserId: string | null | undefined,
     botRoleIds: readonly string[] | undefined,
     threadEntry: PersistedThreadSession | null,
   ): void;
-  guardModelHealthBeforeAction(
-    runtime: UserRuntime,
-    channelId: string,
-    triggerMessageId: string,
-    actionKind: "chat" | "nuke",
-    progressMessageId: string | null,
-  ): Promise<{ ok: boolean }>;
-  reportModelUnavailable(
-    runtime: UserRuntime,
-    channelId: string,
-    triggerMessageId: string,
-    favoredModel: string,
-    reason: string,
-    progressMessageId: string | null,
-    actionKind: "chat" | "nuke",
-  ): Promise<void>;
-  safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
   log(message: string): void;
 }
 
@@ -148,11 +128,11 @@ export class NukeController {
       pendingInit.capturedMessages.push(event);
     }
     pendingInit.firstMessageArrived();
-    const pendingRuntime = this.deps.userRuntimes.get(event.author.id);
-    if (pendingRuntime && (!this.deps.config.mentionsOnly || event.mentions_bot)) {
+    const person = this.deps.chats.people.get(event.author.id);
+    if (person && (!this.deps.config.mentionsOnly || event.mentions_bot)) {
       pendingInit.deferredBotEvents.push({
         event,
-        runtime: pendingRuntime,
+        person,
         botUserId,
         botRoleIds,
       });
@@ -380,7 +360,7 @@ export class NukeController {
 
   async handleNukeCommand(
     event: DiscordEventRecord,
-    runtime: UserRuntime,
+    person: Person,
     botUserId?: string | null,
     keepInstructions?: string,
     threadEntry?: PersistedThreadSession | null,
@@ -388,12 +368,12 @@ export class NukeController {
     // Running !nuke inside a thread recreates and clears that thread just like channel !nuke,
     // preserving its Copilot session, pin state, Maid's Report, and optional carry-over items.
     if (threadEntry) {
-      await this.handleThreadNukeCommand(event, runtime, threadEntry, keepInstructions);
+      await this.handleThreadNukeCommand(event, person, threadEntry, keepInstructions);
       return;
     }
 
     if (!this.deps.client.nukeChannel) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "⚠️ Channel nuking is not supported by this Discord client.",
         event.id,
@@ -402,7 +382,7 @@ export class NukeController {
     }
 
     if (this.nukingChannels.has(event.channel_id)) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "A `!nuke` is already running in this channel.",
         event.id,
@@ -412,7 +392,7 @@ export class NukeController {
 
     for (const nukingId of this.nukingChannels) {
       if (this.deps.isChildThreadOf(nukingId, event.channel_id)) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           `⚠️ A \`!nuke\` is currently running in thread <#${nukingId}> — wait for it to finish before nuking this channel.`,
           event.id,
@@ -421,54 +401,36 @@ export class NukeController {
       }
     }
 
-    for (const other of this.deps.userRuntimes.values()) {
-      if (other.userId !== runtime.userId && other.activeTurn?.channelId === event.channel_id) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          "⚠️ Another user's turn is currently running in this channel — wait for it to finish before running `!nuke`.",
-          event.id,
-        );
-        return;
-      }
-    }
-
-    for (const tr of this.deps.threadRuntimes.values()) {
-      if (!this.deps.isChildThreadOf(tr.threadId, event.channel_id)) {
-        continue;
-      }
-      if (tr.activeTurn || tr.busy) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `⚠️ An active Copilot turn is currently running in thread <#${tr.threadId}> (<@${tr.userId}>) — wait for it to finish before running \`!nuke\` in this channel.`,
-          event.id,
-        );
-        return;
-      }
-      if (tr.queue.some((q) => q.kind === "prompt" || q.kind === "reset")) {
-        await this.deps.safeSendReply(
-          event.channel_id,
-          `⚠️ A Copilot turn is queued in thread <#${tr.threadId}> (<@${tr.userId}>) — wait for it to finish before running \`!nuke\` in this channel.`,
-          event.id,
-        );
-        return;
-      }
-    }
-
-    if (runtime.activeTurn?.channelId === event.channel_id) {
-      this.deps.interruptActiveTurn(runtime);
-    }
-
-    // Never run !nuke if our favored model (or summary model) is currently down/missing
-    const nukeGate = await this.deps.guardModelHealthBeforeAction(
-      runtime,
-      event.channel_id,
-      event.id,
-      "nuke",
-      null,
-    );
-    if (!nukeGate.ok) {
+    const { chats, models } = this.deps;
+    const mainChat = chats.main(person.userId);
+    if (chats.all().some((chat) => chat.person !== person && chat.activeTurn?.channelId === event.channel_id)) {
+      await this.deps.outbox.send(
+        event.channel_id,
+        "⚠️ Another user's turn is currently running in this channel — wait for it to finish before running `!nuke`.",
+        event.id,
+      );
       return;
     }
+
+    for (const chat of chats.threads()) {
+      if (!this.deps.isChildThreadOf(chat.threadId!, event.channel_id)) continue;
+      const running = chat.busy || chat.activeTurn;
+      if (!running && !chat.has((item) => item.kind === "prompt" || item.kind === "reset")) continue;
+      const where = `thread <#${chat.threadId}> (<@${chat.person.userId}>) — wait for it to finish before running \`!nuke\` in this channel.`;
+      await this.deps.outbox.send(
+        event.channel_id,
+        running
+          ? `⚠️ An active Copilot turn is currently running in ${where}`
+          : `⚠️ A Copilot turn is queued in ${where}`,
+        event.id,
+      );
+      return;
+    }
+
+    if (mainChat.activeTurn?.channelId === event.channel_id) mainChat.interrupt();
+
+    // Never run !nuke if our favored model (or summary model) is currently down/missing
+    if (!(await models.checkAvailable(mainChat, event.channel_id, event.id, "nuke"))) return;
 
     this.nukingChannels.add(event.channel_id);
     let ackMessageId: string | undefined;
@@ -701,7 +663,7 @@ export class NukeController {
       if (keepInstructions && snapshotMessages.length > 0) {
         try {
           carryOverPosts = await this.prepareNukeCarryOverPosts(
-            runtime.userId,
+            person.userId,
             snapshotMessages,
             keepInstructions,
             event.reply_to_message_id,
@@ -713,11 +675,11 @@ export class NukeController {
               await this.deps.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
               ackMessageId = undefined;
             }
-            await this.deps.reportModelUnavailable(
-              runtime,
+            await models.reportModelUnavailable(
+              chats.main(person.userId),
               event.channel_id,
               event.id,
-              runtime.activeModel ?? err.modelName,
+              person.settings.model ?? err.modelName,
               err.message,
               null,
               "nuke",
@@ -744,7 +706,7 @@ export class NukeController {
             if (!summaryTranscript.trim()) {
               await this.deps.client.sendMessage(
                 newChannelId,
-                await this.buildNukeSummaryMessage(runtime.userId, ""),
+                await this.buildNukeSummaryMessage(person.userId, ""),
                 { silent: true },
               );
             } else {
@@ -863,7 +825,7 @@ export class NukeController {
       let carriedOverCount = 0;
       const oldEntriesSnapshot = new Map<string, PersistedThreadSession>();
       for (const tid of deletedThreadIds) {
-        this.deps.disposeThreadRuntime(tid, "parent channel nuked");
+        chats.openThread(tid)?.close("parent channel nuked");
         const existing = this.deps.threadSessions.get(tid);
         if (existing) {
           oldEntriesSnapshot.set(tid, existing);
@@ -958,19 +920,10 @@ export class NukeController {
       }
 
       // Remove any tracked progress entries from the deleted channel or its threads
-      let removedAny = false;
-      for (const [mid, entry] of this.deps.activeProgressEntries.entries()) {
-        if (entry.channel_id === result.old_channel_id || deletedThreadIds.has(entry.channel_id)) {
-          this.deps.activeProgressEntries.delete(mid);
-          removedAny = true;
-        }
-      }
-      if (removedAny) {
-        this.deps.persistActiveProgressEntries();
-      }
+      this.deps.outbox.forgetProgressIn((id) => id === result.old_channel_id || deletedThreadIds.has(id));
 
       this.deps.log(
-        `[user:${runtime.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied}, activeThreadsCarried=${carriedOverCount}, archivedThreadsSummarized=${archivedThreadsToSummarize.length})`,
+        `[user:${person.userId}] Nuked channel #${result.name} (${result.old_channel_id} -> ${result.new_channel_id}, overwrites=${result.overwrites_copied}, activeThreadsCarried=${carriedOverCount}, archivedThreadsSummarized=${archivedThreadsToSummarize.length})`,
       );
 
       try {
@@ -992,7 +945,7 @@ export class NukeController {
           `💥 Channel nuked — all ${result.overwrites_copied} permission overwrite(s) & Copilot user sessions preserved${threadSuffix}. *(Use \`!reset\` to reset your Copilot session.)*`,
           { silent: true },
         );
-        this.deps.scheduleNoticeAutoDelete(result.new_channel_id, notice.id);
+        this.deps.outbox.deleteSoon(result.new_channel_id, notice.id);
       } catch (err) {
         this.deps.log(
           `Failed to post !nuke completion notice: ${err instanceof Error ? err.message : String(err)}`,
@@ -1002,7 +955,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(runtime.userId, summaryTranscript);
+          const summaryMessage = await this.buildNukeSummaryMessage(person.userId, summaryTranscript);
           await this.deps.client.editMessage(
             result.new_channel_id,
             summaryPlaceholderId,
@@ -1023,7 +976,7 @@ export class NukeController {
         (typeof (err as { status?: unknown })?.status === "number" &&
           (err as { status: number }).status === 403);
       if (isForbidden) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           "⚠️ Missing permissions to nuke this channel (nothing was deleted). Grant **Manage Channels** and **Manage Roles** to this bot in **Server Settings → Roles → Teto**, then try `!nuke` again.",
           event.id,
@@ -1035,8 +988,8 @@ export class NukeController {
         err instanceof Error ? err.message : String(err),
         this.deps.tokenProvider?.(),
       ).slice(0, 300);
-      this.deps.log(`[user:${runtime.userId}] !nuke failed: ${safe}`);
-      await this.deps.safeSendReply(
+      this.deps.log(`[user:${person.userId}] !nuke failed: ${safe}`);
+      await this.deps.outbox.send(
         event.channel_id,
         `⚠️ Failed to nuke channel: ${safe}`,
         event.id,
@@ -1048,12 +1001,12 @@ export class NukeController {
 
   private async handleThreadNukeCommand(
     event: DiscordEventRecord,
-    runtime: UserRuntime,
+    person: Person,
     threadEntry: PersistedThreadSession,
     keepInstructions?: string,
   ): Promise<void> {
     if (!this.deps.client.createThread || !this.deps.client.deleteChannel) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "⚠️ Thread nuking is not supported by this Discord client.",
         event.id,
@@ -1062,7 +1015,7 @@ export class NukeController {
     }
 
     if (this.nukingChannels.has(event.channel_id)) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "A `!nuke` is already running in this thread.",
         event.id,
@@ -1071,7 +1024,7 @@ export class NukeController {
     }
 
     if (this.nukingChannels.has(threadEntry.parent_channel_id)) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         `⚠️ The parent channel (<#${threadEntry.parent_channel_id}>) is currently being nuked — wait for it to finish before running \`!nuke\` here.`,
         event.id,
@@ -1079,25 +1032,13 @@ export class NukeController {
       return;
     }
 
-    const existingThreadRuntime = this.deps.threadRuntimes.get(event.channel_id);
-    if (existingThreadRuntime) {
-      if (existingThreadRuntime.activeTurn) {
-        this.deps.interruptActiveTurn(existingThreadRuntime);
-      }
-      this.deps.dropQueuedPrompts(existingThreadRuntime);
-    }
+    const { chats, models } = this.deps;
+    const chat = chats.openThread(threadEntry.thread_id);
+    chat?.interrupt();
+    chat?.dropPrompts();
 
     if (this.deps.config.nukeSummaryEnabled || keepInstructions) {
-      const nukeGate = await this.deps.guardModelHealthBeforeAction(
-        runtime,
-        event.channel_id,
-        event.id,
-        "nuke",
-        null,
-      );
-      if (!nukeGate.ok) {
-        return;
-      }
+      if (!(await models.checkAvailable(chats.main(person.userId), event.channel_id, event.id, "nuke"))) return;
     }
 
     this.nukingChannels.add(event.channel_id);
@@ -1156,7 +1097,7 @@ export class NukeController {
       if (keepInstructions && snapshotMessages.length > 0) {
         try {
           carryOverPosts = await this.prepareNukeCarryOverPosts(
-            runtime.userId,
+            person.userId,
             snapshotMessages,
             keepInstructions,
             event.reply_to_message_id,
@@ -1167,11 +1108,11 @@ export class NukeController {
               await this.deps.client.deleteMessage(event.channel_id, ackMessageId).catch(() => {});
               ackMessageId = undefined;
             }
-            await this.deps.reportModelUnavailable(
-              runtime,
+            await models.reportModelUnavailable(
+              chats.main(person.userId),
               event.channel_id,
               event.id,
-              runtime.activeModel ?? err.modelName,
+              person.settings.model ?? err.modelName,
               err.message,
               null,
               "nuke",
@@ -1235,7 +1176,7 @@ export class NukeController {
           if (!summaryTranscript.trim()) {
             await this.deps.client.sendMessage(
               created.id,
-              await this.buildNukeSummaryMessage(runtime.userId, ""),
+              await this.buildNukeSummaryMessage(person.userId, ""),
               { silent: true },
             );
           } else {
@@ -1311,22 +1252,13 @@ export class NukeController {
         throw delErr;
       }
       this.deps.onThreadRemapped?.(threadEntry.thread_id, created.id, threadEntry.parent_channel_id);
-      this.deps.disposeThreadRuntime(threadEntry.thread_id, "thread nuked");
+      chats.openThread(threadEntry.thread_id)?.close("thread nuked");
 
       // Clean up any tracked progress entries from the deleted thread
-      let removedAny = false;
-      for (const [mid, entry] of this.deps.activeProgressEntries.entries()) {
-        if (entry.channel_id === threadEntry.thread_id) {
-          this.deps.activeProgressEntries.delete(mid);
-          removedAny = true;
-        }
-      }
-      if (removedAny) {
-        this.deps.persistActiveProgressEntries();
-      }
+      this.deps.outbox.forgetProgressIn((id) => id === threadEntry.thread_id);
 
       this.deps.log(
-        `[user:${runtime.userId}] Nuked thread "${newEntry.name}" (${threadEntry.thread_id} -> ${created.id}, session=${newEntry.session_id ?? "pending"})`,
+        `[user:${person.userId}] Nuked thread "${newEntry.name}" (${threadEntry.thread_id} -> ${created.id}, session=${newEntry.session_id ?? "pending"})`,
       );
 
       try {
@@ -1337,7 +1269,7 @@ export class NukeController {
           `💥 Thread cleared — Copilot session preserved${sidNote}${pinNote}. *(Use \`!reset\` to reset this thread's session.)*`,
           { silent: true },
         );
-        this.deps.scheduleNoticeAutoDelete(created.id, notice.id);
+        this.deps.outbox.deleteSoon(created.id, notice.id);
       } catch (err) {
         this.deps.log(
           `Failed to post thread !nuke completion notice: ${err instanceof Error ? err.message : String(err)}`,
@@ -1347,7 +1279,7 @@ export class NukeController {
       // Fill in Teto's Maid's Report live after cutover
       if (summaryPlaceholderId && summaryTranscript && summaryTranscript.trim()) {
         try {
-          const summaryMessage = await this.buildNukeSummaryMessage(runtime.userId, summaryTranscript);
+          const summaryMessage = await this.buildNukeSummaryMessage(person.userId, summaryTranscript);
           await this.deps.client.editMessage(created.id, summaryPlaceholderId, summaryMessage);
         } catch (err) {
           this.deps.log(
@@ -1372,7 +1304,7 @@ export class NukeController {
         (typeof (err as { status?: unknown })?.status === "number" &&
           (err as { status: number }).status === 403);
       if (isForbidden) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           "⚠️ Missing permissions to nuke this thread (nothing was deleted). Grant **Manage Threads** and **Create Public/Private Threads** to this bot, then try `!nuke` again.",
           event.id,
@@ -1384,8 +1316,8 @@ export class NukeController {
         err instanceof Error ? err.message : String(err),
         this.deps.tokenProvider?.(),
       ).slice(0, 300);
-      this.deps.log(`[user:${runtime.userId}] Thread !nuke failed: ${safe}`);
-      await this.deps.safeSendReply(
+      this.deps.log(`[user:${person.userId}] Thread !nuke failed: ${safe}`);
+      await this.deps.outbox.send(
         event.channel_id,
         `⚠️ Failed to nuke thread: ${safe}`,
         event.id,
@@ -1910,18 +1842,17 @@ export class NukeController {
                 ...(reposted.attachments.length > 0 ? { attachments: reposted.attachments } : {}),
               }
             : deferred.event;
-          const actor = { userId: deferred.runtime.userId, role: deferred.runtime.role };
-          if (entry.owner_user_id && !can(actor, "thread.use", entry.owner_user_id)) {
-            void this.deps.safeSendReply(
+          if (entry.owner_user_id && !can(actorOf(deferred.person), "thread.use", entry.owner_user_id)) {
+            void this.deps.outbox.send(
               entry.thread_id,
               `⛔ Only the thread creator (<@${entry.owner_user_id}>) can access this thread's Copilot session.`,
               effectiveEvent.id,
             );
             continue;
           }
-          this.deps.proceedAfterChannelResolution(
+          this.deps.receive(
             effectiveEvent,
-            deferred.runtime,
+            deferred.person,
             deferred.botUserId,
             deferred.botRoleIds,
             entry,
@@ -1929,7 +1860,7 @@ export class NukeController {
         }
       }
 
-      this.deps.resolveIdleWaiters();
+      this.deps.settled();
     }
   }
 

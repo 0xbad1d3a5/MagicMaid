@@ -1,6 +1,6 @@
-import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type { CopilotBridgeConfig } from "../core/config.js";
-import { DiscordApiError } from "../discord/rest-client.js";
+import { DiscordApiError, isThreadChannelType } from "../discord/rest-client.js";
+import type { ScheduleChannelResolution } from "../scheduler/scheduler.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
 import {
@@ -9,10 +9,9 @@ import {
   withThreadPinPrefix,
   type BridgeThreadGateway,
   type CopilotBridgeDiscordClient,
-  type ExecutionLane,
-  type ThreadRuntime,
-  type UserRuntime,
 } from "./helpers.js";
+import type { Outbox } from "../replies/outbox.js";
+import type { Chats } from "./chats.js";
 import type { BridgeStore, PersistedThreadSession } from "./store.js";
 
 export interface ThreadControllerDeps {
@@ -20,24 +19,21 @@ export interface ThreadControllerDeps {
   readonly client: CopilotBridgeDiscordClient;
   readonly store: BridgeStore;
   readonly channelIds: ReadonlySet<string>;
-  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
-  readonly threadAcpIdleTimeoutMs: number;
+  readonly outbox: Outbox;
   readonly initialThreadGateway?: BridgeThreadGateway;
   hasActiveScheduleForThread?: (threadId: string) => boolean;
   onThreadDeleted?: (threadId: string) => void;
   isDisposed(): boolean;
   isCarryingOverParent(parentChannelId: string): boolean;
   maybeStartThreadBannerInit(entry: PersistedThreadSession): void;
-  createAcpClientForThread(runtime: UserRuntime, threadId: string): AcpClientLike;
-  interruptActiveTurn(lane: ExecutionLane): boolean;
-  safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
+  chats(): Chats;
   log(message: string): void;
 }
 
+/** Knows every thread and keeps it in step with Discord. The conversation in it is a `Chat`. */
 export class ThreadController {
   private readonly deps: ThreadControllerDeps;
   readonly sessions = new Map<string, PersistedThreadSession>();
-  readonly runtimes = new Map<string, ThreadRuntime>();
   private readonly nonThreadChannelIds = new Set<string>();
   private readonly unarchivingThreads = new Set<string>();
   private readonly renamingThreads = new Set<string>();
@@ -130,6 +126,88 @@ export class ThreadController {
     }
   }
 
+  /** The channel most threads belong to. Unlike a setting, this stays right when `!nuke` replaces the channel. */
+  mainChannelId(): string | undefined {
+    const counts = new Map<string, number>();
+    for (const { parent_channel_id: id } of this.sessions.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+
+  /** What a channel is, asking Discord if needed. Registers threads it didn't know yet. */
+  async resolveChannel(channelId: string): Promise<ScheduleChannelResolution | null> {
+    const known = this.getKnownThreadInfoSync(channelId);
+    if (known.isThread) {
+      const parentId = known.entry?.parent_channel_id ?? known.gatewayInfo?.parentId ?? null;
+      const guildId = known.entry?.guild_id ?? known.gatewayInfo?.guildId ?? null;
+      const ownerId = known.entry?.owner_user_id ?? known.gatewayInfo?.ownerId ?? null;
+      if (!known.entry && guildId && parentId && ownerId && this.deps.chats().people.has(ownerId)) {
+        this.ensureThreadSession(channelId, guildId, parentId, ownerId, {
+          name: known.gatewayInfo?.name,
+          type: known.gatewayInfo?.type,
+          autoArchiveDuration: known.gatewayInfo?.autoArchiveDuration,
+          archived: known.gatewayInfo?.archived,
+        });
+      }
+      return {
+        guildId,
+        isThread: true,
+        parentChannelId: parentId,
+        ownerUserId: ownerId,
+      };
+    }
+
+    if (this.deps.client.getChannel) {
+      try {
+        const ch = await this.deps.client.getChannel(channelId);
+        const isThread = isThreadChannelType(ch.type);
+        if (isThread) {
+          const parentId = ch.parent_id ?? null;
+          const guildId = ch.guild_id ?? null;
+          const ownerId = ch.owner_id ?? null;
+          if (guildId && parentId && ownerId && this.deps.chats().people.has(ownerId)) {
+            this.ensureThreadSession(channelId, guildId, parentId, ownerId, {
+              name: ch.name ?? undefined,
+              type: ch.type,
+              autoArchiveDuration: ch.thread_metadata?.auto_archive_duration,
+              archived: ch.thread_metadata?.archived,
+            });
+          }
+          return {
+            guildId,
+            isThread: true,
+            parentChannelId: parentId,
+            ownerUserId: ownerId,
+          };
+        }
+        return {
+          guildId: ch.guild_id ?? null,
+          isThread: false,
+          parentChannelId: null,
+          ownerUserId: null,
+        };
+      } catch (err) {
+        this.deps.log(
+          `Schedule channel resolution for ${channelId} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  /** Someone's open threads, with pinned and recently used ones first. */
+  activeThreadsOf(userId: string): PersistedThreadSession[] {
+    return this.getThreadSessions()
+      .filter((t) => t.owner_user_id === userId && (!t.archived || this.isEffectivelyPinned(t)))
+      .sort(
+        (a, b) =>
+          Number(this.isEffectivelyPinned(b)) - Number(this.isEffectivelyPinned(a)) ||
+          b.last_used_at.localeCompare(a.last_used_at),
+      );
+  }
+
   getThreadSessions(): PersistedThreadSession[] {
     return Array.from(this.sessions.values());
   }
@@ -140,14 +218,9 @@ export class ThreadController {
     busy: boolean;
     queue_length: number;
   } | null {
-    const tr = this.runtimes.get(threadId);
-    if (!tr) return null;
-    return {
-      connected: tr.acpClient ? tr.acpClient.connected : false,
-      pid: tr.acpClient ? tr.acpClient.pid : null,
-      busy: tr.busy,
-      queue_length: tr.queue.length,
-    };
+    const chat = this.deps.chats().openThread(threadId);
+    if (!chat) return null;
+    return { connected: chat.worker.connected, pid: chat.worker.pid, busy: chat.busy, queue_length: chat.queueLength };
   }
 
   isAllowedParentOrChannel(channelId: string, parentId?: string | null): boolean {
@@ -216,11 +289,11 @@ export class ThreadController {
       return;
     }
 
-    if (!thread.ownerId || !this.deps.userRuntimes.has(thread.ownerId)) {
+    if (!thread.ownerId || !this.deps.chats().people.has(thread.ownerId)) {
       return;
     }
 
-    const ownerRt = this.deps.userRuntimes.get(thread.ownerId);
+    const owner = this.deps.chats().people.get(thread.ownerId);
     const nowIso = new Date().toISOString();
     const entry: PersistedThreadSession = {
       thread_id: thread.id,
@@ -232,11 +305,11 @@ export class ThreadController {
       type: thread.type === 12 ? 12 : 11,
       ...(thread.autoArchiveDuration ? { auto_archive_duration: thread.autoArchiveDuration } : {}),
       archived: thread.archived,
-      ...(ownerRt
+      ...(owner
         ? {
-            model: ownerRt.activeModel,
-            reasoning_effort: ownerRt.activeReasoningEffort,
-            context_tier: ownerRt.activeContextTier,
+            model: owner.settings.model,
+            reasoning_effort: owner.settings.reasoningEffort,
+            context_tier: owner.settings.contextTier,
           }
         : {}),
       created_at: nowIso,
@@ -262,7 +335,7 @@ export class ThreadController {
       if (
         thread.parentId &&
         thread.ownerId &&
-        this.deps.userRuntimes.has(thread.ownerId) &&
+        this.deps.chats().people.has(thread.ownerId) &&
         this.isAllowedParentOrChannel(thread.id, thread.parentId)
       ) {
         this.handleThreadCreate(thread);
@@ -299,15 +372,13 @@ export class ThreadController {
         }
       }
     } else if (thread.archived) {
-      const tr = this.runtimes.get(thread.id);
-      if (tr && !tr.busy && !tr.draining && tr.queue.length === 0 && !tr.activeTurn) {
-        this.disposeThreadRuntime(thread.id, "thread archived");
-      }
+      const chat = this.deps.chats().openThread(thread.id);
+      if (chat?.idle && !chat.activeTurn) chat.close("thread archived");
     }
   }
 
   handleThreadDelete(thread: { id: string; guildId: string; parentId: string | null }): void {
-    this.disposeThreadRuntime(thread.id, "thread deleted");
+    this.deps.chats().openThread(thread.id)?.close("thread deleted");
     if (this.sessions.delete(thread.id)) {
       this.persistSessions();
       this.deps.log(`Removed deleted thread session mapping for ${thread.id}`);
@@ -473,7 +544,7 @@ export class ThreadController {
     pin: boolean,
   ): Promise<void> {
     if (!threadEntry) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "Run `!pin` or `!unpin` inside a Discord thread to pin or unpin that thread's Copilot session.",
         event.id,
@@ -506,7 +577,7 @@ export class ThreadController {
         }
       }
       this.persistSessions();
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         `📌 Pinned **${stripThreadPinPrefix(threadEntry.name)}** — Teto will keep it unarchived${timerNote} and always carry it over across \`!nuke\`.`,
         event.id,
@@ -520,7 +591,7 @@ export class ThreadController {
 
     if (hasSchedulePin) {
       this.persistSessions();
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         wasManuallyPinned
           ? `Removed manual pin from **${stripThreadPinPrefix(threadEntry.name)}**, but it will stay pinned until its active scheduled task(s) finish or are deleted (\`!schedule list\`).`
@@ -544,7 +615,7 @@ export class ThreadController {
       }
     }
     this.persistSessions();
-    await this.deps.safeSendReply(
+    await this.deps.outbox.send(
       event.channel_id,
       wasManuallyPinned
         ? `Unpinned thread **${threadEntry.name}** — it will archive normally when inactive.`
@@ -581,7 +652,7 @@ export class ThreadController {
       return existing;
     }
 
-    const ownerRt = this.deps.userRuntimes.get(ownerUserId);
+    const owner = this.deps.chats().people.get(ownerUserId);
     const nowIso = new Date().toISOString();
     const created: PersistedThreadSession = {
       thread_id: threadId,
@@ -593,11 +664,11 @@ export class ThreadController {
       type: meta.type === 12 ? 12 : 11,
       ...(meta.autoArchiveDuration ? { auto_archive_duration: meta.autoArchiveDuration } : {}),
       archived: Boolean(meta.archived),
-      ...(ownerRt
+      ...(owner
         ? {
-            model: ownerRt.activeModel,
-            reasoning_effort: ownerRt.activeReasoningEffort,
-            context_tier: ownerRt.activeContextTier,
+            model: owner.settings.model,
+            reasoning_effort: owner.settings.reasoningEffort,
+            context_tier: owner.settings.contextTier,
           }
         : {}),
       created_at: nowIso,
@@ -606,111 +677,5 @@ export class ThreadController {
     this.sessions.set(threadId, created);
     this.persistSessions();
     return created;
-  }
-
-  getOrCreateThreadRuntime(runtime: UserRuntime, threadId: string): ThreadRuntime {
-    let tr = this.runtimes.get(threadId);
-    if (!tr) {
-      tr = {
-        threadId,
-        userId: runtime.userId,
-        acpClient: null,
-        queue: [],
-        busy: false,
-        draining: false,
-        activeTurn: null,
-        idleTimer: null,
-        lastError: null,
-      };
-      this.runtimes.set(threadId, tr);
-    }
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    if (!tr.acpClient) {
-      tr.acpClient = this.deps.createAcpClientForThread(runtime, threadId);
-    }
-    return tr;
-  }
-
-  scheduleThreadIdleReap(tr: ThreadRuntime): void {
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    if (this.deps.isDisposed() || this.deps.threadAcpIdleTimeoutMs <= 0) {
-      return;
-    }
-    tr.idleTimer = setTimeout(() => {
-      tr.idleTimer = null;
-      if (
-        this.deps.isDisposed() ||
-        tr.busy ||
-        tr.draining ||
-        tr.queue.length > 0 ||
-        (tr.deferred?.length ?? 0) > 0 ||
-        tr.activeTurn
-      ) {
-        return;
-      }
-      this.disposeThreadRuntime(tr.threadId, "idle timeout");
-    }, this.deps.threadAcpIdleTimeoutMs);
-    tr.idleTimer.unref();
-  }
-
-  disposeThreadRuntime(threadId: string, reason: string): void {
-    const tr = this.runtimes.get(threadId);
-    if (!tr) {
-      return;
-    }
-    if (tr.idleTimer) {
-      clearTimeout(tr.idleTimer);
-      tr.idleTimer = null;
-    }
-    tr.queue.length = 0;
-    if (tr.activeTurn) {
-      this.deps.interruptActiveTurn(tr);
-      tr.activeTurn = null;
-    }
-    const hadAcp = Boolean(tr.acpClient);
-    if (tr.acpClient?.destroy) {
-      tr.acpClient.destroy();
-    } else {
-      tr.acpClient?.stop();
-    }
-    tr.acpClient = null;
-    this.runtimes.delete(threadId);
-    if (hadAcp) {
-      this.deps.log(`[user:${tr.userId}/thread:${threadId}] Stopped thread ACP process (${reason})`);
-    }
-  }
-
-  /** Lets go of every chat. Running replies continue in the manager. */
-  stopAllRuntimes(): void {
-    for (const tr of this.runtimes.values()) {
-      if (tr.idleTimer) {
-        clearTimeout(tr.idleTimer);
-        tr.idleTimer = null;
-      }
-      tr.queue.length = 0;
-      // Call stop() BEFORE aborting activeTurn so RemoteAcpClient marks itself detached first!
-      tr.acpClient?.stop();
-      tr.acpClient = null;
-      if (tr.activeTurn) {
-        tr.activeTurn.progress.stopTimer();
-        tr.activeTurn = null;
-      }
-    }
-    this.runtimes.clear();
-  }
-
-  hasBusyRuntimes(): boolean {
-    for (const tr of this.runtimes.values()) {
-      if (tr.draining || tr.busy || tr.queue.length > 0) {
-        return true;
-      }
-    }
-    return false;
   }
 }

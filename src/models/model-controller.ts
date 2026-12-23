@@ -1,11 +1,9 @@
-import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
-import type { AcpModelSettings } from "../acp/copilot-acp.js";
+import type { AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
+import type { AcpModelSettings, AcpPromptResult } from "../acp/copilot-acp.js";
+import type { Chat, ChatRef, Person } from "../bridge/chat.js";
+import type { Chats } from "../bridge/chats.js";
 import { splitDiscordMessage } from "../replies/format.js";
-import {
-  type QueueItem,
-  type ThreadRuntime,
-  type UserRuntime,
-} from "../bridge/helpers.js";
+import type { Outbox } from "../replies/outbox.js";
 import {
   isModelUnavailableError,
   isModelUnavailableReplyText,
@@ -15,7 +13,6 @@ import { closestOption, type ModelOptions, type ModelOptionsStore } from "./mode
 import {
   parseContextTier,
   parseReasoningEffort,
-  redactToken,
   VALID_CONTEXT_TIERS,
   VALID_REASONING_EFFORTS,
   type ContextTier,
@@ -133,39 +130,24 @@ export function resolveModelFromCatalog(
   return { status: "not_found", available: [...catalog] };
 }
 
-/** The chat an outage belongs to: main chat (no thread runtime) or a single thread. */
-export interface OutageScope {
-  runtime: UserRuntime;
-  threadRuntime?: ThreadRuntime | null;
-}
-
 export interface ModelControllerDeps {
   readonly config: CopilotBridgeConfig;
-  readonly tokenProvider?: () => string | undefined;
-  /** Deletes Copilot CLI's disposable on-disk caches before a model-list refresh. */
-  clearCopilotCaches?(): void;
-  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
+  readonly chats: Chats;
   readonly threadSessions: ReadonlyMap<string, PersistedThreadSession>;
-  readonly threadRuntimes: ReadonlyMap<string, ThreadRuntime>;
-  isDisposed(): boolean;
-  persistAllSessions(): void;
-  persistAllSettings(): void;
-  persistThreadSessions(): void;
-  enqueueUser(runtime: UserRuntime, item: QueueItem): void;
-  enqueueThread(runtime: UserRuntime, tr: ThreadRuntime, item: QueueItem): void;
-  getOrCreateThreadRuntime(runtime: UserRuntime, threadId: string): ThreadRuntime;
-  postFinalChunks(
-    channelId: string,
-    triggerMessageId: string | undefined,
-    progressMessageId: string | null,
-    chunks: string[],
-  ): Promise<string | null>;
-  editMessage(channelId: string, messageId: string, content: string): Promise<boolean>;
-  safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
-  modelDisplay?(): ModelDisplay | undefined;
-  modelOptions?(): Pick<ModelOptionsStore, "get" | "refreshIfNeeded"> | undefined;
+  readonly outbox: Outbox;
+  /** Deletes Copilot CLI's disposable on-disk caches before a model-list refresh. */
+  clearCopilotCaches(): void;
+  saveSettings(): void;
+  saveThreads(): void;
+  modelDisplay(): ModelDisplay | undefined;
+  modelOptions(): Pick<ModelOptionsStore, "get" | "refreshIfNeeded"> | undefined;
+  redact(text: string): string;
+  isStopped(): boolean;
   log(message: string): void;
 }
+
+const scopeOf = (chat: ChatRef) => (chat.thread ? "this thread" : "main chat");
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export interface ModelDisplay {
   /** Discord emoji by name, once Discord has them. */
@@ -274,37 +256,20 @@ export class ModelController {
     this.deps = deps;
   }
 
-  getEffectiveModelSettings(
-    runtime: UserRuntime,
-    threadEntry?: PersistedThreadSession | null,
-  ): {
-    model: string | null;
-    reasoningEffort: ReasoningEffort | null;
-    contextTier: ContextTier | null;
-  } {
-    if (threadEntry && threadEntry.model !== undefined) {
-      return this.fitSettings({
-        model: threadEntry.model,
-        reasoningEffort:
-          threadEntry.reasoning_effort !== undefined
-            ? threadEntry.reasoning_effort
-            : runtime.activeReasoningEffort,
-        contextTier:
-          threadEntry.context_tier !== undefined
-            ? threadEntry.context_tier
-            : runtime.activeContextTier,
-      });
-    }
+  /** The settings a chat runs with. */
+  settingsFor({ person, thread }: ChatRef): AcpModelSettings {
+    if (thread?.model === undefined) return this.fitSettings(person.settings);
+    const { reasoning_effort: effort, context_tier: tier } = thread;
     return this.fitSettings({
-      model: runtime.activeModel,
-      reasoningEffort: runtime.activeReasoningEffort,
-      contextTier: runtime.activeContextTier,
+      model: thread.model,
+      reasoningEffort: effort !== undefined ? effort : person.settings.reasoningEffort,
+      contextTier: tier !== undefined ? tier : person.settings.contextTier,
     });
   }
 
   /** Copilot won't start a session with an option its model doesn't have, so use the closest one it does have. */
   private fitSettings(settings: AcpModelSettings): AcpModelSettings {
-    const options = this.deps.modelOptions?.()?.get(settings.model);
+    const options = this.deps.modelOptions()?.get(settings.model);
     if (!options) return settings;
     return {
       model: settings.model,
@@ -316,7 +281,7 @@ export class ModelController {
   /** The settings that apply, noting where they differ from what was wanted. */
   private describeSettings(wanted: AcpModelSettings, modelNote = ""): string[] {
     const used = this.fitSettings(wanted);
-    const options = this.deps.modelOptions?.()?.get(used.model);
+    const options = this.deps.modelOptions()?.get(used.model);
     const line = (label: string, want: string | null, use: string | null, supported: readonly string[] | undefined) => {
       if (supported?.length === 0) return `- ${label}: not available for this model`;
       const note = want !== use ? ` (\`${want}\` isn't available for this model)` : "";
@@ -333,32 +298,30 @@ export class ModelController {
    * Freeze any legacy thread entries that don't yet have an explicit model snapshot
    * to the user's previous main-chat settings before main-chat settings change.
    */
-  freezeLegacyThreadModels(runtime: UserRuntime): void {
+  private freezeLegacyThreadModels(person: Person): void {
     let changed = false;
     for (const entry of this.deps.threadSessions.values()) {
-      if (entry.owner_user_id === runtime.userId && entry.model === undefined) {
-        entry.model = runtime.activeModel;
-        entry.reasoning_effort = runtime.activeReasoningEffort;
-        entry.context_tier = runtime.activeContextTier;
+      if (entry.owner_user_id === person.userId && entry.model === undefined) {
+        this.setThreadSettings(entry, person.settings);
         changed = true;
       }
     }
-    if (changed) {
-      this.deps.persistThreadSessions();
-    }
+    if (changed) this.deps.saveThreads();
   }
 
-  getAvailableModelCatalog(
-    runtime: UserRuntime,
-    threadEntry?: PersistedThreadSession | null,
-  ): string[] {
-    const tr = threadEntry ? this.deps.threadRuntimes.get(threadEntry.thread_id) : undefined;
-    const fromThread = tr?.acpClient?.getAvailableModels() ?? [];
-    if (fromThread.length > 0) return fromThread;
-    const fromUser = runtime.acpClient?.getAvailableModels() ?? [];
-    if (fromUser.length > 0) return fromUser;
-    for (const rt of this.deps.userRuntimes.values()) {
-      const models = rt.acpClient?.getAvailableModels() ?? [];
+  private setThreadSettings(entry: PersistedThreadSession, settings: AcpModelSettings): void {
+    entry.model = settings.model;
+    entry.reasoning_effort = settings.reasoningEffort;
+    entry.context_tier = settings.contextTier;
+  }
+
+  /** The models Copilot offers in this chat, or in any other one if its process hasn't said. */
+  catalogFor({ person, thread }: ChatRef): string[] {
+    const { chats } = this.deps;
+    const main = chats.main(person.userId);
+    const others = [...chats.people.keys()].map((id) => chats.main(id));
+    for (const chat of [chats.ifOpen(person.userId, thread), main, ...others]) {
+      const models = chat?.worker.getAvailableModels() ?? [];
       if (models.length > 0) return models;
     }
     return [];
@@ -366,14 +329,12 @@ export class ModelController {
 
   /** The options Copilot offers for this chat's model, or all of them when its process hasn't said. */
   private getModelOptions(
-    runtime: UserRuntime,
-    threadEntry: PersistedThreadSession | null,
+    { person, thread }: ChatRef,
     model: string | null,
   ): { [K in keyof ModelOptions]: readonly string[] } {
-    const remembered = this.deps.modelOptions?.()?.get(model);
+    const remembered = this.deps.modelOptions()?.get(model);
     if (remembered) return remembered;
-    const acp = threadEntry ? this.deps.threadRuntimes.get(threadEntry.thread_id)?.acpClient : runtime.acpClient;
-    const reported = acp?.currentConfigOptions ?? [];
+    const reported = this.deps.chats.ifOpen(person.userId, thread)?.worker.currentConfigOptions ?? [];
     const values = (id: string) =>
       (reported.find((o) => o.id === id)?.options ?? []).map((o) => (typeof o === "string" ? o : o.value));
     const known = model !== null && reported.some((o) => o.id === "model" && o.currentValue === model);
@@ -384,28 +345,27 @@ export class ModelController {
 
   handleModelCommand(
     event: DiscordEventRecord,
-    runtime: UserRuntime,
-    cleanedText: string,
-    threadEntry: PersistedThreadSession | null,
+    ref: ChatRef,
+    text: string,
     reply: (text: string) => void,
   ): void {
-    const tokens = cleanedText.trim().split(/\s+/);
-    const args = tokens.slice(1);
-    const scopeLabel = threadEntry ? "this thread" : "main chat";
-    const current = this.getEffectiveModelSettings(runtime, threadEntry);
-    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
-    void this.deps.modelOptions?.()?.refreshIfNeeded(catalog);
+    const { person, thread } = ref;
+    const args = text.split(/\s+/).filter(Boolean);
+    const scopeLabel = scopeOf(ref);
+    const current = this.settingsFor(ref);
+    const catalog = this.catalogFor(ref);
+    void this.deps.modelOptions()?.refreshIfNeeded(catalog);
 
     if (args.length === 0) {
       const lines = [`**Copilot Model Settings (${scopeLabel})**`, ...this.describeSettings(current)];
-      const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelDisplay?.());
+      const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelDisplay());
       if (modelLines.length > 0) {
         lines.push("", ...modelLines);
       }
-      const options = this.getModelOptions(runtime, threadEntry, current.model);
+      const options = this.getModelOptions(ref, current.model);
       lines.push(
         "",
-        ...formatModelOptions(options.efforts, options.contextTiers, this.deps.modelDisplay?.()?.icons),
+        ...formatModelOptions(options.efforts, options.contextTiers, this.deps.modelDisplay()?.icons),
         "- `!model reset` · `!model refresh`",
       );
       reply(lines.join("\n").slice(0, 2000));
@@ -413,56 +373,36 @@ export class ModelController {
     }
 
     if (args.length === 1 && args[0].toLowerCase() === "refresh") {
-      const tr = threadEntry
-        ? this.deps.getOrCreateThreadRuntime(runtime, threadEntry.thread_id)
-        : null;
-      const lane = tr ?? runtime;
-      if (lane.busy || lane.queue.length > 0) {
-        reply(
-          `⏳ Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`,
-        );
+      const chat = this.deps.chats.for(person.userId, thread);
+      if (chat.busy || chat.queueLength > 0) {
+        reply(`⏳ Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`);
       }
-      if (tr) {
-        this.deps.enqueueThread(runtime, tr, { kind: "refresh_models", event });
-      } else {
-        this.deps.enqueueUser(runtime, { kind: "refresh_models", event });
-      }
+      chat.send({ kind: "refresh_models", event });
       return;
     }
 
     if (args.length === 1 && args[0].toLowerCase() === "reset") {
-      if (threadEntry) {
-        threadEntry.model = runtime.activeModel;
-        threadEntry.reasoning_effort = runtime.activeReasoningEffort;
-        threadEntry.context_tier = runtime.activeContextTier;
-        this.deps.persistThreadSessions();
-        this.applyToThread(runtime, threadEntry);
-        this.deps.log(
-          `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Reset thread model settings to user default`,
-        );
+      if (thread) {
+        this.setThreadSettings(thread, person.settings);
+        this.deps.saveThreads();
+        this.applyToThread(thread);
+        this.deps.log(`[user:${person.userId}/thread:${thread.thread_id}] Reset thread model settings to user default`);
         const lines = [
           "Reset **this thread's** Copilot model settings to your user default (main chat):",
-          ...this.describeSettings(this.getEffectiveModelSettings(runtime, threadEntry)),
+          ...this.describeSettings(this.settingsFor(ref)),
         ];
         reply(lines.join("\n"));
         return;
       }
 
-      this.freezeLegacyThreadModels(runtime);
+      this.freezeLegacyThreadModels(person);
       const wanted = {
         model: this.deps.config.model ?? null,
         reasoningEffort: this.deps.config.reasoningEffort ?? null,
         contextTier: this.deps.config.contextTier ?? null,
       };
-      this.setMainSettings(runtime, this.fitSettings(wanted));
-      runtime.hasCustomSettings = false;
-      this.deps.persistAllSettings();
-      if (runtime.acpClient) {
-        this.deps.enqueueUser(runtime, { kind: "apply_settings" });
-      }
-      this.deps.log(
-        `[user:${runtime.userId}] Reset main chat (user default) model settings to environment defaults`,
-      );
+      this.changeMainSettings(person, this.fitSettings(wanted), false);
+      this.deps.log(`[user:${person.userId}] Reset main chat (user default) model settings to environment defaults`);
       const lines = [
         "Reset **main chat** (and default for new threads) to environment defaults:",
         ...this.describeSettings(wanted),
@@ -537,14 +477,12 @@ export class ModelController {
 
     const wanted = { model: nextModel, reasoningEffort: nextEffort, contextTier: nextContext };
     const next = this.fitSettings(wanted);
-    if (threadEntry) {
-      threadEntry.model = next.model;
-      threadEntry.reasoning_effort = next.reasoningEffort;
-      threadEntry.context_tier = next.contextTier;
-      this.deps.persistThreadSessions();
-      this.applyToThread(runtime, threadEntry);
+    if (thread) {
+      this.setThreadSettings(thread, next);
+      this.deps.saveThreads();
+      this.applyToThread(thread);
       this.deps.log(
-        `[user:${runtime.userId}/thread:${threadEntry.thread_id}] Updated thread model settings: model=${next.model}, reasoning_effort=${next.reasoningEffort ?? "default"}, context_tier=${next.contextTier ?? "default"}`,
+        `[user:${person.userId}/thread:${thread.thread_id}] Updated thread model settings: model=${next.model}, reasoning_effort=${next.reasoningEffort ?? "default"}, context_tier=${next.contextTier ?? "default"}`,
       );
       const lines = [
         "Updated **this thread's** Copilot model settings (persisted):",
@@ -554,15 +492,10 @@ export class ModelController {
       return;
     }
 
-    this.freezeLegacyThreadModels(runtime);
-    this.setMainSettings(runtime, next);
-    runtime.hasCustomSettings = true;
-    this.deps.persistAllSettings();
-    if (runtime.acpClient) {
-      this.deps.enqueueUser(runtime, { kind: "apply_settings" });
-    }
+    this.freezeLegacyThreadModels(person);
+    this.changeMainSettings(person, next, true);
     this.deps.log(
-      `[user:${runtime.userId}] Updated main chat (user default) model settings: model=${runtime.activeModel}, reasoning_effort=${runtime.activeReasoningEffort ?? "default"}, context_tier=${runtime.activeContextTier ?? "default"}`,
+      `[user:${person.userId}] Updated main chat (user default) model settings: model=${next.model}, reasoning_effort=${next.reasoningEffort ?? "default"}, context_tier=${next.contextTier ?? "default"}`,
     );
 
     const lines = [
@@ -572,91 +505,81 @@ export class ModelController {
     reply(lines.join("\n"));
   }
 
-  private setMainSettings(runtime: UserRuntime, settings: AcpModelSettings): void {
-    runtime.activeModel = settings.model;
-    runtime.activeReasoningEffort = settings.reasoningEffort;
-    runtime.activeContextTier = settings.contextTier;
+  private changeMainSettings(person: Person, settings: AcpModelSettings, custom: boolean): void {
+    person.settings = settings;
+    person.hasCustomSettings = custom;
+    this.deps.saveSettings();
+    this.deps.chats.main(person.userId).send({ kind: "apply_settings" });
   }
 
   private hasNoEfforts(model: string | null): boolean {
-    return this.deps.modelOptions?.()?.get(model)?.efforts.length === 0;
+    return this.deps.modelOptions()?.get(model)?.efforts.length === 0;
   }
 
-  private applyToThread(runtime: UserRuntime, threadEntry: PersistedThreadSession): void {
-    const running = this.deps.threadRuntimes.get(threadEntry.thread_id);
-    if (running?.acpClient) {
-      this.deps.enqueueThread(runtime, running, { kind: "apply_settings" });
-    } else if (this.hasNoEfforts(this.getEffectiveModelSettings(runtime, threadEntry).model)) {
-      this.deps.enqueueThread(runtime, this.deps.getOrCreateThreadRuntime(runtime, threadEntry.thread_id), { kind: "apply_settings" });
-    }
+  private applyToThread(entry: PersistedThreadSession): void {
+    const { chats } = this.deps;
+    const person = chats.main(entry.owner_user_id).person;
+    // A closed thread starts with its new settings anyway, unless the old effort has to be cleared first.
+    const needsClearing = this.hasNoEfforts(this.settingsFor({ person, thread: entry }).model);
+    const chat = needsClearing ? chats.thread(entry) : chats.openThread(entry.thread_id);
+    chat?.send({ kind: "apply_settings" });
   }
 
-  async executeApplySettings(
-    runtime: UserRuntime,
-    acpClient: AcpClientLike | null,
-    threadEntry?: PersistedThreadSession,
-  ): Promise<void> {
-    if (!acpClient) {
-      return;
-    }
-    const settings = this.getEffectiveModelSettings(runtime, threadEntry);
-    await acpClient.applyModelSettings(settings);
+  /** Makes the chat's Copilot process use the chat's settings. */
+  async applySettings(chat: Chat): Promise<void> {
+    const { worker } = chat;
+    const settings = this.settingsFor(chat);
+    await worker.applyModelSettings(settings);
     if (!this.hasNoEfforts(settings.model)) return;
     // A saved session keeps its old effort when it resumes with a model that has none, and Copilot then
     // rejects every message. Selecting another model in between clears it for good.
-    await acpClient.ensureReady(threadEntry ? threadEntry.session_id : runtime.sessionId);
-    const other = acpClient.getAvailableModels().find((m) => m !== settings.model);
+    await worker.ensureReady(chat.sessionId);
+    const other = worker.getAvailableModels().find((m) => m !== settings.model);
     if (!other) return;
-    await acpClient.applyModelSettings({ model: other, reasoningEffort: null, contextTier: null });
-    await acpClient.applyModelSettings(settings);
+    await worker.applyModelSettings({ model: other, reasoningEffort: null, contextTier: null });
+    await worker.applyModelSettings(settings);
   }
 
-  /** Confirms the chat's worker offers and actually selected its model before a prompt runs. */
-  async ensureLaneModel(
-    acp: AcpClientLike,
-    sessionId: string | null,
-    settings: AcpModelSettings,
-  ): Promise<void> {
+  private selectedModel(chat: Chat): string | undefined {
+    return chat.worker.currentConfigOptions.find((o) => o.id === "model" || o.category === "model")?.currentValue;
+  }
+
+  /** Confirms the chat's process offers and actually selected its model before a prompt runs. */
+  async ensureSelected(chat: Chat, settings: AcpModelSettings): Promise<void> {
+    const { worker } = chat;
     const model = settings.model;
     if (!model) return;
-    if (!acp.connected) await acp.ensureReady(sessionId);
-    const catalog = acp.getAvailableModels();
+    if (!worker.connected) await worker.ensureReady(chat.sessionId);
+    const catalog = worker.getAvailableModels();
     if (catalog.length && !catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase())) {
       throw new Error(`Model "${model}" is not available in this chat's Copilot catalog.`);
     }
 
     // A persisted change can predate the current bridge's attachment to a warm worker.
-    const selected = () => acp.currentConfigOptions.find(
-      (opt) => opt.id === "model" || opt.category === "model",
-    )?.currentValue;
-    if (selected() && selected() !== model) {
-      await acp.applyModelSettings(settings);
-      if (selected() !== model) {
+    const selected = this.selectedModel(chat);
+    if (selected && selected !== model) {
+      await worker.applyModelSettings(settings);
+      if (this.selectedModel(chat) !== model) {
         throw new Error(`Copilot did not switch this chat to "${model}". Try \`!model refresh\`.`);
       }
     }
   }
 
-  async runScheduledPrompt<T extends {
-    timedOut: boolean;
-    cancelled: boolean;
-    rawOutput: string;
-  }>(options: {
+  /** Runs a scheduled prompt with the chat's model, or with `auto` if that model isn't available. */
+  async runScheduledPrompt(options: {
+    chat: Chat;
     context: AcpScheduledContext;
     settings: AcpModelSettings;
-    acp: AcpClientLike;
-    sessionId: string | null;
-    runAttempt: () => Promise<T>;
+    attempt: () => Promise<AcpPromptResult>;
     canRetry: () => boolean;
     beforeFallback: () => Promise<void>;
-  }): Promise<T> {
-    const { context, settings, acp, sessionId, runAttempt, canRetry } = options;
+  }): Promise<AcpPromptResult> {
+    const { chat, context, settings, attempt, canRetry } = options;
+    const { worker } = chat;
     const preferred = settings.model;
-    const selected = () => acp?.currentConfigOptions.find(
-      (opt) => opt.id === "model" || opt.category === "model",
-    )?.currentValue;
+    const selected = () => this.selectedModel(chat);
     const missing = () => {
-      const catalog = acp?.getAvailableModels() ?? [];
+      const catalog = worker.getAvailableModels();
       return preferred && catalog.length > 0 &&
         !catalog.some((m) => m.toLowerCase() === preferred.toLowerCase());
     };
@@ -664,120 +587,89 @@ export class ModelController {
     let restore = false;
     try {
       try {
-        if (acp && preferred) {
+        if (preferred) {
           // A removed --model can prevent a cold worker from starting at all.
-          if ((!acp.connected && preferred !== "auto") || missing()) {
+          if ((!worker.connected && preferred !== "auto") || missing()) {
             restore = true;
-            await acp.applyModelSettings({ ...settings, model: null });
-            if (acp.connected) await acp.restart(sessionId);
-            else await acp.ensureReady(sessionId);
+            await worker.applyModelSettings({ ...settings, model: null });
+            if (worker.connected) await worker.restart(chat.sessionId);
+            else await worker.ensureReady(chat.sessionId);
           }
           if (missing()) throw new Error(`Model "${preferred}" is not available.`);
           if (restore || selected() !== preferred) {
-            await acp.applyModelSettings(settings);
+            await worker.applyModelSettings(settings);
             restore = false;
             if (selected() && selected() !== preferred) {
               throw new Error(`Model "${preferred}" is not available.`);
             }
           }
         }
-        const result = await runAttempt();
+        const result = await attempt();
         if (preferred === "auto" || result.timedOut || result.cancelled || !canRetry() ||
-            !isModelUnavailableReplyText(result.rawOutput)) {
+            !isModelUnavailableReplyText(result.text)) {
           return result;
         }
       } catch (err) {
-        if (preferred === "auto" || !canRetry() || !isModelUnavailableError(err instanceof Error ? err.message : String(err))) {
-          throw err;
-        }
+        if (preferred === "auto" || !canRetry() || !isModelUnavailableError(errorText(err))) throw err;
       }
 
       await options.beforeFallback();
       context.fallbackFrom = preferred ?? "CLI default";
-      if (acp) {
-        context.previousModel = selected();
-        restore = true;
-        await acp.applyModelSettings({ ...settings, model: "auto" });
-        await acp.ensureReady(acp.currentSessionId ?? sessionId);
-        // ACP can silently ignore an unsupported config option.
-        if (selected() !== "auto") {
-          throw new Error("Copilot could not select the `auto` fallback.");
-        }
+      context.previousModel = selected();
+      restore = true;
+      await worker.applyModelSettings({ ...settings, model: "auto" });
+      await worker.ensureReady(worker.currentSessionId ?? chat.sessionId);
+      // ACP can silently ignore an unsupported config option.
+      if (selected() !== "auto") {
+        throw new Error("Copilot could not select the `auto` fallback.");
       }
-      return await runAttempt();
+      return await attempt();
     } finally {
-      if (restore && acp && !this.deps.isDisposed()) {
-        await this.restoreScheduledModel(acp, settings, context);
-      }
+      if (restore && !this.deps.isStopped()) await this.restoreScheduledModel(chat, settings, context);
     }
   }
 
-  async restoreScheduledModel(
-    acp: AcpClientLike,
-    settings: AcpModelSettings,
-    context: AcpScheduledContext,
-  ): Promise<void> {
+  async restoreScheduledModel(chat: Chat, settings: AcpModelSettings, context: AcpScheduledContext): Promise<void> {
     try {
+      const { worker } = chat;
       // Restore the actual selection too if ACP cannot select the saved preference.
       if (context.previousModel && context.previousModel !== settings.model) {
-        await acp.applyModelSettings({ ...settings, model: context.previousModel });
+        await worker.applyModelSettings({ ...settings, model: context.previousModel });
       }
-      await acp.applyModelSettings(settings);
+      await worker.applyModelSettings(settings);
     } catch (err) {
-      this.deps.log(`Could not restore model after schedule ${context.taskId}: ${redactToken(String(err), this.deps.tokenProvider?.())}`);
+      this.deps.log(`Could not restore model after schedule ${context.taskId}: ${this.deps.redact(String(err))}`);
     }
   }
 
-  /** Restarts the chat's worker once so it fetches Copilot's model list live. */
-  private async refreshModelList(
-    runtime: UserRuntime,
-    target?: {
-      acp: AcpClientLike | null;
-      sessionId: string | null;
-      onSessionId: (sessionId: string) => void;
-    },
-  ): Promise<{ availableModels: string[]; lastError: string | null }> {
-    const acp = target ? target.acp : runtime.acpClient;
-    if (!acp) {
-      return { availableModels: [], lastError: "This chat has no Copilot worker." };
-    }
+  /** Restarts the chat's process once so it fetches Copilot's model list live. */
+  async refreshCatalog(chat: Chat): Promise<{ availableModels: string[]; lastError: string | null }> {
     // Copilot CLI caches account info and enterprise settings on disk; drop them so nothing is stale.
-    this.deps.clearCopilotCaches?.();
+    this.deps.clearCopilotCaches();
     try {
-      const currentSessionId = target ? target.sessionId : runtime.sessionId;
-      const res = await acp.restart(currentSessionId);
-      if (res.sessionId && res.sessionId !== currentSessionId) {
-        if (target) {
-          target.onSessionId(res.sessionId);
-        } else {
-          runtime.sessionId = res.sessionId;
-          this.deps.persistAllSessions();
-        }
-      }
-      this.deps.log(`[user:${runtime.userId}] Model list refreshed: ${res.availableModels.length} model(s) visible`);
-      return { availableModels: res.availableModels, lastError: null };
+      const { sessionId, availableModels } = await chat.worker.restart(chat.sessionId);
+      chat.useSession(sessionId);
+      this.deps.log(`${chat.label} Model list refreshed: ${availableModels.length} model(s) visible`);
+      return { availableModels, lastError: null };
     } catch (err) {
-      const lastError = redactToken(
-        err instanceof Error ? err.message : String(err),
-        this.deps.tokenProvider?.(),
-      ).slice(0, 260);
-      this.deps.log(`[user:${runtime.userId}] Model list refresh failed: ${lastError}`);
+      const lastError = this.deps.redact(errorText(err)).slice(0, 260);
+      this.deps.log(`${chat.label} Model list refresh failed: ${lastError}`);
       return { availableModels: [], lastError };
     }
   }
 
   /** The chat's model when Copilot's current list for that chat doesn't include it. */
-  getUnavailableModel(runtime: UserRuntime, threadEntry?: PersistedThreadSession | null): string | null {
-    const model = this.getEffectiveModelSettings(runtime, threadEntry).model;
+  getUnavailableModel(ref: ChatRef): string | null {
+    const { model } = this.settingsFor(ref);
     if (!model) return null;
-    const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
+    const catalog = this.catalogFor(ref);
     const listed = catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase());
     return catalog.length > 0 && !listed ? model : null;
   }
 
   /** Explains why the chat's model can't run and what's available. Nothing is retried or remembered. */
   async reportModelUnavailable(
-    scope: OutageScope,
+    chat: Chat,
     channelId: string,
     triggerMessageId: string,
     favoredModel: string,
@@ -785,21 +677,14 @@ export class ModelController {
     progressMessageId: string | null,
     actionKind: "chat" | "nuke",
   ): Promise<void> {
-    const holder = scope.threadRuntime ?? scope.runtime;
-    const threadEntry = scope.threadRuntime
-      ? this.deps.threadSessions.get(scope.threadRuntime.threadId) ?? null
-      : null;
-    const scopeLabel = scope.threadRuntime ? "this thread" : "main chat";
-    const logLabel = scope.threadRuntime
-      ? `[user:${scope.runtime.userId}/thread:${scope.threadRuntime.threadId}]`
-      : `[user:${scope.runtime.userId}]`;
-    const cleanReason = redactToken(reason, this.deps.tokenProvider?.()).slice(0, 220);
-    holder.lastError = `Model unavailable (${favoredModel}): ${cleanReason}`;
-    this.deps.log(`${logLabel} Model ${favoredModel} unavailable: ${cleanReason}`);
+    const scopeLabel = scopeOf(chat);
+    const cleanReason = this.deps.redact(reason).slice(0, 220);
+    chat.lastError = `Model unavailable (${favoredModel}): ${cleanReason}`;
+    this.deps.log(`${chat.label} Model ${favoredModel} unavailable: ${cleanReason}`);
 
     const notRun =
       actionKind === "nuke" ? "`!nuke` was **not** run (channel untouched)" : "nothing was run";
-    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null, this.deps.modelDisplay?.());
+    const modelLines = formatAvailableModelsList(this.catalogFor(chat), null, this.deps.modelDisplay());
     const text = [
       `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}**, so ${notRun}.`,
       "- Copilot isn't offering this model to this account right now (policy change or retirement).",
@@ -809,7 +694,7 @@ export class ModelController {
       "",
       "Switch with `!model <name>` and resend, or run `!model refresh` to re-check the list.",
     ].join("\n");
-    await this.deps.postFinalChunks(
+    await this.deps.outbox.post(
       channelId,
       triggerMessageId,
       progressMessageId,
@@ -827,50 +712,24 @@ export class ModelController {
     const chunks = splitDiscordMessage(text, MAX_MESSAGE_LENGTH);
     let start = 0;
     if (statusMessageId && chunks.length > 0) {
-      if (await this.deps.editMessage(channelId, statusMessageId, chunks[0])) {
+      if (await this.deps.outbox.edit(channelId, statusMessageId, chunks[0])) {
         start = 1;
       }
     }
     for (let i = start; i < chunks.length; i++) {
-      await this.deps.safeSendReply(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
+      await this.deps.outbox.send(channelId, chunks[i], i === 0 ? triggerMessageId : undefined);
     }
   }
 
-  async refreshLaneCatalog(runtime: UserRuntime, threadRuntime?: ThreadRuntime) {
-    const threadEntry = threadRuntime
-      ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null
-      : null;
-    return this.refreshModelList(
-      runtime,
-      threadRuntime
-        ? {
-            acp: threadRuntime.acpClient,
-            sessionId: threadEntry?.session_id ?? null,
-            onSessionId: (sessionId) => {
-              if (threadEntry) {
-                threadEntry.session_id = sessionId;
-                this.deps.persistThreadSessions();
-              }
-            },
-          }
-        : undefined,
-    );
-  }
-
-  async executeRefreshModels(
-    runtime: UserRuntime,
-    event: DiscordEventRecord,
-    threadRuntime?: ThreadRuntime,
-  ): Promise<void> {
-    const threadEntry = threadRuntime
-      ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null
-      : null;
-    const scopeLabel = threadEntry ? "this thread" : "main chat";
-    const current = this.getEffectiveModelSettings(runtime, threadEntry);
-    const statusMessageId = await this.deps.postFinalChunks(event.channel_id, event.id, null, [
+  /** `!model refresh` */
+  async refreshModels(chat: Chat, event: DiscordEventRecord): Promise<void> {
+    const { person, thread } = chat;
+    const scopeLabel = scopeOf(chat);
+    const current = this.settingsFor(chat);
+    const statusMessageId = await this.deps.outbox.post(event.channel_id, event.id, null, [
       `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
     ]);
-    const refresh = await this.refreshLaneCatalog(runtime, threadRuntime);
+    const refresh = await this.refreshCatalog(chat);
     if (refresh.availableModels.length === 0) {
       await this.replaceStatusMessage(
         event.channel_id,
@@ -885,7 +744,7 @@ export class ModelController {
     const isMissing = (model: string | null | undefined): model is string =>
       Boolean(model && model.trim() && !available.has(model.trim().toLowerCase()));
 
-    (threadRuntime ?? runtime).lastError = null;
+    chat.lastError = null;
 
     const lines = [
       `🔄 **Refreshed the Copilot model list** for ${scopeLabel}.`,
@@ -895,65 +754,41 @@ export class ModelController {
     ];
 
     const stale: string[] = [];
-    if (threadEntry && isMissing(runtime.activeModel)) {
-      stale.push(`main chat → \`${runtime.activeModel}\``);
+    if (thread && isMissing(person.settings.model)) {
+      stale.push(`main chat → \`${person.settings.model}\``);
     }
     for (const entry of this.deps.threadSessions.values()) {
-      if (entry.owner_user_id !== runtime.userId || entry.archived) continue;
-      if (threadEntry && entry.thread_id === threadEntry.thread_id) continue;
-      const model = this.getEffectiveModelSettings(runtime, entry).model;
-      if (isMissing(model)) {
-        stale.push(`<#${entry.thread_id}> → \`${model}\``);
-      }
+      if (entry.owner_user_id !== person.userId || entry.archived || entry === thread) continue;
+      const { model } = this.settingsFor({ person, thread: entry });
+      if (isMissing(model)) stale.push(`<#${entry.thread_id}> → \`${model}\``);
     }
     if (stale.length > 0) {
       lines.push(`- ⚠️ Also set to unavailable models: ${stale.join(" · ")}`);
     }
 
-    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model, this.deps.modelDisplay?.()));
+    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model, this.deps.modelDisplay()));
     await this.replaceStatusMessage(event.channel_id, event.id, statusMessageId, lines.join("\n"));
   }
 
-  /** Runs before every non-scheduled prompt (main chat or thread) and `!nuke`. */
-  async guardModelHealthBeforeAction(
-    runtime: UserRuntime,
-    channelId: string,
-    triggerMessageId: string,
-    actionKind: "chat" | "nuke",
-    progressMessageId: string | null,
-    threadRuntime?: ThreadRuntime | null,
-  ): Promise<{ ok: boolean }> {
-    const scope: OutageScope = { runtime, threadRuntime };
-    const threadEntry = threadRuntime ? this.deps.threadSessions.get(threadRuntime.threadId) ?? null : null;
-    const missing = this.getUnavailableModel(runtime, threadEntry);
-    if (missing) {
-      await this.reportModelUnavailable(
-        scope,
-        channelId,
-        triggerMessageId,
-        missing,
-        `Model \`${missing}\` is missing from the Copilot model list.`,
-        progressMessageId,
-        actionKind,
+  /** Runs before every non-scheduled prompt and `!nuke`. If the model is gone, says so and returns false. */
+  async checkAvailable(chat: Chat, channelId: string, triggerMessageId: string, actionKind: "chat" | "nuke"): Promise<boolean> {
+    const report = (model: string, what: string) =>
+      this.reportModelUnavailable(
+        chat, channelId, triggerMessageId, model, `${what} \`${model}\` is missing from the Copilot model list.`, null, actionKind,
       );
-      return { ok: false };
+    const missing = this.getUnavailableModel(chat);
+    if (missing) {
+      await report(missing, "Model");
+      return false;
     }
     if (actionKind === "nuke" && this.deps.config.nukeSummaryEnabled) {
       const summaryModel = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
-      const catalog = this.getAvailableModelCatalog(runtime);
+      const catalog = this.catalogFor(chat);
       if (catalog.length > 0 && !catalog.some((m) => m.toLowerCase() === summaryModel.toLowerCase())) {
-        await this.reportModelUnavailable(
-          scope,
-          channelId,
-          triggerMessageId,
-          summaryModel,
-          `Summary model \`${summaryModel}\` is missing from the Copilot model list.`,
-          progressMessageId,
-          "nuke",
-        );
-        return { ok: false };
+        await report(summaryModel, "Summary model");
+        return false;
       }
     }
-    return { ok: true };
+    return true;
   }
 }

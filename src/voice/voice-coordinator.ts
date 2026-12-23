@@ -2,17 +2,19 @@ import { can } from "../access/policy.js";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
+import type { AcpClientLike, AcpWorkerState } from "../acp/acp-daemon-protocol.js";
 import type {
   BridgeVoiceController,
   BridgeVoiceGateway,
   CopilotBridgeDiscordClient,
   PromptVoiceContext,
-  QueueItem,
-  UserRuntime,
 } from "../bridge/helpers.js";
 import { stripThreadPinPrefix } from "../bridge/helpers.js";
+import type { Chat, Person } from "../bridge/chat.js";
+import { actorOf, type Chats } from "../bridge/chats.js";
 import type { PersistedThreadSession } from "../bridge/store.js";
+import type { ModelController } from "../models/model-controller.js";
+import type { Outbox } from "../replies/outbox.js";
 import {
   buildSanitizedChildEnv,
   resolveCopilotCliInvocation,
@@ -45,6 +47,31 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
 import { AcpDaemonClient, RemoteAcpClient } from "../acp/remote-acp-client.js";
 
+/** Someone's state in voice chat, including the quick voice session that answers small talk itself. */
+interface Speaker {
+  readonly person: Person;
+  readonly model: string;
+  readonly reasoningEffort: ReasoningEffort;
+  worker: AcpClientLike | null;
+  sessionId: string | null;
+  promptSeeded: boolean;
+  busy: boolean;
+  turnAbort: AbortController | null;
+  /** What they said so far, in case they keep talking. */
+  pendingBatch: {
+    transcript: VoiceTranscriptEvent;
+    displayName: string;
+    texts: string[];
+    totalDurationSeconds: number;
+    echoMessagePromise: Promise<string | null>;
+  } | null;
+  coalesceTimer: ReturnType<typeof setTimeout> | null;
+  activeUntilMs: number;
+  /** The thread that got the last task, or null for the main chat. */
+  lastDelegatedThreadId?: string | null;
+  lastMainReply?: { target: string; text: string; atMs: number } | null;
+}
+
 export interface VoiceCoordinatorDeps {
   readonly config: CopilotBridgeConfig;
   readonly client: CopilotBridgeDiscordClient;
@@ -57,7 +84,9 @@ export interface VoiceCoordinatorDeps {
     reasoningEffort: ReasoningEffort,
   ) => AcpClientLike;
   readonly channelIds: ReadonlySet<string>;
-  readonly userRuntimes: ReadonlyMap<string, UserRuntime>;
+  readonly chats: Chats;
+  readonly models: ModelController;
+  readonly outbox: Outbox;
   readonly primaryUserId: string | null;
   readonly rememberSession: (userId: string, sessionId: string) => void;
   readonly lastTextChannelByGuild: ReadonlyMap<string, string>;
@@ -67,18 +96,8 @@ export interface VoiceCoordinatorDeps {
   isDisposed(): boolean;
   isAcceptingNewEvents(): boolean;
   ensureUserWorkingDir(permissions: RolePermissionProfile): string;
-  enqueueUser(runtime: UserRuntime, item: QueueItem): void;
-  getUserActiveThreads?(userId: string): PersistedThreadSession[];
-  enqueueThreadPrompt?(runtime: UserRuntime, threadId: string, item: QueueItem): void;
-  interruptTarget?(
-    runtime: UserRuntime,
-    targetThreadId: string | null,
-  ): boolean;
-  getBusyThreadIds?(runtime: UserRuntime): string[];
-  getEffectiveModelName?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
-  /** The target chat's model when Copilot can't currently serve it (outage or missing from the catalog). */
-  getUnavailableModel?(runtime: UserRuntime, threadEntry?: PersistedThreadSession): string | null;
-  safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
+  /** Someone's threads that can be asked for by name, with pinned and recently used ones first. */
+  getUserActiveThreads(userId: string): PersistedThreadSession[];
   log(message: string): void;
 }
 
@@ -240,6 +259,7 @@ export class VoiceCoordinator {
   private visionRelay?: VisionRelayManager;
   private readonly voiceAutoLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly voiceAutoJoinInFlight = new Set<string>();
+  private readonly speakers = new Map<string, Speaker>();
   private readonly voiceSeedAborts = new Map<string, AbortController>();
   private readonly transcribeIndicators = new Map<
     string,
@@ -302,7 +322,7 @@ export class VoiceCoordinator {
     ) {
       return;
     }
-    if (!this.deps.userRuntimes.has(event.userId)) {
+    if (!this.deps.chats.people.has(event.userId)) {
       return;
     }
     const key = `${event.voiceChannelId}:${event.userId}`;
@@ -395,16 +415,46 @@ export class VoiceCoordinator {
     };
   }
 
-  speakMainReply(
-    voiceContext: PromptVoiceContext,
-    runtime: UserRuntime,
-    sanitizedOut: string,
-  ): void {
-    if (!this.voiceManager) {
-      return;
-    }
+  private speaker(userId: string): Speaker | undefined {
+    const existing = this.speakers.get(userId);
+    if (existing) return existing;
+    const person = this.deps.chats.people.get(userId);
+    if (!person) return undefined;
+    const speaker: Speaker = {
+      person,
+      model: this.deps.config.voiceModel ?? "claude-haiku-5.5",
+      reasoningEffort: this.deps.config.voiceReasoningEffort ?? "low",
+      worker: null,
+      sessionId: null,
+      promptSeeded: false,
+      busy: false,
+      turnAbort: null,
+      pendingBatch: null,
+      coalesceTimer: null,
+      activeUntilMs: 0,
+    };
+    this.speakers.set(userId, speaker);
+    return speaker;
+  }
+
+  /** False while someone is talking to Teto. */
+  get idle(): boolean {
+    return [...this.speakers.values()].every((speaker) => !speaker.busy && !speaker.pendingBatch);
+  }
+
+  /** After a restart: picks up the voice process that is still running in the Copilot manager. */
+  syncWorker(state: AcpWorkerState): void {
+    const speaker = this.speaker(state.workerKey.slice("voice:".length));
+    const client = speaker && this.ensureVoiceAcpClient(speaker);
+    if (client instanceof RemoteAcpClient) client.syncFromWorkerState(state);
+  }
+
+  /** Speaks a reply from the main chat or a thread. */
+  speakReply(voiceContext: PromptVoiceContext, chat: Chat, sanitizedOut: string): void {
+    const speaker = this.speaker(chat.person.userId);
+    if (!this.voiceManager || !speaker) return;
     const targetLabel = voiceContext.targetLabel ?? "main";
-    runtime.lastMainVoiceReply = {
+    speaker.lastMainReply = {
       target: targetLabel,
       text: sanitizedOut.slice(0, 600),
       atMs: Date.now(),
@@ -460,15 +510,15 @@ export class VoiceCoordinator {
       })
       .then(() => {
         if (this.voiceFollowupWindowMs > 0) {
-          runtime.voiceActiveUntilMs = Math.max(
-            runtime.voiceActiveUntilMs,
+          speaker.activeUntilMs = Math.max(
+            speaker.activeUntilMs,
             Date.now() + this.voiceFollowupWindowMs,
           );
         }
       })
       .catch((err) => {
         this.deps.log(
-          `[user:${runtime.userId}] Voice TTS reply error: ${
+          `[user:${speaker.person.userId}] Voice TTS reply error: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
@@ -492,14 +542,14 @@ export class VoiceCoordinator {
     }
     this.transcribeIndicators.clear();
     this.voiceManager?.dispose();
-    for (const runtime of this.deps.userRuntimes.values()) {
-      runtime.voiceAcpClient?.stop();
-      this.clearPendingVoiceBatch(runtime);
-      if (runtime.voiceTurnAbort) {
-        runtime.voiceTurnAbort.abort();
-        runtime.voiceTurnAbort = null;
+    for (const speaker of this.speakers.values()) {
+      speaker.worker?.stop();
+      this.clearPendingVoiceBatch(speaker);
+      if (speaker.turnAbort) {
+        speaker.turnAbort.abort();
+        speaker.turnAbort = null;
       }
-      runtime.voiceFastBusy = false;
+      speaker.busy = false;
     }
   }
 
@@ -578,7 +628,7 @@ export class VoiceCoordinator {
       }
       const stillPresent = this.voiceGateway
         .getVoiceChannelMembers(guildId, voiceChannelId)
-        .some((id) => this.deps.userRuntimes.has(id));
+        .some((id) => this.deps.chats.people.has(id));
       if (!stillPresent) {
         this.deps.log(
           `[voice] Cancelled auto-join <#${voiceChannelId}> (no allowlisted users remained after warm-up)`,
@@ -652,7 +702,7 @@ export class VoiceCoordinator {
     if (this.voiceManager.getSessionStatus(guildId)) {
       return;
     }
-    const activeAllowed = voiceStates.find((vs) => this.deps.userRuntimes.has(vs.userId));
+    const activeAllowed = voiceStates.find((vs) => this.deps.chats.people.has(vs.userId));
     if (activeAllowed) {
       void this.autoJoinVoiceChannel(
         guildId,
@@ -686,7 +736,7 @@ export class VoiceCoordinator {
       return;
     }
 
-    const isAllowedSpeaker = this.deps.userRuntimes.has(change.userId);
+    const isAllowedSpeaker = this.deps.chats.people.has(change.userId);
 
     // If someone left the bot's current channel, check if the channel is now empty
     if (activeSession && change.oldChannelId === activeSession.voice_channel_id) {
@@ -763,19 +813,19 @@ export class VoiceCoordinator {
       : DEFAULT_VOICE_WAKE_WORDS;
   }
 
-  private clearPendingVoiceBatch(runtime: UserRuntime): void {
-    if (runtime.voiceCoalesceTimer) {
-      clearTimeout(runtime.voiceCoalesceTimer);
-      runtime.voiceCoalesceTimer = null;
+  private clearPendingVoiceBatch(speaker: Speaker): void {
+    if (speaker.coalesceTimer) {
+      clearTimeout(speaker.coalesceTimer);
+      speaker.coalesceTimer = null;
     }
-    runtime.voicePendingBatch = null;
+    speaker.pendingBatch = null;
   }
 
   /** True while a user may keep talking to Teto without repeating the wake phrase. */
   isVoiceFollowupActive(userId: string): boolean {
     if (this.voiceFollowupWindowMs <= 0) return false;
-    const runtime = this.deps.userRuntimes.get(userId);
-    return Boolean(runtime && Date.now() <= runtime.voiceActiveUntilMs);
+    const speaker = this.speakers.get(userId);
+    return Boolean(speaker && Date.now() <= speaker.activeUntilMs);
   }
 
   async handleVoiceTranscript(transcript: VoiceTranscriptEvent): Promise<void> {
@@ -786,8 +836,8 @@ export class VoiceCoordinator {
     ) {
       return;
     }
-    const runtime = this.deps.userRuntimes.get(transcript.userId);
-    if (!runtime || !can({ userId: runtime.userId, role: runtime.role }, "voice.speak")) {
+    const speaker = this.speaker(transcript.userId);
+    if (!speaker || !can(actorOf(speaker.person), "voice.speak")) {
       return;
     }
     if (this.deps.channelIds.size > 0 && !this.deps.channelIds.has(transcript.textChannelId)) {
@@ -804,23 +854,23 @@ export class VoiceCoordinator {
     const now = Date.now();
     const vcSession = this.voiceManager?.getSessionStatus(transcript.guildId);
     const isActivelyEngaged =
-      runtime.voiceFastBusy ||
-      Boolean(runtime.voicePendingBatch) ||
+      speaker.busy ||
+      Boolean(speaker.pendingBatch) ||
       Boolean(vcSession?.speaking) ||
       transcript.interruptedSpeaking === true ||
-      now <= runtime.voiceActiveUntilMs;
+      now <= speaker.activeUntilMs;
 
     // 1. Explicit cancel/hush phrases ("stop", "nevermind", "wait", "shut up") immediately
     //    silence TTS and abort any active fast voice turn without generating a reply.
     if (isActivelyEngaged && isVoiceCancelCommand(spokenText, wakeWords)) {
       this.voiceManager?.stopSpeaking(transcript.guildId);
-      this.clearPendingVoiceBatch(runtime);
-      if (runtime.voiceTurnAbort) {
-        runtime.voiceTurnAbort.abort();
+      this.clearPendingVoiceBatch(speaker);
+      if (speaker.turnAbort) {
+        speaker.turnAbort.abort();
       }
-      runtime.voiceActiveUntilMs = 0;
+      speaker.activeUntilMs = 0;
       this.deps.log(
-        `[user:${runtime.userId}/voice] Cancelled active voice turn via "${spokenText}"`,
+        `[user:${speaker.person.userId}/voice] Cancelled active voice turn via "${spokenText}"`,
       );
       this.postVoiceAudit(
         transcript.voiceChannelId,
@@ -834,8 +884,8 @@ export class VoiceCoordinator {
     const acousticallyWoken = transcript.wakeWordDetected === true;
     const wakeMatch = matchWakeWord(spokenText, wakeWords);
     const inFollowupWindow =
-      this.voiceFollowupWindowMs > 0 && now <= runtime.voiceActiveUntilMs;
-    const isContinuingCoalesce = Boolean(runtime.voicePendingBatch);
+      this.voiceFollowupWindowMs > 0 && now <= speaker.activeUntilMs;
+    const isContinuingCoalesce = Boolean(speaker.pendingBatch);
 
     if (
       this.voiceWakeWordEnabled &&
@@ -845,7 +895,7 @@ export class VoiceCoordinator {
       !isContinuingCoalesce
     ) {
       this.deps.log(
-        `[user:${runtime.userId}/voice] Ignored utterance without wake word: "${spokenText.slice(0, 100)}"`,
+        `[user:${speaker.person.userId}/voice] Ignored utterance without wake word: "${spokenText.slice(0, 100)}"`,
       );
       this.postVoiceAudit(
         transcript.voiceChannelId,
@@ -861,7 +911,7 @@ export class VoiceCoordinator {
 
     // Refresh follow-up window on accepted speech
     if (this.voiceFollowupWindowMs > 0) {
-      runtime.voiceActiveUntilMs = now + this.voiceFollowupWindowMs;
+      speaker.activeUntilMs = now + this.voiceFollowupWindowMs;
     }
 
     const trimmedAfterWake = acousticallyWoken
@@ -891,12 +941,12 @@ export class VoiceCoordinator {
     //    - Acoustically wake-triggered command (prefix already trimmed) -> 0ms immediate dispatch!
     //    - Full ASR wake sentence -> snappy 150ms coalesce
     //    - Bare wake call ("Hey Teto...") -> wait up to 1200ms for the actual request
-    if (runtime.voicePendingBatch) {
-      runtime.voicePendingBatch.texts.push(effectiveCommand);
-      runtime.voicePendingBatch.totalDurationSeconds += transcript.durationSeconds;
-      runtime.voicePendingBatch.transcript = transcript;
+    if (speaker.pendingBatch) {
+      speaker.pendingBatch.texts.push(effectiveCommand);
+      speaker.pendingBatch.totalDurationSeconds += transcript.durationSeconds;
+      speaker.pendingBatch.transcript = transcript;
     } else {
-      runtime.voicePendingBatch = {
+      speaker.pendingBatch = {
         transcript,
         displayName,
         texts: [effectiveCommand],
@@ -905,38 +955,38 @@ export class VoiceCoordinator {
       };
     }
 
-    if (runtime.voiceCoalesceTimer) {
-      clearTimeout(runtime.voiceCoalesceTimer);
-      runtime.voiceCoalesceTimer = null;
+    if (speaker.coalesceTimer) {
+      clearTimeout(speaker.coalesceTimer);
+      speaker.coalesceTimer = null;
     }
 
     const baseCoalesceMs = Math.max(0, this.deps.config.voiceCoalesceMs ?? 150);
     const effectiveCoalesceMs = acousticallyWoken
       ? 0
-      : wakeMatch.wakeOnly && runtime.voicePendingBatch.texts.length === 1
+      : wakeMatch.wakeOnly && speaker.pendingBatch.texts.length === 1
         ? Math.max(baseCoalesceMs, 1_200)
         : baseCoalesceMs;
     if (effectiveCoalesceMs === 0) {
-      void this.flushPendingVoiceBatch(runtime);
+      void this.flushPendingVoiceBatch(speaker);
       return;
     }
 
-    runtime.voiceCoalesceTimer = setTimeout(() => {
-      runtime.voiceCoalesceTimer = null;
-      void this.flushPendingVoiceBatch(runtime);
+    speaker.coalesceTimer = setTimeout(() => {
+      speaker.coalesceTimer = null;
+      void this.flushPendingVoiceBatch(speaker);
     }, effectiveCoalesceMs);
-    runtime.voiceCoalesceTimer.unref();
+    speaker.coalesceTimer.unref();
   }
 
-  private async flushPendingVoiceBatch(runtime: UserRuntime): Promise<void> {
-    if (this.deps.isDisposed() || runtime.voiceFastBusy) {
+  private async flushPendingVoiceBatch(speaker: Speaker): Promise<void> {
+    if (this.deps.isDisposed() || speaker.busy) {
       return;
     }
-    const batch = runtime.voicePendingBatch;
+    const batch = speaker.pendingBatch;
     if (!batch) {
       return;
     }
-    runtime.voicePendingBatch = null;
+    speaker.pendingBatch = null;
 
     const mergedText = batch.texts.join(" ").trim();
     if (!mergedText) {
@@ -953,10 +1003,10 @@ export class VoiceCoordinator {
       return;
     }
 
-    const fastClient = this.ensureVoiceAcpClient(runtime);
+    const fastClient = this.ensureVoiceAcpClient(speaker);
     if (fastClient) {
       await this.executeFastVoiceTurn(
-        runtime,
+        speaker,
         fastClient,
         mergedTranscript,
         mergedText,
@@ -967,11 +1017,11 @@ export class VoiceCoordinator {
     }
 
     const triggerMessageId = (await batch.echoMessagePromise) ?? `vc-${Date.now()}`;
-    if (this.refuseIfMainUnavailable(runtime, mergedTranscript)) {
+    if (this.refuseIfMainUnavailable(speaker, mergedTranscript)) {
       return;
     }
     await this.enqueueVoiceMainTurn(
-      runtime,
+      speaker,
       mergedTranscript,
       mergedText,
       batch.displayName,
@@ -996,7 +1046,7 @@ export class VoiceCoordinator {
   }
 
   private async enqueueVoiceMainTurn(
-    runtime: UserRuntime,
+    speaker: Speaker,
     transcript: VoiceTranscriptEvent,
     taskText: string,
     displayName: string,
@@ -1016,7 +1066,7 @@ export class VoiceCoordinator {
     const targetLabel = targetThread ? stripThreadPinPrefix(targetThread.name) : "main";
     let effectiveTriggerId = triggerMessageId;
 
-    runtime.lastVoiceDelegatedThreadId = targetThread ? targetThread.thread_id : null;
+    speaker.lastDelegatedThreadId = targetThread ? targetThread.thread_id : null;
 
     // When a voice session hands off a task to a receiving session (main or a thread), print the
     // incoming message in that channel so live "working" progress and the final reply attach to it.
@@ -1036,7 +1086,7 @@ export class VoiceCoordinator {
         }
       } catch (err) {
         this.deps.log(
-          `[user:${runtime.userId}] Failed to post voice handoff message in <#${targetChannelId}>: ${
+          `[user:${speaker.person.userId}] Failed to post voice handoff message in <#${targetChannelId}>: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
@@ -1068,7 +1118,13 @@ export class VoiceCoordinator {
       1,
     )}s${transcript.language ? `, ${transcript.language}` : ""}) — reply in voice as Teto, calling the user Goshujin-sama. Keep it natural and concise unless code/tables/links are needed.]\n${taskText}`;
 
-    const queueItem: QueueItem = {
+    const chat = this.deps.chats.for(speaker.person.userId, targetThread);
+    if (!chat.hasRoom(this.deps.config.maxQueueSize)) {
+      const queue = targetThread ? "Thread" : "Main";
+      await this.deps.outbox.send(targetChannelId, `${queue} queue is full. Voice task not queued.`, effectiveTriggerId);
+      return;
+    }
+    chat.send({
       kind: "prompt",
       event: syntheticEvent,
       cleanedText: voiceNote,
@@ -1083,18 +1139,7 @@ export class VoiceCoordinator {
         delegatedToMain: delegated,
         targetLabel,
       },
-    };
-
-    if (targetThread && this.deps.enqueueThreadPrompt) {
-      this.deps.enqueueThreadPrompt(runtime, targetThread.thread_id, queueItem);
-      return;
-    }
-
-    if (runtime.queue.length >= this.deps.config.maxQueueSize) {
-      await this.deps.safeSendReply(targetChannelId, "Main queue is full. Voice task not queued.", effectiveTriggerId);
-      return;
-    }
-    this.deps.enqueueUser(runtime, queueItem);
+    });
   }
 
   private buildVoiceSystemPreamble(): string {
@@ -1124,8 +1169,8 @@ export class VoiceCoordinator {
     ].join("\n");
   }
 
-  private refuseIfMainUnavailable(runtime: UserRuntime, transcript: VoiceTranscriptEvent): boolean {
-    const model = this.deps.getUnavailableModel?.(runtime) ?? null;
+  private refuseIfMainUnavailable(speaker: Speaker, transcript: VoiceTranscriptEvent): boolean {
+    const model = this.deps.models.getUnavailableModel({ person: speaker.person, thread: null });
     if (!model) return false;
     const line = unavailableModelLine(model);
     this.postVoiceAudit(
@@ -1140,7 +1185,7 @@ export class VoiceCoordinator {
   }
 
   private async executeFastVoiceTurn(
-    runtime: UserRuntime,
+    speaker: Speaker,
     voiceClient: AcpClientLike,
     transcript: VoiceTranscriptEvent,
     spokenText: string,
@@ -1148,21 +1193,26 @@ export class VoiceCoordinator {
     echoMessagePromise: Promise<string | null>,
   ): Promise<void> {
     // Abort any in-flight silent warm-up seed so a real voice turn never waits on it
-    const activeSeed = this.voiceSeedAborts.get(runtime.userId);
+    const activeSeed = this.voiceSeedAborts.get(speaker.person.userId);
     if (activeSeed) {
       activeSeed.abort();
-      this.voiceSeedAborts.delete(runtime.userId);
+      this.voiceSeedAborts.delete(speaker.person.userId);
     }
 
-    runtime.voiceFastBusy = true;
+    speaker.busy = true;
     const abortController = new AbortController();
-    runtime.voiceTurnAbort = abortController;
+    speaker.turnAbort = abortController;
 
-    const mainStatus = runtime.busy ? "currently working on a background task" : "idle";
+    const { chats, models } = this.deps;
+    const mainChat = chats.main(speaker.person.userId);
+    const mainModel = speaker.person.settings.model ?? "default";
+    const mainStatus = mainChat.busy ? "currently working on a background task" : "idle";
     const unavailableModel = (thread?: PersistedThreadSession) =>
-      this.deps.getUnavailableModel?.(runtime, thread) ?? null;
-    const userThreads = this.deps.getUserActiveThreads?.(runtime.userId) ?? [];
-    const busyThreadIds = new Set(this.deps.getBusyThreadIds?.(runtime) ?? []);
+      models.getUnavailableModel({ person: speaker.person, thread: thread ?? null });
+    const userThreads = this.deps.getUserActiveThreads(speaker.person.userId);
+    const busyThreadIds = new Set(
+      chats.of(speaker.person.userId).flatMap((chat) => (chat.threadId && (chat.busy || chat.queueLength > 0) ? [chat.threadId] : [])),
+    );
     const threadSummaries = userThreads.slice(0, 12).map((t) => {
       const cleanName = stripThreadPinPrefix(t.name);
       return busyThreadIds.has(t.thread_id) ? `"${cleanName}" (working)` : `"${cleanName}"`;
@@ -1170,16 +1220,16 @@ export class VoiceCoordinator {
     const threadsHeader =
       threadSummaries.length > 0 ? `; active threads: ${threadSummaries.join(", ")}` : "";
     const lastDelegatedThread =
-      runtime.lastVoiceDelegatedThreadId
-        ? userThreads.find((t) => t.thread_id === runtime.lastVoiceDelegatedThreadId) ?? null
+      speaker.lastDelegatedThreadId
+        ? userThreads.find((t) => t.thread_id === speaker.lastDelegatedThreadId) ?? null
         : null;
     const lastTaskHeader =
-      runtime.lastVoiceDelegatedThreadId !== undefined
+      speaker.lastDelegatedThreadId !== undefined
         ? `; last task: ${lastDelegatedThread ? `"${stripThreadPinPrefix(lastDelegatedThread.name)}"` : "main"}`
         : "";
     const recentMainReply =
-      runtime.lastMainVoiceReply && Date.now() - runtime.lastMainVoiceReply.atMs <= 10 * 60 * 1000
-        ? runtime.lastMainVoiceReply
+      speaker.lastMainReply && Date.now() - speaker.lastMainReply.atMs <= 10 * 60 * 1000
+        ? speaker.lastMainReply
         : null;
     const recentMainReplyLine = recentMainReply
       ? `[Last reply spoken aloud from ${recentMainReply.target}: "${recentMainReply.text.replace(/\s+/g, " ").trim()}"]\n`
@@ -1188,7 +1238,7 @@ export class VoiceCoordinator {
     const cameraHeader = this.visionRelay
       ? `; camera: ${cameraLive ? "LIVE (you can see through it via [[LOOK]])" : "disconnected"}`
       : "";
-    const preamble = !runtime.voicePromptSeeded ? this.buildVoiceSystemPreamble() : "";
+    const preamble = !speaker.promptSeeded ? this.buildVoiceSystemPreamble() : "";
 
     const startedAt = Date.now();
     const voiceModel = this.deps.config.voiceModel?.trim() || "claude-haiku-5.5";
@@ -1211,14 +1261,14 @@ export class VoiceCoordinator {
     }
 
     const voicePrompt = `${preamble}${recentMainReplyLine}${attachedVisionNotice}[Voice from ${displayName}; main session (${
-      runtime.activeModel ?? "default"
+      mainModel
     }) is ${mainStatus}${threadsHeader}${lastTaskHeader}${cameraHeader}]\n${spokenText}`;
 
     indicator.set(`${emoji} **Thinking…** (\`${voiceModel}\`)`);
 
     try {
       let result = await voiceClient.prompt(voicePrompt, {
-        preferredSessionId: runtime.voiceSessionId,
+        preferredSessionId: speaker.sessionId,
         timeoutMs: 30_000,
         signal: abortController.signal,
         images: attachedVisionImages,
@@ -1228,16 +1278,16 @@ export class VoiceCoordinator {
         return;
       }
 
-      runtime.voicePromptSeeded = true;
-      if (recentMainReply && runtime.lastMainVoiceReply === recentMainReply) {
-        runtime.lastMainVoiceReply = null;
+      speaker.promptSeeded = true;
+      if (recentMainReply && speaker.lastMainReply === recentMainReply) {
+        speaker.lastMainReply = null;
       }
       let rawReply = redactToken(result.text.trim(), this.deps.tokenProvider?.());
       if (!rawReply) {
         this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Fast voice returned empty reply; falling back to main session`,
+          `[user:${speaker.person.userId}/voice-fast] Fast voice returned empty reply; falling back to main session`,
         );
-        if (this.refuseIfMainUnavailable(runtime, transcript)) {
+        if (this.refuseIfMainUnavailable(speaker, transcript)) {
           return;
         }
         const fallbackSpoken = pickInCharacterHandoffLine();
@@ -1248,10 +1298,10 @@ export class VoiceCoordinator {
         }
         this.postVoiceAudit(
           transcript.voiceChannelId,
-          `🔊 **Teto:** ${fallbackSpoken}\n-# ↗️ Routed to main (\`${runtime.activeModel ?? "default"}\`): ${spokenText.slice(0, 220)}`,
+          `🔊 **Teto:** ${fallbackSpoken}\n-# ↗️ Routed to main (\`${mainModel}\`): ${spokenText.slice(0, 220)}`,
         );
         await this.enqueueVoiceMainTurn(
-          runtime,
+          speaker,
           transcript,
           spokenText,
           displayName,
@@ -1291,7 +1341,7 @@ export class VoiceCoordinator {
             result = await voiceClient.prompt(
               `${attachedVisionNotice}[Voice from ${displayName}; camera: LIVE]\n${spokenText}`,
               {
-                preferredSessionId: runtime.voiceSessionId,
+                preferredSessionId: speaker.sessionId,
                 timeoutMs: 30_000,
                 signal: abortController.signal,
                 images: attachedVisionImages,
@@ -1325,13 +1375,13 @@ export class VoiceCoordinator {
         // Guard against accidental [[CAMERA_STOP]] on misheard/garbled utterances that never mentioned camera/vision
         if (!/\b(?:camera|vision|video|webcam)\b/i.test(spokenText)) {
           this.deps.log(
-            `[user:${runtime.userId}/voice-fast] Ignored [[CAMERA_STOP]] because utterance did not mention camera/vision: "${spokenText.slice(0, 80)}"`,
+            `[user:${speaker.person.userId}/voice-fast] Ignored [[CAMERA_STOP]] because utterance did not mention camera/vision: "${spokenText.slice(0, 80)}"`,
           );
           await indicator.clear();
           return;
         }
         const cameraOwner = this.cameraOwner(transcript.guildId);
-        const allowed = can({ userId: runtime.userId, role: runtime.role }, "camera.disconnect", cameraOwner ?? runtime.userId);
+        const allowed = can(actorOf(speaker.person), "camera.disconnect", cameraOwner ?? speaker.person.userId);
         const had = allowed && (this.visionRelay?.revokeGuild(transcript.guildId, "Disconnected by voice command") ?? false);
         const spokenStop = !allowed
           ? "That camera belongs to someone else, so only they or an admin can disconnect it."
@@ -1360,14 +1410,14 @@ export class VoiceCoordinator {
         matchedThread = resolveUserThreadByName(userThreads, explicitTargetName);
         if (!matchedThread) {
           this.deps.log(
-            `[user:${runtime.userId}/voice-fast] Requested thread "${explicitTargetName}" not found among user's active threads; falling back to main session`,
+            `[user:${speaker.person.userId}/voice-fast] Requested thread "${explicitTargetName}" not found among user's active threads; falling back to main session`,
           );
         }
       } else if (interrupt && !explicitTargetName) {
         // Implied target = user's last voice-delegated target if valid, else sole busy thread if main is idle
         if (lastDelegatedThread) {
           matchedThread = lastDelegatedThread;
-        } else if (!runtime.busy && busyThreadIds.size === 1) {
+        } else if (!mainChat.busy && busyThreadIds.size === 1) {
           const [onlyBusyId] = Array.from(busyThreadIds);
           matchedThread = userThreads.find((t) => t.thread_id === onlyBusyId) ?? null;
         }
@@ -1377,9 +1427,7 @@ export class VoiceCoordinator {
         ? `thread "${stripThreadPinPrefix(matchedThread.name)}"`
         : "main";
       const routeTargetModel =
-        this.deps.getEffectiveModelName?.(runtime, matchedThread ?? undefined) ??
-        runtime.activeModel ??
-        "default";
+        models.settingsFor({ person: speaker.person, thread: matchedThread }).model ?? "default";
       const cleanMatchedName = matchedThread ? stripThreadPinPrefix(matchedThread.name) : null;
       // Handing off to a chat whose model is gone just produces a paused-outage notice nobody hears.
       const blockedModel =
@@ -1394,17 +1442,14 @@ export class VoiceCoordinator {
               ? pickInCharacterHandoffLine(cleanMatchedName)
             : "");
 
-      if (stopOnly && this.deps.interruptTarget) {
-        const hadActive = this.deps.interruptTarget(
-          runtime,
-          matchedThread ? matchedThread.thread_id : null,
-        );
+      if (stopOnly) {
+        const hadActive = chats.ifOpen(speaker.person.userId, matchedThread)?.interrupt() ?? false;
         this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms (stopped ${routeTargetLabel}, hadActive=${hadActive})`,
+          `[user:${speaker.person.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms (stopped ${routeTargetLabel}, hadActive=${hadActive})`,
         );
       } else {
         this.deps.log(
-          `[user:${runtime.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms${
+          `[user:${speaker.person.userId}/voice-fast] Replied in ${Date.now() - startedAt}ms${
             blockedModel
               ? ` (not delegating to ${routeTargetLabel}: model ${blockedModel} unavailable)`
               : delegateTask
@@ -1426,7 +1471,7 @@ export class VoiceCoordinator {
           : "";
 
       // Skip speaking a stale fast reply if Goshujin-sama already queued a newer utterance mid-turn
-      const hasNewerPending = Boolean(runtime.voicePendingBatch);
+      const hasNewerPending = Boolean(speaker.pendingBatch);
       const vcSession = this.voiceManager?.getSessionStatus(transcript.guildId);
       const willSpeak = Boolean(
         finalSpoken &&
@@ -1459,15 +1504,15 @@ export class VoiceCoordinator {
           })
           .then(() => {
             if (this.voiceFollowupWindowMs > 0) {
-              runtime.voiceActiveUntilMs = Math.max(
-                runtime.voiceActiveUntilMs,
+              speaker.activeUntilMs = Math.max(
+                speaker.activeUntilMs,
                 Date.now() + this.voiceFollowupWindowMs,
               );
             }
           })
           .catch((err) => {
             this.deps.log(
-              `[user:${runtime.userId}] Fast voice TTS error: ${
+              `[user:${speaker.person.userId}] Fast voice TTS error: ${
                 err instanceof Error ? err.message : String(err)
               }`,
             );
@@ -1489,7 +1534,7 @@ export class VoiceCoordinator {
           ? `${finalSpoken}\n-# ↗️ Routed to ${routeMention} (\`${routeTargetModel}\`): ${delegateTask.slice(0, 220)}`
           : finalSpoken;
         if (chatText) {
-          void this.deps.safeSendReply(
+          void this.deps.outbox.send(
             transcript.textChannelId,
             chatText.slice(0, MAX_MESSAGE_LENGTH),
             echoId ?? undefined,
@@ -1511,7 +1556,7 @@ export class VoiceCoordinator {
           }
         }
         await this.enqueueVoiceMainTurn(
-          runtime,
+          speaker,
           transcript,
           delegateTask,
           displayName,
@@ -1534,14 +1579,14 @@ export class VoiceCoordinator {
         this.deps.tokenProvider?.(),
       ).slice(0, 200);
       this.deps.log(
-        `[user:${runtime.userId}/voice-fast] Fast voice turn failed (${msg}); falling back to main session`,
+        `[user:${speaker.person.userId}/voice-fast] Fast voice turn failed (${msg}); falling back to main session`,
       );
-      if (this.refuseIfMainUnavailable(runtime, transcript)) {
+      if (this.refuseIfMainUnavailable(speaker, transcript)) {
         return;
       }
       const echoId = await echoMessagePromise;
       await this.enqueueVoiceMainTurn(
-        runtime,
+        speaker,
         transcript,
         spokenText,
         displayName,
@@ -1552,13 +1597,13 @@ export class VoiceCoordinator {
       if (!indicatorHandedOff) {
         void indicator.clear();
       }
-      if (runtime.voiceTurnAbort === abortController) {
-        runtime.voiceTurnAbort = null;
+      if (speaker.turnAbort === abortController) {
+        speaker.turnAbort = null;
       }
-      runtime.voiceFastBusy = false;
+      speaker.busy = false;
       // If newer speech accumulated while this turn was running (and its debounce already elapsed), drain it now!
-      if (!this.deps.isDisposed() && runtime.voicePendingBatch && !runtime.voiceCoalesceTimer) {
-        void this.flushPendingVoiceBatch(runtime);
+      if (!this.deps.isDisposed() && speaker.pendingBatch && !speaker.coalesceTimer) {
+        void this.flushPendingVoiceBatch(speaker);
       }
     }
   }
@@ -1574,7 +1619,7 @@ export class VoiceCoordinator {
     cleanedText: string,
   ): Promise<void> {
     if (!this.voiceManager || !this.voiceGateway) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "⚠️ Voice channel support is not attached on this server instance.",
         event.id,
@@ -1582,7 +1627,7 @@ export class VoiceCoordinator {
       return;
     }
     if (this.deps.config.voiceEnabled === false) {
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         "⚠️ Voice channel support is disabled (`COPILOT_BRIDGE_VOICE_ENABLED=false`).",
         event.id,
@@ -1596,7 +1641,7 @@ export class VoiceCoordinator {
 
     if (cmd === "!mute") {
       const ok = this.voiceManager.setSpeakReplies(event.guild_id, false);
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         ok
           ? "🔇 Voice replies muted — I'll keep listening in VC without speaking aloud."
@@ -1608,7 +1653,7 @@ export class VoiceCoordinator {
 
     if (cmd === "!unmute") {
       const ok = this.voiceManager.setSpeakReplies(event.guild_id, true);
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         ok
           ? "🔊 Voice replies unmuted — I'll speak my replies aloud in VC."
@@ -1621,7 +1666,7 @@ export class VoiceCoordinator {
     if (cmd === "!say") {
       const session = this.voiceManager.getSessionStatus(event.guild_id);
       if (!session) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           "Not currently in a voice channel — join a VC and I'll auto-join.",
           event.id,
@@ -1629,7 +1674,7 @@ export class VoiceCoordinator {
         return;
       }
       if (event.channel_id !== session.voice_channel_id) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           `\`!say\` only works in the active voice channel's chat (<#${session.voice_channel_id}>).`,
           event.id,
@@ -1637,7 +1682,7 @@ export class VoiceCoordinator {
         return;
       }
       if (!argText) {
-        await this.deps.safeSendReply(event.channel_id, "Usage: `!say <text>`", event.id);
+        await this.deps.outbox.send(event.channel_id, "Usage: `!say <text>`", event.id);
         return;
       }
       const emoji = this.getWorkingEmoji();
@@ -1663,7 +1708,7 @@ export class VoiceCoordinator {
       } finally {
         await indicator.clear();
       }
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         spoke ? `🔊 Spoke in <#${session.voice_channel_id}>.` : "⚠️ Nothing speakable to say.",
         event.id,
@@ -1673,7 +1718,7 @@ export class VoiceCoordinator {
 
     if (cmd === "!camera" || cmd === "!vision") {
       if (!this.visionRelay) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           "⚠️ Camera vision relay is not enabled on this server.",
           event.id,
@@ -1686,7 +1731,7 @@ export class VoiceCoordinator {
 
       if (sub === "stop" || sub === "off" || sub === "disconnect") {
         const revoked = this.visionRelay.revokeGuild(event.guild_id, "Disconnected via !camera stop");
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           revoked ? "📷 Camera disconnected and frame buffer cleared." : "No camera is currently connected.",
           event.id,
@@ -1697,7 +1742,7 @@ export class VoiceCoordinator {
       if (sub === "status") {
         const st = this.visionRelay.getStatus();
         const active = st.active_session && st.active_session.guild_id === event.guild_id ? st.active_session : null;
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           active && (active.rtc_connected || active.sse_connected)
             ? `📷 Camera **live** (${active.rtc_connected ? "P2P" : "Relay"} · ${active.frame_count} frame(s) captured) · ${st.public_url}`
@@ -1708,7 +1753,7 @@ export class VoiceCoordinator {
       }
 
       if (!session || !userVcId || userVcId !== session.voice_channel_id) {
-        await this.deps.safeSendReply(
+        await this.deps.outbox.send(
           event.channel_id,
           "Join a voice channel with Teto first — camera pairing only works while you are actively in VC.",
           event.id,
@@ -1717,7 +1762,7 @@ export class VoiceCoordinator {
       }
 
       const publicUrl = this.visionRelay.publicUrl;
-      await this.deps.safeSendReply(
+      await this.deps.outbox.send(
         event.channel_id,
         `📷 Open ${publicUrl}, tap **Connect Camera**, then react ✅ on the matching code in <#${session.voice_channel_id}> to pair *(auto-revokes when you leave VC)*.`,
         event.id,
@@ -1726,27 +1771,27 @@ export class VoiceCoordinator {
     }
   }
 
-  ensureVoiceAcpClient(runtime: UserRuntime): AcpClientLike | null {
+  private ensureVoiceAcpClient(speaker: Speaker): AcpClientLike | null {
     if (this.deps.isDisposed()) {
       return null;
     }
-    if (runtime.voiceAcpClient) {
-      return runtime.voiceAcpClient;
+    if (speaker.worker) {
+      return speaker.worker;
     }
     if (this.deps.voiceAcpClientFactory) {
-      runtime.voiceAcpClient = this.deps.voiceAcpClientFactory(
-        runtime.userId,
-        runtime.voiceModel,
-        runtime.voiceReasoningEffort,
+      speaker.worker = this.deps.voiceAcpClientFactory(
+        speaker.person.userId,
+        speaker.model,
+        speaker.reasoningEffort,
       );
-      return runtime.voiceAcpClient;
+      return speaker.worker;
     }
     const invocation = resolveCopilotCliInvocation(
       this.deps.config.cliPath,
       process.platform,
       this.deps.baseEnv,
     );
-    const cwd = this.deps.ensureUserWorkingDir(runtime.permissions);
+    const cwd = this.deps.ensureUserWorkingDir(speaker.person.permissions);
     const sanitizedEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
       copilotGithubToken: this.deps.config.copilotGithubToken,
     });
@@ -1763,9 +1808,9 @@ export class VoiceCoordinator {
     }
     // Lightweight fast voice ACP client: low-latency model, low reasoning, zero tool/MCP overhead.
     // Bigger tasks needing tools or deep reasoning are delegated to the user's main session ACP.
-    runtime.voiceAcpClient = new RemoteAcpClient({
+    speaker.worker = new RemoteAcpClient({
       daemon: this.deps.acpDaemonClient,
-      workerKey: `voice:${runtime.userId}`,
+      workerKey: `voice:${speaker.person.userId}`,
       spec: {
         command: invocation.command,
         prefixArgs: voicePrefixArgs,
@@ -1782,18 +1827,18 @@ export class VoiceCoordinator {
         disableMcpServers,
         availableTools: [],
         denyTools,
-        initialModel: runtime.voiceModel,
-        initialReasoningEffort: runtime.voiceReasoningEffort,
+        initialModel: speaker.model,
+        initialReasoningEffort: speaker.reasoningEffort,
         initialContextTier: "default",
-        logLabel: `user:${runtime.userId}/voice-fast`,
+        logLabel: `user:${speaker.person.userId}/voice-fast`,
       },
       onSessionIdChanged: (newSessionId) => {
-        runtime.voiceSessionId = newSessionId;
-        this.deps.rememberSession(runtime.userId, newSessionId);
+        speaker.sessionId = newSessionId;
+        this.deps.rememberSession(speaker.person.userId, newSessionId);
       },
-      onLog: (msg) => this.deps.log(`[user:${runtime.userId}/voice-fast] ${msg}`),
+      onLog: (msg) => this.deps.log(`[user:${speaker.person.userId}/voice-fast] ${msg}`),
     });
-    return runtime.voiceAcpClient;
+    return speaker.worker;
   }
 
   warmUpPrimaryVoiceAgent(): void {
@@ -1802,67 +1847,67 @@ export class VoiceCoordinator {
     }
     const targetId = this.deps.primaryUserId;
     if (!targetId) return;
-    const runtime = this.deps.userRuntimes.get(targetId);
-    if (!runtime) return;
-    void this.warmUpVoiceRuntime(runtime, { seedPrompt: false });
+    const speaker = this.speaker(targetId);
+    if (!speaker) return;
+    void this.warmUpSpeaker(speaker, { seedPrompt: false });
   }
 
-  private async warmUpVoiceRuntime(
-    runtime: UserRuntime,
+  private async warmUpSpeaker(
+    speaker: Speaker,
     options: { seedPrompt?: boolean } = {},
   ): Promise<void> {
-    const client = this.ensureVoiceAcpClient(runtime);
+    const client = this.ensureVoiceAcpClient(speaker);
     if (!client) return;
     const shouldSeed =
       options.seedPrompt === true &&
       !this.deps.voiceAcpClientFactory &&
-      !runtime.voicePromptSeeded &&
-      !runtime.voiceFastBusy &&
-      !this.voiceSeedAborts.has(runtime.userId);
+      !speaker.promptSeeded &&
+      !speaker.busy &&
+      !this.voiceSeedAborts.has(speaker.person.userId);
 
     try {
-      await client.ensureReady(runtime.voiceSessionId);
+      await client.ensureReady(speaker.sessionId);
       if (
         !shouldSeed ||
         this.deps.isDisposed() ||
-        runtime.voicePromptSeeded ||
-        runtime.voiceFastBusy ||
-        this.voiceSeedAborts.has(runtime.userId)
+        speaker.promptSeeded ||
+        speaker.busy ||
+        this.voiceSeedAborts.has(speaker.person.userId)
       ) {
         return;
       }
       const seedAbort = new AbortController();
-      this.voiceSeedAborts.set(runtime.userId, seedAbort);
+      this.voiceSeedAborts.set(speaker.person.userId, seedAbort);
       const startedAt = Date.now();
       try {
         const seedPrompt = `${this.buildVoiceSystemPreamble()}[Silent voice session warm-up — acknowledge with "OK" only.]`;
         const res = await client.prompt(seedPrompt, {
-          preferredSessionId: runtime.voiceSessionId,
+          preferredSessionId: speaker.sessionId,
           timeoutMs: 15_000,
           signal: seedAbort.signal,
         });
         if (!seedAbort.signal.aborted && !res.cancelled && !this.deps.isDisposed()) {
-          runtime.voicePromptSeeded = true;
+          speaker.promptSeeded = true;
           this.deps.log(
-            `[user:${runtime.userId}/voice-fast] Prompt cache pre-seeded in ${Date.now() - startedAt}ms`,
+            `[user:${speaker.person.userId}/voice-fast] Prompt cache pre-seeded in ${Date.now() - startedAt}ms`,
           );
         }
       } catch (err) {
         if (!seedAbort.signal.aborted) {
           this.deps.log(
-            `[user:${runtime.userId}/voice-fast] Prompt pre-seed skipped: ${
+            `[user:${speaker.person.userId}/voice-fast] Prompt pre-seed skipped: ${
               err instanceof Error ? err.message : String(err)
             }`,
           );
         }
       } finally {
-        if (this.voiceSeedAborts.get(runtime.userId) === seedAbort) {
-          this.voiceSeedAborts.delete(runtime.userId);
+        if (this.voiceSeedAborts.get(speaker.person.userId) === seedAbort) {
+          this.voiceSeedAborts.delete(speaker.person.userId);
         }
       }
     } catch (err) {
       this.deps.log(
-        `[user:${runtime.userId}/voice-fast] Warm-up error: ${
+        `[user:${speaker.person.userId}/voice-fast] Warm-up error: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
@@ -1875,19 +1920,18 @@ export class VoiceCoordinator {
     options: { seedPrompt?: boolean } = {},
   ): Promise<void> {
     const members = this.voiceGateway?.getVoiceChannelMembers(guildId, voiceChannelId) ?? [];
-    const targets = new Set<string>(members.filter((id) => this.deps.userRuntimes.has(id)));
+    const targets = new Set<string>(members.filter((id) => this.deps.chats.people.has(id)));
     if (
       targets.size === 0 &&
       this.deps.primaryUserId &&
-      this.deps.userRuntimes.has(this.deps.primaryUserId)
+      this.deps.chats.people.has(this.deps.primaryUserId)
     ) {
       targets.add(this.deps.primaryUserId);
     }
     const jobs: Promise<void>[] = [];
     for (const userId of targets) {
-      const runtime = this.deps.userRuntimes.get(userId);
-      if (!runtime) continue;
-      jobs.push(this.warmUpVoiceRuntime(runtime, options));
+      const speaker = this.speaker(userId);
+      if (speaker) jobs.push(this.warmUpSpeaker(speaker, options));
     }
     await Promise.all(jobs);
   }

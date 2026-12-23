@@ -1,0 +1,163 @@
+import type { Actor } from "../access/policy.js";
+import { laneKeyForMain } from "../jobs/job-types.js";
+import { Chat, type ChatHost, type Person, type QueueGate, type QueueItem } from "./chat.js";
+import type { PersistedThreadSession } from "./store.js";
+
+/** What was still queued in each chat when Teto restarted. */
+export type HeldQueues = Array<{ laneKey: string; items: QueueItem[] }>;
+
+export interface ChatsDeps {
+  /** Every known thread, open or not. */
+  readonly threads: ReadonlyMap<string, PersistedThreadSession>;
+  readonly idleTimeoutMs: number;
+  readonly host: Omit<ChatHost, "gate" | "closed">;
+}
+
+export function actorOf(person: Person): Actor {
+  return { userId: person.userId, role: person.role };
+}
+
+/** Everyone's chats, and what applies to all of them around a restart. */
+export class Chats {
+  readonly people = new Map<string, Person>();
+  private readonly mains = new Map<string, Chat>();
+  private readonly openThreads = new Map<string, Chat>();
+  private readonly host: ChatHost;
+  private stopped = false;
+  private paused = false;
+  /** A full restart is waiting for running replies, so `!queue` messages and automatic work wait until after it. */
+  private holding = false;
+  private held: HeldQueues = [];
+
+  constructor(private readonly deps: ChatsDeps) {
+    this.host = {
+      ...deps.host,
+      gate: () => this.gate(),
+      closed: (chat) => {
+        if (chat.threadId) this.openThreads.delete(chat.threadId);
+      },
+    };
+  }
+
+  private gate(): QueueGate {
+    if (this.stopped || this.paused) return "closed";
+    return this.holding ? "direct-only" : "open";
+  }
+
+  add(person: Person, sessionId: string | null): void {
+    this.people.set(person.userId, person);
+    this.mains.set(person.userId, new Chat(person, null, this.host, 0, sessionId));
+  }
+
+  main(userId: string): Chat {
+    const chat = this.mains.get(userId);
+    if (!chat) throw new Error(`User ${userId} isn't set up in Teto.`);
+    return chat;
+  }
+
+  /** Opens a thread's chat. It always runs as the thread's owner. */
+  thread(entry: PersistedThreadSession): Chat {
+    const open = this.openThreads.get(entry.thread_id);
+    if (open) {
+      // Whoever asked is about to use it, so it mustn't close in the meantime.
+      if (open.idle) open.closeWhenUnused();
+      return open;
+    }
+    const chat = new Chat(this.main(entry.owner_user_id).person, entry, this.host, this.deps.idleTimeoutMs);
+    this.openThreads.set(entry.thread_id, chat);
+    return chat;
+  }
+
+  openThread(threadId: string): Chat | undefined {
+    return this.openThreads.get(threadId);
+  }
+
+  /** The thread's chat, or the person's main chat when there's no thread. */
+  for(userId: string, entry: PersistedThreadSession | null | undefined): Chat {
+    return entry ? this.thread(entry) : this.main(userId);
+  }
+
+  /** Like `for`, but doesn't open a thread that isn't open. */
+  ifOpen(userId: string, entry: PersistedThreadSession | null | undefined): Chat | undefined {
+    return entry ? this.openThreads.get(entry.thread_id) : this.mains.get(userId);
+  }
+
+  all(): Chat[] {
+    return [...this.mains.values(), ...this.openThreads.values()];
+  }
+
+  /** Someone's main chat and all their open threads. */
+  of(userId: string): Chat[] {
+    return this.all().filter((chat) => chat.person.userId === userId);
+  }
+
+  threads(): Chat[] {
+    return [...this.openThreads.values()];
+  }
+
+  /** The chat behind a key such as `main:<user>` or `thread:<id>`, or null if it's gone. */
+  byKey(key: string, open = false): Chat | null {
+    if (key.startsWith("main:")) return this.mains.get(key.slice("main:".length)) ?? null;
+    if (!key.startsWith("thread:")) return null;
+    const entry = this.deps.threads.get(key.slice("thread:".length));
+    if (!entry || !this.mains.has(entry.owner_user_id)) return null;
+    return open ? this.thread(entry) : (this.openThreads.get(entry.thread_id) ?? null);
+  }
+
+  belongsTo(key: string, userId: string): boolean {
+    if (!this.mains.has(userId)) return false;
+    if (key.startsWith("thread:")) return this.deps.threads.get(key.slice("thread:".length))?.owner_user_id === userId;
+    return key === laneKeyForMain(userId);
+  }
+
+  get idle(): boolean {
+    return this.all().every((chat) => chat.idle);
+  }
+
+  /** While on, only messages people send directly still start. */
+  setHolding(on: boolean): void {
+    this.holding = on;
+    if (!on) for (const chat of this.all()) chat.start();
+  }
+
+  /** Starts nothing new from now on. */
+  pause(): void {
+    this.paused = true;
+  }
+
+  /** Queues from the previous process. They start once its running turns are attached again. */
+  hold(held: HeldQueues): void {
+    this.held = held;
+  }
+
+  /** After `stop`: what the next process has to carry on with. */
+  takeHeld(): HeldQueues {
+    return this.held.splice(0);
+  }
+
+  restoreHeld(restored: (items: QueueItem[]) => void): void {
+    if (this.stopped) return;
+    for (const { laneKey, items } of this.takeHeld()) {
+      const chat = this.byKey(laneKey, true);
+      if (!chat) {
+        this.host.log(`[${laneKey}] Dropped ${items.length} queued message(s): the chat no longer exists.`);
+        continue;
+      }
+      restored(items);
+      chat.sendBeforeQueued(items);
+      this.host.log(`[${laneKey}] Restored ${items.length} queued message(s) after a restart`);
+    }
+  }
+
+  /** Lets go of every chat. Running replies continue in the manager. */
+  stop(keepQueues: boolean): void {
+    if (keepQueues) {
+      this.held = this.all()
+        .map((chat) => ({ laneKey: chat.key, items: chat.pending() }))
+        .filter(({ items }) => items.length > 0);
+    }
+    this.stopped = true;
+    for (const chat of this.all()) chat.detach();
+    this.openThreads.clear();
+  }
+}

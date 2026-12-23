@@ -309,11 +309,11 @@ describe("Permissions in the bridge", () => {
         throw new Error("stop here");
       },
     } as unknown as CopilotBridgeDiscordClient;
-    const runs: Array<{ prompt: string; model: string | null; aborted: boolean }> = [];
+    const runs: Array<{ prompt: string; model: string | null; restricted: boolean; aborted: boolean }> = [];
     const bridge = await createTestBridge({
       client,
       copilot: async (req: FakePrompt) => {
-        const run = { prompt: req.prompt, model: req.model, aborted: false };
+        const run = { prompt: req.prompt, model: req.model, restricted: Boolean(req.spec.restricted), aborted: false };
         runs.push(run);
         if (run.prompt.includes("HOLD")) {
           await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
@@ -438,6 +438,18 @@ describe("Permissions in the bridge", () => {
       t.bridge.setHolding(false);
       await t.until(() => t.runs.length === 4);
       assert.match(t.runs[3].prompt, /later/);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("runs a user's thread with the user's access, even when an admin hands work to it", async () => {
+    const t = await setup();
+    try {
+      await t.bridge.handoffToThread({ ownerUserId: ADMIN, threadId: THREAD_ID, prompt: "from admin" });
+      await t.bridge.waitForIdle();
+      await t.ask(ADMIN, "own chat");
+      assert.deepEqual(t.runs.map((r) => r.restricted), [true, false]);
     } finally {
       t.cleanup();
     }

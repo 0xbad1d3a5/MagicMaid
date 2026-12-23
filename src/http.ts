@@ -14,7 +14,7 @@ import { getDependencyStatus } from "./service/dependencies.js";
 import { watchDowntime } from "./service/downtime.js";
 import { getProjectRoot } from "./core/paths.js";
 import { CopilotBridge } from "./bridge/copilot-bridge.js";
-import type { HeldQueues } from "./bridge/helpers.js";
+import type { HeldQueues } from "./bridge/chats.js";
 import { DiscordClient } from "./discord/rest-client.js";
 import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";

@@ -926,8 +926,8 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       },
     });
     // Main chat's worker no longer lists the configured model.
-    const runtimes = (bridge as unknown as { userRuntimes: Map<string, { acpClient: unknown }> }).userRuntimes;
-    runtimes.get(USER_ID)!.acpClient = {
+    const { chats } = bridge as unknown as { chats: { main(userId: string): object } };
+    (chats.main(USER_ID) as { currentWorker: unknown }).currentWorker = {
       connected: false,
       getAvailableModels: () => ["auto", "claude-opus-5.5"],
       stop: () => {},

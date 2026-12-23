@@ -1,13 +1,13 @@
 import type { DiscordEventRecord } from "../discord/events.js";
-import type { UserRuntime } from "../bridge/helpers.js";
+import type { Person } from "../bridge/chat.js";
 import type { PersistedThreadSession } from "../bridge/store.js";
 import { can, type Action, type Actor, type Operation } from "../access/policy.js";
 
 export interface CommandCall {
   actor: Actor;
   event: DiscordEventRecord;
-  /** The sender's runtime. */
-  runtime: UserRuntime;
+  /** The sender. */
+  person: Person;
   /** The thread the command was sent in, or null in main chat. */
   threadEntry: PersistedThreadSession | null;
   /** Everything after the command, subcommand and mentioned person. */

@@ -2,14 +2,12 @@ import type { ChatTokens } from "../access/chat-tokens.js";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
 import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
-import type { TurnProgressTracker } from "../replies/format.js";
-import type { RolePermissionProfile } from "../access/roles.js";
+import type { Person } from "./chat.js";
 import type { TablePngRenderer } from "../replies/tables.js";
 import type {
   DiscordVoiceManager,
   VoiceDebugRecording,
   VoiceSessionStatus,
-  VoiceTranscriptEvent,
 } from "../voice/voice-manager.js";
 import type { VisionRelayManager } from "../vision/vision-relay.js";
 import type {
@@ -263,44 +261,6 @@ export interface PromptVoiceContext {
 
 export type PromptScheduledContext = AcpScheduledContext;
 
-export type QueueItem =
-  | {
-      kind: "prompt";
-      event: DiscordEventRecord;
-      cleanedText: string;
-      queueMode?: "queued" | "interrupt";
-      threadId?: string;
-      voiceContext?: PromptVoiceContext;
-      scheduledContext?: PromptScheduledContext;
-      images?: AcpImageAttachment[];
-      /** `!queue` items wait until these background-job requests are answered. */
-      waitForRequests?: string[];
-    }
-  | {
-      kind: "continuation";
-      requestId: string;
-      threadId?: string;
-    }
-  | {
-      kind: "reset";
-      event: DiscordEventRecord;
-      threadId?: string;
-    }
-  | {
-      kind: "reset_sandbox";
-      event: DiscordEventRecord;
-    }
-  | {
-      kind: "apply_settings";
-    }
-  | {
-      kind: "refresh_models";
-      event: DiscordEventRecord;
-    };
-
-/** What was still queued in each chat when Teto restarted. */
-export type HeldQueues = Array<{ laneKey: string; items: QueueItem[] }>;
-
 export interface NukeSnapshotMessage {
   id: string;
   authorId: string;
@@ -322,70 +282,6 @@ export interface NukeCarryOverPost {
   files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
 }
 
-export interface ActivePromptTurn {
-  channelId: string;
-  abortController: AbortController;
-  progress: TurnProgressTracker;
-  interrupted: boolean;
-  cleanupPromise: Promise<void> | null;
-  /** Background-job request this turn works on (null when jobs are disabled or not applicable). */
-  jobRequestId?: string | null;
-}
-
-export interface PendingVoiceBatch {
-  transcript: VoiceTranscriptEvent;
-  displayName: string;
-  texts: string[];
-  totalDurationSeconds: number;
-  echoMessagePromise: Promise<string | null>;
-}
-
-export interface ExecutionLane {
-  acpClient: AcpClientLike | null;
-  queue: QueueItem[];
-  busy: boolean;
-  draining: boolean;
-  activeTurn: ActivePromptTurn | null;
-  /** `!queue` items held back until the requests they wait for are answered. */
-  deferred?: QueueItem[];
-  /** Taken from the queue, but not yet running where it would survive a restart. */
-  starting?: QueueItem | null;
-}
-
-export interface ThreadRuntime extends ExecutionLane {
-  threadId: string;
-  userId: string;
-  idleTimer: ReturnType<typeof setTimeout> | null;
-  lastError: string | null;
-}
-
-export interface UserRuntime extends ExecutionLane {
-  userId: string;
-  role: UserRole;
-  permissions: RolePermissionProfile;
-  /** Persistent main-channel Copilot session ID for this user (never overwritten by thread sessions). */
-  sessionId: string | null;
-  activeModel: string | null;
-  activeReasoningEffort: ReasoningEffort | null;
-  activeContextTier: ContextTier | null;
-  hasCustomSettings: boolean;
-  voiceAcpClient: AcpClientLike | null;
-  voiceSessionId: string | null;
-  voiceModel: string;
-  voiceReasoningEffort: ReasoningEffort;
-  voicePromptSeeded: boolean;
-  voiceTurnAbort: AbortController | null;
-  voiceFastBusy: boolean;
-  voiceCoalesceTimer: ReturnType<typeof setTimeout> | null;
-  voicePendingBatch: PendingVoiceBatch | null;
-  voiceActiveUntilMs: number;
-  lastVoiceDelegatedThreadId?: string | null;
-  lastMainVoiceReply?: { target: string; text: string; atMs: number } | null;
-  processedCount: number;
-  lastRunAt: string | null;
-  lastError: string | null;
-}
-
 export interface PendingThreadBannerInit {
   threadId: string;
   guildId: string;
@@ -394,7 +290,7 @@ export interface PendingThreadBannerInit {
   capturedMessages: DiscordEventRecord[];
   deferredBotEvents: Array<{
     event: DiscordEventRecord;
-    runtime: UserRuntime;
+    person: Person;
     botUserId?: string | null;
     botRoleIds?: readonly string[];
   }>;
