@@ -149,7 +149,8 @@ describe("DiscordClient", () => {
     const client = new DiscordClient({
       botToken: TEST_TOKEN,
       fetchFn: async (_input, init) => {
-        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        const { nonce: _nonce, enforce_nonce: _enforce, ...body } = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedBody = body;
         return jsonResponse({
           id: MESSAGE_ID,
           channel_id: CHANNEL_ID,
@@ -436,7 +437,7 @@ describe("DiscordClient", () => {
     assert.equal(sent.attachments.length, 1);
     assert.equal(capturedContentType, undefined);
     assert.ok(capturedForm);
-    assert.deepEqual(JSON.parse(String(capturedForm.get("payload_json"))), { flags: 4096 });
+    assert.equal(JSON.parse(String(capturedForm.get("payload_json"))).flags, 4096);
     const uploaded = capturedForm.get("files[0]");
     assert.ok(uploaded instanceof File);
     assert.equal(uploaded.name, "banner.mp4");
@@ -539,6 +540,33 @@ describe("DiscordClient", () => {
         return true;
       },
     );
+  });
+
+  it("sends a message again while Discord has problems, without posting it twice", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const waits: number[] = [];
+    const answers = [
+      () => jsonResponse({}, 503),
+      () => { throw new TypeError("fetch failed"); },
+      () => jsonResponse({ id: MESSAGE_ID, channel_id: CHANNEL_ID, author: { id: REPLY_ID, username: "bot" }, content: "answer", timestamp: "" }),
+      () => jsonResponse({ message: "Invalid Form Body", code: 50035 }, 400),
+    ];
+    const client = new DiscordClient({
+      botToken: TEST_TOKEN,
+      sleepFn: async (ms) => void waits.push(ms),
+      fetchFn: async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return answers[bodies.length - 1]();
+      },
+    });
+    assert.equal((await client.sendMessage(CHANNEL_ID, "answer")).id, MESSAGE_ID);
+    assert.deepEqual(waits, [1_000, 2_000]);
+    assert.ok(bodies[0].nonce && bodies[0].enforce_nonce);
+    assert.equal(new Set(bodies.map((b) => b.nonce)).size, 1, "Discord recognizes the repeat");
+
+    await assert.rejects(client.sendMessage(CHANNEL_ID, "answer"), /HTTP 400|Invalid Form Body/);
+    assert.equal(bodies.length, 4, "a refused message isn't sent again");
+    assert.notEqual(bodies[3].nonce, bodies[0].nonce);
   });
 
   it("formats actionable errors for missing token, 401, 403, and never leaks the token", async () => {

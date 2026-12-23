@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
-import { assertSnowflake } from "./rest-client.js";
+import { assertSnowflake, type ForwardedMessage } from "./rest-client.js";
 
 export interface DiscordEventAttachment {
   id: string;
@@ -19,6 +19,7 @@ export interface DiscordReferencedMessage {
     bot: boolean;
   };
   content: string;
+  forwarded?: ForwardedMessage[];
   attachments: DiscordEventAttachment[];
 }
 
@@ -36,6 +37,7 @@ export interface DiscordEventRecord {
   timestamp: string;
   reply_to_message_id: string | null;
   referenced_message?: DiscordReferencedMessage | null;
+  forwarded?: ForwardedMessage[];
   mentions_bot: boolean;
   attachments: DiscordEventAttachment[];
   embed_count: number;

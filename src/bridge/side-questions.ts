@@ -6,7 +6,7 @@ import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { ModelController } from "../models/model-controller.js";
-import { splitDiscordMessage } from "../replies/format.js";
+import { quoteOf, splitDiscordMessage } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import {
   buildSideQuestionPrompt,
@@ -130,11 +130,11 @@ export class SideQuestions {
 
     const sessionId = chat.thread ? chat.thread.session_id : this.deps.chats.main(userId).sessionId;
     const sessionContext = extractRecentSessionContext(sessionId);
-    const quoted = event.referenced_message;
+    const quote = quoteOf(event);
     const prompt = buildSideQuestionPrompt(
       question,
       sessionContext,
-      quoted && { from: quoted.author.global_name ?? quoted.author.username, text: quoted.content.slice(0, 1_500) },
+      quote && { ...quote, text: quote.text.slice(0, 1_500) },
     );
     const invocation = resolveCopilotCliInvocation(
       config.cliPath,

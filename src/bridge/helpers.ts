@@ -245,6 +245,7 @@ export async function downloadDiscordImagesForAcp(
   const allAttachments = [
     ...(event.attachments ?? []),
     ...(event.referenced_message?.attachments ?? []),
+    ...[...(event.referenced_message?.forwarded ?? []), ...(event.forwarded ?? [])].flatMap((forward) => forward.attachments),
   ];
   if (allAttachments.length === 0) {
     return [];

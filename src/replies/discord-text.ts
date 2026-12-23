@@ -37,7 +37,7 @@ export function readPrompt(prompt: string): { request: string; quote: { from: st
     new RegExp(`^<${name}-${code}(?: from="([^"\\n]*)")?[^\\n]*>\\n([\\s\\S]*?)\\n</${name}-${code}>$`, "m").exec(prompt);
   const request = block("request");
   if (!request) return null;
-  const quoted = block("quoted");
+  const quoted = block("quoted") ?? block("forwarded");
   return { request: request[2].trim(), quote: quoted && { from: quoted[1] ?? "", text: quoted[2].trim() } };
 }
 

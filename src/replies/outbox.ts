@@ -65,25 +65,25 @@ export class Outbox {
     if (chunks.length === 0) return null;
     const filesFor = (index: number) => (files?.length && index === chunks.length - 1 ? files : undefined);
     let firstMessageId: string | null = null;
+    let progressGone = true;
 
     if (progressMessageId) {
       // A fresh reply pings the user when the answer arrives. Edits never notify anyone.
-      try {
-        if (!(await this.delete(channelId, progressMessageId, "progress message; falling back to in-place edit"))) {
-          try {
-            await this.deps.client.editMessage(channelId, progressMessageId, chunks[0], {
-              suppressEmbeds: true,
-              files: filesFor(0),
-              replaceAttachments: true,
-            });
-            firstMessageId = progressMessageId;
-          } catch (err) {
-            this.deps.log(`Failed to edit progress message with final reply; falling back to new reply: ${errorText(err)}`);
-          }
+      progressGone = await this.delete(channelId, progressMessageId, "progress message; falling back to in-place edit");
+      if (!progressGone) {
+        try {
+          await this.deps.client.editMessage(channelId, progressMessageId, chunks[0], {
+            suppressEmbeds: true,
+            files: filesFor(0),
+            replaceAttachments: true,
+          });
+          firstMessageId = progressMessageId;
+          progressGone = true;
+        } catch (err) {
+          this.deps.log(`Failed to edit progress message with final reply; falling back to new reply: ${errorText(err)}`);
         }
-      } finally {
-        this.forgetProgress(progressMessageId);
       }
+      if (progressGone) this.forgetProgress(progressMessageId);
     }
 
     let delivered = true;
@@ -91,6 +91,10 @@ export class Outbox {
       const id = await this.send(channelId, chunks[i], i === 0 ? triggerMessageId : undefined, filesFor(i));
       if (!id) delivered = false;
       if (i === 0) firstMessageId = id;
+    }
+    // Sending waits until Discord works again, so this can too. Otherwise the next start removes it.
+    if (progressMessageId && !progressGone && (await this.delete(channelId, progressMessageId, "leftover progress message"))) {
+      this.forgetProgress(progressMessageId);
     }
     return delivered ? firstMessageId : null;
   }

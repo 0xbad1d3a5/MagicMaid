@@ -3,8 +3,8 @@ import type {
   DiscordGatewayAdapterLibraryMethods,
 } from "@discordjs/voice";
 import { redactToken } from "../core/config.js";
-import type { DiscordAttachment, DiscordClient, DiscordUser } from "./rest-client.js";
-import type { DiscordEventRecord, EventRingBuffer } from "./events.js";
+import { readReference, type DiscordAttachment, type DiscordClient, type DiscordMessage, type DiscordUser } from "./rest-client.js";
+import type { DiscordEventRecord, DiscordReferencedMessage, EventRingBuffer } from "./events.js";
 
 // Server-channel intents only (no DIRECT_MESSAGES intent)
 export const GATEWAY_INTENT_GUILDS = 1 << 0; // 1
@@ -224,9 +224,8 @@ interface RawMessageCreate {
   mention_roles?: string[];
   attachments?: DiscordAttachment[];
   embeds?: unknown[];
-  message_reference?: {
-    message_id?: string;
-  };
+  message_reference?: DiscordMessage["message_reference"];
+  message_snapshots?: DiscordMessage["message_snapshots"];
   referenced_message?: RawMessageCreate | null;
 }
 
@@ -1152,7 +1151,7 @@ export class DiscordGateway {
     const mentionsBot = mentionsBotUser || mentionsBotRole;
 
     const rawRef = raw.referenced_message;
-    const referencedMessage =
+    const referencedMessage: DiscordReferencedMessage | null =
       rawRef && rawRef.id && rawRef.author
         ? {
             id: rawRef.id,
@@ -1173,6 +1172,10 @@ export class DiscordGateway {
           }
         : null;
 
+    const reference = readReference(raw);
+    const quotedForwards = rawRef ? readReference(rawRef).forwarded : undefined;
+    if (referencedMessage && quotedForwards) referencedMessage.forwarded = quotedForwards;
+
     const record: DiscordEventRecord = {
       id: raw.id,
       guild_id: raw.guild_id,
@@ -1185,7 +1188,8 @@ export class DiscordGateway {
       },
       content,
       timestamp: raw.timestamp,
-      reply_to_message_id: raw.message_reference?.message_id ?? referencedMessage?.id ?? null,
+      ...reference,
+      reply_to_message_id: reference.reply_to_message_id ?? referencedMessage?.id ?? null,
       ...(referencedMessage ? { referenced_message: referencedMessage } : {}),
       mentions_bot: mentionsBot,
       attachments: (raw.attachments ?? []).map((att) => ({

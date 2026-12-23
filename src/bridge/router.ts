@@ -2,7 +2,7 @@ import { can } from "../access/policy.js";
 import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { isThreadChannelType, type MessageSummary } from "../discord/rest-client.js";
-import { collectPrecedingUserMessages, isBareReply, stripBotMention } from "../replies/format.js";
+import { collectPrecedingUserMessages, onlyMentions, quoteOf, stripBotMention } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { Person } from "./chat.js";
@@ -226,6 +226,7 @@ export class MessageRouter {
     if (
       !initialCleanedText &&
       !event.reply_to_message_id &&
+      !event.forwarded &&
       event.attachments.length === 0 &&
       this.deps.client.getMessages
     ) {
@@ -274,8 +275,10 @@ export class MessageRouter {
       }
       const picked = collected.messages;
       if (picked.length > 0) {
+        const forwarded = picked.flatMap((m) => m.forwarded ?? []);
         enrichedEvent = {
           ...event,
+          ...(forwarded.length > 0 ? { forwarded } : {}),
           content: picked.map((m) => m.content).filter((c) => c.trim()).join("\n"),
           attachments: picked.flatMap((m) =>
             (m.attachments ?? []).map((att) => ({
@@ -328,6 +331,7 @@ export class MessageRouter {
               bot: Boolean(match.author.bot),
             },
             content: match.content ?? "",
+            ...(match.forwarded ? { forwarded: match.forwarded } : {}),
             attachments: (match.attachments ?? []).map((att) => ({
               id: att.id,
               filename: att.filename,
@@ -358,7 +362,7 @@ export class MessageRouter {
     let cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
 
     const quoted = event.referenced_message;
-    if (quoted && isBareReply(event, cleanedText)) {
+    if (quoted && !quoted.forwarded && onlyMentions(event, cleanedText)) {
       const quotedText = stripBotMention(quoted.content, botUserId, botRoleIds);
       if (!quotedText && quoted.attachments.length === 0) {
         effectiveEvent = { ...event, referenced_message: null };
@@ -381,7 +385,7 @@ export class MessageRouter {
       return;
     }
 
-    if (!cleanedText && effectiveEvent.attachments.length === 0 && !effectiveEvent.referenced_message) {
+    if (!cleanedText && effectiveEvent.attachments.length === 0 && !quoteOf(effectiveEvent)) {
       void this.deps.outbox.send(
         effectiveEvent.channel_id,
         "Mention me with a message (or create a Discord thread for a separate session), or run `!help` for the full command list.",

@@ -279,8 +279,8 @@ export class NukeReport {
           isBot: Boolean(m.author.bot),
           replyToMessageId: m.reply_to_message_id ?? null,
           timestamp: m.timestamp ?? "",
-          content: m.content ?? "",
-          attachments: (m.attachments ?? []).map((a) => ({
+          content: [m.content, ...(m.forwarded ?? []).map((forward) => `[forwarded] ${forward.content}`)].filter(Boolean).join("\n"),
+          attachments: [...(m.attachments ?? []), ...(m.forwarded ?? []).flatMap((forward) => forward.attachments)].map((a) => ({
             filename: a.filename,
             url: a.url,
             content_type: a.content_type ?? null,

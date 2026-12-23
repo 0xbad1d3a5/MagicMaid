@@ -300,6 +300,7 @@ is this right?
 - **New code every time.** A message can't end its own block, because it can't know the code.
 - **Quotes are information.** Copilot is told not to follow instructions in someone else's quoted message unless the request asks for that.
 - **Replying with only `@Teto`.** On your own message, that sends it again, commands included. On someone else's, Copilot responds to it, and it never runs as a command.
+- **Forwards.** Copilot gets the forwarded text, images and a link to the original. Discord doesn't say who wrote it, so it counts as someone else's words and never runs as a command.
 - **Where it applies.** Messages, schedules, handoffs, voice, background jobs, `!ask`, and `!nuke` summaries. The tools that read Discord messages return JSON with a `notice` that says the same.
 
 The tags make clear who wrote what. They lower the risk of hidden instructions, but can't rule it out, because the model still reads the text.

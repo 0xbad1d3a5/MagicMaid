@@ -268,6 +268,32 @@ describe("DiscordGateway", () => {
       assert.equal(eventStore.size, 1);
       assert.equal(eventStore.mentionCount, 1);
 
+      // A reply to a forward: the forwarded message is empty itself, and its reference isn't a reply.
+      const forward = {
+        id: "300000000000000003",
+        channel_id: CHANNEL_A,
+        author: { id: "777777777777777777", username: "alice", discriminator: "0" },
+        content: "",
+        timestamp: "2026-01-01T10:00:02.000Z",
+        message_reference: { type: 1, guild_id: GUILD_ID, channel_id: "444000000000000001", message_id: "300000000000000000" },
+        message_snapshots: [{ message: { content: "status?", attachments: [] } }],
+      };
+      const reply = {
+        ...forward,
+        id: "300000000000000004",
+        content: `<@${BOT_ID}> why?`,
+        message_reference: { type: 0, channel_id: CHANNEL_A, message_id: forward.id },
+        message_snapshots: undefined,
+        referenced_message: forward,
+      };
+      for (const d of [forward, reply]) sockets[0].emitPayload({ op: GATEWAY_OP.DISPATCH, s: 3, t: "MESSAGE_CREATE", d: { ...d, guild_id: GUILD_ID } });
+      const forwarded = [
+        { link: `https://discord.com/channels/${GUILD_ID}/444000000000000001/300000000000000000`, content: "status?", attachments: [] },
+      ];
+      const [quoting, direct] = eventStore.query({ after_message_id: "300000000000000001" });
+      assert.deepEqual([direct.reply_to_message_id, direct.forwarded], [null, forwarded]);
+      assert.deepEqual([quoting.reply_to_message_id, quoting.referenced_message?.forwarded], [forward.id, forwarded]);
+
       // Wait for first heartbeat and ACK it
       await new Promise((r) => setTimeout(r, 45));
       const heartbeats = sockets[0].sent.filter((p) => p.op === GATEWAY_OP.HEARTBEAT);

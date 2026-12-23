@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   DEFAULT_DISCORD_API_BASE_URL,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -165,10 +166,53 @@ export interface DiscordMessage {
   stickers?: unknown[];
   sticker_items?: unknown[];
   reactions?: DiscordReaction[];
-  message_reference?: {
-    message_id?: string;
-    channel_id?: string;
-    guild_id?: string;
+  message_reference?: MessageReference;
+  message_snapshots?: MessageSnapshot[];
+}
+
+interface MessageReference {
+  /** 1 for a forward, otherwise a reply. */
+  type?: number;
+  message_id?: string;
+  channel_id?: string;
+  guild_id?: string;
+}
+
+interface MessageSnapshot {
+  message?: { content?: string; attachments?: DiscordAttachment[] };
+}
+
+const FORWARD_REFERENCE = 1;
+
+/** The text of a forward. Discord doesn't say who wrote it, and leaves the message that carries it empty. */
+export interface ForwardedMessage {
+  link: string;
+  content: string;
+  attachments: MessageSummary["attachments"];
+}
+
+/** What a message points to: the message it replies to, or the ones it forwards. */
+export function readReference(msg: { message_reference?: MessageReference; message_snapshots?: MessageSnapshot[] }): {
+  reply_to_message_id: string | null;
+  forwarded?: ForwardedMessage[];
+} {
+  const ref = msg.message_reference;
+  if (ref?.type !== FORWARD_REFERENCE) return { reply_to_message_id: ref?.message_id ?? null };
+  const link = `https://discord.com/channels/${ref.guild_id ?? "@me"}/${ref.channel_id}/${ref.message_id}`;
+  const snapshots = msg.message_snapshots?.length ? msg.message_snapshots : [{}];
+  return {
+    reply_to_message_id: null,
+    forwarded: snapshots.map(({ message }) => ({
+      link,
+      content: message?.content ?? "",
+      attachments: (message?.attachments ?? []).map((att) => ({
+        id: att.id,
+        filename: att.filename,
+        url: att.url,
+        content_type: att.content_type ?? null,
+        size: att.size,
+      })),
+    })),
   };
 }
 
@@ -213,6 +257,7 @@ export interface MessageSummary {
   timestamp: string;
   edited_timestamp: string | null;
   reply_to_message_id: string | null;
+  forwarded?: ForwardedMessage[];
   attachments: Array<{
     id: string;
     filename: string;
@@ -316,6 +361,9 @@ export function getChannelTypeName(type: number): string {
   return CHANNEL_TYPE_NAMES[type] ?? `type_${type}`;
 }
 
+/** How long to wait before each new try when Discord itself has a problem. About a minute in total. */
+const SEND_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -359,7 +407,7 @@ function summarizeMessage(msg: DiscordMessage): MessageSummary {
     content: msg.content,
     timestamp: msg.timestamp,
     edited_timestamp: msg.edited_timestamp ?? null,
-    reply_to_message_id: msg.message_reference?.message_id ?? null,
+    ...readReference(msg),
     attachments: (msg.attachments ?? []).map((att) => ({
       id: att.id,
       filename: att.filename,
@@ -863,7 +911,8 @@ export class DiscordClient {
       );
     }
 
-    const payload: Record<string, unknown> = {};
+    // With a nonce, Discord returns the first message instead of posting it twice when a failed try did arrive.
+    const payload: Record<string, unknown> = { nonce: randomBytes(12).toString("hex"), enforce_nonce: true };
     if (content && content.length > 0) {
       payload.content = content;
     }
@@ -892,7 +941,7 @@ export class DiscordClient {
       (options.suppressEmbeds ? DiscordClient.SUPPRESS_EMBEDS_FLAG : 0);
     if (flags) payload.flags = flags;
 
-    let created: DiscordMessage;
+    let request: Parameters<DiscordClient["request"]>[2] = { body: payload };
     if (hasFiles && options.files) {
       const formData = new FormData();
       formData.append("payload_json", JSON.stringify(payload));
@@ -904,23 +953,19 @@ export class DiscordClient {
         });
         formData.append(`files[${idx}]`, blob, file.filename);
       });
-      created = await this.request<DiscordMessage>(
-        "POST",
-        `/channels/${safeChannelId}/messages`,
-        {
-          formData,
-          timeoutMs: Math.max(this.requestTimeoutMs, 60_000),
-        },
-      );
-    } else {
-      created = await this.request<DiscordMessage>(
-        "POST",
-        `/channels/${safeChannelId}/messages`,
-        { body: payload },
-      );
+      request = { formData, timeoutMs: Math.max(this.requestTimeoutMs, 60_000) };
     }
 
-    return summarizeMessage(created);
+    this.resolveToken(); // Without a token, trying again is pointless.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return summarizeMessage(await this.request<DiscordMessage>("POST", `/channels/${safeChannelId}/messages`, request));
+      } catch (err) {
+        const discordIsDown = err instanceof DiscordApiError && (err.status === 0 || err.status >= 500);
+        if (!discordIsDown || attempt >= SEND_RETRY_DELAYS_MS.length) throw err;
+        await this.sleepFn(SEND_RETRY_DELAYS_MS[attempt]);
+      }
+    }
   }
 
   async forwardMessage(
@@ -935,7 +980,7 @@ export class DiscordClient {
 
     const payload: Record<string, unknown> = {
       message_reference: {
-        type: 1, // Discord FORWARD reference
+        type: FORWARD_REFERENCE,
         channel_id: safeSourceChannelId,
         message_id: safeSourceMessageId,
       },

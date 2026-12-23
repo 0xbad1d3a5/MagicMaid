@@ -7,7 +7,7 @@ import type { JobManager } from "../jobs/job-manager.js";
 import type { ModelController } from "../models/model-controller.js";
 import type { Delivery, ReplyTarget } from "../replies/delivery.js";
 import { DiscordTextMarker } from "../replies/discord-text.js";
-import { authorLabel, formatBridgePrompt, isBareReply, TurnProgressTracker } from "../replies/format.js";
+import { formatBridgePrompt, onlyMentions, quoteOf, TurnProgressTracker } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
@@ -44,8 +44,8 @@ interface LiveTurn extends ActiveTurn {
 
 /** What a request is about, for the job list and for picking it up again later. */
 function summarize({ event, cleanedText, note, labels = {} }: PromptItem): string {
-  const text = isBareReply(event, cleanedText)
-    ? "(They only mentioned Teto, in reply to the quoted message.)"
+  const text = onlyMentions(event, cleanedText)
+    ? "(They only mentioned Teto, about the quoted message.)"
     : cleanedText || event.content;
   return [note, ...Object.entries(labels).map(([name, value]) => `${name}: ${value}`), text].filter(Boolean).join("\n");
 }
@@ -70,7 +70,6 @@ export class TurnRunner {
     const worker = chat.worker;
     const voiceOnly = Boolean(voiceContext && !voiceContext.delegatedToMain && config.voicePostToText !== true);
     const jobs = this.deps.jobs();
-    const quoted = event.referenced_message;
     const summary = summarize(item);
     const jobRequestId =
       jobs && !voiceOnly
@@ -87,7 +86,7 @@ export class TurnRunner {
               authorGlobalName: event.author.global_name ?? null,
             },
             summary,
-            quote: quoted ? { from: authorLabel(quoted.author), text: quoted.content } : null,
+            quote: quoteOf(event),
             scheduled: Boolean(scheduled),
           })
         : null;
