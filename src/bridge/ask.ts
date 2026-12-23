@@ -196,7 +196,7 @@ export function buildSideQuestionWorkerSpec(options: {
 }): AcpWorkerSpec {
   return {
     command: options.invocation.command,
-    prefixArgs: [...options.invocation.prefixArgs, "--available-tools="],
+    prefixArgs: options.invocation.prefixArgs,
     cwd: options.cwd,
     env: Object.fromEntries(Object.entries(options.env).filter((e): e is [string, string] => typeof e[1] === "string")),
     allowAll: false,
@@ -208,6 +208,7 @@ export function buildSideQuestionWorkerSpec(options: {
     noCustomInstructions: true,
     disableBuiltinMcps: true,
     disableMcpServers: options.disableMcpServers,
+    availableTools: [],
     denyTools: options.denyTools ?? DEFAULT_USER_DENY_TOOLS,
     initialModel: options.model,
     initialReasoningEffort: options.reasoningEffort,

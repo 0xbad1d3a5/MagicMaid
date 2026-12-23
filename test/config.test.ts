@@ -148,7 +148,7 @@ describe("loadConfig", () => {
       env: {
         DISCORD_ENV_FILE: "",
         COPILOT_BRIDGE_USER_ROLES: '{"111111111111111111":"admin","222222222222222222":"user"}',
-        COPILOT_BRIDGE_USER_AVAILABLE_TOOLS: "sql",
+        COPILOT_BRIDGE_USER_AVAILABLE_TOOLS: "view,glob",
         COPILOT_BRIDGE_USER_DENY_TOOLS: "shell,write,read",
         COPILOT_BRIDGE_USER_DISABLED_MCPS: "computer-use,browser-use,discord",
       },
@@ -157,7 +157,7 @@ describe("loadConfig", () => {
       "111111111111111111": "admin",
       "222222222222222222": "user",
     });
-    assert.deepEqual(jsonCfg.copilotBridge.userAvailableTools, ["sql"]);
+    assert.deepEqual(jsonCfg.copilotBridge.userAvailableTools, ["view", "glob"]);
     assert.deepEqual(jsonCfg.copilotBridge.userDenyTools, ["shell", "write", "read"]);
     assert.deepEqual(jsonCfg.copilotBridge.userDisabledMcps, ["computer-use", "browser-use", "discord"]);
   });

@@ -1014,7 +1014,8 @@ describe("CopilotBridge behavior", () => {
       assert.deepEqual(locked.allowTools, ["sandbox"]);
       assert.deepEqual([locked.restricted, locked.disallowTempDir, locked.noCustomInstructions, locked.disableBuiltinMcps], [true, true, true, true]);
       for (const server of ["computer-use", "browser-use", "discord"]) assert.ok(locked.disableMcpServers?.includes(server), server);
-      for (const tool of ["sql", "sandbox-run_command"]) assert.ok(locked.availableTools?.includes(tool), tool);
+      assert.ok(locked.availableTools?.includes("sandbox-run_command"));
+      assert.deepEqual(locked.availableTools?.filter((tool) => !/^(sandbox|teto)-/.test(tool)), [], "none of Copilot's own tools");
       for (const tool of ["shell", "write", "read"]) assert.ok(locked.denyTools?.includes(tool), tool);
 
       // Non-admin user can change their OWN !model independently without changing admin's model
@@ -1791,7 +1792,7 @@ describe("CopilotBridge behavior", () => {
       assert.equal(reportRequests.length, 1);
       const { spec, model, prompt: promptArg } = reportRequests[0];
       assert.equal(model, "claude-haiku-4.5");
-      assert.deepEqual([spec.disableBuiltinMcps, spec.noCustomInstructions, spec.prefixArgs.at(-1)], [true, true, "--available-tools="]);
+      assert.deepEqual([spec.restricted, spec.disableBuiltinMcps, spec.noCustomInstructions, spec.availableTools], [true, true, true, []]);
       assert.match(promptArg, /Kasane Teto/);
       assert.match(promptArg, /Can you fix the starfield alignment\?/);
       assert.match(promptArg, /Fixed the starfield alignment!/);
@@ -4146,7 +4147,7 @@ describe("CopilotBridge behavior", () => {
       assert.doesNotMatch(extracted, /Discord message in channel|\[Teto\]|Spoken aloud/);
 
       // 2. Integration test: !btw runs concurrently while a main turn is busy, never interrupts it,
-      //    passes --available-tools= + --disable-builtin-mcps + NO --resume, and bare !btw replays last answer.
+      //    gets no tools, no built-in MCP servers and its own session, and bare !btw replays last answer.
       const { client, calls } = createFakeDiscordClient();
       let mainStarted!: () => void;
       const mainStartedPromise = new Promise<void>((r) => {
@@ -4193,7 +4194,7 @@ describe("CopilotBridge behavior", () => {
       // Main turn must NOT be aborted, and !btw already answered in parallel!
       assert.equal(mainAborted, false);
       assert.equal(side.length, 1);
-      assert.deepEqual([side[0].spec.disableBuiltinMcps, side[0].spec.prefixArgs.at(-1)], [true, "--available-tools="]);
+      assert.deepEqual([side[0].spec.restricted, side[0].spec.disableBuiltinMcps, side[0].spec.availableTools], [true, true, []]);
       const sideSession = side[0].sessionId;
       assert.notEqual(sideSession, bridge.getStatus().session_id);
       assert.ok(bridge.getSessionsByUser()[ALLOWED_USER].includes(sideSession), "!ask counts for whoever asked");

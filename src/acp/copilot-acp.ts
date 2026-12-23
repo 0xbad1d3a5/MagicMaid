@@ -79,6 +79,7 @@ export interface CopilotAcpRestrictionOptions {
   /** Lets MCP servers (Teto's own) add their instructions to the system prompt. */
   allowMcpInstructions?: boolean;
   disableMcpServers?: readonly string[];
+  /** The only tools it gets. With none listed, restricted workers get no tools and others get all of them. */
   availableTools?: readonly string[];
   allowTools?: readonly string[];
   denyTools?: readonly string[];
@@ -182,11 +183,12 @@ export function appendCopilotPolicyAndModelArgs(
       }
     }
   }
-  if (options.availableTools && options.availableTools.length > 0) {
-    const tools = options.availableTools.map((t) => t.trim()).filter(Boolean);
-    if (tools.length > 0) {
-      args.push("--available-tools", ...tools);
-    }
+  const tools = (options.availableTools ?? []).map((t) => t.trim()).filter(Boolean);
+  if (tools.length > 0) {
+    args.push("--available-tools", ...tools);
+  } else if (options.restricted) {
+    // Without this flag every tool is available. As a single argument it means none.
+    args.push("--available-tools=");
   }
   if (options.allowTools && options.allowTools.length > 0) {
     const allowed = options.allowTools.map((t) => t.trim()).filter(Boolean);

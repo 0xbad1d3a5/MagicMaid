@@ -51,7 +51,11 @@ export const VALID_SANDBOX_WORKSPACE_MODES = ["host", "volume"] as const;
 
 export type SandboxWorkspaceMode = (typeof VALID_SANDBOX_WORKSPACE_MODES)[number];
 
-export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = ["sql"];
+/**
+ * Copilot's own tools for the `user` role, on top of the sandbox's. Not `sql`: depending on Copilot's settings, it can
+ * also read the history of everyone's chats.
+ */
+export const DEFAULT_USER_AVAILABLE_TOOLS: readonly string[] = [];
 
 export const DEFAULT_USER_DENY_TOOLS: readonly string[] = [
   "shell",

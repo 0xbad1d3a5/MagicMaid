@@ -102,10 +102,6 @@ export interface VoiceCoordinatorDeps {
   log(message: string): void;
 }
 
-// Passing `--available-tools=` as a single argv token explicitly sets an empty tool allowlist
-// (`availableToolCount: 0`, `toolTokenCount: 0`) without triggering an unknown-tool info banner.
-const VOICE_NO_TOOLS_ARG = "--available-tools=";
-
 function resolveVoiceDisabledMcpServers(config: CopilotBridgeConfig): string[] {
   const names = new Set<string>(["discord", ...(config.userDisabledMcps ?? DEFAULT_USER_DISABLED_MCPS)]);
   try {
@@ -1807,7 +1803,6 @@ export class VoiceCoordinator {
 
     const disableMcpServers = resolveVoiceDisabledMcpServers(this.deps.config);
     const denyTools = [...(this.deps.config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)];
-    const voicePrefixArgs = [...invocation.prefixArgs, VOICE_NO_TOOLS_ARG];
 
     const envRecord: Record<string, string> = {};
     for (const [k, v] of Object.entries(sanitizedEnv)) {
@@ -1822,7 +1817,7 @@ export class VoiceCoordinator {
       workerKey: `voice:${speaker.person.userId}`,
       spec: {
         command: invocation.command,
-        prefixArgs: voicePrefixArgs,
+        prefixArgs: invocation.prefixArgs,
         cwd,
         env: envRecord,
         allowAll: false,

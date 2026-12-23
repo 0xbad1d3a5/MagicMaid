@@ -1026,7 +1026,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           noCustomInstructions: true,
           disableBuiltinMcps: true,
           disableMcpServers: ["computer-use", "browser-use", "discord"],
-          availableTools: ["sql"],
+          availableTools: ["sandbox-run_command"],
           denyTools: ["shell", "write", "read"],
         });
         assert.equal(restrictedArgs.includes("--allow-all"), false);
@@ -1036,6 +1036,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.ok(restrictedArgs.includes("--disable-builtin-mcps"));
         assert.ok(restrictedArgs.includes("--available-tools"));
         assert.ok(restrictedArgs.includes("--deny-tool"));
+
+        // An empty list has to mean no tools, because leaving the flag out means every tool.
+        const withoutTools = { allowAll: false, allowAllTools: false, availableTools: [] };
+        assert.ok(buildCopilotAcpArgs({ ...withoutTools, restricted: true }).includes("--available-tools="));
+        assert.ok(!buildCopilotAcpArgs(withoutTools).some((arg) => arg.startsWith("--available-tools")));
       } finally {
         bridge.stop();
         await new Promise((r) => setTimeout(r, 120));
