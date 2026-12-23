@@ -176,13 +176,17 @@ const PROVIDER_ICONS: Record<string, string> = {
 };
 
 /** What can follow the model name in `!model`. */
-export function formatModelOptions(title: string, efforts: readonly string[], contextTiers: readonly string[]): string[] {
-  const list = (values: readonly string[]) => values.map((v) => `\`${v}\``).join(" · ");
+export function formatModelOptions(
+  efforts: readonly string[],
+  contextTiers: readonly string[],
+  icons?: ReadonlyMap<string, string>,
+): string[] {
+  const list = (values: readonly string[], iconName: (value: string) => string) =>
+    values.map((v) => `${icons?.get(iconName(v)) ?? ""}\`${v}\``).join(" · ");
   return [
-    `**${title}**`,
-    "`!model <name> [reasoning] [context]`",
-    ...(efforts.length > 0 ? [`- **Reasoning:** ${list(efforts)}`] : []),
-    ...(contextTiers.length > 0 ? [`- **Context:** ${list(contextTiers)}`] : []),
+    "**Options:** `!model <name> [reasoning] [context]`",
+    ...(efforts.length > 0 ? [`- **Reasoning:** ${list(efforts, (v) => `eff_${v}`)}`] : []),
+    ...(contextTiers.length > 0 ? [`- **Context:** ${list(contextTiers, (v) => `ctx_${v.replace("_context", "")}`)}`] : []),
   ];
 }
 
@@ -319,8 +323,8 @@ export class ModelController {
       (reported.find((o) => o.id === id)?.options ?? []).map((o) => (typeof o === "string" ? o : o.value));
     const known = model !== null && reported.some((o) => o.id === "model" && o.currentValue === model);
     return known
-      ? { known, efforts: values("reasoning_effort"), contextTiers: values("contextTier") }
-      : { known, efforts: VALID_REASONING_EFFORTS, contextTiers: VALID_CONTEXT_TIERS };
+      ? { efforts: values("reasoning_effort"), contextTiers: values("contextTier") }
+      : { efforts: VALID_REASONING_EFFORTS, contextTiers: VALID_CONTEXT_TIERS };
   }
 
   handleModelCommand(
@@ -350,9 +354,8 @@ export class ModelController {
       const options = this.getModelOptions(runtime, threadEntry, current.model);
       lines.push(
         "",
-        ...formatModelOptions(options.known ? `Options for \`${current.model}\`` : "Options", options.efforts, options.contextTiers),
-        "",
-        "`!model reset` · `!model refresh`",
+        ...formatModelOptions(options.efforts, options.contextTiers, this.deps.modelIcons?.()),
+        "- `!model reset` · `!model refresh`",
       );
       reply(lines.join("\n").slice(0, 2000));
       return;

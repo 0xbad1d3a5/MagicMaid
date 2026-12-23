@@ -168,7 +168,7 @@ function buildModelsCard(models: readonly CopilotModel[] | null, icons: Readonly
   const lines: string[] = [];
   if (pickerGroups.length > 0) {
     lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
-    lines.push(...formatModelOptions("Model options", efforts, VALID_CONTEXT_TIERS), "-# Some models don't have all of these");
+    lines.push(...formatModelOptions(efforts, VALID_CONTEXT_TIERS, icons));
   }
   if (apiOnly.size > 0) {
     const count = unique.length - pickerModels.length;

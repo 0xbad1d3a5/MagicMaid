@@ -448,7 +448,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(embeds[2].title, "Available Models (4)");
       assert.equal(
         embeds[2].description,
-        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**Model options**\n`!model <name> [reasoning] [context]`\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n-# Some models don't have all of these\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name> [reasoning] [context]`\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
       const quotaCard = embeds[3];
       assert.equal(quotaCard.title, "Usage & Quota");
