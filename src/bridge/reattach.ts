@@ -1,6 +1,7 @@
 import type { AcpTurnSummary, AcpWorkerState } from "../acp/acp-daemon-protocol.js";
 import { RemoteAcpClient, type AcpDaemonClient } from "../acp/remote-acp-client.js";
 import type { Outbox } from "../replies/outbox.js";
+import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { Chat } from "./chat.js";
 import type { Chats } from "./chats.js";
@@ -18,6 +19,7 @@ export interface ReattacherDeps {
   readonly questions: SideQuestions;
   readonly turns: TurnRunner;
   readonly outbox: Outbox;
+  readonly schedules: ScheduledRuns;
   isStopped(): boolean;
   log(message: string): void;
 }
@@ -107,6 +109,8 @@ export class Reattacher {
       this.deps.log(
         `Reattaching ACP daemon turn ${turn.turnId.slice(0, 8)} (${turn.status}) for user=${meta.userId} channel=${meta.channelId}`,
       );
+      // Right away, so the scheduler doesn't start the task again while this waits for its turn.
+      if (meta.scheduledContext) this.deps.schedules.resumed(meta.scheduledContext, meta.triggerMessageId);
       work = chat.occupy(() => turns.resume(chat, turn));
     }
     this.following.add(turn.turnId);

@@ -757,6 +757,56 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
+  it("keeps what changes in a thread while !nuke replaces it or its channel", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-nuke-changes-"));
+    const [THREAD, SECOND, THIRD, NEW_CHANNEL] = ["1", "2", "3", "4"].map((n) => `91000000000000090${n}`);
+    try {
+      const { client } = createFakeDiscordClient();
+      const say = (content: string, id: string, channel_id: string) =>
+        bridge.handleEvent(makeEvent({ id, channel_id, content: `<@${BOT_ID}> ${content}` }), BOT_ID);
+      const ids = [SECOND, THIRD];
+      client.createThread = async (parentId, opts) => ({
+        id: ids.shift()!, guild_id: GUILD_ID, parent_id: parentId, owner_id: BOT_ID, name: opts.name, type: 11,
+        archived: false, locked: false, auto_archive_duration: 1440,
+      });
+      client.updateThread = async () => ({}) as never;
+      client.deleteChannel = async (id) => ({ deleted: true, channel_id: id });
+      client.addThreadMember = async (id) => {
+        if (id === SECOND) say("!model changed-meanwhile", "700000000000000602", THREAD);
+      };
+      client.nukeChannel = async (id, opts) => {
+        const swap = { old_channel_id: id, new_channel_id: NEW_CHANNEL, name: "main", guild_id: GUILD_ID, overwrites_copied: 0 };
+        await opts?.beforeDelete?.(swap);
+        bridge.handleThreadDelete({ id: SECOND, guildId: GUILD_ID, parentId: id });
+        return swap;
+      };
+      const bridge = await createTestBridge({ config: makeConfig(tmpDir), client });
+      bridge.handleThreadCreate({
+        id: THREAD, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER, name: "work", type: 11,
+        archived: false, locked: false, autoArchiveDuration: 1440,
+      });
+      const only = () => {
+        assert.equal(bridge.getThreadSessions().length, 1);
+        return bridge.getThreadSessions()[0];
+      };
+
+      say("!nuke", "700000000000000601", THREAD);
+      await until(() => only().thread_id === SECOND, "the thread to be replaced");
+      assert.equal(only().model, "changed-meanwhile");
+
+      say("!pin", "700000000000000603", SECOND);
+      await until(() => Boolean(only().pinned));
+      say("!nuke", "700000000000000604", CHANNEL_ID);
+      await until(() => bridge.getThreadSessions()[0]?.thread_id === THIRD, "the thread to move");
+      assert.equal(only().model, "changed-meanwhile");
+      assert.equal(only().pinned, true);
+      assert.equal(only().parent_channel_id, NEW_CHANNEL);
+      bridge.stop();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("sends one silent progress reply, edits it with live ACP updates, then deletes it and sends a fresh final reply", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-progress-acp-"));
     try {

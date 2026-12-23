@@ -22,7 +22,7 @@ import type { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { Chat, Person, QueueItem } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
 import type { InstructionsController } from "./instructions.js";
-import type { NukeController } from "./nuke.js";
+import type { NukeController } from "../nuke/nuke.js";
 import type { SideQuestions } from "./side-questions.js";
 import type { PersistedThreadSession } from "./store.js";
 import type { ThreadController } from "./threads.js";
@@ -282,7 +282,7 @@ export class ChatCommands {
         await this.reply(call, `🔄 ${message}`);
       },
       nuke: (call) =>
-        this.deps.nuke.handleNukeCommand(call.event, call.person, call.botUserId, call.args || undefined, call.threadEntry),
+        this.deps.nuke.run(call.event, call.person, call.botUserId, call.args || undefined, call.threadEntry),
       voice: (call, command) => this.deps.voice.handleVoiceCommand(call.event, command),
     };
   }

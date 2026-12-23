@@ -15,6 +15,8 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo, GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
 import { JobApiError, JobManager } from "../jobs/job-manager.js";
 import { laneKeyForThread, type JobRequestRecord } from "../jobs/job-types.js";
+import { NukeController } from "../nuke/nuke.js";
+import { formatFairNukeTranscript, NukeReport, type NukeSnapshotMessage } from "../nuke/report.js";
 import { ModelController, type ModelDisplay } from "../models/model-controller.js";
 import { clearCopilotCliCaches, isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import { ModelOptionsStore } from "../models/model-options.js";
@@ -37,6 +39,7 @@ import { describeRestart } from "../service/restart-news.js";
 import type { VisionRelayManager } from "../vision/vision-relay.js";
 import { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { VoiceTranscribeStateEvent, VoiceTranscriptEvent } from "../voice/voice-manager.js";
+import { Banners } from "./banners.js";
 import { ChatCommands } from "./chat-commands.js";
 import type { Chat, QueueItem } from "./chat.js";
 import { actorOf, Chats, type HeldQueues } from "./chats.js";
@@ -44,7 +47,6 @@ import {
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
   DEFAULT_TYPING_INTERVAL_MS,
-  formatFairNukeTranscript,
   type BridgeThreadGateway,
   type BridgeVoiceController,
   type BridgeVoiceGateway,
@@ -52,14 +54,13 @@ import {
   type CopilotBridgeOptions,
   type CopilotBridgeStatus,
   type CopilotBridgeUserStatus,
-  type NukeSnapshotMessage,
 } from "./helpers.js";
 import { InstructionsController, InstructionStore } from "./instructions.js";
-import { NukeController } from "./nuke.js";
 import { Reattacher } from "./reattach.js";
 import { MessageRouter } from "./router.js";
 import { SideQuestions } from "./side-questions.js";
 import { BridgeStore, type PersistedThreadSession, type PersistedUserModelSettings } from "./store.js";
+import { ThreadOpening } from "./thread-opening.js";
 import { ThreadController } from "./threads.js";
 import { TurnRunner } from "./turn-runner.js";
 import { Workers } from "./workers.js";
@@ -112,6 +113,7 @@ export class CopilotBridge {
   private readonly schedules: ScheduledRuns;
   private readonly turns: TurnRunner;
   private readonly questions: SideQuestions;
+  private readonly opening: ThreadOpening;
   private readonly nuke: NukeController;
   private readonly router: MessageRouter;
   private readonly reattacher: Reattacher;
@@ -189,7 +191,7 @@ export class CopilotBridge {
       },
       isDisposed: isStopped,
       isCarryingOverParent: (parentId) => this.nuke.isCarryingOverParent(parentId),
-      maybeStartThreadBannerInit: (entry) => this.nuke.maybeStartThreadBannerInit(entry),
+      onThreadOpened: (entry) => this.opening.start(entry),
       log,
     });
 
@@ -326,21 +328,42 @@ export class CopilotBridge {
       log,
     });
 
+    const banners = new Banners({ config, client, store: this.store, log });
+    this.opening = new ThreadOpening({
+      mentionsOnly: config.mentionsOnly,
+      client,
+      fetchFn,
+      banners,
+      chats: this.chats,
+      outbox: this.outbox,
+      openingWaitMs: Math.max(0, options.threadBannerOpeningWaitMs ?? DEFAULT_THREAD_BANNER_OPENING_WAIT_MS),
+      isDisposed: isStopped,
+      isAcceptingNewEvents: () => this.accepting,
+      settled,
+      receive: (event, person, botUserId, botRoleIds, entry) =>
+        this.router.receive(event, person, botUserId, botRoleIds, entry),
+      log,
+    });
+
     this.nuke = new NukeController({
       config,
       client,
       store: this.store,
-      runOneOff: (userId, request) => this.workers.runOneOff(userId, request),
-      tokenProvider: this.tokenProvider,
-      baseEnv,
-      fetchFn,
-      threadBannerOpeningWaitMs: Math.max(0, options.threadBannerOpeningWaitMs ?? DEFAULT_THREAD_BANNER_OPENING_WAIT_MS),
       channelIds,
       chats: this.chats,
-      threadSessions: this.threads.sessions,
+      threads: this.threads,
       models: this.models,
       outbox: this.outbox,
-      hasActiveScheduleForThread: (id) => this.scheduler?.hasActiveScheduleForThread(id) ?? false,
+      banners,
+      opening: this.opening,
+      report: new NukeReport({
+        config,
+        client,
+        fetchFn,
+        runOneOff: (userId, request) => this.workers.runOneOff(userId, request),
+        redact,
+        log,
+      }),
       onChannelNuked: (oldId, newId) => {
         this.scheduler?.remapChannel(oldId, newId);
         this.jobs?.remapChannel(oldId, newId);
@@ -349,13 +372,8 @@ export class CopilotBridge {
         this.scheduler?.remapThread(oldId, newId, newParentId);
         this.jobs?.remapThread(oldId, newId);
       },
+      redact,
       isDisposed: isStopped,
-      isAcceptingNewEvents: () => this.accepting,
-      isChildThreadOf: (id, parentId) => this.threads.isChildThreadOf(id, parentId),
-      persistThreadSessions: () => this.threads.persistSessions(),
-      settled,
-      receive: (event, person, botUserId, botRoleIds, entry) =>
-        this.router.receive(event, person, botUserId, botRoleIds, entry),
       log,
     });
 
@@ -384,7 +402,7 @@ export class CopilotBridge {
         log,
       }),
       voice: this.voice,
-      nuke: this.nuke,
+      opening: this.opening,
       outbox: this.outbox,
       redact,
       isAccepting,
@@ -400,6 +418,7 @@ export class CopilotBridge {
       questions: this.questions,
       turns: this.turns,
       outbox: this.outbox,
+      schedules: this.schedules,
       isStopped,
       log,
     });
@@ -705,7 +724,7 @@ export class CopilotBridge {
 
   /** Finishes or undoes a `!nuke` that a crash interrupted, so no duplicate channels are left. */
   async recoverPendingNukes(): Promise<number> {
-    return this.nuke.recoverPendingNukes();
+    return this.nuke.recover();
   }
 
   /** Posts in the main channel. Returns false if the message couldn't be sent. */
@@ -744,7 +763,7 @@ export class CopilotBridge {
   /** True when stopping every Copilot process wouldn't cut anything off. Queued work is handed over. */
   canRestartFully(): boolean {
     return (
-      !this.nuke.hasPendingThreadInits() &&
+      this.opening.idle &&
       this.questions.idle &&
       this.voice.idle &&
       this.chats.all().every((chat) => !chat.working)
@@ -752,7 +771,7 @@ export class CopilotBridge {
   }
 
   private get idle(): boolean {
-    return !this.nuke.hasPendingThreadInits() && this.questions.idle && this.chats.idle;
+    return this.opening.idle && this.questions.idle && this.chats.idle;
   }
 
   waitForIdle(): Promise<void> {
@@ -782,7 +801,7 @@ export class CopilotBridge {
     this.jobs?.stop();
     this.voice.dispose();
     this.outbox.stop();
-    this.nuke.dispose();
+    this.opening.stop();
     this.questions.stop();
     this.chats.stop(keepQueues);
     for (const resolve of this.idleResolvers.splice(0)) resolve();

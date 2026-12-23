@@ -25,7 +25,8 @@ export interface ThreadControllerDeps {
   onThreadDeleted?: (threadId: string) => void;
   isDisposed(): boolean;
   isCarryingOverParent(parentChannelId: string): boolean;
-  maybeStartThreadBannerInit(entry: PersistedThreadSession): void;
+  /** A new thread was made in Discord. */
+  onThreadOpened(entry: PersistedThreadSession): void;
   chats(): Chats;
   log(message: string): void;
 }
@@ -64,7 +65,11 @@ export class ThreadController {
   }
 
   isEffectivelyPinned(entry: PersistedThreadSession): boolean {
-    return Boolean(entry.pinned) || Boolean(this.deps.hasActiveScheduleForThread?.(entry.thread_id));
+    return Boolean(entry.pinned) || this.hasActiveSchedule(entry.thread_id);
+  }
+
+  hasActiveSchedule(threadId: string): boolean {
+    return Boolean(this.deps.hasActiveScheduleForThread?.(threadId));
   }
 
   async syncThreadPinState(threadId: string): Promise<void> {
@@ -322,7 +327,7 @@ export class ThreadController {
     );
 
     if (thread.newlyCreated === true) {
-      this.deps.maybeStartThreadBannerInit(entry);
+      this.deps.onThreadOpened(entry);
     }
   }
 

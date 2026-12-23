@@ -9,8 +9,8 @@ import type { Person } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
 import type { ChatCommands } from "./chat-commands.js";
 import type { CopilotBridgeDiscordClient } from "./helpers.js";
-import type { NukeController } from "./nuke.js";
 import type { PersistedThreadSession } from "./store.js";
+import type { ThreadOpening } from "./thread-opening.js";
 import type { ThreadController } from "./threads.js";
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -25,7 +25,7 @@ export interface MessageRouterDeps {
   readonly threads: ThreadController;
   readonly commands: ChatCommands;
   readonly voice: VoiceCoordinator;
-  readonly nuke: NukeController;
+  readonly opening: ThreadOpening;
   readonly outbox: Outbox;
   redact(text: string): string;
   isAccepting(): boolean;
@@ -45,7 +45,7 @@ export class MessageRouter {
     // Bots never start anything, and without an allowlist nobody does.
     if (!this.deps.isAccepting() || event.author.bot || this.deps.chats.people.size === 0) return;
 
-    if (this.deps.nuke.capturePendingThreadInitEvent(event, botUserId, botRoleIds)) {
+    if (this.deps.opening.capture(event, botUserId, botRoleIds)) {
       return;
     }
 

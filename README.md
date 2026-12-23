@@ -32,8 +32,9 @@ MagicMaid/
 │   ├── access/            # Roles, permission table, local API route rules, signed tokens
 │   ├── commands/          # Discord command registry: parsing, routing, generated !help
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
-│   ├── bridge/            # Discord <-> Copilot: chats, threads, queues, !ask, !nuke, saved state
-│   ├── replies/           # Splitting, progress messages, tables
+│   ├── bridge/            # Discord <-> Copilot: message routing, chats and their queues, replies in progress, !ask
+│   ├── nuke/              # !nuke: replacing channels and threads, Maid's Report
+│   ├── replies/           # Posting to Discord: answers, errors, progress messages, tables
 │   ├── acp/               # Copilot ACP protocol, client for the manager, session pruner
 │   ├── models/            # Model choice, options, outages, icons
 │   ├── sandbox/           # Per-user Docker sandboxes

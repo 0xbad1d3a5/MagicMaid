@@ -182,7 +182,6 @@ export class TurnRunner {
   async resume(chat: Chat, summary: AcpTurnSummary): Promise<void> {
     const meta = summary.metadata!;
     const scheduled = meta.scheduledContext ?? undefined;
-    if (scheduled) this.deps.schedules.resumed(scheduled, meta.triggerMessageId);
     const turn: Turn = {
       chat,
       channelId: meta.channelId,
