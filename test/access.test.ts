@@ -474,6 +474,16 @@ describe("Permissions in the bridge", () => {
       assert.equal(changed.pinged, false);
       assert.match((await t.ask(USER, `!model user <@${ADMIN}> other-model`)).content, /^⛔/);
 
+      // Inside the user's thread it's about that thread. For someone else, it's still their main chat.
+      const inThread = { channel_id: THREAD_ID };
+      const shown = await t.ask(ADMIN, `!model <@${USER}>`, inThread);
+      assert.match(shown.content, new RegExp(`<@${USER}>'s thread[\\s\\S]*this thread[\\s\\S]*Model: \`default-model\``));
+      assert.match((await t.ask(ADMIN, `!model <@${USER}> other-model`, inThread)).content, /'s thread[\s\S]*other-model/);
+      assert.match((await t.ask(USER, "!model", inThread)).content, /Model: `other-model`/);
+      assert.match((await t.ask(ADMIN, `!model <@${USER}> default-model`, inThread)).content, /'s thread/);
+      assert.match((await t.ask(USER, "!model")).content, /Model: `other-model`/, "the main chat keeps its own model");
+      assert.match((await t.ask(ADMIN, `!model <@${ADMIN}>`, inThread)).content, /'s main chat/);
+
       t.say(USER, "HOLD main");
       t.say(USER, "HOLD thread", { channel_id: THREAD_ID });
       t.say(ADMIN, "HOLD admin");

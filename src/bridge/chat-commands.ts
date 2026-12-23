@@ -140,10 +140,12 @@ export class ChatCommands {
 
       model: (call) => {
         const { person } = chats.main(call.targetUserId);
-        const label = call.targeted ? `👤 <@${person.userId}>'s main chat\n` : "";
+        const here = threads.sessions.get(call.event.channel_id);
+        const theirs = here?.owner_user_id === person.userId ? here : null;
+        const label = call.targeted ? `👤 <@${person.userId}>'s ${theirs ? "thread" : "main chat"}\n` : "";
         this.deps.models.handleModelCommand(
           call.event,
-          { person, thread: call.targeted ? null : call.threadEntry },
+          { person, thread: call.targeted ? theirs : call.threadEntry },
           call.args,
           (text) => void this.reply(call, `${label}${text}`),
         );
