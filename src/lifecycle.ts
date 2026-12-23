@@ -413,14 +413,14 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     async restart(mode, request = {}) {
       if (committing) throw new Error("Teto is already restarting.");
       if (mode === "full") {
-        if (fullRestart) return { message: "A full restart is already waiting for the replies in progress." };
+        if (fullRestart) return { message: "A full restart is already waiting." };
         // Fail now rather than in two hours if the build is broken.
         (await prepareReplacement()).kill();
         fullRestart = { until: Date.now() + FULL_RESTART_WAIT_MS, ...request };
         server.hold(true);
         if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
         void restartWhenIdle(fullRestart);
-        return { message: "Full restart queued. It happens as soon as the replies in progress are done. `!queue` messages run afterwards." };
+        return { message: "Full restart starts once running replies finish." };
       }
       committing = true;
       let child: ChildProcess;
