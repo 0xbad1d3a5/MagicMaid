@@ -704,11 +704,14 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.ok(afterModelReply.includes(`PID=${firstPid}`));
         assert.ok(afterModelReply.includes("MODEL=claude-opus-5.5/xhigh/long_context"));
 
-        // Bare !model shows icons and the options this model reports, not every option Teto knows
-        bridge.attachModelIcons(() => new Map(["co_claude", "eff_low", "ctx_long"].map((name) => [name, `<:${name}:1>`])));
+        // Bare !model shows icons, the most capable model first, and the options this model reports, not every option Teto knows
+        bridge.attachModelDisplay(() => ({
+          icons: new Map(["co_claude", "eff_low", "ctx_long"].map((name) => [name, `<:${name}:1>`])),
+          categories: new Map([["claude-opus-5.5", "powerful"], ["claude-sonnet-5.5", "versatile"]]),
+        }));
         bridge.handleEvent(makeEvent("710000000000000007", `<@${BOT_ID}> !model`), BOT_ID);
         const picker = sent[sent.length - 1].content;
-        assert.match(picker, /- <:co_claude:1> \*\*Claude:\*\* `claude-sonnet-5\.5`/);
+        assert.match(picker, /- <:co_claude:1> \*\*Claude:\*\* \*\*`claude-opus-5\.5`\*\* · `claude-sonnet-5\.5`/);
         assert.match(
           picker,
           /\*\*Options:\*\* `!model <name> \[reasoning\] \[context\]`\n- \*\*Reasoning:\*\* <:eff_low:1>`low` · `medium` · `high` · `xhigh`\n- \*\*Context:\*\* `default` · <:ctx_long:1>`long_context`\n/,

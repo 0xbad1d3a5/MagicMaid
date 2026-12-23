@@ -276,6 +276,8 @@ export interface CopilotModel {
   type: string;
   /** Listed in Copilot's model picker (what `!model` can switch to). */
   picker: boolean;
+  /** Copilot's own rating: powerful, versatile or lightweight. */
+  category?: string;
   /** Reasoning efforts the model supports. */
   efforts?: string[];
 }

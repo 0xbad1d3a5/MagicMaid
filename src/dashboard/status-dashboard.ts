@@ -3,7 +3,7 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { z } from "zod";
 import type { PersistedThreadSession } from "../bridge/bridge-store.js";
-import { formatAvailableModelsList, formatModelOptions } from "../bridge/bridge-models.js";
+import { formatAvailableModelsList, formatModelOptions, type ModelDisplay } from "../bridge/bridge-models.js";
 import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../config.js";
 import { atomicWriteFileSync } from "../fs-utils.js";
 import type { VoiceManagerStatus } from "../voice/bridge-voice.js";
@@ -147,7 +147,7 @@ const MODEL_TYPE_LABELS: Record<string, string> = {
   decisions: "Decisions",
 };
 
-function buildModelsCard(models: readonly CopilotModel[] | null, icons: ReadonlyMap<string, string>): DiscordEmbed {
+function buildModelsCard(models: readonly CopilotModel[] | null, display: ModelDisplay): DiscordEmbed {
   if (!models || models.length === 0) {
     return {
       title: "Available Models",
@@ -157,7 +157,7 @@ function buildModelsCard(models: readonly CopilotModel[] | null, icons: Readonly
   }
   const unique = [...new Map(models.map((m) => [m.id.toLowerCase(), m])).values()];
   const pickerModels = unique.filter((m) => m.picker && m.type === "chat");
-  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels.map((m) => m.id), null, icons);
+  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels.map((m) => m.id), null, display);
   const efforts = VALID_REASONING_EFFORTS.filter((effort) => pickerModels.some((m) => m.efforts?.includes(effort)));
   const apiOnly = new Map<string, string[]>();
   for (const m of unique) {
@@ -168,7 +168,7 @@ function buildModelsCard(models: readonly CopilotModel[] | null, icons: Readonly
   const lines: string[] = [];
   if (pickerGroups.length > 0) {
     lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
-    lines.push(...formatModelOptions(efforts, VALID_CONTEXT_TIERS, icons));
+    lines.push(...formatModelOptions(efforts, VALID_CONTEXT_TIERS, display.icons));
   }
   if (apiOnly.size > 0) {
     const count = unique.length - pickerModels.length;
@@ -308,6 +308,8 @@ export class StatusDashboard {
   private cachedQuotaAtMs = 0;
   private cachedModels: CopilotModel[] | null = null;
   private cachedModelsAtMs = 0;
+  /** Kept when a later read fails, so the order in `!model` doesn't change. */
+  private modelCategories = new Map<string, string>();
   private cachedChartKey: string | null = null;
   private cachedChartPng: Buffer | null = null;
   private uploadedChartKey: string | null = null;
@@ -522,8 +524,8 @@ export class StatusDashboard {
     }
   }
 
-  get modelIcons(): ReadonlyMap<string, string> {
-    return this.modelEmojiMap;
+  get modelDisplay(): ModelDisplay {
+    return { icons: this.modelEmojiMap, categories: this.modelCategories };
   }
 
   async syncModelEmojis(): Promise<void> {
@@ -714,7 +716,10 @@ export class StatusDashboard {
     }
     const result = await window.read("Copilot models", (_, timeoutMs) => this.modelsProvider({ timeoutMs }));
     this.cachedModels = result.data;
-    if (result.data) this.cachedModelsAtMs = Date.now();
+    if (result.data) {
+      this.cachedModelsAtMs = Date.now();
+      this.modelCategories = new Map(result.data.flatMap((m) => (m.category ? [[m.id.toLowerCase(), m.category]] : [])));
+    }
     return result.data;
   }
 
@@ -1040,7 +1045,7 @@ export class StatusDashboard {
       },
     ];
 
-    embeds.push(buildModelsCard(models, this.modelEmojiMap));
+    embeds.push(buildModelsCard(models, this.modelDisplay));
 
     embeds.push({
       title: "Usage & Quota",

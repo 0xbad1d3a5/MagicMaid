@@ -542,7 +542,7 @@ export async function startDiscordHttpServer(
       onLog: log,
     });
     const dashboard = statusDashboard;
-    copilotBridge.attachModelIcons(() => dashboard.modelIcons);
+    copilotBridge.attachModelDisplay(() => dashboard.modelDisplay);
   }
 
   const handleMcpRequest = async (req: IncomingMessage, res: ServerResponse, actor: Actor, laneKey: string): Promise<void> => {

@@ -53,6 +53,7 @@ def main() -> int:
                 "id": m["id"],
                 "type": (m.get("capabilities") or {}).get("type") or "other",
                 "picker": m.get("model_picker_enabled") is True,
+                "category": m.get("model_picker_category") or "",
                 "efforts": ((m.get("capabilities") or {}).get("supports") or {}).get("reasoning_effort") or [],
             }
             for m in listed

@@ -161,9 +161,30 @@ export interface ModelControllerDeps {
   ): Promise<string | null>;
   editMessage(channelId: string, messageId: string, content: string): Promise<boolean>;
   safeSendReply(channelId: string, content: string, replyToMessageId?: string): Promise<void>;
-  /** Company icons by emoji name, once Discord has them. */
-  modelIcons?(): ReadonlyMap<string, string> | undefined;
+  modelDisplay?(): ModelDisplay | undefined;
   log(message: string): void;
+}
+
+export interface ModelDisplay {
+  /** Discord emoji by name, once Discord has them. */
+  icons?: ReadonlyMap<string, string>;
+  /** Copilot's rating of each model, by lowercase ID. */
+  categories?: ReadonlyMap<string, string>;
+}
+
+const CATEGORY_ORDER = ["powerful", "versatile", "lightweight"];
+
+/** Most capable first by Copilot's own rating, then newest. Without ratings the order stays as it is. */
+function sortByCapability(models: readonly string[], categories: ReadonlyMap<string, string> | undefined): string[] {
+  if (!categories?.size) return [...models];
+  const rank = (model: string) => {
+    const index = CATEGORY_ORDER.indexOf(categories.get(model.toLowerCase()) ?? "");
+    return index === -1 ? CATEGORY_ORDER.length : index;
+  };
+  const version = (model: string) => /\d+(?:\.\d+)*/.exec(model)?.[0] ?? "0";
+  return [...models].sort(
+    (a, b) => rank(a) - rank(b) || version(b).localeCompare(version(a), "en", { numeric: true }) || a.localeCompare(b, "en"),
+  );
 }
 
 const PROVIDER_ICONS: Record<string, string> = {
@@ -192,12 +213,11 @@ export function formatModelOptions(
 
 /**
  * Groups an ACP available-models list cleanly by provider for Discord `!model` output.
- * `icons` maps emoji names to Discord emoji.
  */
 export function formatAvailableModelsList(
   catalog: readonly string[],
   activeModel?: string | null,
-  icons?: ReadonlyMap<string, string>,
+  display: ModelDisplay = {},
 ): string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -223,7 +243,7 @@ export function formatAvailableModelsList(
     ["Other", []],
   ]);
 
-  for (const m of unique) {
+  for (const m of sortByCapability(unique, display.categories)) {
     const ml = m.toLowerCase();
     let group = "Other";
     if (ml.startsWith("gemini")) group = "Gemini";
@@ -239,7 +259,7 @@ export function formatAvailableModelsList(
   const lines: string[] = [`**Available Models (${unique.length})**`];
   for (const [group, items] of buckets.entries()) {
     if (items.length === 0) continue;
-    const icon = icons?.get(PROVIDER_ICONS[group]);
+    const icon = display.icons?.get(PROVIDER_ICONS[group]);
     lines.push(`- ${icon ? `${icon} ` : ""}**${group}:** ${items.join(" · ")}`);
   }
   return lines;
@@ -347,14 +367,14 @@ export class ModelController {
         `- Context tier: \`${current.contextTier ?? "CLI default"}\``,
       ];
       const catalog = this.getAvailableModelCatalog(runtime, threadEntry);
-      const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelIcons?.());
+      const modelLines = formatAvailableModelsList(catalog, current.model, this.deps.modelDisplay?.());
       if (modelLines.length > 0) {
         lines.push("", ...modelLines);
       }
       const options = this.getModelOptions(runtime, threadEntry, current.model);
       lines.push(
         "",
-        ...formatModelOptions(options.efforts, options.contextTiers, this.deps.modelIcons?.()),
+        ...formatModelOptions(options.efforts, options.contextTiers, this.deps.modelDisplay?.()?.icons),
         "- `!model reset` · `!model refresh`",
       );
       reply(lines.join("\n").slice(0, 2000));
@@ -739,7 +759,7 @@ export class ModelController {
 
     const notRun =
       actionKind === "nuke" ? "`!nuke` was **not** run (channel untouched)" : "nothing was run";
-    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null, this.deps.modelIcons?.());
+    const modelLines = formatAvailableModelsList(this.getAvailableModelCatalog(scope.runtime, threadEntry), null, this.deps.modelDisplay?.());
     const text = [
       `⚠️ **\`${favoredModel}\` isn't available in ${scopeLabel}**, so ${notRun}.`,
       "- Copilot isn't offering this model to this account right now (policy change or retirement).",
@@ -850,7 +870,7 @@ export class ModelController {
       lines.push(`- ⚠️ Also set to unavailable models: ${stale.join(" · ")}`);
     }
 
-    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model, this.deps.modelIcons?.()));
+    lines.push("", ...formatAvailableModelsList(refresh.availableModels, current.model, this.deps.modelDisplay?.()));
     await this.replaceStatusMessage(event.channel_id, event.id, statusMessageId, lines.join("\n"));
   }
 

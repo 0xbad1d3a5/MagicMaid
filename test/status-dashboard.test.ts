@@ -1077,9 +1077,17 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     assert.ok(grouped.some((l) => l.includes("**Claude:**") && l.includes("`claude-opus-5.5`")));
     assert.ok(grouped.some((l) => l.includes("**OpenAI:**") && l.includes("`gpt-6.3-astra`")));
     const icons = new Map([["co_openai", "<:co_openai:1>"]]);
-    assert.deepEqual(formatAvailableModelsList(["gpt-6.3-astra", "grok-4.7"], null, icons).slice(1), [
+    assert.deepEqual(formatAvailableModelsList(["gpt-6.3-astra", "grok-4.7"], null, { icons }).slice(1), [
       "- <:co_openai:1> **OpenAI:** `gpt-6.3-astra`",
       "- **xAI:** `grok-4.7`",
     ]);
+
+    const ranked = ["gpt-6-luna", "gpt-6.9-sol", "gpt-5.6-sol-fast", "gpt-6.1-terra", "gpt-6.10-sol", "gpt-5.6-sol", "gpt-6.10-astra", "gpt-7-new"];
+    const categories = new Map(ranked.slice(0, -1).map((m) => [m, m.endsWith("luna") ? "lightweight" : m.endsWith("terra") ? "versatile" : "powerful"]));
+    assert.equal(
+      formatAvailableModelsList(ranked, null, { categories })[1],
+      "- **OpenAI:** `gpt-6.10-astra` · `gpt-6.10-sol` · `gpt-6.9-sol` · `gpt-5.6-sol` · `gpt-5.6-sol-fast` · `gpt-6.1-terra` · `gpt-6-luna` · `gpt-7-new`",
+      "Copilot's rating first, then newest; unrated models last",
+    );
   });
 });

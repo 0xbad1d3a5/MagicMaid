@@ -60,7 +60,7 @@ import {
   isModelUnavailableError,
   isModelUnavailableReplyText,
 } from "./bridge-model-health.js";
-import { ModelController } from "./bridge-models.js";
+import { ModelController, type ModelDisplay } from "./bridge-models.js";
 import { NukeController } from "./bridge-nuke.js";
 import {
   buildSanitizedChildEnv,
@@ -222,7 +222,7 @@ export class CopilotBridge {
   private readonly jobs: JobManager | null;
   private readonly chatTokens: ChatTokens | null;
   private lifecycle: TetoLifecycle | null = null;
-  private modelIcons: (() => ReadonlyMap<string, string>) | null = null;
+  private modelDisplay: (() => ModelDisplay) | null = null;
   private readonly commands: CommandRegistry;
   private readonly instructionStore: InstructionStore | null;
   private readonly instructions: InstructionsController | null;
@@ -326,7 +326,7 @@ export class CopilotBridge {
 
     this.modelController = new ModelController({
       config: this.config,
-      modelIcons: () => this.modelIcons?.(),
+      modelDisplay: () => this.modelDisplay?.(),
       tokenProvider: this.tokenProvider,
       clearCopilotCaches: () => {
         if (options.copilotCacheDir !== null) clearCopilotCliCaches(options.copilotCacheDir);
@@ -1600,8 +1600,8 @@ export class CopilotBridge {
     this.voiceCoordinator.attachVision(visionRelay);
   }
 
-  attachModelIcons(icons: () => ReadonlyMap<string, string>): void {
-    this.modelIcons = icons;
+  attachModelDisplay(display: () => ModelDisplay): void {
+    this.modelDisplay = display;
   }
 
   attachLifecycle(lifecycle: TetoLifecycle): void {
