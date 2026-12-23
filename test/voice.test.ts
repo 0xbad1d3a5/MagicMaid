@@ -394,7 +394,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         if (req.prompt.includes("Silent voice session warm-up")) return "OK";
         assert.equal(req.workerKey, `voice:${USER_ID}`);
         promptCount += 1;
-        assert.match(req.prompt, /\[Voice from Owner;/);
+        assert.match(req.prompt, /ending in -(\w+);[\s\S]*<spoken-\1 from="Owner">/);
         return "All GPUs are cool and ready!";
       },
     });
@@ -1449,7 +1449,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       await new Promise((r) => setTimeout(r, 140));
 
       // Fast voice prompt included the user's active thread name
-      assert.match(fastPrompts[0] ?? "", /active threads: "ElvenReader"/);
+      assert.match(fastPrompts[0] ?? "", /<threads-(\w+)>\nactive threads: "ElvenReader"/);
 
       // Executed on the thread's own session ID (NOT main session, NOT main text channel!)
       const threadEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
@@ -2353,7 +2353,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         assert.equal(followUpPrompts.length, 2);
         assert.match(
           followUpPrompts[1],
-          /Last reply spoken aloud from main: "Want me to wire both cold-start speedups in\?"/,
+          /<last_reply-(\w+) target="main">\nWant me to wire both cold-start speedups in\?\n<\/last_reply-\1>/,
         );
         assert.equal(mainCount, 2);
       } finally {

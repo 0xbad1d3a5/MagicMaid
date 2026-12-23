@@ -231,11 +231,12 @@ export class ChatCommands {
           event,
           call.person,
           call.threadEntry,
-          `[Explicit !schedule create request — create the requested scheduled task for channel ${event.channel_id}` +
+          call.args,
+          false,
+          `Explicit !schedule create request — create the requested scheduled task for channel ${event.channel_id}` +
             `${event.guild_id ? ` (guild ${event.guild_id})` : ""}${call.targeted ? ` owned by owner_user_id ${call.targetUserId}` : ""} using the schedule_create tool` +
             ` (use action_kind="message" for simple reminders/pings, or action_kind="prompt" for tasks requiring Copilot to check/run something),` +
-            ` then confirm concisely with the schedule ID and next run time.]\n${call.args}`,
-          false,
+            ` then confirm concisely with the schedule ID and next run time.`,
         );
       },
       listSchedules: async (call, scope) => {
@@ -336,6 +337,7 @@ export class ChatCommands {
     threadEntry: PersistedThreadSession | null,
     text: string,
     queued: boolean,
+    note?: string,
   ): void {
     const { config, chats, outbox } = this.deps;
     const chat = chats.for(person.userId, threadEntry);
@@ -353,6 +355,7 @@ export class ChatCommands {
       kind: "prompt",
       event,
       cleanedText: text,
+      ...(note ? { note } : {}),
       threadId: threadEntry?.thread_id,
       queueMode,
       ...(waitForRequests.length > 0 ? { waitForRequests } : {}),

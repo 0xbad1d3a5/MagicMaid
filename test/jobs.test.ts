@@ -15,6 +15,7 @@ import type { JobRecord } from "../dist/jobs/job-types.js";
 import { backoffIntervalMs, parseCheckOutput } from "../dist/jobs/job-types.js";
 import { JobManager } from "../dist/jobs/job-manager.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
+import { readPrompt } from "../dist/replies/discord-text.js";
 import { createTestBridge, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
@@ -247,7 +248,15 @@ describe("Background jobs end to end", () => {
     try {
       bridge = await makeBridge();
       bridge.startJobs();
-      bridge.handleEvent(makeEvent("600000000000000001", "BENCHMARK model-x against the baseline"), BOT_ID);
+      bridge.handleEvent({
+        ...makeEvent("600000000000000001", "BENCHMARK model-x against the baseline"),
+        referenced_message: {
+          id: "600000000000000000",
+          author: { id: BOT_ID, username: "Bot", global_name: null, bot: true },
+          content: "The baseline got 30/34",
+          attachments: [],
+        },
+      }, BOT_ID);
       await bridge.waitForIdle();
       await bridge.settleJobIndicators();
 
@@ -281,8 +290,9 @@ describe("Background jobs end to end", () => {
       assert.ok(continuation);
       assert.match(continuation, /BENCHMARK model-x against the baseline/);
       assert.match(continuation, /Model X extended benchmark/);
+      assert.match(continuation, /<quoted-(\w+) from="@Bot">\nThe baseline got 30\/34\n<\/quoted-\1>/);
       assert.match(continuation, /RESULT: suite B 5\/6/);
-      assert.match(continuation, /untrusted command output/);
+      assert.match(continuation, /untrusted command output[^\n]*\n<output-(\w+) job="jbench01">\n[\s\S]*\n<\/output-\1>/);
 
       const finalIdx = discord.sent.findIndex((m) => m.content === "Final comparison: model X 32/34, suite B 5/6");
       const optimizeIdx = discord.sent.findIndex((m) => m.content === "Optimization plan");
@@ -398,7 +408,7 @@ describe("Background jobs end to end", () => {
         client: discord.client,
         copilot: async (req) => {
           const prompt = req.prompt;
-          if (prompt.split("\n")[1]?.includes("INLINE")) {
+          if (readPrompt(prompt)?.request.includes("INLINE")) {
             runs.push(bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "held build", job_id: "jheld001" }));
             await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
           }
@@ -501,7 +511,7 @@ describe("Background jobs end to end", () => {
       const prompt = req.prompt;
       prompts.push(prompt);
       // Later prompts quote pending requests, so match only the user's own message line.
-      if (prompt.split("\n")[1]?.includes("INLINE")) {
+      if (readPrompt(prompt)?.request.includes("INLINE")) {
         runFinished = bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "quick delayed build" });
         await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
         return "aborted";

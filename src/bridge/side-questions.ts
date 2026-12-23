@@ -130,13 +130,12 @@ export class SideQuestions {
 
     const sessionId = chat.thread ? chat.thread.session_id : this.deps.chats.main(userId).sessionId;
     const sessionContext = extractRecentSessionContext(sessionId);
-    const quotedContext = event.referenced_message
-      ? `[Replying to ${
-          event.referenced_message.author.global_name ?? event.referenced_message.author.username
-        }: ${event.referenced_message.content.slice(0, 1_500)}]`
-      : null;
-
-    const prompt = buildSideQuestionPrompt(question, sessionContext, quotedContext);
+    const quoted = event.referenced_message;
+    const prompt = buildSideQuestionPrompt(
+      question,
+      sessionContext,
+      quoted && { from: quoted.author.global_name ?? quoted.author.username, text: quoted.content.slice(0, 1_500) },
+    );
     const invocation = resolveCopilotCliInvocation(
       config.cliPath,
       process.platform,

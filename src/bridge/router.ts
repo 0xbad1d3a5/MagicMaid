@@ -357,20 +357,21 @@ export class MessageRouter {
     let effectiveEvent = event;
     let cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
 
-    // A reply with no text/attachments other than mentioning the bot is treated as if the message
-    // directly contained the quoted message's text and attachments.
-    if (!cleanedText && event.attachments.length === 0 && event.referenced_message) {
-      const quoted = event.referenced_message;
-      const quotedText = stripBotMention(quoted.content, botUserId, botRoleIds);
-      if (quotedText || quoted.attachments.length > 0) {
-        cleanedText = quotedText;
-        effectiveEvent = {
-          ...event,
-          content: quoted.content,
-          attachments: quoted.attachments.map((att) => ({ ...att })),
-          referenced_message: null,
-        };
-      }
+    const quoted = event.referenced_message;
+    const quotedText = quoted ? stripBotMention(quoted.content, botUserId, botRoleIds) : "";
+    const onlyMentions = !cleanedText && event.attachments.length === 0;
+    const repliesToSomething = Boolean(quoted && (quotedText || quoted.attachments.length > 0));
+    // Mentioning Teto in reply to your own message sends that message. Someone else's stays a quote, so it can't
+    // give orders or run commands as you.
+    const sendsOwnMessage = onlyMentions && repliesToSomething && quoted!.author.id === event.author.id;
+    if (sendsOwnMessage) {
+      cleanedText = quotedText;
+      effectiveEvent = {
+        ...event,
+        content: quoted!.content,
+        attachments: quoted!.attachments.map((att) => ({ ...att })),
+        referenced_message: null,
+      };
     }
 
     const match = this.deps.commands.match(cleanedText, Boolean(threadEntry));
@@ -379,7 +380,7 @@ export class MessageRouter {
       return;
     }
 
-    if (!cleanedText && effectiveEvent.attachments.length === 0) {
+    if (onlyMentions && !repliesToSomething) {
       void this.deps.outbox.send(
         effectiveEvent.channel_id,
         "Mention me with a message (or create a Discord thread for a separate session), or run `!help` for the full command list.",

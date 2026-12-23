@@ -6,7 +6,8 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { JobManager } from "../jobs/job-manager.js";
 import type { ModelController } from "../models/model-controller.js";
 import type { Delivery, ReplyTarget } from "../replies/delivery.js";
-import { formatBridgePrompt, TurnProgressTracker } from "../replies/format.js";
+import { DiscordTextMarker } from "../replies/discord-text.js";
+import { authorLabel, formatBridgePrompt, TurnProgressTracker } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
@@ -61,6 +62,13 @@ export class TurnRunner {
     const worker = chat.worker;
     const voiceOnly = Boolean(voiceContext && !voiceContext.delegatedToMain && config.voicePostToText !== true);
     const jobs = this.deps.jobs();
+    const quoted = event.referenced_message;
+    const onlyMentions = !item.cleanedText && event.attachments.length === 0 && Boolean(quoted);
+    const summary = [
+      item.note,
+      ...Object.entries(item.labels ?? {}).map(([name, value]) => `${name}: ${value}`),
+      onlyMentions ? "(They only mentioned Teto, in reply to the quoted message.)" : item.cleanedText || event.content,
+    ].filter(Boolean).join("\n");
     const jobRequestId =
       jobs && !voiceOnly
         ? jobs.beginTurn({
@@ -75,7 +83,8 @@ export class TurnRunner {
               authorUsername: event.author.username,
               authorGlobalName: event.author.global_name ?? null,
             },
-            summary: item.cleanedText || event.content,
+            summary,
+            quote: quoted ? { from: authorLabel(quoted.author), text: quoted.content } : null,
             scheduled: Boolean(scheduled),
           })
         : null;
@@ -89,7 +98,7 @@ export class TurnRunner {
       voiceContext: voiceContext ?? null,
       scheduledContext: scheduled ?? null,
       jobRequestId,
-      jobSummary: jobRequestId ? (item.cleanedText || event.content).slice(0, 1_500) : null,
+      jobSummary: jobRequestId ? summary.slice(0, 1_500) : null,
     };
 
     const target: Turn = {
@@ -101,10 +110,10 @@ export class TurnRunner {
       const prepared = scheduled ? await schedules.prepare(chat, scheduled, event.channel_id, signal) : {};
       if (!prepared) return null;
       if (prepared.reply !== undefined) return { text: prepared.reply, timedOut: false };
-      const text = prepared.instructions ? `${item.cleanedText}\n\n${prepared.instructions}` : item.cleanedText;
+      const note = [item.note, prepared.instructions].filter(Boolean).join("\n\n");
       const prompt = continuationRequestId && jobs
         ? await jobs.buildContinuationPrompt(continuationRequestId)
-        : await this.buildPrompt(target, event, text);
+        : await this.buildPrompt(target, event, item, note);
       if (!turn.interrupted) await workers.loadCurrentInstructions(chat);
 
       let usedTools = false;
@@ -349,15 +358,19 @@ export class TurnRunner {
     void this.deps.daemon.updateTurnMetadata(turn.id, { progressMessageId }).catch(() => {});
   }
 
-  private async buildPrompt(turn: Turn, event: DiscordEventRecord, text: string): Promise<string> {
+  private async buildPrompt(turn: Turn, event: DiscordEventRecord, item: PromptItem, note: string): Promise<string> {
     const { chat, scheduled, jobRequestId } = turn;
     const { role, permissions } = chat.person;
     const jobs = this.deps.jobs();
-    const parts = [formatBridgePrompt(event, text, role, permissions.sandboxMode, Boolean(scheduled))];
-    if (jobs && !scheduled && jobs.outstandingContext(chat.key, jobRequestId)) {
+    const marker = new DiscordTextMarker();
+    const { sandboxMode } = permissions;
+    const parts = [
+      formatBridgePrompt(event, item.cleanedText, { role, sandboxMode, scheduled: Boolean(scheduled), note, labels: item.labels, marker }),
+    ];
+    if (jobs && !scheduled && jobs.outstandingContext(chat.key, jobRequestId, marker)) {
       // A new message is often a status question: refresh pending checks briefly first.
       await jobs.refreshLaneChecks(chat.key, 4_000);
-      const outstanding = jobs.outstandingContext(chat.key, jobRequestId);
+      const outstanding = jobs.outstandingContext(chat.key, jobRequestId, marker);
       if (outstanding) parts.push(outstanding);
     }
     return parts.join("\n\n") + this.deps.schedules.reviewNote(scheduled);

@@ -66,7 +66,8 @@ export class ScheduledRuns {
       chat.send({
         kind: "prompt",
         event,
-        cleanedText: `[Scheduled task "${task.name}" (${task.id})]\n${task.payload}`,
+        cleanedText: task.payload,
+        labels: { schedule: task.name, schedule_id: task.id },
         ...(chat.threadId ? { threadId: chat.threadId } : {}),
         scheduledContext: {
           ...context,

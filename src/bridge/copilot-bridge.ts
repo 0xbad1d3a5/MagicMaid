@@ -1045,11 +1045,11 @@ export class CopilotBridge {
       embed_count: 0,
     };
 
-    const handoffPromptText = `[Handed off from ${sourceLabel} by user ${params.ownerUserId}]\n${params.prompt}`;
     chat.send({
       kind: "prompt",
       event: syntheticEvent,
-      cleanedText: handoffPromptText,
+      cleanedText: params.prompt,
+      labels: { handed_off_from: sourceLabel },
       threadId: params.threadId,
     });
 

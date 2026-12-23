@@ -30,7 +30,12 @@ export type QueueItem =
   | {
       kind: "prompt";
       event: DiscordEventRecord;
+      /** What the person wrote. */
       cleanedText: string;
+      /** What Copilot has to know about it, from Teto. */
+      note?: string;
+      /** Where it came from, with names that people chose. */
+      labels?: Record<string, string>;
       queueMode?: "queued" | "interrupt";
       threadId?: string;
       voiceContext?: PromptVoiceContext;

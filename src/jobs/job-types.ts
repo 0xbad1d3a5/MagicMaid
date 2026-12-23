@@ -82,6 +82,8 @@ export interface JobRequestRecord {
   guildId: string;
   trigger: JobRequestEventInfo;
   summary: string;
+  /** The message it replied to. Older records don't have it. */
+  quote?: { from: string; text: string } | null;
   statusText: string | null;
   note: string | null;
   wakePolicy: WakePolicy;

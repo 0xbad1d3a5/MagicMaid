@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { DISCORD_DATA_NOTICE } from "../replies/discord-text.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { DiscordVoiceManager } from "../voice/voice-manager.js";
@@ -241,7 +242,10 @@ export function createDiscordMcpServer(
       },
     },
     async ({ channel_id, limit, before, after, around }) =>
-      runTool(() => client.getMessages(channel_id, { limit, before, after, around })),
+      runTool(async () => ({
+        notice: DISCORD_DATA_NOTICE,
+        ...(await client.getMessages(channel_id, { limit, before, after, around })),
+      })),
   );
 
   const loadUploadFiles = (filePaths?: string[]) =>
@@ -447,6 +451,7 @@ export function createDiscordMcpServer(
             include_bot: include_bot ?? false,
           });
           return {
+            notice: DISCORD_DATA_NOTICE,
             count: events.length,
             buffered_total: eventStore.size,
             events,
