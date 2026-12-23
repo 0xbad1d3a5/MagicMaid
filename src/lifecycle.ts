@@ -392,7 +392,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     while (!(await isQuiet())) {
       if (Date.now() > until) {
         log("Gave up on the full restart: chats stayed busy.");
-        return cancel("A reply was still running after 2 hours");
+        return cancel("Chats stayed busy for 2 hours");
       }
       await sleep(1_000);
     }
@@ -413,14 +413,14 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     async restart(mode, request = {}) {
       if (committing) throw new Error("Teto is already restarting.");
       if (mode === "full") {
-        if (fullRestart) return { message: "A full restart is already waiting." };
+        if (fullRestart) return { message: "A full restart is already waiting for every chat to finish." };
         // Fail now rather than in two hours if the build is broken.
         (await prepareReplacement()).kill();
         fullRestart = { until: Date.now() + FULL_RESTART_WAIT_MS, ...request };
         server.hold(true);
         if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
         void restartWhenIdle(fullRestart);
-        return { message: "Full restart starts once running replies finish." };
+        return { message: "Full restart queued. It happens when no chat is busy, and gives up after 2 hours." };
       }
       committing = true;
       let child: ChildProcess;

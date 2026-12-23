@@ -410,7 +410,7 @@ describe("Permissions in the bridge", () => {
       assert.ok(t.sent.every((m) => m.pinged));
       const reasonLine = "Reason: New voice settings for @\u200beveryone";
       assert.deepEqual(t.sent.map((m) => m.content.replace(/<t:\d+:T>/, "<now>")), [
-        `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Starts once running replies finish`,
+        `🔄 **Full restart waiting** · ${everyone}\n${reasonLine}\n-# Please hold off on new requests until it's done. Cancels at <t:1800000000:t> if chats are still busy`,
         `⚠️ **Full restart cancelled**\n${reasonLine}\n-# Chats stayed busy`,
         `✅ **Full restart done**\n${reasonLine}\n-# Messages sent around <now> may be lost`,
         "✅ **Teto restarted**\n-# Messages sent around <now> may be lost",

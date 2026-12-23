@@ -1622,7 +1622,7 @@ export class CopilotBridge {
       details = `Offline for about ${Math.round((Date.now() - news.since) / 3_600_000)} hours, since ${time(news.since, "f")}. If a message didn't get an answer, please send it again`;
     } else if (news.kind === "waiting") {
       title = `🔄 **Full restart waiting** · ${everyone}`;
-      details = "Starts once running replies finish";
+      details = `Please hold off on new requests until it's done. Cancels at ${time(news.until, "t")} if chats are still busy`;
     } else if (news.kind === "cancelled") {
       title = "⚠️ **Full restart cancelled**";
       details = news.cause;
