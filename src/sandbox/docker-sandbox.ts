@@ -490,6 +490,16 @@ const PY_MEASURE_WORKSPACE = [
   "print(f'{total} {target_bytes}')",
 ].join("\n");
 
+interface ContainerState {
+  running: boolean;
+  readOnlyRootfs: boolean;
+  network: string;
+  mounts: string[];
+  dns: string[];
+}
+
+const sameItems = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((item) => b.includes(item));
+
 export class DockerSandbox {
   readonly userId: string;
   readonly containerName: string;
@@ -597,79 +607,53 @@ export class DockerSandbox {
     };
   }
 
+  /** The container as Docker has it, or null if there isn't one. */
+  private async inspectContainer(): Promise<ContainerState | null> {
+    const { exitCode, stdout } = await this.dockerRunner(
+      ["inspect", "--format", "{{.State.Running}} {{json .HostConfig}}", this.containerName],
+      { timeoutMs: 10_000 },
+    );
+    if (exitCode !== 0) return null;
+    const output = stdout.trim();
+    const split = output.indexOf(" ");
+    const config = JSON.parse(output.slice(split + 1)) as {
+      ReadonlyRootfs: boolean;
+      NetworkMode: string;
+      Binds: string[] | null;
+      Dns: string[] | null;
+    };
+    return {
+      running: output.slice(0, split) === "true",
+      readOnlyRootfs: config.ReadonlyRootfs,
+      network: config.NetworkMode,
+      mounts: config.Binds ?? [],
+      dns: config.Dns ?? [],
+    };
+  }
+
+  private matchesSettings({ readOnlyRootfs, network, mounts, dns }: ContainerState): boolean {
+    const hasVolume = mounts.includes(`${this.workspaceVolumeName}:/workspace:rw`);
+    const extraMounts = mounts.filter((mount) => !/:\/workspace(:[^:]*)?$/.test(mount));
+    return (
+      readOnlyRootfs &&
+      network === this.network &&
+      hasVolume === (this.workspaceMode === "volume") &&
+      sameItems(extraMounts, this.extraMounts) &&
+      dns.join() === this.dns.join()
+    );
+  }
+
   async ensureRunning(): Promise<void> {
     if (this.workspaceMode === "host") {
       mkdirSync(this.workspaceDir, { recursive: true });
     }
 
-    const inspect = await this.dockerRunner(
-      [
-        "inspect",
-        "--format",
-        "{{.State.Running}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.NetworkMode}}|{{json .HostConfig.Binds}}|{{json .HostConfig.Dns}}",
-        this.containerName,
-      ],
-      { timeoutMs: 10_000 },
-    );
-
-    if (inspect.exitCode === 0) {
-      const raw = inspect.stdout.trim();
-      const parts = raw.includes("|") ? raw.split("|") : raw.toLowerCase().split(/\s+/);
-      const isRunning = parts[0]?.toLowerCase() === "true";
-      const isReadOnly = parts.length < 2 || parts[1]?.toLowerCase() === "true";
-      const currentNetwork = parts.length >= 3 ? parts[2]?.trim() : undefined;
-      const networkMatches = !currentNetwork || currentNetwork === this.network;
-      let mountsMatch = true;
-      const volumeWorkspaceSpec = `${this.workspaceVolumeName}:/workspace:rw`;
-      if (parts.length >= 4 && parts[3]?.trim()) {
-        try {
-          const currentBinds = JSON.parse(parts[3].trim()) as string[] | null;
-          if (Array.isArray(currentBinds)) {
-            if (this.workspaceMode === "volume") {
-              if (!currentBinds.includes(volumeWorkspaceSpec)) {
-                mountsMatch = false;
-              }
-            } else if (currentBinds.includes(volumeWorkspaceSpec)) {
-              mountsMatch = false;
-            }
-            const currentExtras = currentBinds.filter((bind) => !/:\/workspace(:[^:]*)?$/.test(bind));
-            if (
-              this.extraMounts.some((mount) => !currentExtras.includes(mount)) ||
-              currentExtras.some((mount) => !this.extraMounts.includes(mount))
-            ) {
-              mountsMatch = false;
-            }
-          } else if (this.extraMounts.length > 0 || this.workspaceMode === "volume") {
-            mountsMatch = false;
-          }
-        } catch {
-          // Ignore malformed bind output from mocks
-        }
-      }
-      let dnsMatch = true;
-      if (parts.length >= 5 && parts[4]?.trim() && this.dns.length > 0) {
-        try {
-          const currentDns = JSON.parse(parts[4].trim()) as string[] | null;
-          if (
-            !Array.isArray(currentDns) ||
-            currentDns.length !== this.dns.length ||
-            this.dns.some((d, idx) => currentDns[idx] !== d)
-          ) {
-            dnsMatch = false;
-          }
-        } catch {
-          // Ignore malformed DNS output from mocks
-        }
-      }
-
-      if (isReadOnly && networkMatches && mountsMatch && dnsMatch) {
-        if (isRunning) {
-          return;
-        }
+    const container = await this.inspectContainer();
+    if (container) {
+      if (this.matchesSettings(container)) {
+        if (container.running) return;
         const started = await this.dockerRunner(["start", this.containerName], { timeoutMs: 15_000 });
-        if (started.exitCode === 0) {
-          return;
-        }
+        if (started.exitCode === 0) return;
       }
       // Outdated container config or broken stopped container — recreate cleanly (preserves /workspace)
       await this.dockerRunner(["rm", "-f", this.containerName], { timeoutMs: 10_000 });
@@ -706,13 +690,8 @@ export class DockerSandbox {
   }
 
   async getInfo(): Promise<SandboxInfo> {
-    const inspect = await this.dockerRunner(
-      ["inspect", "--format", "{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}", this.containerName],
-      { timeoutMs: 10_000 },
-    );
-    const parts = inspect.stdout.trim().toLowerCase().split(/\s+/);
-    const running = inspect.exitCode === 0 && parts[0] === "true";
-    const readOnlyRootfs = inspect.exitCode === 0 && (parts.length < 2 || parts[1] === "true");
+    const container = await this.inspectContainer();
+    const running = container?.running ?? false;
     const usedBytes =
       running || this.workspaceMode === "host"
         ? (await this.measureWorkspaceUsage().catch(() => ({ totalBytes: 0, targetBytes: 0 })))
@@ -721,7 +700,7 @@ export class DockerSandbox {
     return {
       container_name: this.containerName,
       running,
-      read_only_rootfs: readOnlyRootfs,
+      read_only_rootfs: container?.readOnlyRootfs ?? false,
       docker_backend:
         this.dockerBackend === "wsl" ? `wsl:${this.wslDistro}` : "desktop",
       image: this.image,

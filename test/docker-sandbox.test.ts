@@ -16,6 +16,14 @@ import {
   type DockerCommandRunner,
 } from "../dist/sandbox/docker-sandbox.js";
 
+/** What `docker inspect` says about a running container. */
+const inspected = (config: object = {}) => ({
+  stdout: `true ${JSON.stringify({ ReadonlyRootfs: true, NetworkMode: "none", Binds: null, Dns: null, ...config })}\n`,
+  stderr: "",
+  exitCode: 0,
+  timedOut: false,
+});
+
 describe("DockerSandbox helpers & container hardening", () => {
   it("normalizes sandbox paths and blocks workspace escape on writes", () => {
     assert.equal(normalizeSandboxPath("hello.py"), "/workspace/hello.py");
@@ -71,7 +79,7 @@ describe("DockerSandbox helpers & container hardening", () => {
         calls.push({ args, input: opts?.input });
         if (args[0] === "inspect") {
           return running
-            ? { stdout: "true\n", stderr: "", exitCode: 0, timedOut: false }
+            ? inspected()
             : { stdout: "", stderr: "No such object", exitCode: 1, timedOut: false };
         }
         if (args[0] === "run") {
@@ -159,7 +167,7 @@ describe("DockerSandbox helpers & container hardening", () => {
 
       const fakeRunner: DockerCommandRunner = async (args) => {
         if (args[0] === "inspect") {
-          return { stdout: `true ${readOnly}\n`, stderr: "", exitCode: 0, timedOut: false };
+          return inspected({ ReadonlyRootfs: readOnly });
         }
         if (args[0] === "rm") {
           removed += 1;
@@ -280,12 +288,7 @@ describe("DockerSandbox helpers & container hardening", () => {
         dockerRunner: async (dockerArgs) => {
           calls.push(dockerArgs);
           if (dockerArgs[0] === "inspect") {
-            return {
-              stdout: 'true|true|none|["/tmp/ws:/workspace:rw"]\n',
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            };
+            return inspected({ Binds: ["/tmp/ws:/workspace:rw"] });
           }
           return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
         },
@@ -302,10 +305,10 @@ describe("DockerSandbox helpers & container hardening", () => {
     }
   });
 
-  it("recreates the container when it still has a mount that was removed from the settings", async () => {
+  it("recreates the container when it still has a mount or DNS server that was removed from the settings", async () => {
     const ws = mkdtempSync(path.join(os.tmpdir(), "dmcp-sb-stale-"));
     const shared = "/srv/shared:/shared:ro";
-    const commandsFor = async (binds: string[], extraMounts: string[]) => {
+    const commandsFor = async (binds: string[], extraMounts: string[], dns: string[] = []) => {
       const commands: string[] = [];
       const sb = new DockerSandbox({
         userId: "200000000000000002",
@@ -314,8 +317,7 @@ describe("DockerSandbox helpers & container hardening", () => {
         extraMounts,
         dockerRunner: async (dockerArgs) => {
           commands.push(dockerArgs[0]);
-          const stdout = dockerArgs[0] === "inspect" ? `true|true|none|${JSON.stringify(binds)}\n` : "";
-          return { stdout, stderr: "", exitCode: 0, timedOut: false };
+          return dockerArgs[0] === "inspect" ? inspected({ Binds: binds, Dns: dns }) : { stdout: "", stderr: "", exitCode: 0, timedOut: false };
         },
       });
       await sb.ensureRunning();
@@ -326,6 +328,7 @@ describe("DockerSandbox helpers & container hardening", () => {
       assert.deepEqual(await commandsFor([workspace, shared], []), ["inspect", "rm", "run"]);
       assert.deepEqual(await commandsFor([workspace, shared], [shared]), ["inspect"]);
       assert.deepEqual(await commandsFor([workspace], []), ["inspect"]);
+      assert.deepEqual(await commandsFor([workspace], [], ["1.1.1.1"]), ["inspect", "rm", "run"]);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -360,8 +363,8 @@ describe("DockerSandbox helpers & container hardening", () => {
       assert.equal(args[dnsIdx + 3], "8.8.8.8");
 
       const calls: string[][] = [];
-      let currentBinds = '["/mnt/d/old/workspace:/workspace:rw"]';
-      let currentDns = "null";
+      let currentBinds = ["/mnt/d/old/workspace:/workspace:rw"];
+      let currentDns: string[] | null = null;
       let volumeBytes = 1024 * 1024 - 5;
 
       const sb = new DockerSandbox({
@@ -374,19 +377,11 @@ describe("DockerSandbox helpers & container hardening", () => {
         dockerRunner: async (dockerArgs) => {
           calls.push(dockerArgs);
           if (dockerArgs[0] === "inspect") {
-            if (dockerArgs.includes("{{.State.Running}} {{.HostConfig.ReadonlyRootfs}}")) {
-              return { stdout: "true true\n", stderr: "", exitCode: 0, timedOut: false };
-            }
-            return {
-              stdout: `true|true|internet-gpu|${currentBinds}|${currentDns}\n`,
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            };
+            return inspected({ NetworkMode: "internet-gpu", Binds: currentBinds, Dns: currentDns });
           }
           if (dockerArgs[0] === "run") {
-            currentBinds = JSON.stringify([`${volName}:/workspace:rw`]);
-            currentDns = JSON.stringify(["1.1.1.1", "8.8.8.8"]);
+            currentBinds = [`${volName}:/workspace:rw`];
+            currentDns = ["1.1.1.1", "8.8.8.8"];
             return { stdout: "cid-vol\n", stderr: "", exitCode: 0, timedOut: false };
           }
           if (dockerArgs[0] === "exec" && dockerArgs.includes("python3")) {

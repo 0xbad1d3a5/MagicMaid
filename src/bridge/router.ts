@@ -2,7 +2,7 @@ import { can } from "../access/policy.js";
 import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { isThreadChannelType, type MessageSummary } from "../discord/rest-client.js";
-import { collectPrecedingUserMessages, stripBotMention } from "../replies/format.js";
+import { collectPrecedingUserMessages, isBareReply, stripBotMention } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { Person } from "./chat.js";
@@ -358,20 +358,21 @@ export class MessageRouter {
     let cleanedText = stripBotMention(event.content, botUserId, botRoleIds);
 
     const quoted = event.referenced_message;
-    const quotedText = quoted ? stripBotMention(quoted.content, botUserId, botRoleIds) : "";
-    const onlyMentions = !cleanedText && event.attachments.length === 0;
-    const repliesToSomething = Boolean(quoted && (quotedText || quoted.attachments.length > 0));
-    // Mentioning Teto in reply to your own message sends that message. Someone else's stays a quote, so it can't
-    // give orders or run commands as you.
-    const sendsOwnMessage = onlyMentions && repliesToSomething && quoted!.author.id === event.author.id;
-    if (sendsOwnMessage) {
-      cleanedText = quotedText;
-      effectiveEvent = {
-        ...event,
-        content: quoted!.content,
-        attachments: quoted!.attachments.map((att) => ({ ...att })),
-        referenced_message: null,
-      };
+    if (quoted && isBareReply(event, cleanedText)) {
+      const quotedText = stripBotMention(quoted.content, botUserId, botRoleIds);
+      if (!quotedText && quoted.attachments.length === 0) {
+        effectiveEvent = { ...event, referenced_message: null };
+      } else if (quoted.author.id === event.author.id) {
+        // Mentioning Teto in reply to your own message sends that message. Someone else's stays a quote, so it can't
+        // give orders or run commands as you.
+        cleanedText = quotedText;
+        effectiveEvent = {
+          ...event,
+          content: quoted.content,
+          attachments: quoted.attachments.map((att) => ({ ...att })),
+          referenced_message: null,
+        };
+      }
     }
 
     const match = this.deps.commands.match(cleanedText, Boolean(threadEntry));
@@ -380,7 +381,7 @@ export class MessageRouter {
       return;
     }
 
-    if (onlyMentions && !repliesToSomething) {
+    if (!cleanedText && effectiveEvent.attachments.length === 0 && !effectiveEvent.referenced_message) {
       void this.deps.outbox.send(
         effectiveEvent.channel_id,
         "Mention me with a message (or create a Discord thread for a separate session), or run `!help` for the full command list.",

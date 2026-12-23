@@ -7,7 +7,7 @@ import type { JobManager } from "../jobs/job-manager.js";
 import type { ModelController } from "../models/model-controller.js";
 import type { Delivery, ReplyTarget } from "../replies/delivery.js";
 import { DiscordTextMarker } from "../replies/discord-text.js";
-import { authorLabel, formatBridgePrompt, TurnProgressTracker } from "../replies/format.js";
+import { authorLabel, formatBridgePrompt, isBareReply, TurnProgressTracker } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
@@ -42,6 +42,14 @@ interface LiveTurn extends ActiveTurn {
   id: string | null;
 }
 
+/** What a request is about, for the job list and for picking it up again later. */
+function summarize({ event, cleanedText, note, labels = {} }: PromptItem): string {
+  const text = isBareReply(event, cleanedText)
+    ? "(They only mentioned Teto, in reply to the quoted message.)"
+    : cleanedText || event.content;
+  return [note, ...Object.entries(labels).map(([name, value]) => `${name}: ${value}`), text].filter(Boolean).join("\n");
+}
+
 /** Runs one reply at a time per chat, from the prompt to the posted answer. */
 export class TurnRunner {
   private introBag: string[] = [];
@@ -63,12 +71,7 @@ export class TurnRunner {
     const voiceOnly = Boolean(voiceContext && !voiceContext.delegatedToMain && config.voicePostToText !== true);
     const jobs = this.deps.jobs();
     const quoted = event.referenced_message;
-    const onlyMentions = !item.cleanedText && event.attachments.length === 0 && Boolean(quoted);
-    const summary = [
-      item.note,
-      ...Object.entries(item.labels ?? {}).map(([name, value]) => `${name}: ${value}`),
-      onlyMentions ? "(They only mentioned Teto, in reply to the quoted message.)" : item.cleanedText || event.content,
-    ].filter(Boolean).join("\n");
+    const summary = summarize(item);
     const jobRequestId =
       jobs && !voiceOnly
         ? jobs.beginTurn({
