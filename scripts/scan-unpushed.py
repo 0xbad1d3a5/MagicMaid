@@ -16,7 +16,7 @@ HARMLESS = re.compile(r"(?i)MODEL|EFFORT|TIER|MODE|ENABLED|EMOJI|_MS$|TEXT_FILE|
 PATTERNS = {
     "key": r"gh[pousr]_\w{16,}|github_pat_\w{16,}|PRIVATE[ ]KEY-|ssh-(?:rsa|ed25519) AAAA|AKIA[0-9A-Z]{16}|\bsk-\w{16,}"
     r"|\b[MNO][\w-]{23,}\.[\w-]{6}\.[\w-]{27,}|discord(?:app)?\.com/api/webhooks/\d",
-    "local path": r"(?i)\b[A-Z]:[\\/]+(?:Users|Dev|Hyper-V)\b|/home/(?!user\b|agent\b)\w+",
+    "local path": r"(?i)\b[A-Z]:[\\/]+(?:Users|Dev|Hyper-V)\b|/home/(?!user\b|agent\b|sandbox\b)\w+",
     "private address": r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b",
     "email": r"[\w.+-]+@(?!users\.noreply\.github\.com|example\.)[\w-]+\.[a-z]{2,}\b",
     "long random string": r"\b(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])[A-Za-z0-9_]{36,}\b|\b[0-9a-f]{40,}\b",
