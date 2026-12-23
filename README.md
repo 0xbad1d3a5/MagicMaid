@@ -178,6 +178,8 @@ Only Teto's own processes. Main Teto creates a random key at startup and keeps i
 
 The LoL tracker is started from an admin chat with the `lol_tracker` tool. Teto runs its Windows task with a one-time code, which the tracker swaps for a token that can only speak and send messages. It posts in the chat it was started from. The `MagicMaid-LoL-Tracker` task's arguments must end in `--claim-code $(Arg0)`.
 
+It learns the ten champions by itself. It works best with the stream popped out at 1080p, and waits while the window shows no minimap. After changing how it finds champions, run `python -m unittest` and `python bench_tracker.py` in `plugins/lol-tracker`. The benchmark plays simulated games and needs ffmpeg.
+
 ### Auto-start on Windows (Task Scheduler)
 
 No secrets are stored in Task Scheduler arguments — the task runs `scripts\run-service.ps1`, which starts Teto and finishes. Teto reads `DISCORD_BOT_TOKEN` from `C:\MagicMaid\.env` or your Windows User environment variables.

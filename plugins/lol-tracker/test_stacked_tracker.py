@@ -1,4 +1,4 @@
-"""Focused unit tests for `lol_stacked_tracker.py` and `lol_minimap_tracker.py` integration."""
+"""Run with `python -m unittest` in this folder."""
 from __future__ import annotations
 
 import os
@@ -14,7 +14,6 @@ if PLUGIN_DIR not in sys.path:
     sys.path.insert(0, PLUGIN_DIR)
 
 import lol_minimap_tracker as mt
-import lol_stacked_tracker as st
 
 TEAM_RING_BGR = {
     "BLUE": (245, 175, 45),
@@ -44,102 +43,100 @@ def _paint_icon(img: np.ndarray, icon_bgr: np.ndarray, cx: int, cy: int, rad: in
     img[py0:py1, px0:px1][pmask] = sub[pmask]
 
 
-class StackedTrackerTests(unittest.TestCase):
+class TrackerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.matcher = mt.ChampionMatcher(mt.DDRAGON_DIR)
-        ref = cv2.imread(os.path.join(mt.DDRAGON_DIR, "map11.png"))
-        assert ref is not None
-        cls.base_map = cv2.resize(ref, (280, 280), interpolation=cv2.INTER_AREA)
+        cls.icons = mt.ChampionIcons(mt.DDRAGON_DIR)
+        cls.ref_map = cv2.imread(os.path.join(mt.DDRAGON_DIR, "map11.png"))
 
-    def _make_tracker(self, roster_str: str) -> st.StackedMinimapTracker:
-        trk = st.StackedMinimapTracker(self.matcher.icons_by_name, icon_rad=13)
-        for cname, cid, team in mt.parse_roster_arg(roster_str, self.matcher):
-            trk.register_champion(cname, cid, team)
-        return trk
+    def pipeline(self, roster: str = "") -> mt.ChampionPipeline:
+        pipe = mt.ChampionPipeline(self.icons, self.ref_map)
+        for name, cid, team in mt.parse_roster_arg(roster, self.icons):
+            pipe.tracker.register_champion(name, cid, team)
+        return pipe
+
+    def frame(self, *placed: tuple[str, int, int, str], sz: int = 280, rad: int = 13) -> np.ndarray:
+        """Later champions are drawn on top."""
+        img = cv2.resize(self.ref_map, (sz, sz), interpolation=cv2.INTER_AREA)
+        for name, x, y, team in placed:
+            _paint_icon(img, self.icons.icons_by_name[name], x, y, rad, team)
+        return img
 
     def test_parse_roster_arg(self) -> None:
-        parsed = mt.parse_roster_arg("SELF:jinx; BLUE: Ahri, LeeSin ; RED: Lux, Caitlyn", self.matcher)
-        self.assertEqual(len(parsed), 5)
-        by_name = {n: t for n, _cid, t in parsed}
-        self.assertEqual(by_name["Jinx"], "SELF")
-        self.assertEqual(by_name["Lee Sin"], "BLUE")
-        self.assertEqual(by_name["Caitlyn"], "RED")
+        parsed = mt.parse_roster_arg("SELF:jinx; BLUE: Ahri, LeeSin ; RED: Lux, Caitlyn", self.icons)
+        self.assertEqual({n: t for n, _cid, t in parsed}, {"Jinx": "SELF", "Ahri": "BLUE", "Lee Sin": "BLUE", "Lux": "RED", "Caitlyn": "RED"})
 
-    def test_single_icon_fast_path_rejects_river(self) -> None:
-        trk = self._make_tracker("BLUE:Ahri,Darius;RED:Yasuo")
-        frame = self.base_map.copy()
-        _paint_icon(frame, self.matcher.icons_by_name["Darius"], 32, 92, 13, "BLUE")
-        _paint_icon(frame, self.matcher.icons_by_name["Ahri"], 130, 152, 13, "BLUE")
-        _paint_icon(frame, self.matcher.icons_by_name["Yasuo"], 156, 126, 13, "RED")
+    def test_learns_an_unknown_roster_with_teams(self) -> None:
+        # Thresh's portrait is green, which used to make him look like the player.
+        placed = {"Thresh": (190, 249, "BLUE"), "Darius": (28, 91, "BLUE"), "Yasuo": (148, 133, "RED"), "Ahri": (129, 151, "BLUE")}
+        pipe = self.pipeline()
+        img = self.frame(*((n, x, y, tm) for n, (x, y, tm) in placed.items()))
+        for i in range(12):
+            visible, _ = pipe.process(img, i / 20)
+        self.assertEqual({d["champion"]: d["team"] for d in visible}, {n: tm for n, (_, _, tm) in placed.items()})
 
-        vis, occ, states = trk.detect_and_track(frame, 1.0)
-        names = {d["champion"]: d for d in vis}
-        self.assertEqual(set(names.keys()), {"Darius", "Ahri", "Yasuo"})
-        self.assertEqual(len(occ), 0)
-        for d in names.values():
-            self.assertEqual(d["source"], "single")
-        self.assertEqual(states["Ahri"], "VISIBLE")
+    def test_terrain_is_never_a_champion(self) -> None:
+        for sz in (200, 280, 374):
+            pipe = self.pipeline()
+            for i in range(40):
+                pipe.process(self.frame(sz=sz), i / 20)
+            self.assertEqual(dict(pipe.tracker.roster), {}, sz)
 
-    def test_partial_overlap_masked_peeling(self) -> None:
-        trk = self._make_tracker("BLUE:Ahri,Lee Sin;RED:Lux,Yasuo")
-        frame = self.base_map.copy()
-        # Tight ~50% overlapping 4-champ Dragon skirmish pile
-        _paint_icon(frame, self.matcher.icons_by_name["Lee Sin"], 182, 198, 13, "BLUE")
-        _paint_icon(frame, self.matcher.icons_by_name["Ahri"], 194, 196, 13, "BLUE")
-        _paint_icon(frame, self.matcher.icons_by_name["Yasuo"], 188, 208, 13, "RED")
-        _paint_icon(frame, self.matcher.icons_by_name["Lux"], 198, 206, 13, "RED")
+    def test_adjusts_to_the_icon_size(self) -> None:
+        pipe = self.pipeline()
+        for i in range(20):
+            visible, _ = pipe.process(self.frame(("Darius", 60, 130, "BLUE"), ("Yasuo", 250, 120, "RED"), sz=374, rad=19), i / 20)
+        self.assertEqual(pipe.tracker.rad, 19)
+        self.assertEqual({d["champion"] for d in visible}, {"Darius", "Yasuo"})
 
-        vis, _occ, _states = trk.detect_and_track(frame, 1.0)
-        found = {d["champion"] for d in vis}
-        # Topmost Lux + at least 2 partially occluded icons underneath must be peeled
-        self.assertIn("Lux", found)
-        self.assertGreaterEqual(len(found), 3, f"Expected >=3 peeled champs, got {found}")
+    def test_finds_overlapping_champions(self) -> None:
+        pipe = self.pipeline("BLUE:Ahri,Lee Sin;RED:Lux,Yasuo")
+        visible, _ = pipe.process(self.frame(("Lee Sin", 180, 196, "BLUE"), ("Ahri", 194, 194, "BLUE"), ("Yasuo", 186, 209, "RED"), ("Lux", 200, 207, "RED")), 1.0)
+        self.assertEqual({d["champion"] for d in visible}, {"Lee Sin", "Ahri", "Yasuo", "Lux"})
 
-    def test_bot_lane_100pct_stack_holds_occluded_and_fow_drops_missing(self) -> None:
-        trk = self._make_tracker("RED:Caitlyn,Lux;BLUE:Ahri")
+    def test_covered_champion_is_occluded_and_survives_a_bad_frame(self) -> None:
+        pipe = self.pipeline("RED:Caitlyn,Lux")
+        states = pipe.tracker.tracks
+        pipe.process(self.frame(("Caitlyn", 222, 238, "RED"), ("Lux", 208, 244, "RED")), 1.00)
+        stacked = self.frame(("Caitlyn", 220, 239, "RED"), ("Lux", 220, 239, "RED"))
+        pipe.process(stacked, 1.05)
+        self.assertEqual(states["Caitlyn"].state, "OCCLUDED")
+        pipe.process(self.frame(), 1.10)
+        self.assertEqual(states["Caitlyn"].state, "MISSING")
+        pipe.process(stacked, 1.15)
+        self.assertEqual((states["Lux"].state, states["Caitlyn"].state), ("VISIBLE", "OCCLUDED"))
 
-        # Frame 1 (t=1.0): Caitlyn & Lux side by side, Ahri isolated in mid
-        f1 = self.base_map.copy()
-        _paint_icon(f1, self.matcher.icons_by_name["Caitlyn"], 230, 232, 13, "RED")
-        _paint_icon(f1, self.matcher.icons_by_name["Lux"], 204, 246, 13, "RED")
-        _paint_icon(f1, self.matcher.icons_by_name["Ahri"], 135, 145, 13, "BLUE")
-        vis1, occ1, st1 = trk.detect_and_track(f1, 1.0)
-        self.assertEqual(st1["Caitlyn"], "VISIBLE")
-        self.assertEqual(st1["Lux"], "VISIBLE")
-        self.assertEqual(st1["Ahri"], "VISIBLE")
+    def test_leaving_vision_next_to_someone_is_missing(self) -> None:
+        pipe = self.pipeline("BLUE:Ahri;RED:Viego")
+        pipe.process(self.frame(("Ahri", 185, 195, "BLUE"), ("Viego", 203, 195, "RED")), 1.00)
+        self.assertEqual(pipe.tracker.tracks["Viego"].state, "VISIBLE")
+        pipe.process(self.frame(("Ahri", 185, 195, "BLUE")), 1.05)
+        self.assertEqual(pipe.tracker.tracks["Viego"].state, "MISSING")
 
-        # Frame 2 (t=1.1): Caitlyn and Lux move into collision proximity; Ahri walks into open FoW
-        f2 = self.base_map.copy()
-        _paint_icon(f2, self.matcher.icons_by_name["Caitlyn"], 220, 238, 13, "RED")
-        _paint_icon(f2, self.matcher.icons_by_name["Lux"], 216, 240, 13, "RED")
-        _vis2, _occ2, _st2 = trk.detect_and_track(f2, 1.1)
+    def test_calibration_needs_a_minimap(self) -> None:
+        gray = cv2.cvtColor(self.ref_map, cv2.COLOR_BGR2GRAY)
+        chat = np.full((900, 1200, 3), (49, 51, 56), np.uint8)
+        # Empty areas used to score a perfect 1.0.
+        self.assertLess(mt.calibrate_minimap_rect(chat, gray)[0], mt.MIN_MAP_SCORE)
+        for y in range(420, 900, 24):
+            cv2.putText(chat, "some chat messages about a game of League", (720, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 222, 225), 1, cv2.LINE_AA)
+        self.assertLess(mt.calibrate_minimap_rect(chat, gray)[0], mt.MIN_MAP_SCORE)
+        chat[580:880, 880:1180] = cv2.resize(self.ref_map, (300, 300), interpolation=cv2.INTER_AREA)
+        score, sz, x, y = mt.calibrate_minimap_rect(chat, gray)
+        self.assertGreater(score, mt.MIN_MAP_SCORE)
+        for got, want in ((sz, 300), (x, 880), (y, 580)):
+            self.assertAlmostEqual(got, want, delta=2)
 
-        # Frame 3 (t=1.2): Lux draws 100% directly on top of Caitlyn (buried); Ahri absent in open space
-        f3 = self.base_map.copy()
-        _paint_icon(f3, self.matcher.icons_by_name["Caitlyn"], 218, 239, 13, "RED")
-        _paint_icon(f3, self.matcher.icons_by_name["Lux"], 218, 239, 13, "RED")
-        vis3, occ3, st3 = trk.detect_and_track(f3, 1.2)
-        self.assertEqual(st3["Lux"], "VISIBLE")
-        self.assertEqual(st3["Caitlyn"], "OCCLUDED")
-        self.assertEqual(st3["Ahri"], "MISSING")
-        self.assertTrue(any(d["champion"] == "Caitlyn" for d in occ3))
-
-    def test_fow_ambush_detected_on_first_frame(self) -> None:
-        trk = self._make_tracker("BLUE:Ahri;RED:Viego")
-        # Frame 1: only Ahri visible (Viego is MISSING in FoW)
-        f1 = self.base_map.copy()
-        _paint_icon(f1, self.matcher.icons_by_name["Ahri"], 185, 195, 13, "BLUE")
-        _, _, st1 = trk.detect_and_track(f1, 1.0)
-        self.assertEqual(st1["Viego"], "MISSING")
-
-        # Frame 2: Viego suddenly ambushes right next to Ahri (overlapping cluster!)
-        f2 = self.base_map.copy()
-        _paint_icon(f2, self.matcher.icons_by_name["Ahri"], 185, 195, 13, "BLUE")
-        _paint_icon(f2, self.matcher.icons_by_name["Viego"], 195, 195, 13, "RED")
-        vis2, _, st2 = trk.detect_and_track(f2, 1.05)
-        self.assertEqual(st2["Viego"], "VISIBLE")
-        self.assertTrue(any(d["champion"] == "Viego" for d in vis2))
+    def test_reading_the_state_file_does_not_stop_the_tracker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "state.json")
+            mt.atomic_write_json(path, {"n": 1})
+            with open(path, encoding="utf-8"):
+                mt.atomic_write_json(path, {"n": 2})
+            mt.atomic_write_json(path, {"n": 3})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{\n  "n": 3\n}')
+            self.assertEqual(os.listdir(td), ["state.json"])
 
     def test_save_annotated_snapshot_with_occluded(self) -> None:
         dets = [
@@ -147,10 +144,9 @@ class StackedTrackerTests(unittest.TestCase):
             {"champion": "Caitlyn", "team": "RED", "u": 0.75, "v": 0.80, "radius_px": 13, "score": 0.88, "state": "OCCLUDED", "occluded": True},
         ]
         with tempfile.TemporaryDirectory() as td:
-            out_png = os.path.join(td, "snap.png")
-            mt.save_annotated_snapshot(self.base_map, dets, out_png, "blue")
-            self.assertTrue(os.path.isfile(out_png))
-            self.assertGreater(os.path.getsize(out_png), 1000)
+            path = os.path.join(td, "snap.png")
+            mt.save_annotated_snapshot(self.frame(), dets, path, "blue")
+            self.assertGreater(os.path.getsize(path), 1000)
 
 
 if __name__ == "__main__":

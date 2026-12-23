@@ -1,48 +1,32 @@
 """
-Motion-Guided Hybrid Stacked-Icon Tracker (`lol_stacked_tracker.py`)
-====================================================================
-Handles overlapping/stacked League of Legends minimap champion icons during
-teamfights and bot-lane duo stacking without sacrificing 20 Hz frame budgets.
+Finds champions on a minimap image, including ones stacked on top of each other.
 
-Architecture:
-  1. Dynamic Roster Lock:
-     Maintains the active game roster (up to 10 champions) as they are discovered
-     by `ChampionMatcher` (or pre-seeded via `--roster`). Builds portrait templates
-     at the live calibrated icon radius using Data Dragon icons (ring-color-agnostic
-     inner portrait disc for ZNCC + separate HSV ring verification).
-  2. Fast Single-Icon Path (~0.1-0.2 ms/icon):
-     Isolated single-team blobs are matched via local ZNCC dot-product with a
-     velocity/motion prior. Only blobs that fail or are oversized/multi-team get
-     promoted to Cluster Peeling.
-  3. Cluster-Only Masked Z-Order Peeling:
-     On merged multi-icon blobs, iteratively peels champions from topmost
-     (highest visible fraction) downward using exact spatially-masked RGB ZNCC
-     over unoccluded pixels only. Uses velocity-predicted nearby champions first,
-     then falls back to `MISSING` roster champions whenever unpeeled team-colored
-     ring pixels remain (catching Fog-of-War / bush ambushes on frame +0).
-  4. Strict Collision-Gated State Machine (`VISIBLE` | `OCCLUDED` | `MISSING`):
-     - `VISIBLE`  : Directly matched in the current frame.
-     - `OCCLUDED` : Vanished while physically colliding (`dist <= 1.75 * rad`)
-                    with another visible champion, and still covered by an active
-                    visible icon (`dist <= 1.65 * rad`). Prevents false "missing"
-                    disappearances when bot-lane duos or teamfight icons stack.
-     - `MISSING`  : Vanished in open space (Fog of War / death) or after the
-                    cluster separated without the champion re-emerging.
+Each frame:
+  1. Every pixel is scored as a possible icon center, by how much of a blue, red or green ring surrounds it.
+     Rings that touch, or are partly covered, still score.
+  2. The best portrait match is taken as the topmost icon and its pixels are set aside. What's left is matched
+     again using only uncovered pixels, until nothing matches.
+  3. Until ten champions are known, unknown icons are compared with every champion. One joins the roster after
+     matching in several frames, on the team most of those frames agreed on.
+  4. A champion that wasn't found is OCCLUDED while other icons cover the place it should be. Otherwise it's MISSING.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
-
-@dataclass
-class RosterEntry:
-    name: str
-    champion_id: str
-    team: str  # "BLUE" | "RED" | "SELF"
+TEAMS = ("BLUE", "RED", "SELF")
+ROSTER_SIZE = 10
+# An icon's radius as a share of the minimap's width. Measured at 17 px on a real 374 px minimap.
+ICON_RADIUS = 0.046
+RING_WIDTH = 2
+VOTES_TO_JOIN = 3
+DISCOVER_SLACK = 0.15
+COVERED = 0.70
 
 
 @dataclass
@@ -58,673 +42,435 @@ class ChampionTrack:
     last_t: float = -99.0
     last_direct_t: float = -99.0
     last_score: float = 0.0
+    team_votes: Counter = field(default_factory=Counter)
 
 
-def extract_team_ring_masks(mm_bgr: np.ndarray) -> dict[str, np.ndarray]:
-    """
-    Extract per-team HSV ring masks tuned to reject muted Blue Base / terrain while
-    capturing Blue/Cyan ally rings, Red enemy rings, and Green/Bright-White/Gold self rings.
-    Returns float32 (0.0 / 1.0) masks for "BLUE", "RED", "SELF".
-    """
+def team_ring_masks(mm_bgr: np.ndarray) -> dict[str, np.ndarray]:
+    """Pixels that could belong to each team's ring. Loose, because the portrait match decides."""
     hsv = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2HSV)
-    h = hsv[:, :, 0]
-    s = hsv[:, :, 1]
-    v = hsv[:, :, 2]
-    b = mm_bgr[:, :, 0].astype(np.int16)
-    g = mm_bgr[:, :, 1].astype(np.int16)
-    r = mm_bgr[:, :, 2].astype(np.int16)
-
-    # Blue ring V >= 168 rejects Summoner's Rift river water (max V = 156) & muted Blue Base stone
-    blue_m = (h >= 88) & (h <= 126) & (s >= 110) & (v >= 168) & ((b - r) >= 45)
-    red_m = ((h <= 14) | (h >= 166)) & (s >= 105) & (v >= 135) & ((r - b) >= 45)
-    green_m = (h >= 36) & (h <= 84) & (s >= 95) & (v >= 140) & ((g - r) >= 30)
-
+    h, s, v = cv2.split(hsv)
+    b, g, r = (c.astype(np.int16) for c in cv2.split(mm_bgr))
     return {
-        "BLUE": blue_m.astype(np.float32),
-        "RED": red_m.astype(np.float32),
-        "SELF": green_m.astype(np.float32),
+        "BLUE": ((h >= 88) & (h <= 128) & (s >= 90) & (v >= 100) & (b - r >= 35)).astype(np.float32),
+        "RED": (((h <= 14) | (h >= 166)) & (s >= 95) & (v >= 95) & (r - b >= 32)).astype(np.float32),
+        "SELF": ((h >= 36) & (h <= 84) & (s >= 95) & (v >= 105) & (g - r >= 22)).astype(np.float32),
     }
 
 
-def extract_self_broad_ring_mask(mm_bgr: np.ndarray, green_mask_f: np.ndarray) -> np.ndarray:
-    """Include bright white/gold rings for SELF verification (colorblind / custom self-ring)."""
-    b = mm_bgr[:, :, 0]
-    g = mm_bgr[:, :, 1]
-    r = mm_bgr[:, :, 2]
-    bright_white = (b >= 175) & (g >= 175) & (r >= 175)
-    gold = (r >= 180) & (g >= 165) & (b <= 120)
-    return np.maximum(green_mask_f, (bright_white | gold).astype(np.float32))
+class IconSet:
+    """Every champion's portrait at one icon radius."""
+
+    def __init__(self, icons: list[np.ndarray], rad: int) -> None:
+        self.rad = rad
+        size = 2 * rad + 1
+        yy, xx = np.mgrid[-rad : rad + 1, -rad : rad + 1]
+        d2 = xx**2 + yy**2
+        inner = rad - RING_WIDTH
+        # One pixel in from the ring, so its color doesn't bleed into the comparison.
+        self.disc = d2 <= (inner - 0.8) ** 2
+        if rad >= 14:
+            # Every other pixel is plenty at this size, and twice as fast.
+            self.disc &= (xx + yy) % 2 == 0
+        ring = (d2 <= (rad + 0.3) ** 2) & (d2 >= (inner - 0.2) ** 2)
+        self.ring = ring
+        inside = d2 < (inner - 1.2) ** 2
+        # Solid color, like the river, isn't a ring.
+        self.ring_kernel = ring / ring.sum() - 0.5 * inside / max(1, inside.sum())
+        self.ring_kernel = self.ring_kernel.astype(np.float32)
+
+        w = 2 * inner + 1
+        rows = []
+        for icon in icons:
+            tile = np.zeros((size, size, 3), np.float32)
+            tile[rad - inner : rad + inner + 1, rad - inner : rad + inner + 1] = cv2.resize(icon, (w, w), interpolation=cv2.INTER_AREA)
+            rows.append(soften(tile)[self.disc])
+        t = np.stack(rows)  # champion, pixel, channel
+        t -= t.mean(axis=(1, 2), keepdims=True)
+        self.t = t.reshape(len(icons), -1)
+        self.t_sum = t.sum(axis=2)
+        self.t_sq = (t * t).sum(axis=2)
+
+    def match(self, pixels: np.ndarray, weights: np.ndarray, champs: np.ndarray) -> np.ndarray:
+        """Correlation of each patch with each champion, over the pixels with weight 1. Shape (patches, champs)."""
+        n = 3.0 * weights.sum(axis=1, keepdims=True) + 1e-6
+        i = pixels * weights[:, :, None]
+        i_sum = i.sum(axis=(1, 2))[:, None]
+        i_var = np.maximum((i * i).sum(axis=(1, 2))[:, None] - i_sum**2 / n, 0.0)
+        t_sum = weights @ self.t_sum[champs].T
+        t_var = np.maximum(weights @ self.t_sq[champs].T - t_sum**2 / n, 0.0)
+        cov = i.reshape(len(i), -1) @ self.t[champs].T - i_sum * t_sum / n
+        # Flat patches correlate with anything.
+        return np.where(i_var > 150.0 * n, cov / np.sqrt(i_var * t_var + 1e-6), -1.0)
 
 
-def find_per_team_single_blobs(
-    team_masks: dict[str, np.ndarray],
-    icon_rad: int,
-) -> list[tuple[str, int, int, int]]:
-    """
-    Find isolated single-icon circles per team (`BLUE`, `RED`, `SELF`) independently so
-    adjacent opposing laners (e.g. Ahri vs Yasuo in mid, Jinx/Thresh vs Caitlyn/Lux in bot)
-    stay cleanly separated instead of merging in the combined mask.
-    Returns list of `(team, cx, cy, est_rad)`.
-    """
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    min_dim = int(round(icon_rad * 1.45))
-    max_dim = int(round(icon_rad * 2.85))
-    min_ring_px = max(32.0, icon_rad * 3.5)
-    singles: list[tuple[str, int, int, int]] = []
-    for team, mask_f in team_masks.items():
-        m8 = (mask_f > 0.5).astype(np.uint8) * 255
-        closed = cv2.morphologyEx(m8, cv2.MORPH_CLOSE, k_close)
-        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for cnt in contours:
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            if not (min_dim <= bw <= max_dim and min_dim <= bh <= max_dim):
-                continue
-            if not (0.68 <= (bw / float(bh)) <= 1.45):
-                continue
-            if float(mask_f[y : y + bh, x : x + bw].sum()) < min_ring_px:
-                continue
-            cx = x + bw // 2
-            cy = y + bh // 2
-            est_r = max(8, int(round((bw + bh) * 0.25)))
-            singles.append((team, cx, cy, est_r))
-    return singles
+def soften(img: np.ndarray) -> np.ndarray:
+    """A slight blur, so a match survives being a pixel off and video compression."""
+    return cv2.GaussianBlur(img, (3, 3), 0.8)
 
 
-def find_ring_blobs(mm_bgr: np.ndarray, icon_rad: int) -> tuple[dict[str, np.ndarray], list[tuple[int, int, int, int, set[str]]]]:
-    """
-    Full-resolution colored ring contour detector for both isolated icons and merged clusters.
-    Returns `(team_masks, blobs)` where each blob is `(x, y, bw, bh, present_teams)`.
-    """
-    team_masks = extract_team_ring_masks(mm_bgr)
-    combined = (
-        (team_masks["BLUE"] > 0.5) | (team_masks["RED"] > 0.5) | (team_masks["SELF"] > 0.5)
-    ).astype(np.uint8) * 255
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    closed = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, k_close)
-    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    blob_mask = cv2.dilate(closed, k_dil, iterations=1)
-
-    contours, _ = cv2.findContours(blob_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_dim = int(round(icon_rad * 1.45))
-    min_ring_px = max(32.0, icon_rad * 3.0)
-    blobs: list[tuple[int, int, int, int, set[str]]] = []
-    for cnt in contours:
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        if bw < min_dim and bh < min_dim:
-            continue
-        present = {tm for tm, arr in team_masks.items() if float(arr[y : y + bh, x : x + bw].sum()) >= 12.0}
-        if not present:
-            continue
-        total_ring_px = sum(float(team_masks[tm][y : y + bh, x : x + bw].sum()) for tm in present)
-        if total_ring_px >= min_ring_px:
-            blobs.append((x, y, bw, bh, present))
-    return team_masks, blobs
+def runner_up(s: np.ndarray) -> np.ndarray:
+    """For each match, the best score any other champion has at the same place."""
+    if s.shape[1] < 2:
+        return np.full_like(s, -1.0)
+    top2 = np.partition(s, -2, axis=1)[:, -2:]
+    return np.where(s >= top2[:, 1:2], top2[:, 0:1], top2[:, 1:2])
 
 
 class StackedMinimapTracker:
-    """
-    Motion-guided hybrid single + cluster-peeling tracker for a dynamically locked LoL roster.
-    """
-
-    def __init__(
-        self,
-        icons_by_name: dict[str, np.ndarray],
-        icon_rad: int = 13,
-        ring_w: int = 2,
-        max_occluded_sec: float = 4.0,
-        max_speed_px_s: float = 42.0,
-    ) -> None:
-        self.icons_by_name = icons_by_name
-        self.ring_w = ring_w
+    def __init__(self, icons_by_name: dict[str, np.ndarray], ids_by_name: dict[str, str] | None = None, map_bgr: np.ndarray | None = None, max_occluded_sec: float = 10.0, max_speed: float = 0.15) -> None:
+        self.names = list(icons_by_name)
+        self.index = {n: i for i, n in enumerate(self.names)}
+        self.ids = ids_by_name or {}
+        self.icons = [icons_by_name[n] for n in self.names]
+        self.map_bgr = map_bgr
+        self._map: np.ndarray | None = None
         self.max_occluded_sec = max_occluded_sec
-        self.max_speed_px_s = max_speed_px_s
-
-        self.roster: dict[str, RosterEntry] = {}
+        self.max_speed = max_speed  # minimap widths per second
         self.tracks: dict[str, ChampionTrack] = {}
-        self._rad_samples: list[int] = []
+        self.votes: dict[str, list] = {}  # name -> [last time, team votes]
+        self.frame = 0
+        self.candidates = 0
+        self._sets: dict[int, IconSet] = {}
+        self._reset_fit()
+        self._size_settled = False
+        self._blank_frames = 0
+        self.base_rad = self.rad = 13
 
-        # Geometry + cached templates (rebuilt when icon_rad or roster changes)
-        self.rad = 0
-        self.inner_r = 0
-        self.T_sz = 0
-        self.inner_mask = np.empty((0, 0), dtype=np.float32)
-        self.inner_bool = np.empty((0, 0), dtype=bool)
-        self.inner_area = 1.0
-        self.ring_mask = np.empty((0, 0), dtype=np.float32)
-        self.ring_area = 1.0
+    @property
+    def roster(self) -> dict[str, ChampionTrack]:
+        return self.tracks
 
-        self.templates: dict[str, np.ndarray] = {}
-        self.t_sum_scalar: dict[str, float] = {}
-        self.t_sum2_scalar: dict[str, float] = {}
-        self.t_chsum: dict[str, np.ndarray] = {}
-        self.t_chsum2: dict[str, np.ndarray] = {}
-        self.fast_vecs: dict[str, np.ndarray] = {}
+    def icon_set(self, rad: int) -> IconSet:
+        if rad not in self._sets:
+            self._sets[rad] = IconSet(self.icons, rad)
+        return self._sets[rad]
 
-        self._configure_radius(max(8, int(icon_rad)))
+    def reset_for_minimap_size(self, sz: int) -> None:
+        self.base_rad = self.rad = max(8, round(sz * ICON_RADIUS))
+        self._sets.clear()
+        self._reset_fit()
+        self._size_settled = False
+        for tr in self.tracks.values():
+            tr.state, tr.last_t = "MISSING", -99.0
 
-    def _configure_radius(self, new_rad: int) -> None:
-        new_rad = max(8, min(28, int(new_rad)))
-        if new_rad == self.rad and self.T_sz > 0:
-            return
-        self.rad = new_rad
-        self.inner_r = max(5, new_rad - self.ring_w)
-        self.T_sz = new_rad * 2 + 1
-        c = new_rad
-        yy, xx = np.ogrid[: self.T_sz, : self.T_sz]
-        dist2 = (xx - c) ** 2 + (yy - c) ** 2
-
-        # Inner portrait disc (strictly inside colored ring -> immune to colorblind/gamma ring shifts)
-        self.inner_bool = dist2 <= (self.inner_r - 0.25) ** 2
-        self.inner_mask = self.inner_bool.astype(np.float32)
-        self.inner_area = float(self.inner_mask.sum())
-
-        # Annular ring band around inner portrait for HSV team-color verification
-        ring_bool = (dist2 <= (new_rad + 0.6) ** 2) & (dist2 >= (self.inner_r - 0.8) ** 2)
-        self.ring_mask = ring_bool.astype(np.float32)
-        self.ring_area = float(self.ring_mask.sum())
-
-        # Rebuild templates for all existing roster entries
-        self.templates.clear()
-        self.t_sum_scalar.clear()
-        self.t_sum2_scalar.clear()
-        self.t_chsum.clear()
-        self.t_chsum2.clear()
-        self.fast_vecs.clear()
-        for cname in list(self.roster.keys()):
-            self._build_template(cname)
-
-    def _build_template(self, cname: str) -> bool:
-        ic = self.icons_by_name.get(cname)
-        if ic is None:
+    def register_champion(self, name: str, champion_id: str, team: str, known: bool = True) -> bool:
+        """`known` teams come from the user and are never changed."""
+        if team not in TEAMS or name not in self.index or name in self.tracks or len(self.tracks) >= ROSTER_SIZE:
             return False
-        d_in = self.inner_r * 2 + 1
-        patch = cv2.resize(ic, (d_in, d_in), interpolation=cv2.INTER_AREA).astype(np.float32)
-        tpl = np.zeros((self.T_sz, self.T_sz, 3), dtype=np.float32)
-        c = self.rad
-        y0, x0 = c - self.inner_r, c - self.inner_r
-        tpl[y0 : y0 + d_in, x0 : x0 + d_in] = patch
-
-        m3 = self.inner_mask[:, :, None]
-        t_m = tpl * m3
-        t_m2 = (tpl * tpl) * m3
-
-        self.templates[cname] = t_m
-        self.t_sum_scalar[cname] = float(t_m.sum())
-        self.t_sum2_scalar[cname] = float(t_m2.sum())
-        self.t_chsum[cname] = t_m.sum(axis=2).astype(np.float32)
-        self.t_chsum2[cname] = t_m2.sum(axis=2).astype(np.float32)
-
-        fv = tpl[self.inner_bool].reshape(-1)
-        fv = fv - fv.mean()
-        fv /= (np.linalg.norm(fv) + 1e-8)
-        self.fast_vecs[cname] = fv
-        return True
-
-    def register_champion(
-        self,
-        name: str,
-        champion_id: str,
-        team: str,
-        observed_rad: int | None = None,
-        cx: float | None = None,
-        cy: float | None = None,
-        t_sec: float | None = None,
-    ) -> bool:
-        """Add or update a champion in the locked game roster (max 10)."""
-        if team not in ("BLUE", "RED", "SELF") or name not in self.icons_by_name:
-            return False
-
-        if observed_rad is not None and 7 <= observed_rad <= 28:
-            self._rad_samples.append(int(observed_rad))
-            if len(self._rad_samples) > 40:
-                self._rad_samples = self._rad_samples[-40:]
-            if len(self._rad_samples) >= 5:
-                med = int(round(float(np.median(self._rad_samples))))
-                if abs(med - self.rad) >= 2:
-                    self._configure_radius(med)
-
-        existing = self.roster.get(name)
-        if existing is not None:
-            if existing.team != team and team == "SELF":
-                existing.team = "SELF"
-                self.tracks[name].team = "SELF"
-            return True
-
-        # Keep roster bounded to 10 active champions (evict oldest stale entry if full)
-        if len(self.roster) >= 10:
-            oldest = min(self.tracks.values(), key=lambda tr: tr.last_direct_t)
-            if t_sec is not None and (t_sec - oldest.last_direct_t) < 60.0:
-                return False
-            self.unregister_champion(oldest.name)
-
-        self.roster[name] = RosterEntry(name=name, champion_id=champion_id, team=team)
-        if not self._build_template(name):
-            del self.roster[name]
-            return False
-
-        tr = ChampionTrack(name=name, champion_id=champion_id, team=team)
-        if cx is not None and cy is not None and t_sec is not None:
-            tr.state = "VISIBLE"
-            tr.cx = float(cx)
-            tr.cy = float(cy)
-            tr.last_t = t_sec
-            tr.last_direct_t = t_sec
-        self.tracks[name] = tr
+        self.tracks[name] = ChampionTrack(name, champion_id, team)
+        if known:
+            self.tracks[name].team_votes[team] = 10**9
         return True
 
     def unregister_champion(self, name: str) -> None:
-        self.roster.pop(name, None)
         self.tracks.pop(name, None)
-        self.templates.pop(name, None)
-        self.t_sum_scalar.pop(name, None)
-        self.t_sum2_scalar.pop(name, None)
-        self.t_chsum.pop(name, None)
-        self.t_chsum2.pop(name, None)
-        self.fast_vecs.pop(name, None)
 
-    def reset_for_minimap_size(self, sz: int) -> None:
-        """Adjust default icon radius when minimap pixel size changes."""
-        est_rad = max(8, int(round(sz * 0.046)))
-        self._rad_samples.clear()
-        if abs(est_rad - self.rad) >= 2:
-            self._configure_radius(est_rad)
+    def _reset_fit(self) -> None:
+        self._fit = {step: 0.0 for step in (-2, -1, 0, 1, 2)}
+        self._fit_n = 0
 
-    def _fast_match_single(
-        self,
-        mm_bgr: np.ndarray,
-        cx: int,
-        cy: int,
-        candidates: list[str],
-        t_sec: float,
-        min_score: float = 0.72,
-    ) -> tuple[str, float, int, int] | None:
-        """
-        Ultra-fast (~0.15 ms) two-stage local ZNCC dot-product for an isolated single-icon blob.
-        Coarse ±2px grid handles slight bounding-box offsets from adjacent minion dots,
-        followed by ±1px refinement around the best coarse center.
-        """
-        sz = mm_bgr.shape[0]
-        half = self.T_sz // 2
-        mask_bool = self.inner_bool
+    def _ring_centers(self, masks: dict[str, np.ndarray], rad: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Possible icon centers as (x, y) rows, and how ring-like each pixel's surroundings are per team."""
+        kernel = self.icon_set(rad).ring_kernel
+        maps = {tm: cv2.filter2D(m, cv2.CV_32F, kernel, borderType=cv2.BORDER_CONSTANT) for tm, m in masks.items()}
+        points: list[np.ndarray] = []
+        for resp in maps.values():
+            peak = (resp >= 0.22) & (resp >= cv2.dilate(resp, np.ones((3, 3), np.uint8)))
+            ys, xs = np.nonzero(peak)
+            best = np.argsort(-resp[ys, xs])[:45]
+            points.append(np.stack([xs[best], ys[best]], axis=1))
+        return np.concatenate(points), maps
 
-        def eval_at(nx: int, ny: int) -> tuple[float, float, str, int, int] | None:
-            x0, y0 = nx - half, ny - half
-            x1, y1 = x0 + self.T_sz, y0 + self.T_sz
-            if x0 < 0 or y0 < 0 or x1 > sz or y1 > sz:
-                return None
-            v = mm_bgr[y0:y1, x0:x1][mask_bool].astype(np.float32).reshape(-1)
-            v -= v.mean()
-            nrm = float(np.linalg.norm(v))
-            if nrm < 1e-4:
-                return None
-            v /= nrm
+    def detect(self, mm_bgr: np.ndarray, t_sec: float, discover: bool) -> list[dict]:
+        sz, rad = mm_bgr.shape[0], self.rad
+        icons = self.icon_set(rad)
+        masks = team_ring_masks(mm_bgr)
+        centers, maps = self._ring_centers(masks, rad)
 
-            best_local = None
-            for cname in candidates:
-                sc = float(np.dot(v, self.fast_vecs[cname]))
-                if sc < min_score:
-                    continue
-                tr = self.tracks[cname]
-                boost = 0.0
-                if tr.state != "MISSING" and (t_sec - tr.last_t) < 1.5:
-                    dt = max(0.0, t_sec - tr.last_t)
-                    px = tr.cx + tr.vx * dt
-                    py = tr.cy + tr.vy * dt
-                    if math.hypot(nx - px, ny - py) <= max(24.0, self.max_speed_px_s * dt + 14.0):
-                        boost = 0.04
-                pri = sc + boost
-                if best_local is None or pri > best_local[0]:
-                    best_local = (pri, sc, cname, nx, ny)
-            return best_local
+        predicted: dict[int, tuple[float, float, float]] = {}
+        for name, tr in self.tracks.items():
+            dt = t_sec - tr.last_t
+            if dt < 1.5:
+                reach = self.max_speed * sz * (t_sec - tr.last_direct_t) + 0.5 * rad
+                predicted[self.index[name]] = (tr.cx + tr.vx * dt, tr.cy + tr.vy * dt, reach)
+        if predicted:
+            # A camera box can break a ring, so also look where champions should be.
+            spots = [(round(x) + dx, round(y) + dy) for x, y, _ in predicted.values() for dx in (-2, 0, 2) for dy in (-2, 0, 2)]
+            centers = np.concatenate([centers, np.clip(np.array(spots, dtype=np.int64), 0, sz - 1)])
+        centers = np.unique(centers, axis=0)
+        self.candidates = len(centers)
+        if not len(centers):
+            return []
 
-        best = eval_at(cx, cy)
-        # Always probe the 4 cardinal ±1px neighbors first (most contour centers are within 1px)
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            cand = eval_at(cx + dx, cy + dy)
-            if cand is not None and (best is None or cand[0] > best[0]):
-                best = cand
+        def pad(m: np.ndarray) -> np.ndarray:
+            return cv2.copyMakeBorder(m, rad, rad, rad, rad, cv2.BORDER_CONSTANT)
 
-        # If not yet a clear lock (< 0.80), also check diagonals and ±2px offsets
-        if best is None or best[1] < 0.80:
-            for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (-2, 0), (2, 0), (0, -2), (0, 2)):
-                cand = eval_at(cx + dx, cy + dy)
-                if cand is not None and (best is None or cand[0] > best[0]):
-                    best = cand
-
-        if best is None:
-            return None
-        # Fine ±1px polish if coarse landed on a ±2px offset
-        if abs(best[3] - cx) == 2 or abs(best[4] - cy) == 2:
-            bx, by = best[3], best[4]
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                cand = eval_at(bx + dx, by + dy)
-                if cand is not None and cand[0] > best[0]:
-                    best = cand
-
-        return best[2], best[1], best[3], best[4]
-
-    def _peel_cluster_roi(
-        self,
-        mm_bgr: np.ndarray,
-        team_masks: dict[str, np.ndarray],
-        self_broad_mask: np.ndarray,
-        rect: tuple[int, int, int, int],
-        present_teams: set[str],
-        remaining: set[str],
-        t_sec: float,
-        already_peeled: list[tuple[int, int, int]] | None = None,
-        min_vis_frac: float = 0.20,
-        min_score_unoccluded: float = 0.66,
-        min_score_occluded: float = 0.56,
-    ) -> list[dict]:
-        """
-        Motion-guided iterative Z-order Masked ZNCC Peeling inside one cluster ROI.
-        Uses SIMD-collapsed 1-ch/3-ch `cv2.matchTemplate` over the inner portrait disc
-        plus separate HSV ring verification.
-        """
-        x0, y0, x1, y1 = rect
-        roi_f = mm_bgr[y0:y1, x0:x1].astype(np.float32)
-        rh, rw = roi_f.shape[:2]
-        W = np.ones((rh, rw), dtype=np.float32)
-        has_premask = False
-        if already_peeled:
-            for px, py, prad in already_peeled:
-                lx, ly = px - x0, py - y0
-                if -prad <= lx <= rw + prad and -prad <= ly <= rh + prad:
-                    cv2.circle(W, (lx, ly), prad, 0.0, -1)
-                    has_premask = True
-
-        tm_sub = {}
-        for tm in present_teams:
-            tm_sub[tm] = self_broad_mask[y0:y1, x0:x1] if tm == "SELF" else team_masks[tm][y0:y1, x0:x1]
-
-        # Partition candidates into velocity-predicted nearby tracks vs FoW/ambush pool
-        motion_near: list[str] = []
-        ambush_pool: list[str] = []
-        for cname in remaining:
-            if self.roster[cname].team not in present_teams:
-                continue
-            tr = self.tracks[cname]
-            if tr.state != "MISSING" and (t_sec - tr.last_direct_t) < 4.5:
-                dt = max(0.0, t_sec - tr.last_t)
-                px = tr.cx + tr.vx * dt
-                py = tr.cy + tr.vy * dt
-                gate = max(28.0, self.max_speed_px_s * dt + 22.0)
-                if (x0 - gate) <= px <= (x1 + gate) and (y0 - gate) <= py <= (y1 + gate):
-                    motion_near.append(cname)
-                    continue
-            ambush_pool.append(cname)
-
-        M = self.inner_mask
-        half_T = self.T_sz // 2
+        soft = pad(soften(mm_bgr.astype(np.float32)))
+        free = pad(np.ones((sz, sz), np.float32))  # 0 where an icon was already found
+        red_px, ally_px = pad(masks["RED"]), pad(np.maximum(masks["BLUE"], masks["SELF"]))
+        dy, dx = np.nonzero(icons.disc)
+        ring_dy, ring_dx = np.nonzero(icons.ring)
         found: list[dict] = []
-        using_ambush_fallback = False
+        found_ids: set[int] = set()
 
-        max_steps = len(motion_near) + len(ambush_pool)
-        for _step in range(max_steps):
-            rem_ring_px = sum(float((W * team_masks[tm][y0:y1, x0:x1]).sum()) for tm in present_teams)
-            if rem_ring_px < 10.0:
-                break
+        def weights(pts: np.ndarray) -> np.ndarray:
+            return free[pts[:, 1:2] + dy, pts[:, 0:1] + dx]
 
-            active_pool = [c for c in (motion_near + (ambush_pool if using_ambush_fallback else [])) if c in remaining]
-            if not active_pool and not using_ambush_fallback and ambush_pool:
-                using_ambush_fallback = True
-                active_pool = [c for c in ambush_pool if c in remaining]
-            if not active_pool:
-                break
+        def pixels(pts: np.ndarray) -> np.ndarray:
+            return soft[pts[:, 1:2] + dy, pts[:, 0:1] + dx]
 
-            N_px = cv2.matchTemplate(W, M, cv2.TM_CCORR)
-            vis_frac = N_px / self.inner_area
-            valid_pos = vis_frac >= min_vis_frac
-            if not np.any(valid_pos):
-                break
+        def ring_colors(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """How much of the uncovered ring is red, and how much is an ally's color."""
+            ys, xs = pts[:, 1:2] + ring_dy, pts[:, 0:1] + ring_dx
+            w = free[ys, xs]
+            n = w.sum(axis=1) + 1e-6
+            return (red_px[ys, xs] * w).sum(axis=1) / n, (ally_px[ys, xs] * w).sum(axis=1) / n
 
-            W3 = W[:, :, None]
-            WI = roi_f * W3
-            WI_sum = WI.sum(axis=2)
-            WI2_sum = (roi_f * roi_f * W3).sum(axis=2)
-            sum_I = cv2.matchTemplate(WI_sum, M, cv2.TM_CCORR)
-            sum_I2 = cv2.matchTemplate(WI2_sum, M, cv2.TM_CCORR)
-            N3 = np.maximum(1.0, 3.0 * N_px)
-            var_I = np.maximum(0.0, sum_I2 - (sum_I * sum_I) / N3)
-
-            ring_vis_px = cv2.matchTemplate(W, self.ring_mask, cv2.TM_CCORR)
-            ring_ok_by_team: dict[str, np.ndarray] = {}
-            for tm in {self.roster[c].team for c in active_pool}:
-                tm_hits = cv2.matchTemplate(W * tm_sub[tm], self.ring_mask, cv2.TM_CCORR)
-                ring_ok_by_team[tm] = ((tm_hits / np.maximum(1.0, ring_vis_px)) >= 0.20) | (tm_hits >= 9.0)
-
-            best = None  # (pri, sc, vf, cname, lx, ly)
-            is_unmasked = (len(found) == 0) and (not has_premask)
-            for cname in active_pool:
-                tm = self.roster[cname].team
-                t_m = self.templates[cname]
-                if is_unmasked:
-                    sum_T = self.t_sum_scalar[cname]
-                    sum_T2 = self.t_sum2_scalar[cname]
-                else:
-                    sum_T = cv2.matchTemplate(W, self.t_chsum[cname], cv2.TM_CCORR)
-                    sum_T2 = cv2.matchTemplate(W, self.t_chsum2[cname], cv2.TM_CCORR)
-                sum_IT = cv2.matchTemplate(WI, t_m, cv2.TM_CCORR)
-                var_T = np.maximum(0.0, sum_T2 - (sum_T * sum_T) / N3)
-                mncc = (sum_IT - (sum_I * sum_T) / N3) / np.sqrt(var_I * var_T + 1e-6)
-
-                ok_mask = valid_pos & (var_I > 160.0 * N3) & ring_ok_by_team[tm]
-                mncc = np.where(ok_mask, mncc, -1.0)
-                pri_map = mncc * (0.88 + 0.12 * vis_frac)
-                _, max_pri, _, (mx, my) = cv2.minMaxLoc(pri_map)
-                sc = float(mncc[my, mx])
-                vf = float(vis_frac[my, mx])
-                thresh = min_score_unoccluded if vf >= 0.75 else min_score_occluded
-                if sc >= thresh:
-                    p_adj = float(max_pri) + (0.03 if cname in motion_near else 0.0)
-                    if best is None or p_adj > best[0]:
-                        best = (p_adj, sc, vf, cname, mx + half_T, my + half_T)
-
-            if best is None:
-                if not using_ambush_fallback and ambush_pool:
-                    using_ambush_fallback = True
+        def rank(pts: np.ndarray, pool: np.ndarray, s: np.ndarray, vis: np.ndarray, slack: float = 0.0) -> np.ndarray:
+            """How good each match is, or -1 when it isn't good enough. `slack` lowers the bar."""
+            red, ally = ring_colors(pts)
+            hidden = 1.0 - vis
+            margin = s - runner_up(s) + slack
+            s = s + slack
+            shown = 0.85 + 0.15 * vis
+            # The less of an icon that's visible, the better it has to match. New champions need a clear view.
+            ok = (vis[:, None] >= 0.55) & (s >= 0.72 + 0.15 * hidden[:, None]) & (margin >= 0.12) & (np.maximum(red, ally)[:, None] >= 0.40)
+            out = np.where(ok, s * shown[:, None], -1.0)
+            for c, champ in enumerate(pool):
+                tr = self.tracks.get(self.names[champ])
+                if tr is None:
                     continue
-                break
+                own, other = (red, ally) if tr.team == "RED" else (ally, red)
+                need, bonus = 0.60 + 0.20 * hidden, 0.0
+                if champ in predicted:
+                    px, py, reach = predicted[champ]
+                    near = np.hypot(pts[:, 0] - px, pts[:, 1] - py) <= reach
+                    bonus = np.where(near, 0.05, 0.0)
+                    # Champions do blink and recall, but a jump should be a clear match.
+                    need = np.where(near, need - 0.06, np.maximum(need, 0.80))
+                ok = (vis >= 0.16) & (s[:, c] >= need) & (margin[:, c] >= 0.04 + 0.08 * hidden) & (own >= 0.20) & (own >= other - 0.15)
+                out[:, c] = np.where(ok, (s[:, c] + bonus) * shown, -1.0)
+            return out
 
-            _pri, sc, vf, cname, lx, ly = best
-            ent = self.roster[cname]
-            found.append({
-                "champion": cname,
-                "champion_id": ent.champion_id,
-                "team": ent.team,
-                "cx": x0 + lx,
-                "cy": y0 + ly,
-                "rad": self.rad,
-                "score": round(sc, 3),
-                "vis_frac": round(vf, 3),
-                "source": "peel",
-            })
-            remaining.remove(cname)
-            cv2.circle(W, (lx, ly), self.rad, 0.0, -1)
+        def peel(pts: np.ndarray, pool: np.ndarray, slack: float) -> int:
+            """Takes icons off the pile, topmost first. Returns how many it found."""
+            pool = np.array([c for c in pool if c not in found_ids], dtype=np.int64)
+            if not len(pts) or not len(pool):
+                return 0
+            count = 0
+            pts = pts.copy()
+            pix = pixels(pts)
+            w = weights(pts)
+            scores, vis = icons.match(pix, w, pool), w.mean(axis=1)
+            # A sliver of an icon scores much lower a pixel off, so the first look is lenient and the exact spot decides.
+            ranks = rank(pts, pool, scores, vis, slack)
+            for _ in range(6 * ROSTER_SIZE):
+                i, c = np.unravel_index(np.argmax(ranks), ranks.shape)
+                if ranks[i, c] <= 0:
+                    break
+                x, y = pts[i]
+                for _ in range(3):
+                    around = np.array([(x + ox, y + oy) for ox in (-1, 0, 1) for oy in (-1, 0, 1) if 0 <= x + ox < sz and 0 <= y + oy < sz])
+                    w = weights(around)
+                    s = icons.match(pixels(around), w, pool[c : c + 1])[:, 0]
+                    k = int(np.argmax(s * (0.85 + 0.15 * w.mean(axis=1))))
+                    if tuple(around[k]) == (x, y):
+                        break
+                    x, y = around[k]
+                spot = np.array([(x, y)])
+                w = weights(spot)
+                exact, seen = icons.match(pixels(spot), w, pool), w.mean(axis=1)
+                exact[:, [n for n, champ in enumerate(pool) if champ in found_ids]] = -1.0
+                score = float(exact[0, c])
+                value = float(rank(spot, pool, exact, seen)[0, c])
+                if value <= 0 or self._looks_like_terrain(soft, free, x, y, icons, score):
+                    ranks[np.hypot(pts[:, 0] - x, pts[:, 1] - y) <= 1.5, c] = -1.0
+                    ranks[i, c] = -1.0
+                    continue
+                if value < ranks[i, c] - slack:
+                    # It looked better than it is. Something else may be on top.
+                    ranks[i, c] = value
+                    if value < ranks.max():
+                        continue
+                name = self.names[pool[c]]
+                team = max(TEAMS, key=lambda tm: maps[tm][y, x])
+                tr = self.tracks.get(name)
+                clear = float(seen[0])
+                found.append({
+                    "champion": name,
+                    "champion_id": tr.champion_id if tr else self.ids.get(name, name),
+                    "team": tr.team if tr else team,
+                    "ring_team": team if clear >= 0.6 and maps[team][y, x] >= 0.3 else None,
+                    "known": tr is not None,
+                    "cx": int(x), "cy": int(y), "rad": rad,
+                    "score": round(score, 3), "vis_frac": round(clear, 3),
+                    "source": "icon" if clear > 0.95 else "stack",
+                })
+                found_ids.add(int(pool[c]))
+                count += 1
+                cv2.circle(free, (int(x) + rad, int(y) + rad), rad, 0.0, -1)
+                close = np.nonzero(np.hypot(pts[:, 0] - x, pts[:, 1] - y) <= 2 * rad)[0]
+                gone = [n for n, champ in enumerate(pool) if champ in found_ids]
+                if len(close):
+                    w = weights(pts[close])
+                    scores[close], vis[close] = icons.match(pix[close], w, pool), w.mean(axis=1)
+                    scores[:, gone] = -1.0
+                    ranks[close] = rank(pts[close], pool, scores[close], vis[close], slack)
+                ranks[:, gone] = -1.0
+            return count
 
+        known = np.array([self.index[n] for n in self.tracks], dtype=np.int64)
+        peel(centers, known, 0.22)
+        if discover:
+            red, ally = ring_colors(centers)
+            unexplained = centers[(np.maximum(red, ally) >= 0.30) & (weights(centers).mean(axis=1) >= 0.55)]
+            if peel(unexplained, np.arange(len(self.names)), DISCOVER_SLACK):
+                peel(centers, known, 0.22)
         return found
 
-    def detect_and_track(
-        self,
-        mm_bgr: np.ndarray,
-        t_sec: float,
-        extra_detections: list[dict] | None = None,
-    ) -> tuple[list[dict], list[dict], dict[str, str]]:
-        """
-        Run one frame of hybrid detection + collision-gated motion tracking for all
-        champions currently in `self.roster`.
+    def _looks_like_terrain(self, soft: np.ndarray, free: np.ndarray, x: int, y: int, icons: IconSet, score: float) -> bool:
+        """Whether the bare map explains these pixels about as well as the champion does. Some river bends look like Ryze."""
+        if self._map is None:
+            return False
+        dy, dx = np.nonzero(icons.disc)
+        w = free[y + dy, x + dx] > 0
+        seen = soft[y + dy, x + dx][w].reshape(-1)
+        seen = seen - seen.mean()
+        # Calibration is only good to a couple of pixels.
+        terrain = cv2.copyMakeBorder(self._map, icons.rad + 2, icons.rad + 2, icons.rad + 2, icons.rad + 2, cv2.BORDER_CONSTANT)
+        oy, ox = (o.reshape(-1, 1) for o in np.mgrid[:5, :5])
+        bare = terrain[y + dy[w] + oy, x + dx[w] + ox].reshape(25, -1)
+        bare = bare - bare.mean(axis=1, keepdims=True)
+        likeness = bare @ seen / (np.linalg.norm(bare, axis=1) * np.linalg.norm(seen) + 1e-6)
+        return bool(likeness.max() > score - 0.15)
 
-        Parameters:
-          mm_bgr          : Square minimap BGR image.
-          t_sec           : Monotonic or epoch timestamp in seconds.
-          extra_detections: Optional newly discovered detections from the 173-champ
-                            `ChampionMatcher` (e.g., white-ringed SELF or new champ
-                            discovered on this frame) to merge before state update.
+    def _fit_radius(self, soft_src: np.ndarray, found: list[dict]) -> None:
+        """Moves to another icon radius when portraits match better at it."""
+        clear = [d for d in found if d["vis_frac"] > 0.95 and d["score"] > 0.6][:3]
+        if not clear:
+            return
+        for step in self._fit:
+            r = self.rad + step
+            if r < 7 or abs(r - self.base_rad) > 2:
+                self._fit[step] = -1e9
+                continue
+            icons = self.icon_set(r)
+            img = cv2.copyMakeBorder(soft_src, r + 1, r + 1, r + 1, r + 1, cv2.BORDER_REPLICATE)
+            dy, dx = np.nonzero(icons.disc)
+            for d in clear:
+                pts = np.array([(d["cx"] + 1 + ox, d["cy"] + 1 + oy) for ox in (-1, 0, 1) for oy in (-1, 0, 1)])
+                pix = img[pts[:, 1:2] + dy, pts[:, 0:1] + dx]
+                self._fit[step] += float(icons.match(pix, np.ones(pix.shape[:2], np.float32), np.array([self.index[d["champion"]]])).max())
+        self._fit_n += len(clear)
+        if self._fit_n >= (12 if self._size_settled else 3):
+            # Smaller discs match better by chance, so shrinking needs more proof.
+            gain = {step: total / self._fit_n - (0.04 if step < 0 else 0.01 if step else 0.0) for step, total in self._fit.items()}
+            best = max(gain, key=gain.get)
+            if best:
+                self.rad += best
+            else:
+                self._size_settled = True
+            self._reset_fit()
 
-        Returns:
-          (visible_dets, occluded_dets, state_by_champ)
-        """
+    def _covered_spot(self, tr: ChampionTrack, found: list[dict], t_sec: float, sz: int) -> tuple[float, float] | None:
+        """The nearest place this champion could be where the icons found this frame hide it, if there is one."""
+        rad = self.rad
+        reach = min(self.max_speed * sz * (t_sec - tr.last_direct_t), 2.0 * rad) + 2.0
+        near = [d for d in found if math.hypot(d["cx"] - tr.cx, d["cy"] - tr.cy) <= rad + reach]
+        if not near:
+            return None
+        yy, xx = np.mgrid[-rad : rad + 1, -rad : rad + 1]
+        inside = xx**2 + yy**2 <= rad**2
+        px, py = xx[inside], yy[inside]
+        spots = [(tr.cx, tr.cy)]
+        for d in near + [{"cx": np.mean([d["cx"] for d in near]), "cy": np.mean([d["cy"] for d in near])}]:
+            ddx, ddy = d["cx"] - tr.cx, d["cy"] - tr.cy
+            dist = math.hypot(ddx, ddy)
+            for f in (0.5, 1.0):
+                go = min(dist * f, reach)
+                if dist > 0:
+                    spots.append((tr.cx + ddx / dist * go, tr.cy + ddy / dist * go))
+        spots.sort(key=lambda p: math.hypot(p[0] - tr.cx, p[1] - tr.cy))
+        for x, y in spots:
+            hidden = np.zeros(len(px), bool)
+            for d in near:
+                hidden |= (px + x - d["cx"]) ** 2 + (py + y - d["cy"]) ** 2 <= (rad + 0.5) ** 2
+            if hidden.mean() >= COVERED:
+                return x, y
+        return None
+
+    def detect_and_track(self, mm_bgr: np.ndarray, t_sec: float) -> tuple[list[dict], list[dict], dict[str, str]]:
+        """`(visible, occluded, state of every champion on the roster)`."""
         sz = mm_bgr.shape[0]
-        spatial_dets: list[dict] = []
-        remaining = set(self.roster.keys())
+        if self.map_bgr is not None and (self._map is None or len(self._map) != sz):
+            self._map = soften(cv2.resize(self.map_bgr, (sz, sz), interpolation=cv2.INTER_AREA).astype(np.float32))
+        # A full roster is still checked now and then, for the next game.
+        discover = self.frame % (2 if len(self.tracks) < ROSTER_SIZE else 20) == 0
+        if self._blank_frames >= 5:
+            self.rad = max(7, self.base_rad + (0, 1, -1, 2, -2)[self._blank_frames % 5])
+        found = self.detect(mm_bgr, t_sec, discover)
+        self._blank_frames = 0 if found else self._blank_frames + 1
+        if self.frame % 5 == 0 or not self._size_settled:
+            self._fit_radius(soften(mm_bgr.astype(np.float32)), found)
+        self.frame += 1
 
-        # Merge any externally matched detections (e.g., 173-champ discovery pass)
-        if extra_detections:
-            for d in extra_detections:
-                cname = d["champion"]
-                if cname in remaining:
-                    spatial_dets.append({
-                        "champion": cname,
-                        "champion_id": d["champion_id"],
-                        "team": d["team"],
-                        "cx": int(d["cx"]),
-                        "cy": int(d["cy"]),
-                        "rad": int(d.get("rad", self.rad)),
-                        "score": float(d["score"]),
-                        "vis_frac": 1.0,
-                        "source": d.get("source", "discovery"),
-                    })
-                    remaining.remove(cname)
+        self._count_votes(found, t_sec)
+        found = [d for d in found if d["champion"] in self.tracks]
+        for d in found:
+            tr = self.tracks[d["champion"]]
+            if d["ring_team"]:
+                tr.team_votes[d["ring_team"]] += 1
+                tr.team = tr.team_votes.most_common(1)[0][0]
+            d["team"] = tr.team
+            dt = t_sec - tr.last_t
+            if tr.state == "VISIBLE" and 0.001 < dt < 0.5:
+                tr.vx = 0.65 * tr.vx + 0.35 * (d["cx"] - tr.cx) / dt
+                tr.vy = 0.65 * tr.vy + 0.35 * (d["cy"] - tr.cy) / dt
+                speed, limit = math.hypot(tr.vx, tr.vy), self.max_speed * sz
+                if speed > limit:
+                    tr.vx, tr.vy = tr.vx * limit / speed, tr.vy * limit / speed
+            else:
+                tr.vx = tr.vy = 0.0
+            tr.state, tr.cx, tr.cy = "VISIBLE", float(d["cx"]), float(d["cy"])
+            tr.last_t = tr.last_direct_t = t_sec
+            tr.last_score = d["score"]
 
-        if remaining:
-            team_masks, blobs = find_ring_blobs(mm_bgr, self.rad)
-            self_broad = extract_self_broad_ring_mask(mm_bgr, team_masks["SELF"])
+        seen = {d["champion"] for d in found}
+        occluded: list[dict] = []
+        for name, tr in self.tracks.items():
+            # One bad frame shouldn't lose a stacked champion for good.
+            if name in seen or (tr.state == "MISSING" and t_sec - tr.last_t > 0.5):
+                continue
+            spot = self._covered_spot(tr, found, t_sec, sz) if t_sec - tr.last_direct_t <= self.max_occluded_sec else None
+            if spot is None:
+                tr.state = "MISSING"
+                continue
+            tr.state, (tr.cx, tr.cy), tr.last_t = "OCCLUDED", spot, t_sec
+            tr.vx = tr.vy = 0.0
+            occluded.append({
+                "champion": name, "champion_id": tr.champion_id, "team": tr.team,
+                "cx": int(round(tr.cx)), "cy": int(round(tr.cy)), "rad": self.rad,
+                "score": tr.last_score, "vis_frac": 0.0, "source": "occluded",
+            })
+        return found, occluded, {n: tr.state for n, tr in self.tracks.items()}
 
-            # Step 1: Fast per-team single-icon path (separates adjacent opposing laners cleanly!)
-            for team, cx, cy, _er in find_per_team_single_blobs(team_masks, self.rad):
-                cands = [c for c in remaining if self.roster[c].team == team]
-                if not cands:
+    def _count_votes(self, found: list[dict], t_sec: float) -> None:
+        for d in found:
+            if d["known"]:
+                continue
+            name = d["champion"]
+            vote = self.votes.get(name)
+            if vote is None or t_sec - vote[0] > 30.0:
+                vote = self.votes[name] = [t_sec, Counter()]
+            vote[0] = t_sec
+            vote[1][d["ring_team"] or d["team"]] += 1
+            if sum(vote[1].values()) < VOTES_TO_JOIN:
+                continue
+            if len(self.tracks) >= ROSTER_SIZE:
+                stale = min(self.tracks.values(), key=lambda tr: tr.last_direct_t)
+                if t_sec - stale.last_direct_t < 60.0:
                     continue
-                hit = self._fast_match_single(mm_bgr, cx, cy, cands, t_sec)
-                if hit is not None:
-                    cname, sc, bx, by = hit
-                    ent = self.roster[cname]
-                    spatial_dets.append({
-                        "champion": cname,
-                        "champion_id": ent.champion_id,
-                        "team": ent.team,
-                        "cx": bx,
-                        "cy": by,
-                        "rad": self.rad,
-                        "score": round(sc, 3),
-                        "vis_frac": 1.0,
-                        "source": "single",
-                    })
-                    remaining.remove(cname)
-
-            # Step 2: Cluster-only Masked Z-Order Peeling for any remaining unpeeled / stacked blobs!
-            if remaining:
-                pad = self.rad + 4
-                # Mask out already-matched single icons from team_masks so we skip already-solved blobs!
-                unsolved_masks = {tm: arr.copy() for tm, arr in team_masks.items()}
-                for sd in spatial_dets:
-                    for arr in unsolved_masks.values():
-                        cv2.circle(arr, (sd["cx"], sd["cy"]), self.rad, 0.0, -1)
-
-                for x, y, bw, bh, present in blobs:
-                    if not remaining:
-                        break
-                    # Skip blob if all its colored ring pixels were already explained by Step 1 single icons
-                    rem_present = {
-                        tm for tm in present
-                        if float(unsolved_masks[tm][y : y + bh, x : x + bw].sum()) >= 12.0
-                        and any(self.roster[c].team == tm for c in remaining)
-                    }
-                    if not rem_present:
-                        continue
-                    x0, y0 = max(0, x - pad), max(0, y - pad)
-                    x1, y1 = min(sz, x + bw + pad), min(sz, y + bh + pad)
-                    if (x1 - x0) < self.T_sz or (y1 - y0) < self.T_sz:
-                        continue
-                    already = [(sd["cx"], sd["cy"], int(sd["rad"])) for sd in spatial_dets]
-                    peeled = self._peel_cluster_roi(
-                        mm_bgr, team_masks, self_broad, (x0, y0, x1, y1), present, remaining, t_sec,
-                        already_peeled=already,
-                    )
-                    spatial_dets.extend(peeled)
-
-        # Step 3: Strict Collision-Gated `VISIBLE` | `OCCLUDED` | `MISSING` State Machine
-        seen_now = {d["champion"]: d for d in spatial_dets}
-        prev_snap = {
-            c: (tr.state, tr.cx, tr.cy, tr.vx, tr.vy, tr.last_t, tr.last_direct_t)
-            for c, tr in self.tracks.items()
-        }
-
-        for cname, d in seen_now.items():
-            tr = self.tracks[cname]
-            p_state, p_cx, p_cy, p_vx, p_vy, p_lt, _p_ldt = prev_snap[cname]
-            if p_state == "VISIBLE" and 0.001 < (t_sec - p_lt) < 0.5:
-                dt = t_sec - p_lt
-                vx = 0.65 * p_vx + 0.35 * ((d["cx"] - p_cx) / dt)
-                vy = 0.65 * p_vy + 0.35 * ((d["cy"] - p_cy) / dt)
-                spd = math.hypot(vx, vy)
-                if spd > self.max_speed_px_s:
-                    scale = self.max_speed_px_s / spd
-                    vx *= scale
-                    vy *= scale
-            else:
-                vx, vy = 0.0, 0.0
-            tr.state = "VISIBLE"
-            tr.cx = float(d["cx"])
-            tr.cy = float(d["cy"])
-            tr.vx = vx
-            tr.vy = vy
-            tr.last_t = t_sec
-            tr.last_direct_t = t_sec
-            tr.last_score = float(d["score"])
-
-        occluded_dets: list[dict] = []
-        for cname, tr in self.tracks.items():
-            if cname in seen_now:
-                continue
-            if tr.state == "MISSING":
-                continue
-
-            age = t_sec - tr.last_direct_t
-            if age > self.max_occluded_sec:
-                tr.state = "MISSING"
-                continue
-
-            dt = max(0.0, t_sec - tr.last_t)
-            pred_x = tr.cx + tr.vx * dt * 0.35
-            pred_y = tr.cy + tr.vy * dt * 0.35
-
-            # Strict collision gate: require a directly-observed visible champion overlapping the predicted spot
-            occluders = [
-                (math.hypot(pred_x - vd["cx"], pred_y - vd["cy"]), vd)
-                for vd in spatial_dets
-                if vd["champion"] != cname
-            ]
-            occluders.sort(key=lambda x: x[0])
-
-            gate_dist = (self.rad * 1.75) if tr.state == "VISIBLE" else (self.rad * 1.65)
-            if occluders and occluders[0][0] <= gate_dist:
-                near_cluster = [vd for dist, vd in occluders if dist <= self.rad * 2.2]
-                ccx = float(np.mean([vd["cx"] for vd in near_cluster]))
-                ccy = float(np.mean([vd["cy"] for vd in near_cluster]))
-                nx = float(np.clip(0.80 * pred_x + 0.20 * ccx, 0, sz - 1))
-                ny = float(np.clip(0.80 * pred_y + 0.20 * ccy, 0, sz - 1))
-                tr.state = "OCCLUDED"
-                tr.cx = nx
-                tr.cy = ny
-                tr.last_t = t_sec
-                tr.vx *= 0.75
-                tr.vy *= 0.75
-                ent = self.roster[cname]
-                occluded_dets.append({
-                    "champion": cname,
-                    "champion_id": ent.champion_id,
-                    "team": ent.team,
-                    "cx": int(round(nx)),
-                    "cy": int(round(ny)),
-                    "rad": self.rad,
-                    "score": round(tr.last_score, 3),
-                    "vis_frac": 0.0,
-                    "source": "occluded",
-                })
-            else:
-                tr.state = "MISSING"
-
-        state_snap = {c: tr.state for c, tr in self.tracks.items()}
-        return spatial_dets, occluded_dets, state_snap
+                self.unregister_champion(stale.name)
+            self.register_champion(name, d["champion_id"], vote[1].most_common(1)[0][0], known=False)
+            self.tracks[name].team_votes.update(vote[1])
+            del self.votes[name]
