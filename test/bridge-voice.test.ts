@@ -30,12 +30,12 @@ import {
 import { resolveUserThreadByName } from "../dist/voice/voice-coordinator.js";
 import type { CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
-  CopilotBridge,
   type BridgeVoiceController,
   type BridgeVoiceGateway,
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { createTestBridge } from "./fake-copilot.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -365,10 +365,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       }),
     };
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -389,10 +388,12 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       client: fakeClient,
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
-      cliRunner: async (req) => {
+      copilot: async (req) => {
+        if (req.prompt.includes("Silent voice session warm-up")) return "OK";
+        assert.equal(req.workerKey, `voice:${USER_ID}`);
         promptCount += 1;
-        assert.match(req.args.join(" "), /Spoken aloud in voice channel/);
-        return { stdout: "All GPUs are cool and ready!", stderr: "", exitCode: 0, timedOut: false };
+        assert.match(req.prompt, /\[Voice from Owner;/);
+        return "All GPUs are cool and ready!";
       },
     });
 
@@ -563,10 +564,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       }),
     };
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -752,10 +752,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -778,10 +777,10 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
       voiceAcpClientFactory: () => fakeFastAcp,
-      cliRunner: async (req) => {
-        mainPrompts.push(req.args.join(" "));
+      copilot: async (req) => {
+        mainPrompts.push(req.prompt);
         await new Promise((r) => setTimeout(r, 25));
-        return { stdout: "Done! Render pipeline refactored and all tests pass.", stderr: "", exitCode: 0, timedOut: false };
+        return "Done! Render pipeline refactored and all tests pass.";
       },
     });
 
@@ -895,10 +894,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -922,9 +920,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
       voiceAcpClientFactory: () => fakeFastAcp,
-      cliRunner: async (req) => {
-        mainPrompts.push(req.args.join(" "));
-        return { stdout: "ran", stderr: "", exitCode: 0, timedOut: false };
+      copilot: async (req) => {
+        mainPrompts.push(req.prompt);
+        return "ran";
       },
     });
     // Main chat's worker no longer lists the configured model.
@@ -1106,10 +1104,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -1385,10 +1382,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         channelIds: [TEXT_CHANNEL_ID],
         mentionsOnly: true,
@@ -1414,19 +1410,10 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
       voiceAcpClientFactory: () => fakeFastAcp,
-      cliRunner: async (req) => {
-        const sidIdx = req.args.indexOf("--session-id");
-        receivedPrompts.push({
-          session: sidIdx >= 0 ? (req.args[sidIdx + 1] ?? "") : "",
-          prompt: req.args.join(" "),
-        });
+      copilot: async (req) => {
+        receivedPrompts.push({ session: req.sessionId, prompt: req.prompt });
         await new Promise((r) => setTimeout(r, 25));
-        return {
-          stdout: "Found it! ElvenReader aborted due to an overlapping stream.",
-          stderr: "",
-          exitCode: 0,
-          timedOut: false,
-        };
+        return "Found it! ElvenReader aborted due to an overlapping stream.";
       },
     });
 
@@ -1620,10 +1607,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -1851,10 +1837,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -1872,10 +1857,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         voiceWakeWordEnabled: false,
       },
       client: fakeClient,
-      cliRunner: async (req) => {
-        const pIdx = req.args.indexOf("-p");
-        mainPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
-        return { stdout: "Latency is 3 seconds, Goshujin-sama.", stderr: "", exitCode: 0, timedOut: false };
+      copilot: async (req) => {
+        mainPrompts.push(req.prompt);
+        return "Latency is 3 seconds, Goshujin-sama.";
       },
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
@@ -2062,10 +2046,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
     } as unknown as CopilotAcpClient;
 
     let runIdx = 0;
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -2083,10 +2066,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
         voiceWakeWordEnabled: false,
       },
       client: fakeClient,
-      cliRunner: async (req) => {
+      copilot: async (req) => {
         const myIdx = ++runIdx;
-        const pIdx = req.args.indexOf("-p");
-        mainPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
+        mainPrompts.push(req.prompt);
         if (myIdx === 1) {
           firstStarted();
           await new Promise<void>((resolve) => {
@@ -2096,9 +2078,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
             });
             setTimeout(resolve, 5_000);
           });
-          return { stdout: "", stderr: "", exitCode: 1, timedOut: false, cancelled: true };
+          return "";
         }
-        return { stdout: "GPUs are at 38C, Goshujin-sama.", stderr: "", exitCode: 0, timedOut: false };
+        return "GPUs are at 38C, Goshujin-sama.";
       },
       voiceManager: fakeVoiceManager,
       voiceGateway: fakeVoiceGateway,
@@ -2244,10 +2226,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],
@@ -2292,10 +2273,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
       // (so affirmative follow-ups like "Oh yes." know what main just asked!)
       const followUpPrompts: string[] = [];
       let mainCount = 0;
-      const bridge2 = new CopilotBridge({
+      const bridge2 = await createTestBridge({
         config: {
           enabled: true,
-          mode: "cli",
           allowedUserIds: [USER_ID],
           userRoles: { [USER_ID]: "admin" },
           channelIds: [TEXT_CHANNEL_ID],
@@ -2313,14 +2293,9 @@ describe("bridge-voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", ()
           voiceWakeWordEnabled: false,
         },
         client: fakeClient,
-        cliRunner: async () => {
+        copilot: async () => {
           mainCount += 1;
-          return {
-            stdout: "Want me to wire both cold-start speedups in?",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          };
+          return "Want me to wire both cold-start speedups in?";
         },
         voiceManager: fakeVoiceManager,
         voiceGateway: fakeVoiceGateway,

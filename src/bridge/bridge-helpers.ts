@@ -1,13 +1,9 @@
 import type { ChatTokens } from "../access/chat-tokens.js";
-import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
 import type { AcpClientLike, AcpScheduledContext } from "../acp/acp-daemon-protocol.js";
 import type { TurnProgressTracker } from "./bridge-format.js";
-import {
-  appendCopilotPolicyAndModelArgs,
-  type RolePermissionProfile,
-} from "./bridge-roles.js";
+import type { RolePermissionProfile } from "./bridge-roles.js";
 import type { TablePngRenderer } from "./bridge-tables.js";
 import type {
   DiscordVoiceManager,
@@ -19,20 +15,15 @@ import type { VisionRelayManager } from "../voice/vision-relay.js";
 import type {
   ContextTier,
   CopilotBridgeConfig,
-  CopilotBridgeMode,
   ReasoningEffort,
   UserRole,
 } from "../config.js";
-import type {
-  AcpImageAttachment,
-  CopilotAcpRestrictionOptions,
-} from "../acp/copilot-acp.js";
+import type { AcpImageAttachment } from "../acp/copilot-acp.js";
 import type { DiscordClient } from "../discord/discord.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
 import type { JobManagerDeps } from "../jobs/job-manager.js";
 
-export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 export const DEFAULT_TYPING_INTERVAL_MS = 8_000;
 export const MAX_ACP_IMAGES_PER_PROMPT = 4;
 export const MAX_ACP_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB per Discord image attachment
@@ -143,13 +134,9 @@ export interface CopilotBridgeUserStatus {
 
 export interface CopilotBridgeStatus {
   enabled: boolean;
-  mode: CopilotBridgeMode;
   /** Copilot's current model list as seen by the running workers (empty when unknown). */
   available_models?: string[];
-  acp_daemon: {
-    enabled: boolean;
-    url: string | null;
-  };
+  acp_daemon: { url: string };
   acp_connected: boolean;
   acp_pid: number | null;
   session_id: string | null;
@@ -168,27 +155,12 @@ export interface CopilotBridgeStatus {
   background_jobs?: { waiting_requests: number; running_jobs: number };
 }
 
-export interface CopilotCliRunRequest {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
+/** One prompt outside any chat. */
+export interface OneOffRequest {
+  prompt: string;
+  model: string;
   timeoutMs: number;
-  signal?: AbortSignal;
-  /** Optional text to pipe to child stdin (used to bypass Windows 32 KB command-line limits). */
-  stdinText?: string;
-  /** When true (or when a `-p <prompt>` arg is >= 4,000 chars), strips `-p <prompt>` and pipes it via stdin. */
-  preferStdin?: boolean;
 }
-
-export interface CopilotCliRunResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
-}
-
-export type CopilotCliRunner = (req: CopilotCliRunRequest) => Promise<CopilotCliRunResult>;
 
 export interface CopilotBridgeDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
@@ -252,9 +224,6 @@ export interface CopilotBridgeOptions {
   config: CopilotBridgeConfig;
   client: CopilotBridgeDiscordClient;
   tokenProvider?: () => string | undefined;
-  cliRunner?: CopilotCliRunner;
-  acpClient?: AcpClientLike;
-  acpClientFactory?: (userId: string, permissions: RolePermissionProfile) => AcpClientLike;
   voiceAcpClientFactory?: (
     userId: string,
     model: string,
@@ -562,157 +531,6 @@ export function formatFairNukeTranscript(
 
   selected.sort((a, b) => a.index - b.index);
   return selected.map((i) => i.line).join("\n");
-}
-
-export function buildCopilotCliArgs(
-  options: {
-    sessionId: string;
-    prompt: string;
-    model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
-    contextTier?: ContextTier | null;
-    allowAll?: boolean;
-    allowAllTools: boolean;
-  } & CopilotAcpRestrictionOptions,
-): string[] {
-  const args = [
-    "--session-id",
-    options.sessionId,
-    "-s",
-    "--no-color",
-    "--no-ask-user",
-    "--autopilot",
-    "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
-  ];
-  appendCopilotPolicyAndModelArgs(args, options);
-  args.push("-p", options.prompt);
-  return args;
-}
-
-const STDIN_PROMPT_THRESHOLD_CHARS = 4_000;
-
-export function spawnCopilotCli(req: CopilotCliRunRequest): Promise<CopilotCliRunResult> {
-  return new Promise((resolve, reject) => {
-    let spawnArgs = req.args;
-    let stdinPayload = req.stdinText;
-    if (stdinPayload === undefined) {
-      const pIdx = req.args.indexOf("-p");
-      if (pIdx >= 0 && pIdx + 1 < req.args.length) {
-        const promptArg = req.args[pIdx + 1];
-        if (req.preferStdin || promptArg.length >= STDIN_PROMPT_THRESHOLD_CHARS) {
-          stdinPayload = promptArg;
-          spawnArgs = [...req.args.slice(0, pIdx), ...req.args.slice(pIdx + 2)];
-        }
-      }
-    }
-
-    let child: ChildProcess;
-    try {
-      child = spawn(req.command, spawnArgs, {
-        cwd: req.cwd,
-        env: req.env,
-        shell: false,
-        windowsHide: true,
-        stdio: [stdinPayload !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    if (stdinPayload !== undefined && child.stdin) {
-      child.stdin.on("error", () => {
-        // Ignore EPIPE if the child exits early
-      });
-      child.stdin.end(stdinPayload, "utf8");
-    }
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let timedOut = false;
-    let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const killChild = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
-      }, 3_000);
-    };
-
-    const timeoutTimer =
-      req.timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killChild();
-          }, req.timeoutMs)
-        : null;
-
-    const onAbort = () => {
-      killChild();
-    };
-    if (req.signal) {
-      if (req.signal.aborted) {
-        onAbort();
-      } else {
-        req.signal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-
-    const cleanup = () => {
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
-      }
-      if (killTimer !== null) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      req.signal?.removeEventListener("abort", onAbort);
-    };
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdoutBytes < MAX_OUTPUT_BYTES) {
-        stdoutChunks.push(chunk);
-        stdoutBytes += chunk.length;
-      }
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes < MAX_OUTPUT_BYTES) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
-    });
-
-    child.once("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    });
-
-    child.once("close", (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
-        exitCode: code,
-        timedOut,
-      });
-    });
-  });
 }
 
 export function isVideoBannerFilename(filename: string): boolean {

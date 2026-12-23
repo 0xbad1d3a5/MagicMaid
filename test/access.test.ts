@@ -9,9 +9,10 @@ import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { LOCAL_ROUTES, refuseRoute, type ApiCaller } from "../dist/access/local-api.js";
 import { LolTracker } from "../dist/lol-tracker.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
-import { CopilotBridge, type CopilotBridgeDiscordClient, type CopilotCliRunRequest } from "../dist/bridge/copilot-bridge.js";
+import { type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
+import { createTestBridge, type FakePrompt } from "./fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN = "111111111111111111";
@@ -308,21 +309,20 @@ describe("Permissions in the bridge", () => {
         throw new Error("stop here");
       },
     } as unknown as CopilotBridgeDiscordClient;
-    const runs: Array<{ prompt: string; model?: string; aborted: boolean }> = [];
-    const bridge = new CopilotBridge({
+    const runs: Array<{ prompt: string; model: string | null; aborted: boolean }> = [];
+    const bridge = await createTestBridge({
       client,
-      cliRunner: async (req: CopilotCliRunRequest) => {
-        const run = { prompt: req.args[req.args.indexOf("-p") + 1], model: req.args[req.args.indexOf("--model") + 1], aborted: false };
+      copilot: async (req: FakePrompt) => {
+        const run = { prompt: req.prompt, model: req.model, aborted: false };
         runs.push(run);
         if (run.prompt.includes("HOLD")) {
           await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
           run.aborted = true;
         }
-        return { stdout: "done", stderr: "", exitCode: 0, timedOut: false };
+        return "done";
       },
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [ADMIN, USER],
         userRoles: { [ADMIN]: "admin", [USER]: "user" },
         sandboxMode: "none",
@@ -466,12 +466,13 @@ describe("Permissions in the bridge", () => {
       t.say(USER, "HOLD thread", { channel_id: THREAD_ID });
       t.say(ADMIN, "HOLD admin");
       await t.until(() => t.runs.length === 3);
-      assert.deepEqual(t.runs.map((r) => r.model), ["other-model", "default-model", "default-model"], "threads keep their own model");
+      const runs = ["HOLD main", "HOLD thread", "HOLD admin"].map((text) => t.runs.find((r) => r.prompt.includes(text))!);
+      assert.deepEqual(runs.map((r) => r.model), ["other-model", "default-model", "default-model"], "threads keep their own model");
 
       assert.match((await t.ask(USER, `!stop user <@${ADMIN}>`)).content, /^⛔/);
       assert.match((await t.ask(ADMIN, `!stop user <@${USER}>`)).content, /Stopped 2 replies/);
       await t.until(() => t.runs.filter((r) => r.aborted).length === 2);
-      assert.deepEqual(t.runs.map((r) => r.aborted), [true, true, false]);
+      assert.deepEqual(runs.map((r) => r.aborted), [true, true, false]);
       assert.match((await t.ask(ADMIN, "!stop user <@777777777777777777>")).content, /isn't set up in Teto/);
     } finally {
       t.cleanup();

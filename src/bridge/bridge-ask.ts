@@ -176,7 +176,7 @@ export function buildSideQuestionPrompt(
   return parts.join("\n\n");
 }
 
-/** A tool-free Copilot process in the manager that answers one `!ask`. */
+/** A tool-free Copilot process that answers one prompt, such as an `!ask`. */
 export function buildSideQuestionWorkerSpec(options: {
   invocation: { command: string; prefixArgs: string[] };
   cwd: string;
@@ -207,43 +207,4 @@ export function buildSideQuestionWorkerSpec(options: {
     initialContextTier: "default",
     logLabel: options.logLabel,
   };
-}
-
-export function buildSideQuestionCliArgs(options: {
-  prompt: string;
-  model?: string | null;
-  reasoningEffort?: ReasoningEffort | null;
-  disableMcpServers?: readonly string[];
-  denyTools?: readonly string[];
-}): string[] {
-  const args: string[] = [
-    "-p",
-    options.prompt,
-    "--silent",
-    "--no-auto-update",
-    "--available-tools=",
-    "--disallow-temp-dir",
-    "--no-custom-instructions",
-    "--disable-builtin-mcps",
-  ];
-  for (const server of options.disableMcpServers ?? []) {
-    const name = server.trim();
-    if (name) {
-      args.push("--disable-mcp-server", name);
-    }
-  }
-  const denyTools = (options.denyTools ?? DEFAULT_USER_DENY_TOOLS)
-    .map((t) => t.trim())
-    .filter(Boolean);
-  if (denyTools.length > 0) {
-    args.push("--deny-tool", ...denyTools);
-  }
-  if (options.model?.trim()) {
-    args.push("--model", options.model.trim());
-  }
-  if (options.reasoningEffort) {
-    args.push("--reasoning-effort", options.reasoningEffort);
-  }
-  args.push("--context", "default");
-  return args;
 }

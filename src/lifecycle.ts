@@ -328,7 +328,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
   installCrashLog("main Teto");
   // Loading the settings before saying "ready" keeps a broken update from replacing a working Teto.
   const config = loadConfig();
-  const usesManager = config.copilotBridge.enabled && config.copilotBridge.mode === "acp";
+  const usesManager = config.copilotBridge.enabled;
   if (usesManager) await import("./acp-daemon.js");
   const handover = await receiveFromParent<Handover>(true);
   if (handover) process.disconnect();

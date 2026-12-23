@@ -13,7 +13,7 @@ import { loadConfig, redactToken, type DiscordMcpConfig } from "./config.js";
 import { getDependencyStatus } from "./dependencies.js";
 import { watchDowntime } from "./downtime.js";
 import { getProjectRoot } from "./paths.js";
-import { CopilotBridge, type CopilotCliRunner } from "./bridge/copilot-bridge.js";
+import { CopilotBridge } from "./bridge/copilot-bridge.js";
 import type { HeldQueues } from "./bridge/bridge-helpers.js";
 import { DiscordClient } from "./discord/discord.js";
 import { EventRingBuffer } from "./discord/events.js";
@@ -42,7 +42,6 @@ export interface StartHttpServerOptions {
   gateway?: DiscordGateway;
   copilotBridge?: CopilotBridge;
   scheduler?: Scheduler;
-  cliRunner?: CopilotCliRunner;
   webSocketFactory?: WebSocketFactory;
   onLog?: (message: string) => void;
   /** Set when this is the real main Teto; without it there is no manager and no restarting. */
@@ -61,7 +60,7 @@ export interface RunningDiscordHttpServer {
   copilotBridge: CopilotBridge;
   scheduler: Scheduler;
   getActiveSessionCount: () => number;
-  close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
+  close: () => Promise<void>;
 }
 
 function defaultLog(message: string): void {
@@ -153,7 +152,6 @@ export async function startDiscordHttpServer(
       client,
       tokenProvider,
       tokens: services?.tokens,
-      cliRunner: options.cliRunner,
       onLog: log,
     });
 
@@ -1004,7 +1002,7 @@ export async function startDiscordHttpServer(
       log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);
     });
 
-  const close = async (closeOptions: { drainTimeoutMs?: number } = {}): Promise<void> => {
+  const close = async (): Promise<void> => {
     if (closed) {
       return;
     }
@@ -1030,7 +1028,7 @@ export async function startDiscordHttpServer(
     await visionRelay?.close({ preserveSession: true }).catch(() => {});
     voiceManager.dispose();
     gateway.stop();
-    await copilotBridge.gracefulStop({ drainTimeoutMs: closeOptions.drainTimeoutMs ?? 0 });
+    await copilotBridge.gracefulStop();
     eventStore.dispose();
 
     await new Promise<void>((resolve) => {
@@ -1090,7 +1088,7 @@ if (isExecutedDirectly()) {
         }
         await running.copilotBridge.announceRestart(news);
       },
-      close: () => running.close({ drainTimeoutMs: 0 }),
+      close: () => running.close(),
     };
   }).catch((err) => crash("main Teto", `Couldn't start: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`));
 }

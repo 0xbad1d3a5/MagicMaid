@@ -5,10 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig, DiscordMcpConfig } from "../dist/config.js";
 import {
-  CopilotBridge,
   type CopilotBridgeDiscordClient,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { startDiscordHttpServer } from "../dist/http.js";
@@ -24,6 +21,7 @@ import {
   SchedulerValidationError,
   type ScheduledTask,
 } from "../dist/scheduler/scheduler.js";
+import { createTestBridge, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN_ID = "111111111111111111";
@@ -68,7 +66,7 @@ function makeTempDir(prefix: string): string {
 function createBridgeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}): CopilotBridgeConfig {
   return {
     enabled: true,
-    mode: "cli",
+    acpDaemonUrl: "http://127.0.0.1:9",
     allowedUserIds: [ADMIN_ID, USER_ID],
     userRoles: { [ADMIN_ID]: "admin", [USER_ID]: "user" },
     channelIds: [CHANNEL_ID],
@@ -650,10 +648,10 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       },
     };
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: createBridgeConfig(tmpDir),
       client: fakeClient,
-      cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+      copilot: async () => ("ok"),
     });
 
     const scheduler = new Scheduler({
@@ -817,25 +815,24 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
     };
 
     let runIdx = 0;
-    const cliRunner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+    const cliRunner = async (req: FakePrompt): Promise<FakeAnswer> => {
       const idx = ++runIdx;
-      const pIdx = req.args.indexOf("-p");
-      seenPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
+      seenPrompts.push(req.prompt);
       if (idx === 1) {
         req.signal?.addEventListener("abort", () => {
           abortedFirst = true;
         });
         firstTurnStarted();
         await firstTurnDonePromise;
-        return { stdout: "First manual reply", stderr: "", exitCode: 0, timedOut: false };
+        return "First manual reply";
       }
-      return { stdout: "Scheduled prompt reply", stderr: "", exitCode: 0, timedOut: false };
+      return "Scheduled prompt reply";
     };
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: createBridgeConfig(tmpDir, { interruptOnNewMessage: true }),
       client: fakeClient,
-      cliRunner,
+      copilot: cliRunner,
     });
 
     const scheduler = new Scheduler({
@@ -942,16 +939,15 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       async triggerTyping() {},
     };
 
-    const cliRunner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-      const pIdx = req.args.indexOf("-p");
-      seenPrompts.push(pIdx >= 0 ? req.args[pIdx + 1] : "");
-      return { stdout: "Scheduled!", stderr: "", exitCode: 0, timedOut: false };
+    const cliRunner = async (req: FakePrompt): Promise<FakeAnswer> => {
+      seenPrompts.push(req.prompt);
+      return "Scheduled!";
     };
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false }),
       client: fakeClient,
-      cliRunner,
+      copilot: cliRunner,
     });
     const scheduler = new Scheduler({
       storeFilePath: path.join(tmpDir, "schedules.json"),
@@ -1074,18 +1070,16 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
     let unavailable = false;
     let output = "All services are healthy!";
     const prompts: string[] = [];
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: createBridgeConfig(tmpDir, { interruptOnNewMessage: false, model: "gemini-4-neon", progressIntervalMs: 10 }),
       client: fakeClient,
-      cliRunner: async ({ args }) => {
-        prompts.push(args[args.indexOf("-p") + 1]);
-        const model = args[args.indexOf("--model") + 1];
+      copilot: async ({ prompt, model }) => {
+        prompts.push(prompt);
         if (unavailable) {
-          attempts.push(model);
-          if (model === "auto") throw new Error('Model "auto" is not available.');
-          return { stdout: "", stderr: `Model "${model}" is not available.`, exitCode: 1, timedOut: false };
+          attempts.push(model!);
+          throw new Error(`Model "${model}" is not available.`);
         }
-        return { stdout: output, stderr: "", exitCode: 0, timedOut: false };
+        return output;
       },
     });
 

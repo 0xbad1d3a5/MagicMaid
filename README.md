@@ -196,7 +196,7 @@ No secrets are stored in Task Scheduler arguments — the task runs `scripts\run
 
 The shared HTTP/Gateway server (`dist/http.js`) includes an optional **multi-user Copilot bridge** that lets allowlisted users message the bot in server channels and receive replies from **their own persistent GitHub Copilot session** with role-based permissions.
 
-- **Warm persistent ACP mode (default, `COPILOT_BRIDGE_MODE=acp`):** Runs a dedicated warm `copilot --acp` (Agent Client Protocol) stdio JSON-RPC process per user (admins pre-warm at startup; non-admin users lazily warm on first message), avoiding per-turn cold boot and MCP respawn overhead. Set `COPILOT_BRIDGE_MODE=cli` to fall back to one-shot `copilot -p` spawns.
+- **Warm Copilot processes:** The Copilot manager (`dist/acp-daemon.js`) runs every Copilot process as `copilot --acp` (Agent Client Protocol) and keeps one warm per chat, which avoids a cold start on every message. Admins' start with Teto; other users' start on their first message.
 - **Role-based permissions & Docker/WSL2 sandboxes (`COPILOT_BRIDGE_USER_ROLES`):**
   - `admin`: full host access (`--allow-all` or `--allow-all-tools`) in `COPILOT_BRIDGE_CWD`.
   - `user`: zero host shell/file/MCP tools; connects only to a dedicated `sandbox` MCP server backed by a hardened per-user Linux Docker container (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, `--network=none`, UID 1000, 2 CPU / 2 GB RAM / 256 PIDs, 1 GB `/workspace` quota, bounded tmpfs). Supports both Docker Desktop (`desktop`) and headless WSL2 `discord-sandbox-dockerd.service` (`wsl`, works before Windows logon).
@@ -278,14 +278,14 @@ This governs what people can ask Teto to do. What a user's model can touch is li
 
 ### Custom Instructions
 
-Each user's `!instructions` text becomes part of the real system prompt in their main chat and all their threads (ACP mode only). Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
+Each user's `!instructions` text becomes part of the real system prompt in their main chat and all their threads. Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
 
 - **Content.** Up to 8 KB, as text or one `.md`/`.txt` attachment (which also preserves indentation). Voice, `!ask`, and `!nuke` summaries don't use them.
 - **Permissions.** Users manage only their own; see [Permissions](#permissions). Instructions can't grant tools; those stay limited by the worker's flags.
 - **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current file and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the file are picked up too.
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 
-**Host instructions stay private.** Copilot ignores `--no-custom-instructions` in ACP mode, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
+**Host instructions stay private.** Copilot ignores `--no-custom-instructions` with `--acp`, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
 
 ### Background Jobs
 
@@ -372,7 +372,6 @@ In any Copilot Project or chat, ask Copilot to:
 | `DISCORD_EVENT_BUFFER_SIZE` | No | `500` | Maximum number of guild messages retained in the ring buffer. |
 | `DISCORD_EVENT_STORE_PATH` | No | `.data/events.json` | Path for debounced event buffer persistence (set `none` or empty to disable). |
 | `COPILOT_BRIDGE_ENABLED` | No | `false` | Enable the integrated multi-user Discord → Copilot CLI bridge in HTTP mode. |
-| `COPILOT_BRIDGE_MODE` | No | `acp` | Bridge execution mode: `acp` (warm persistent `copilot --acp` per user) or `cli` (one-shot `copilot -p` per turn). |
 | `COPILOT_BRIDGE_USER_ROLES` | When bridge enabled | *(none)* | Comma-separated `userId:role` pairs (or JSON map) with roles `admin` (full access) or `user` (sandboxed, no local shell/files/host MCP). |
 | `COPILOT_BRIDGE_ADMIN_USER_IDS` | No | *(none)* | Optional comma-separated Discord user IDs granted the `admin` role. |
 | `COPILOT_BRIDGE_ALLOWED_USER_IDS` | When bridge enabled | *(none)* | Comma-separated allowed Discord user IDs (defaults to `user` when roles are configured, or legacy `admin` if no role vars are set). |

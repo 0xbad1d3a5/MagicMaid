@@ -19,12 +19,12 @@ import {
 } from "../dist/voice/bridge-voice.js";
 import type { AcpImageAttachment, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import {
-  CopilotBridge,
   type BridgeVoiceController,
   type BridgeVoiceGateway,
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { createTestBridge } from "./fake-copilot.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -496,10 +496,9 @@ describe("VisionRelayManager & VC vision integration", () => {
       stop: () => {},
     } as unknown as CopilotAcpClient;
 
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: {
         enabled: true,
-        mode: "cli",
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
         channelIds: [TEXT_CHANNEL_ID],

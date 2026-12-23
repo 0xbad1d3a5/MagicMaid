@@ -829,8 +829,6 @@ export class StatusDashboard {
       } else {
         coreLines.push(`🔴 **ACP Daemon:** unreachable (\`${this.acpDaemonUrl}\`)`);
       }
-    } else {
-      coreLines.push(`🟡 **ACP Mode:** in-process (\`${bridge.mode}\`)`);
     }
 
     // 2. Voice Services & 3. GPU Services

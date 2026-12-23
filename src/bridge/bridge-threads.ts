@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { AcpClientLike } from "../acp/acp-daemon-protocol.js";
 import type { CopilotBridgeConfig } from "../config.js";
 import { DiscordApiError } from "../discord/discord.js";
@@ -228,7 +227,7 @@ export class ThreadController {
       guild_id: thread.guildId,
       parent_channel_id: thread.parentId,
       owner_user_id: thread.ownerId,
-      session_id: this.deps.config.mode === "cli" ? randomUUID() : null,
+      session_id: null,
       name: thread.name || "(unnamed thread)",
       type: thread.type === 12 ? 12 : 11,
       ...(thread.autoArchiveDuration ? { auto_archive_duration: thread.autoArchiveDuration } : {}),
@@ -589,7 +588,7 @@ export class ThreadController {
       guild_id: guildId,
       parent_channel_id: parentChannelId,
       owner_user_id: ownerUserId,
-      session_id: this.deps.config.mode === "cli" ? randomUUID() : null,
+      session_id: null,
       name: meta.name?.trim() || "(unnamed thread)",
       type: meta.type === 12 ? 12 : 11,
       ...(meta.autoArchiveDuration ? { auto_archive_duration: meta.autoArchiveDuration } : {}),
@@ -629,7 +628,7 @@ export class ThreadController {
       clearTimeout(tr.idleTimer);
       tr.idleTimer = null;
     }
-    if (this.deps.config.mode === "acp" && !tr.acpClient) {
+    if (!tr.acpClient) {
       tr.acpClient = this.deps.createAcpClientForThread(runtime, threadId);
     }
     return tr;
@@ -687,7 +686,8 @@ export class ThreadController {
     }
   }
 
-  stopAllRuntimes(detachOnly: boolean): void {
+  /** Lets go of every chat. Running replies continue in the manager. */
+  stopAllRuntimes(): void {
     for (const tr of this.runtimes.values()) {
       if (tr.idleTimer) {
         clearTimeout(tr.idleTimer);
@@ -699,10 +699,6 @@ export class ThreadController {
       tr.acpClient = null;
       if (tr.activeTurn) {
         tr.activeTurn.progress.stopTimer();
-        if (!detachOnly) {
-          tr.activeTurn.interrupted = true;
-          tr.activeTurn.abortController.abort();
-        }
         tr.activeTurn = null;
       }
     }

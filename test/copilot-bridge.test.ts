@@ -7,20 +7,16 @@ import type { CopilotBridgeConfig } from "../dist/config.js";
 import type { AcpProgressUpdate, CopilotAcpClient } from "../dist/acp/copilot-acp.js";
 import { extractRecentSessionContext } from "../dist/bridge/bridge-ask.js";
 import {
-  buildCopilotCliArgs,
   buildSanitizedChildEnv,
-  CopilotBridge,
   formatFairNukeTranscript,
   formatProgressMessage,
-  spawnCopilotCli,
   splitDiscordMessage,
   stripBotMention,
   type CopilotBridgeDiscordClient,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
   type NukeSnapshotMessage,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { createTestBridge, until, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";
@@ -151,7 +147,6 @@ function makeEvent(overrides: Partial<DiscordEventRecord> & { id: string }): Dis
 function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}): CopilotBridgeConfig {
   return {
     enabled: true,
-    mode: "cli",
     allowedUserIds: [ALLOWED_USER],
     channelIds: [],
     mentionsOnly: true,
@@ -168,7 +163,7 @@ function makeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConfig> = {}
 }
 
 describe("CopilotBridge helpers", () => {
-  it("strips bot mentions cleanly and builds safe CLI args", () => {
+  it("strips bot mentions cleanly", () => {
     const BOT_ROLE_ID = "555555555555555501";
     const OTHER_ROLE_ID = "555555555555555502";
     assert.equal(stripBotMention(`<@${BOT_ID}>   !status`, BOT_ID), "!status");
@@ -181,53 +176,6 @@ describe("CopilotBridge helpers", () => {
       stripBotMention(`Hey <@&${BOT_ROLE_ID}> check <@&${OTHER_ROLE_ID}>`, BOT_ID, [BOT_ROLE_ID]),
       `Hey check <@&${OTHER_ROLE_ID}>`,
     );
-
-    const argsAll = buildCopilotCliArgs({
-      sessionId: "sess-1",
-      prompt: "hello",
-      allowAllTools: true,
-      model: "gpt-5",
-    });
-    assert.deepEqual(argsAll, [
-      "--session-id",
-      "sess-1",
-      "-s",
-      "--no-color",
-      "--no-ask-user",
-      "--autopilot",
-      "--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN",
-      "--allow-all-tools",
-      "--model",
-      "gpt-5",
-      "-p",
-      "hello",
-    ]);
-
-    const argsDiscordOnly = buildCopilotCliArgs({
-      sessionId: "sess-1",
-      prompt: "hello",
-      allowAll: false,
-      allowAllTools: false,
-    });
-    assert.ok(argsDiscordOnly.includes("--allow-tool"));
-    assert.ok(argsDiscordOnly.includes("discord"));
-    assert.equal(argsDiscordOnly.includes("--allow-all-tools"), false);
-    assert.equal(argsDiscordOnly.includes("--allow-all"), false);
-
-    const argsAllowAll = buildCopilotCliArgs({
-      sessionId: "sess-1",
-      prompt: "hello",
-      model: "claude-sonnet-5",
-      reasoningEffort: "xhigh",
-      contextTier: "long_context",
-      allowAll: true,
-      allowAllTools: true,
-    });
-    assert.ok(argsAllowAll.includes("--allow-all"));
-    assert.equal(argsAllowAll.includes("--allow-all-tools"), false);
-    assert.equal(argsAllowAll.includes("--allow-tool"), false);
-    assert.equal(argsAllowAll[argsAllowAll.indexOf("--reasoning-effort") + 1], "xhigh");
-    assert.equal(argsAllowAll[argsAllowAll.indexOf("--context") + 1], "long_context");
   });
 
   it("strips DISCORD_BOT_TOKEN from child environment case-insensitively", () => {
@@ -262,12 +210,12 @@ describe("CopilotBridge behavior", () => {
     try {
       const { client, calls } = createFakeDiscordClient();
       let cliCalled = false;
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, { allowedUserIds: [] }),
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           cliCalled = true;
-          return { stdout: "nope", stderr: "", exitCode: 0, timedOut: false };
+          return "nope";
         },
       });
 
@@ -292,12 +240,12 @@ describe("CopilotBridge behavior", () => {
     try {
       const { client } = createFakeDiscordClient();
       let cliRuns = 0;
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, { channelIds: [CHANNEL_ID], mentionsOnly: true }),
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           cliRuns += 1;
-          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+          return "ok";
         },
       });
 
@@ -349,35 +297,30 @@ describe("CopilotBridge behavior", () => {
       let maxConcurrentRuns = 0;
       const runOrder: string[] = [];
 
-      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
+      const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
         activeRuns += 1;
         maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
-        const sessionIdx = req.args.indexOf("--session-id");
-        observedSessionIds.push(req.args[sessionIdx + 1]);
-        assert.equal(req.env.DISCORD_BOT_TOKEN, undefined);
+        observedSessionIds.push(req.sessionId);
+        assert.equal(req.spec.env.DISCORD_BOT_TOKEN, undefined);
 
-        const prompt = req.args[req.args.indexOf("-p") + 1];
+        const prompt = req.prompt;
         const tag = prompt.includes("first") ? "first" : "second";
         runOrder.push(`start:${tag}`);
         await new Promise((r) => setTimeout(r, 35));
         runOrder.push(`end:${tag}`);
         activeRuns -= 1;
 
-        return { stdout: `Reply for ${tag}`, stderr: "", exitCode: 0, timedOut: false };
+        return `Reply for ${tag}`;
       };
 
       const config = makeConfig(tmpDir, { interruptOnNewMessage: false });
-      const bridge1 = new CopilotBridge({
+      const bridge1 = await createTestBridge({
         config,
         client,
-        cliRunner: runner,
+        copilot: runner,
         baseEnv: { ...process.env, DISCORD_BOT_TOKEN: SECRET_TOKEN },
         typingIntervalMs: 1000,
       });
-
-      const initialSessionId = bridge1.getStatus().session_id;
-      assert.ok(initialSessionId);
-      assert.equal(readFileSync(config.sessionIdFilePath, "utf8").trim(), initialSessionId);
 
       // Enqueue two concurrent mentions
       bridge1.handleEvent(
@@ -393,6 +336,9 @@ describe("CopilotBridge behavior", () => {
 
       assert.equal(maxConcurrentRuns, 1);
       assert.deepEqual(runOrder, ["start:first", "end:first", "start:second", "end:second"]);
+      const initialSessionId = bridge1.getStatus().session_id;
+      assert.ok(initialSessionId);
+      assert.equal(readFileSync(config.sessionIdFilePath, "utf8").trim(), initialSessionId);
       assert.deepEqual(observedSessionIds, [initialSessionId, initialSessionId]);
       assert.equal(calls.reactions.filter((r) => r.emoji === "👀").length, 0);
       assert.ok(calls.typings.length >= 2);
@@ -405,10 +351,10 @@ describe("CopilotBridge behavior", () => {
       bridge1.stop();
 
       // Re-instantiate bridge -> must reload the exact same persisted session_id
-      const bridge2 = new CopilotBridge({
+      const bridge2 = await createTestBridge({
         config,
         client,
-        cliRunner: runner,
+        copilot: runner,
       });
       assert.equal(bridge2.getStatus().session_id, initialSessionId);
       bridge2.stop();
@@ -423,12 +369,12 @@ describe("CopilotBridge behavior", () => {
       const { client, calls } = createFakeDiscordClient();
       let cliRuns = 0;
       const config = makeConfig(tmpDir);
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config,
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           cliRuns += 1;
-          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+          return "ok";
         },
       });
 
@@ -476,7 +422,7 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-model-cmd-"));
     try {
       const { client, calls } = createFakeDiscordClient();
-      const observedArgs: string[][] = [];
+      const observed: FakePrompt[] = [];
       const config = makeConfig(tmpDir, {
         model: "gpt-5",
         reasoningEffort: "medium",
@@ -484,12 +430,12 @@ describe("CopilotBridge behavior", () => {
         allowAll: true,
       });
 
-      const bridge1 = new CopilotBridge({
+      const bridge1 = await createTestBridge({
         config,
         client,
-        cliRunner: async (req) => {
-          observedArgs.push(req.args);
-          return { stdout: "done", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req) => {
+          observed.push(req);
+          return "done";
         },
       });
 
@@ -540,19 +486,19 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await bridge1.waitForIdle();
-      assert.equal(observedArgs.length, 1);
-      assert.equal(observedArgs[0][observedArgs[0].indexOf("--model") + 1], "claude-opus-5.5");
-      assert.equal(observedArgs[0][observedArgs[0].indexOf("--reasoning-effort") + 1], "xhigh");
-      assert.equal(observedArgs[0][observedArgs[0].indexOf("--context") + 1], "long_context");
-      assert.ok(observedArgs[0].includes("--allow-all"));
+      assert.equal(observed.length, 1);
+      assert.deepEqual(
+        [observed[0].model, observed[0].reasoningEffort, observed[0].contextTier, observed[0].spec.allowAll],
+        ["claude-opus-5.5", "xhigh", "long_context", true],
+      );
 
       bridge1.stop();
 
       // Re-instantiating loads persisted override over env defaults
-      const bridge2 = new CopilotBridge({
+      const bridge2 = await createTestBridge({
         config,
         client,
-        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("ok"),
       });
       assert.equal(bridge2.getStatus().model, "claude-opus-5.5");
       assert.equal(bridge2.getStatus().reasoning_effort, "xhigh");
@@ -581,12 +527,12 @@ describe("CopilotBridge behavior", () => {
     try {
       const { client, calls } = createFakeDiscordClient();
       const observedPrompts: string[] = [];
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
-        cliRunner: async (req) => {
-          observedPrompts.push(req.args[req.args.indexOf("-p") + 1]);
-          return { stdout: "Role mention handled", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req) => {
+          observedPrompts.push(req.prompt);
+          return "Role mention handled";
         },
       });
 
@@ -648,23 +594,18 @@ describe("CopilotBridge behavior", () => {
       assert.ok(longReply.length > 2500);
 
       let mode: "long" | "error" | "timeout" = "long";
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
         tokenProvider: () => SECRET_TOKEN,
-        cliRunner: async () => {
+        copilot: async () => {
           if (mode === "long") {
-            return { stdout: longReply, stderr: "", exitCode: 0, timedOut: false };
+            return longReply;
           }
           if (mode === "error") {
-            return {
-              stdout: "",
-              stderr: `Boom with secret ${SECRET_TOKEN}\nstack trace line 2`,
-              exitCode: 1,
-              timedOut: false,
-            };
+            throw new Error(`Boom with secret ${SECRET_TOKEN}\nstack trace line 2`);
           }
-          return { stdout: "", stderr: "", exitCode: null, timedOut: true };
+          return null;
         },
       });
 
@@ -687,7 +628,7 @@ describe("CopilotBridge behavior", () => {
       assert.ok(calls.reactions.some((r) => r.emoji === "❌"));
       assert.equal(calls.sent.length, 1);
       assert.equal(calls.sent[0].content.includes(SECRET_TOKEN), false);
-      assert.match(calls.sent[0].content, /Copilot CLI failed/i);
+      assert.match(calls.sent[0].content, /Failed to run Copilot: Boom/);
 
       // 3. Timeout -> ❌ reaction + timeout reply
       calls.sent.length = 0;
@@ -705,49 +646,15 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("spawns real Node mock CLI with shell: false preserving metacharacters and stripping DISCORD_BOT_TOKEN", async () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-spawn-"));
-    try {
-      const mockCliPath = path.join(tmpDir, "mock-copilot.mjs");
-      writeFileSync(
-        mockCliPath,
-        [
-          "const idx = process.argv.indexOf('-p');",
-          "const prompt = idx >= 0 ? process.argv[idx + 1] : '';",
-          "const hasToken = Object.keys(process.env).some((k) => k.toUpperCase() === 'DISCORD_BOT_TOKEN');",
-          "process.stdout.write(JSON.stringify({ prompt, hasToken }));",
-        ].join("\n"),
-        "utf8",
-      );
-
-      const trickyPrompt = `Test & | %TEMP% "quotes" 'single'\nLine 2 $HOME`;
-      const result = await spawnCopilotCli({
-        command: process.execPath,
-        args: [mockCliPath, "-p", trickyPrompt],
-        cwd: tmpDir,
-        env: buildSanitizedChildEnv({ ...process.env, DISCORD_BOT_TOKEN: SECRET_TOKEN }),
-        timeoutMs: 10_000,
-      });
-
-      assert.equal(result.exitCode, 0);
-      assert.equal(result.timedOut, false);
-      const parsed = JSON.parse(result.stdout) as { prompt: string; hasToken: boolean };
-      assert.equal(parsed.prompt, trickyPrompt);
-      assert.equal(parsed.hasToken, false);
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
   it("sends a silent Working reply, deletes it on completion, and sends a fresh final reply so Discord pings", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-fast-"));
     try {
       // With progressIntervalMs > 0, sends silent "⏳ Working…", deletes it, and sends a fresh final reply
       const { client, calls } = createFakeDiscordClient();
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, { progressIntervalMs: 10_000 }),
         client,
-        cliRunner: async () => ({ stdout: "Instant answer", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("Instant answer"),
       });
 
       bridge.handleEvent(makeEvent({ id: "600000000000000060" }), BOT_ID);
@@ -767,10 +674,10 @@ describe("CopilotBridge behavior", () => {
 
       // With progressIntervalMs === 0, sends only the final answer directly
       const { client: client2, calls: calls2 } = createFakeDiscordClient();
-      const bridgeDisabled = new CopilotBridge({
+      const bridgeDisabled = await createTestBridge({
         config: makeConfig(tmpDir, { progressIntervalMs: 0 }),
         client: client2,
-        cliRunner: async () => ({ stdout: "Direct answer", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("Direct answer"),
       });
 
       bridgeDisabled.handleEvent(makeEvent({ id: "600000000000000069" }), BOT_ID);
@@ -787,7 +694,7 @@ describe("CopilotBridge behavior", () => {
       const introEmoji = "<a:tea_pour:1580664000000000082>";
       const customEmoji = "<a:hourglass:1580672000000000044>";
       const introLine = "*Right away, Goshujin-sama!* Steeping a fresh cup…";
-      const bridgeCustomEmoji = new CopilotBridge({
+      const bridgeCustomEmoji = await createTestBridge({
         config: makeConfig(tmpDir, {
           progressIntervalMs: 10_000,
           progressEmoji: customEmoji,
@@ -796,9 +703,9 @@ describe("CopilotBridge behavior", () => {
           progressIntroTexts: [introLine],
         }),
         client: client3,
-        cliRunner: async () => {
+        copilot: async () => {
           await new Promise((r) => setTimeout(r, 95));
-          return { stdout: "Custom emoji answer", stderr: "", exitCode: 0, timedOut: false };
+          return "Custom emoji answer";
         },
       });
 
@@ -825,14 +732,14 @@ describe("CopilotBridge behavior", () => {
       // Shuffle-bag cycles through every intro line before repeating, and never repeats back-to-back
       const { client: client4, calls: calls4 } = createFakeDiscordClient();
       const pool = ["Line A", "Line B", "Line C"];
-      const bridgeBag = new CopilotBridge({
+      const bridgeBag = await createTestBridge({
         config: makeConfig(tmpDir, {
           progressIntervalMs: 10_000,
           progressEmoji: customEmoji,
           progressIntroTexts: pool,
         }),
         client: client4,
-        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("ok"),
       });
       for (let i = 0; i < 4; i++) {
         bridgeBag.handleEvent(makeEvent({ id: `60000000000000008${i}` }), BOT_ID);
@@ -860,6 +767,7 @@ describe("CopilotBridge behavior", () => {
         connected: true,
         pid: 4242,
         currentSessionId: "sess-progress-1",
+        getAvailableModels: () => [],
         async ensureReady() {
           return "sess-progress-1";
         },
@@ -885,10 +793,10 @@ describe("CopilotBridge behavior", () => {
         stop() {},
       } as unknown as CopilotAcpClient;
 
-      const bridge = new CopilotBridge({
-        config: makeConfig(tmpDir, { mode: "acp", progressIntervalMs: 45 }),
+      const bridge = await createTestBridge({
+        config: makeConfig(tmpDir, { progressIntervalMs: 45 }),
         client,
-        acpClient: fakeAcp,
+        worker: () => fakeAcp,
       });
 
       bridge.handleEvent(makeEvent({ id: "600000000000000061" }), BOT_ID);
@@ -945,12 +853,12 @@ describe("CopilotBridge behavior", () => {
         (_, i) => `Section ${i}: detailed status line for discord chunking test.`,
       ).join("\n");
 
-      const bridge = new CopilotBridge({
-        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 35 }),
+      const bridge = await createTestBridge({
+        config: makeConfig(tmpDir, { progressIntervalMs: 35 }),
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           await new Promise((r) => setTimeout(r, 95));
-          return { stdout: longReply, stderr: "", exitCode: 0, timedOut: false };
+          return longReply;
         },
       });
 
@@ -987,13 +895,12 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-roles-"));
     try {
       const { client, calls } = createFakeDiscordClient();
-      const recorded: Array<{ userId: string; cwd: string; args: string[]; sessionId: string }> = [];
+      const recorded: Array<{ userId: string; spec: FakePrompt["spec"]; sessionId: string }> = [];
 
       const legacySessionId = "legacy-admin-session-1111";
       writeFileSync(path.join(tmpDir, "copilot-session-id"), `${legacySessionId}\n`, "utf8");
 
       const config = makeConfig(tmpDir, {
-        mode: "cli",
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
         userRoles: {
           [ALLOWED_USER]: "admin",
@@ -1004,15 +911,15 @@ describe("CopilotBridge behavior", () => {
         timeoutMs: 0,
       });
 
-      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-        const sid = req.args[req.args.indexOf("--session-id") + 1];
-        const prompt = req.args[req.args.indexOf("-p") + 1];
+      const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
+        const sid = req.sessionId;
+        const prompt = req.prompt;
         const uid = prompt.includes(OTHER_USER) ? OTHER_USER : ALLOWED_USER;
-        recorded.push({ userId: uid, cwd: req.cwd, args: req.args, sessionId: sid });
-        return { stdout: `ok:${uid}:${sid}`, stderr: "", exitCode: 0, timedOut: false };
+        recorded.push({ userId: uid, spec: req.spec, sessionId: sid });
+        return `ok:${uid}:${sid}`;
       };
 
-      const bridge1 = new CopilotBridge({ config, client, cliRunner: runner });
+      const bridge1 = await createTestBridge({ config, client, copilot: runner });
 
       // Admin inherits legacy session; non-admin gets its own distinct session ID
       const st1 = bridge1.getStatus();
@@ -1022,7 +929,6 @@ describe("CopilotBridge behavior", () => {
       assert.equal(adminStatus.role, "admin");
       assert.equal(adminStatus.session_id, legacySessionId);
       assert.equal(userStatus.role, "user");
-      assert.ok(userStatus.session_id && userStatus.session_id !== legacySessionId);
 
       // Both users send prompts
       bridge1.handleEvent(makeEvent({ id: "600000000000000070", content: `<@${BOT_ID}> hi admin` }), BOT_ID);
@@ -1038,33 +944,25 @@ describe("CopilotBridge behavior", () => {
 
       const adminRun = recorded.find((r) => r.userId === ALLOWED_USER)!;
       const userRun = recorded.find((r) => r.userId === OTHER_USER)!;
+      assert.equal(adminRun.sessionId, legacySessionId);
+      assert.notEqual(userRun.sessionId, legacySessionId);
 
       // Admin gets full permissions and main cwd
-      assert.equal(adminRun.cwd, tmpDir);
-      assert.ok(adminRun.args.includes("--allow-all"));
-      assert.equal(adminRun.args.includes("--deny-tool"), false);
+      assert.equal(adminRun.spec.cwd, tmpDir);
+      assert.equal(adminRun.spec.allowAll, true);
+      assert.deepEqual(adminRun.spec.denyTools, []);
 
       // Restricted user gets isolated sandbox cwd, Docker sandbox MCP allowlist, lockdown flags, and NO allow-all / allow-all-tools / discord allow
-      assert.notEqual(userRun.cwd, tmpDir);
-      assert.ok(userRun.cwd.includes(OTHER_USER));
-      assert.ok(existsSync(userRun.cwd));
-      assert.equal(userRun.args.includes("--allow-all"), false);
-      assert.equal(userRun.args.includes("--allow-all-tools"), false);
-      assert.equal(userRun.args[userRun.args.indexOf("--allow-tool") + 1], "sandbox");
-      assert.ok(userRun.args.includes("--disallow-temp-dir"));
-      assert.ok(userRun.args.includes("--no-custom-instructions"));
-      assert.ok(userRun.args.includes("--disable-builtin-mcps"));
-      assert.ok(userRun.args.includes("--disable-mcp-server"));
-      assert.ok(userRun.args.includes("computer-use"));
-      assert.ok(userRun.args.includes("browser-use"));
-      assert.ok(userRun.args.includes("discord"));
-      assert.ok(userRun.args.includes("--available-tools"));
-      assert.ok(userRun.args.includes("sql"));
-      assert.ok(userRun.args.includes("sandbox-run_command"));
-      assert.ok(userRun.args.includes("--deny-tool"));
-      assert.ok(userRun.args.includes("shell"));
-      assert.ok(userRun.args.includes("write"));
-      assert.ok(userRun.args.includes("read"));
+      const locked = userRun.spec;
+      assert.notEqual(locked.cwd, tmpDir);
+      assert.ok(locked.cwd.includes(OTHER_USER));
+      assert.ok(existsSync(locked.cwd));
+      assert.deepEqual([locked.allowAll, locked.allowAllTools, locked.autoApprovePermissions], [false, false, false]);
+      assert.deepEqual(locked.allowTools, ["sandbox"]);
+      assert.deepEqual([locked.restricted, locked.disallowTempDir, locked.noCustomInstructions, locked.disableBuiltinMcps], [true, true, true, true]);
+      for (const server of ["computer-use", "browser-use", "discord"]) assert.ok(locked.disableMcpServers?.includes(server), server);
+      for (const tool of ["sql", "sandbox-run_command"]) assert.ok(locked.availableTools?.includes(tool), tool);
+      for (const tool of ["shell", "write", "read"]) assert.ok(locked.denyTools?.includes(tool), tool);
 
       // Non-admin user can change their OWN !model independently without changing admin's model
       bridge1.handleEvent(
@@ -1113,7 +1011,7 @@ describe("CopilotBridge behavior", () => {
       bridge1.stop();
 
       // Restart preserves both per-user sessions AND per-user model overrides
-      const bridge2 = new CopilotBridge({ config, client, cliRunner: runner });
+      const bridge2 = await createTestBridge({ config, client, copilot: runner });
       const st2 = bridge2.getStatus();
       assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.session_id, legacySessionId);
       assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
@@ -1132,8 +1030,8 @@ describe("CopilotBridge behavior", () => {
       const { client, calls } = createFakeDiscordClient();
       const started: string[] = [];
 
-      const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-        const prompt = req.args[req.args.indexOf("-p") + 1];
+      const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
+        const prompt = req.prompt;
         const tag = prompt.includes("LONG_TASK")
           ? "long"
           : prompt.includes("STEER_TASK")
@@ -1144,15 +1042,15 @@ describe("CopilotBridge behavior", () => {
         started.push(tag);
 
         if (tag === "long" || tag === "stop_target") {
-          return new Promise<CopilotCliRunResult>((resolve) => {
+          return new Promise<FakeAnswer>((resolve) => {
             const finish = () =>
-              resolve({ stdout: "", stderr: "aborted", exitCode: 1, timedOut: false });
+              resolve("aborted");
             if (req.signal?.aborted) {
               finish();
               return;
             }
             const timer = setTimeout(() => {
-              resolve({ stdout: `Completed ${tag}`, stderr: "", exitCode: 0, timedOut: false });
+              resolve(`Completed ${tag}`);
             }, 5_000);
             req.signal?.addEventListener(
               "abort",
@@ -1166,17 +1064,16 @@ describe("CopilotBridge behavior", () => {
         }
 
         await new Promise((r) => setTimeout(r, 25));
-        return { stdout: `Reply for ${tag}`, stderr: "", exitCode: 0, timedOut: false };
+        return `Reply for ${tag}`;
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
-          mode: "cli",
           progressIntervalMs: 5_000,
           interruptOnNewMessage: true,
         }),
         client,
-        cliRunner: runner,
+        copilot: runner,
       });
 
       // 1. Start LONG_TASK (sends progress P1), then interrupt with STEER_TASK
@@ -1237,12 +1134,12 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-queue-"));
     const { client, calls } = createFakeDiscordClient();
     const prompts: string[] = [];
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir, { interruptOnNewMessage: true }),
       client,
-      cliRunner: async (req) => {
-        prompts.push(req.args[req.args.indexOf("-p") + 1]);
-        return { stdout: `Reply ${prompts.length}`, stderr: "", exitCode: 0, timedOut: false };
+      copilot: async (req) => {
+        prompts.push(req.prompt);
+        return `Reply ${prompts.length}`;
       },
     });
     try {
@@ -1271,12 +1168,12 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-queue-punctuation-"));
     const { client } = createFakeDiscordClient();
     const prompts: string[] = [];
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir),
       client,
-      cliRunner: async (req) => {
-        prompts.push(req.args[req.args.indexOf("-p") + 1]);
-        return { stdout: "Done", stderr: "", exitCode: 0, timedOut: false };
+      copilot: async (req) => {
+        prompts.push(req.prompt);
+        return "Done";
       },
     });
     try {
@@ -1300,14 +1197,14 @@ describe("CopilotBridge behavior", () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let interrupted = false;
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir),
       client,
-      cliRunner: async (req) => {
-        prompts.push(req.args[req.args.indexOf("-p") + 1]);
+      copilot: async (req) => {
+        prompts.push(req.prompt);
         req.signal?.addEventListener("abort", () => { interrupted = true; });
         await gate;
-        return { stdout: "Done", stderr: "", exitCode: 0, timedOut: false };
+        return "Done";
       },
     });
     try {
@@ -1356,18 +1253,18 @@ describe("CopilotBridge behavior", () => {
       const channelId = inThread ? threadId : CHANNEL_ID;
       const send = (id: string, text: string, channel = channelId) =>
         bridge.handleEvent(makeEvent({ id, content: `<@${BOT_ID}> ${text}`, channel_id: channel }), BOT_ID);
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
-        cliRunner: async (req) => {
-          const prompt = req.args[req.args.indexOf("-p") + 1];
+        copilot: async (req) => {
+          const prompt = req.prompt;
           const task = prompt.split("\n")[1];
           started.push(task);
           if (task === "initial" || task === "urgent") {
             await new Promise<void>((resolve) => req.signal!.addEventListener("abort", () => resolve(), { once: true }));
-            return { stdout: "", stderr: "aborted", exitCode: 1, timedOut: false };
+            return "aborted";
           }
-          return { stdout: `Done: ${task}`, stderr: "", exitCode: 0, timedOut: false };
+          return `Done: ${task}`;
         },
       });
       try {
@@ -1376,7 +1273,7 @@ describe("CopilotBridge behavior", () => {
           name: "Work", type: 11, archived: false, locked: false, autoArchiveDuration: 1440,
         });
         send("600000000000000101", "initial");
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await until(() => started.length === 1);
         send("600000000000000102", "!queue\nfirst");
         send("600000000000000103", "!queue second");
         send("600000000000000104", "!queue list");
@@ -1386,7 +1283,7 @@ describe("CopilotBridge behavior", () => {
         send("600000000000000105", "!queue clear", inThread ? CHANNEL_ID : threadId);
         assert.deepEqual(started, ["initial"]);
         send("600000000000000106", "urgent");
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await until(() => started.length === 2);
         assert.deepEqual(started, ["initial", "urgent"]);
         send("600000000000000107", "!stop");
         await bridge.waitForIdle();
@@ -1405,12 +1302,12 @@ describe("CopilotBridge behavior", () => {
     const { client, calls } = createFakeDiscordClient();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir, { maxQueueSize: 1 }),
       client,
-      cliRunner: async (req) => {
+      copilot: async (req) => {
         await gate;
-        return { stdout: req.args[req.args.indexOf("-p") + 1].split("\n")[1], stderr: "", exitCode: 0, timedOut: false };
+        return req.prompt.split("\n")[1];
       },
     });
     const send = (id: string, text: string) =>
@@ -1474,17 +1371,16 @@ describe("CopilotBridge behavior", () => {
       };
 
       let sawProgressOnDiskDuringTurn = false;
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
-          mode: "cli",
           progressIntervalMs: 5_000,
           activeProgressFilePath: activeProgressFile,
         }),
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           await new Promise((r) => setTimeout(r, 30));
           sawProgressOnDiskDuringTurn = existsSync(activeProgressFile);
-          return { stdout: "Fresh reply", stderr: "", exitCode: 0, timedOut: false };
+          return "Fresh reply";
         },
       });
 
@@ -1510,64 +1406,6 @@ describe("CopilotBridge behavior", () => {
       assert.equal(existsSync(activeProgressFile), false);
 
       bridge.stop();
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("gracefulStop drains finishing turns within budget and cleans up active progress if budget expires", async () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-graceful-"));
-    try {
-      // 1. Turn completes within drainTimeoutMs -> final answer delivered cleanly, no deletion
-      const { client: client1, calls: calls1 } = createFakeDiscordClient();
-      const bridge1 = new CopilotBridge({
-        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 5_000 }),
-        client: client1,
-        cliRunner: async () => {
-          await new Promise((r) => setTimeout(r, 50));
-          return { stdout: "Finished before shutdown", stderr: "", exitCode: 0, timedOut: false };
-        },
-      });
-
-      bridge1.handleEvent(
-        makeEvent({ id: "600000000000000095", content: `<@${BOT_ID}> quick work` }),
-        BOT_ID,
-      );
-      await new Promise((r) => setTimeout(r, 15));
-      await bridge1.gracefulStop({ drainTimeoutMs: 2_000 });
-      assert.equal(calls1.sent.some((m) => m.content === "Finished before shutdown"), true);
-      assert.equal(calls1.deleted.length, 1);
-
-      // 2. Turn does NOT finish within drainTimeoutMs -> interrupted and progress message deleted
-      const { client: client2, calls: calls2 } = createFakeDiscordClient();
-      const bridge2 = new CopilotBridge({
-        config: makeConfig(tmpDir, { mode: "cli", progressIntervalMs: 5_000 }),
-        client: client2,
-        cliRunner: async (req) =>
-          new Promise<CopilotCliRunResult>((resolve) => {
-            const timer = setTimeout(
-              () => resolve({ stdout: "too late", stderr: "", exitCode: 0, timedOut: false }),
-              5_000,
-            );
-            req.signal?.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timer);
-                resolve({ stdout: "", stderr: "aborted", exitCode: 1, timedOut: false });
-              },
-              { once: true },
-            );
-          }),
-      });
-
-      bridge2.handleEvent(
-        makeEvent({ id: "600000000000000096", content: `<@${BOT_ID}> slow work` }),
-        BOT_ID,
-      );
-      await new Promise((r) => setTimeout(r, 25));
-      const inFlightProgressId = calls2.sent[0].id;
-      await bridge2.gracefulStop({ drainTimeoutMs: 40 });
-      assert.equal(calls2.deleted.some((d) => d.messageId === inFlightProgressId), true);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1604,7 +1442,7 @@ describe("CopilotBridge behavior", () => {
       writeFileSync(bannerVideoPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
       writeFileSync(bannerTextPath, "今日は魔法にかかったメイド\n", "utf8");
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           allowedUserIds: [ALLOWED_USER, OTHER_USER],
           userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
@@ -1614,9 +1452,9 @@ describe("CopilotBridge behavior", () => {
         }),
         client,
         clearNoticeAutoDeleteMs: 30,
-        cliRunner: async () => {
+        copilot: async () => {
           cliRuns += 1;
-          return { stdout: "works in new channel", stderr: "", exitCode: 0, timedOut: false };
+          return "works in new channel";
         },
       });
 
@@ -1684,16 +1522,16 @@ describe("CopilotBridge behavior", () => {
 
       // 4. !nuke refuses while another user has an active turn in that same channel
       let releaseAdminTurn!: () => void;
-      const blockingBridge = new CopilotBridge({
+      const blockingBridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           allowedUserIds: [ALLOWED_USER, OTHER_USER],
           userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "admin" },
         }),
         client,
-        cliRunner: () =>
-          new Promise<CopilotCliRunResult>((resolve) => {
+        copilot: () =>
+          new Promise<FakeAnswer>((resolve) => {
             releaseAdminTurn = () =>
-              resolve({ stdout: "admin done", stderr: "", exitCode: 0, timedOut: false });
+              resolve("admin done");
           }),
       });
       const prevNukeCount = nukeCount;
@@ -1737,7 +1575,7 @@ describe("CopilotBridge behavior", () => {
       writeFileSync(bannerTextPath, "今日は魔法にかかったメイド\n", "utf8");
       writeFileSync(summaryPromptPath, "Roleplay as Kasane Teto maid reporting to Goshujin-sama.", "utf8");
 
-      const capturedCliArgs: string[][] = [];
+      const reportRequests: FakePrompt[] = [];
       let nukeSeq = 0;
       let transcriptMode: "populated" | "empty" = "populated";
 
@@ -1874,7 +1712,7 @@ describe("CopilotBridge behavior", () => {
         return created;
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           nukeBannerFilePaths: [bannerVideoPath],
           nukeBannerTextFilePath: bannerTextPath,
@@ -1884,14 +1722,9 @@ describe("CopilotBridge behavior", () => {
         }),
         client,
         clearNoticeAutoDeleteMs: 25,
-        cliRunner: async (req) => {
-          capturedCliArgs.push(req.args);
-          return {
-            stdout: "Welcome back, Goshujin-sama! We polished the starfield alignment until it sparkled!",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          };
+        copilot: async (req) => {
+          reportRequests.push(req);
+          return "Welcome back, Goshujin-sama! We polished the starfield alignment until it sparkled!";
         },
       });
 
@@ -1902,11 +1735,10 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 80));
 
-      assert.equal(capturedCliArgs.length, 1);
-      const args = capturedCliArgs[0];
-      assert.equal(args.includes("--disable-builtin-mcps"), true);
-      assert.equal(args.includes("--no-custom-instructions"), true);
-      const promptArg = args[args.indexOf("-p") + 1];
+      assert.equal(reportRequests.length, 1);
+      const { spec, model, prompt: promptArg } = reportRequests[0];
+      assert.equal(model, "claude-haiku-4.5");
+      assert.deepEqual([spec.disableBuiltinMcps, spec.noCustomInstructions, spec.prefixArgs.at(-1)], [true, true, "--available-tools="]);
       assert.match(promptArg, /Kasane Teto/);
       assert.match(promptArg, /Can you fix the starfield alignment\?/);
       assert.match(promptArg, /Fixed the starfield alignment!/);
@@ -1938,7 +1770,7 @@ describe("CopilotBridge behavior", () => {
       );
       await new Promise((r) => setTimeout(r, 60));
 
-      assert.equal(capturedCliArgs.length, 1);
+      assert.equal(reportRequests.length, 1);
       const emptyChannelMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL_EMPTY);
       assert.ok(
         emptyChannelMsgs.some(
@@ -2036,7 +1868,7 @@ describe("CopilotBridge behavior", () => {
 
       const usedSessions: string[] = [];
       const seenPrompts: string[] = [];
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           nukeSummaryEnabled: true,
           nukeSummaryModel: "claude-haiku-4.5",
@@ -2044,34 +1876,24 @@ describe("CopilotBridge behavior", () => {
         client,
         fetchFn: fakeFetch,
         clearNoticeAutoDeleteMs: 25,
-        cliRunner: async (req) => {
-          const prompt = req.args[req.args.indexOf("-p") + 1] ?? "";
+        copilot: async (req) => {
+          const prompt = req.prompt;
           seenPrompts.push(prompt);
-          usedSessions.push(req.args[req.args.indexOf("--session-id") + 1]);
+          usedSessions.push(req.sessionId);
           if (prompt.includes("<keep_instructions>")) {
-            return {
-              stdout: JSON.stringify({
-                items: [
-                  {
-                    index: 2,
-                    keep_text: false,
-                    keep_attachments: true,
-                    label: "Clean one-pass Teto PNG",
-                  },
-                ],
-                notes: "Deploy command: `./deployment/deploy.ps1`",
-              }),
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            };
+            return JSON.stringify({
+              items: [
+                {
+                  index: 2,
+                  keep_text: false,
+                  keep_attachments: true,
+                  label: "Clean one-pass Teto PNG",
+                },
+              ],
+              notes: "Deploy command: `./deployment/deploy.ps1`",
+            });
           }
-          return {
-            stdout: "Welcome back, Goshujin-sama! All packed and tidy!",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          };
+          return "Welcome back, Goshujin-sama! All packed and tidy!";
         },
       });
 
@@ -2197,15 +2019,15 @@ describe("CopilotBridge behavior", () => {
       };
 
       let cliRuns = 0;
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           pendingNukesFilePath: pendingNukesFile,
           channelIds: [OLD_REVEALED],
         }),
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           cliRuns += 1;
-          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+          return "ok";
         },
       });
 
@@ -2270,12 +2092,12 @@ describe("CopilotBridge behavior", () => {
             : [],
       });
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
-        cliRunner: async (req) => {
-          prompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
-          return { stdout: "answered quoted", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req) => {
+          prompts.push(req.prompt);
+          return "answered quoted";
         },
       });
 
@@ -2391,11 +2213,11 @@ describe("CopilotBridge behavior", () => {
       }
       throw new Error("private network diagnostic");
     };
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir), client,
-      cliRunner: async () => {
+      copilot: async () => {
         runs++;
-        return { stdout: "unexpected", stderr: "", exitCode: 0, timedOut: false };
+        return "unexpected";
       },
     });
     try {
@@ -2469,12 +2291,12 @@ describe("CopilotBridge behavior", () => {
         const messages = history[opts?.before ?? ""] ?? [];
         return { channel_id: channelId, count: messages.length, messages };
       };
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
-        cliRunner: async (req) => {
-          prompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
-          return { stdout: "picked up", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req) => {
+          prompts.push(req.prompt);
+          return "picked up";
         },
       });
       const bare = async (id: string) => {
@@ -2659,29 +2481,27 @@ describe("CopilotBridge behavior", () => {
         nukeSummaryEnabled: true,
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config,
         client,
-        cliRunner: async (req) => {
-          const sid = req.args[req.args.indexOf("--session-id") + 1] ?? "";
-          const promptIdx = req.args.indexOf("-p");
-          const prompt = promptIdx >= 0 ? req.args[promptIdx + 1] ?? "" : "";
+        copilot: async (req) => {
+          const sid = req.sessionId;
+          const prompt = req.prompt;
           if (prompt.includes("<archived_threads>")) {
             summaryPrompts.push(prompt);
-            return { stdout: "- Fixed shader compile crash (archived thread)", stderr: "", exitCode: 0, timedOut: false };
+            return "- Fixed shader compile crash (archived thread)";
           }
           const chMatch = /channel (\d+)/.exec(prompt);
           usedSessionIds.push({ channelId: chMatch?.[1] ?? "", sessionId: sid, prompt });
-          return { stdout: `ok:${sid.slice(0, 8)}`, stderr: "", exitCode: 0, timedOut: false };
+          return `ok:${sid.slice(0, 8)}`;
         },
       });
-
-      const mainSid = bridge.getStatus().users.find((u) => u.user_id === ALLOWED_USER)!.session_id!;
 
       // 1. Old !sessions / !session commands are NO LONGER intercepted as manual session commands
       bridge.handleEvent(makeEvent({ id: "600000000000000901", content: `<@${BOT_ID}> !sessions` }), BOT_ID);
       await bridge.waitForIdle();
       const oldCmdReply = calls.sent.find((m) => m.replyToMessageId === "600000000000000901");
+      const mainSid = bridge.getStatus().users.find((u) => u.user_id === ALLOWED_USER)!.session_id!;
       assert.equal(oldCmdReply?.content, `ok:${mainSid.slice(0, 8)}`);
 
       // 2. Creating an active thread gives it a distinct Copilot session from main
@@ -2743,20 +2563,19 @@ describe("CopilotBridge behavior", () => {
 
       // 4. Thread session mappings persist across bridge restart!
       bridge.stop();
-      const restarted = new CopilotBridge({
+      const restarted = await createTestBridge({
         config,
         client,
-        cliRunner: async (req) => {
-          const sid = req.args[req.args.indexOf("--session-id") + 1] ?? "";
-          const promptIdx = req.args.indexOf("-p");
-          const prompt = promptIdx >= 0 ? req.args[promptIdx + 1] ?? "" : "";
+        copilot: async (req) => {
+          const sid = req.sessionId;
+          const prompt = req.prompt;
           if (prompt.includes("<archived_threads>") || prompt.includes("<transcript>")) {
             summaryPrompts.push(prompt);
-            return { stdout: "- Summary bullet from Maid's Report", stderr: "", exitCode: 0, timedOut: false };
+            return "- Summary bullet from Maid's Report";
           }
           const chMatch = /channel (\d+)/.exec(prompt);
           usedSessionIds.push({ channelId: chMatch?.[1] ?? "", sessionId: sid, prompt });
-          return { stdout: `ok:${sid.slice(0, 8)}`, stderr: "", exitCode: 0, timedOut: false };
+          return `ok:${sid.slice(0, 8)}`;
         },
       });
       const restoredEntry = restarted.getThreadSessions().find((t) => t.thread_id === ACTIVE_THREAD);
@@ -2832,12 +2651,12 @@ describe("CopilotBridge behavior", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-owners-"));
     const { client } = createFakeDiscordClient();
     const makeBridge = () =>
-      new CopilotBridge({
+      createTestBridge({
         config: makeConfig(tmpDir, { allowedUserIds: [ALLOWED_USER, OTHER_USER], channelIds: [CHANNEL_ID] }),
         client,
-        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("ok"),
       });
-    let bridge = makeBridge();
+    let bridge = await makeBridge();
     try {
       const threadId = "950000000000000001";
       const mainSession = () => bridge.getStatus().users.find((u) => u.user_id === ALLOWED_USER)!.session_id!;
@@ -2868,7 +2687,7 @@ describe("CopilotBridge behavior", () => {
       };
       check();
       bridge.stop();
-      bridge = makeBridge();
+      bridge = await makeBridge();
       check();
     } finally {
       bridge.stop();
@@ -2894,7 +2713,7 @@ describe("CopilotBridge behavior", () => {
         thread_metadata: { archived: id === ids.archived, auto_archive_duration: 4320 },
       };
     };
-    const bridge = new CopilotBridge({ config: makeConfig(tmpDir, { channelIds: [CHANNEL_ID] }), client });
+    const bridge = await createTestBridge({ config: makeConfig(tmpDir, { channelIds: [CHANNEL_ID] }), client });
     try {
       for (const id of Object.values(ids)) {
         bridge.handleThreadCreate({
@@ -3028,10 +2847,10 @@ describe("CopilotBridge behavior", () => {
         userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config,
         client,
-        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("ok"),
       });
 
       // 1. !pin in main channel returns helpful hint
@@ -3151,10 +2970,10 @@ describe("CopilotBridge behavior", () => {
 
       // 4. Restart persists pinned flag; reconcileThreads auto-unarchives archived pinned thread, ensures ⚲ prefix, & prunes 404
       bridge.stop();
-      const restarted = new CopilotBridge({
+      const restarted = await createTestBridge({
         config,
         client,
-        cliRunner: async () => ({ stdout: "ok", stderr: "", exitCode: 0, timedOut: false }),
+        copilot: async () => ("ok"),
       });
       assert.equal(restarted.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, true);
       const countBeforeReconcile = updatedThreads.length;
@@ -3264,13 +3083,13 @@ describe("CopilotBridge behavior", () => {
         userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config,
         client,
-        cliRunner: async () => {
+        copilot: async () => {
           threadTurnStarted();
           await threadTurnGate;
-          return { stdout: "done in thread", stderr: "", exitCode: 0, timedOut: false };
+          return "done in thread";
         },
       });
 
@@ -3437,16 +3256,16 @@ describe("CopilotBridge behavior", () => {
         return res;
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: {
           ...makeConfig(tmpDir),
           nukeSummaryEnabled: true,
           nukeSummaryMaxMessages: 1000,
         },
         client,
-        cliRunner: async (req) => {
-          capturedPrompts.push(req.args[req.args.indexOf("-p") + 1] ?? "");
-          return { stdout: "All tidy!", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req) => {
+          capturedPrompts.push(req.prompt);
+          return "All tidy!";
         },
       });
 
@@ -3480,27 +3299,16 @@ describe("CopilotBridge behavior", () => {
       const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
       let turn = 0;
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir),
         client,
         tablePngRenderer: async (tables) => tables.map(() => fakePng),
-        cliRunner: async () => {
+        copilot: async () => {
           turn += 1;
           if (turn === 1) {
-            return {
-              stdout: "Narrow:\n| A | B |\n| --- | --- |\n| 1 | 2 |",
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            };
+            return "Narrow:\n| A | B |\n| --- | --- |\n| 1 | 2 |";
           }
-          return {
-            stdout:
-              "Wide comparison:\n| Section | Japanese | English | Status |\n| --- | --- | --- | --- |\n| Verse 1 | オマジナイの衣装ひとつ抱いて | Holding close my lucky little dress | Locked |",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          };
+          return "Wide comparison:\n| Section | Japanese | English | Status |\n| --- | --- | --- | --- |\n| Verse 1 | オマジナイの衣装ひとつ抱いて | Holding close my lucky little dress | Locked |";
         },
       });
 
@@ -3531,16 +3339,11 @@ describe("CopilotBridge behavior", () => {
     const intro = "https://example.org/intro\n" + "A".repeat(1900);
     const heading = "Panel specifications for each model:".repeat(4);
     const source = "[Source](https://example.org/prices)";
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
       config: makeConfig(tmpDir, { progressIntervalMs: 0 }),
       client,
       tablePngRenderer: async (tables) => tables.map((_, i) => new Uint8Array(i + 1)),
-      cliRunner: async () => ({
-        stdout: [intro, heading, table, "Prices:", table, table, source].join("\n\n"),
-        stderr: "",
-        exitCode: 0,
-        timedOut: false,
-      }),
+      copilot: async () => ([intro, heading, table, "Prices:", table, table, source].join("\n\n")),
     });
     try {
       const id = "600000000000001103";
@@ -3822,7 +3625,7 @@ describe("CopilotBridge behavior", () => {
       };
 
       const cliPrompts: string[] = [];
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           nukeBannerFilePaths: [bannerPngPath, bannerVidPath],
           nukeBannerTextFilePath: bannerTextPath,
@@ -3832,14 +3635,13 @@ describe("CopilotBridge behavior", () => {
         client,
         threadBannerOpeningWaitMs: 50,
         clearNoticeAutoDeleteMs: 10,
-        cliRunner: async (req) => {
-          const pIdx = req.args.indexOf("-p");
-          const prompt = pIdx >= 0 ? req.args[pIdx + 1] : "";
+        copilot: async (req) => {
+          const prompt = req.prompt;
           cliPrompts.push(prompt);
           if (prompt.includes("<transcript>")) {
-            return { stdout: "- Summarized real discussion", stderr: "", exitCode: 0, timedOut: false };
+            return "- Summarized real discussion";
           }
-          return { stdout: "Thread reply!", stderr: "", exitCode: 0, timedOut: false };
+          return "Thread reply!";
         },
       });
 
@@ -4019,18 +3821,16 @@ describe("CopilotBridge behavior", () => {
       const recordedModels: Array<{ channel: string; model: string | null }> = [];
       let lastChannel = CHANNEL_ID;
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           model: "gemini-4-neon",
           reasoningEffort: "high",
           contextTier: "long_context",
         }),
         client,
-        cliRunner: async ({ args }) => {
-          const idx = args.indexOf("--model");
-          const model = idx >= 0 ? (args[idx + 1] ?? null) : null;
+        copilot: async ({ model }) => {
           recordedModels.push({ channel: lastChannel, model });
-          return { exitCode: 0, stdout: `ok:${model}`, stderr: "", timedOut: false };
+          return `ok:${model}`;
         },
       });
 
@@ -4184,26 +3984,25 @@ describe("CopilotBridge behavior", () => {
         releaseMain = r;
       });
       let mainAborted = false;
-      const seenSideArgs: string[][] = [];
+      const side: FakePrompt[] = [];
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           interruptOnNewMessage: true,
           model: "gemini-4-neon",
         }),
         client,
-        cliRunner: async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-          const isSide = req.args.includes("--available-tools=");
-          if (isSide) {
-            seenSideArgs.push([...req.args]);
-            return { stdout: "Port 3950 is ElvenReader's HTTP port.", stderr: "", exitCode: 0, timedOut: false };
+        copilot: async (req: FakePrompt): Promise<FakeAnswer> => {
+          if (req.workerKey.startsWith("ask:")) {
+            side.push(req);
+            return "Port 3950 is ElvenReader's HTTP port.";
           }
           req.signal?.addEventListener("abort", () => {
             mainAborted = true;
           });
           mainStarted();
           await mainGate;
-          return { stdout: "Main build finished!", stderr: "", exitCode: 0, timedOut: false };
+          return "Main build finished!";
         },
       });
 
@@ -4220,11 +4019,10 @@ describe("CopilotBridge behavior", () => {
 
       // Main turn must NOT be aborted, and !btw already answered in parallel!
       assert.equal(mainAborted, false);
-      assert.equal(seenSideArgs.length, 1);
-      assert.ok(seenSideArgs[0].includes("--available-tools="));
-      assert.ok(seenSideArgs[0].includes("--disable-builtin-mcps"));
-      assert.equal(seenSideArgs[0].includes("--resume"), false);
-      const sideSession = seenSideArgs[0][seenSideArgs[0].indexOf("--session-id") + 1];
+      assert.equal(side.length, 1);
+      assert.deepEqual([side[0].spec.disableBuiltinMcps, side[0].spec.prefixArgs.at(-1)], [true, "--available-tools="]);
+      const sideSession = side[0].sessionId;
+      assert.notEqual(sideSession, bridge.getStatus().session_id);
       assert.ok(bridge.getSessionsByUser()[ALLOWED_USER].includes(sideSession), "!ask counts for whoever asked");
       assert.ok(
         calls.sent.some(
@@ -4238,7 +4036,7 @@ describe("CopilotBridge behavior", () => {
       // Bare !ask replays the last side-question answer without calling CLI again
       bridge.handleEvent(makeEvent({ id: "700000000000000003", content: `<@${BOT_ID}> !ask` }), BOT_ID);
       await new Promise((r) => setTimeout(r, 30));
-      assert.equal(seenSideArgs.length, 1);
+      assert.equal(side.length, 1);
       assert.ok(
         calls.sent.some(
           (m) => m.replyToMessageId === "700000000000000003" && m.content.includes("Last side question"),
@@ -4248,27 +4046,6 @@ describe("CopilotBridge behavior", () => {
       releaseMain();
       await bridge.waitForIdle();
       assert.ok(calls.sent.some((m) => m.content.includes("Main build finished!")));
-
-      // 3. Verify spawnCopilotCli automatically pipes oversized prompts (>32KB Windows limit) over stdin
-      const oversizedPrompt = 'line with "quotes" and \\backslash\\\n'.repeat(1400);
-      assert.ok(oversizedPrompt.length > 40_000);
-      const stdinCheck = await spawnCopilotCli({
-        command: process.execPath,
-        args: [
-          "-e",
-          "let s=''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => console.log(JSON.stringify({ argvHasP: process.argv.includes('-p'), len: s.length })));",
-          "-p",
-          oversizedPrompt,
-        ],
-        cwd: tmpDir,
-        env: process.env,
-        timeoutMs: 10_000,
-        preferStdin: true,
-      });
-      assert.equal(stdinCheck.exitCode, 0);
-      const parsedStdin = JSON.parse(stdinCheck.stdout.trim()) as { argvHasP: boolean; len: number };
-      assert.equal(parsedStdin.argvHasP, false);
-      assert.equal(parsedStdin.len, oversizedPrompt.length);
 
       bridge.stop();
     } finally {

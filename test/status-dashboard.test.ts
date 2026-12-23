@@ -342,8 +342,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           }),
           getBridgeStatus: () => ({
             enabled: true,
-            mode: "acp",
-            acp_daemon: { enabled: true, url: "http://127.0.0.1:3848" },
+            acp_daemon: { url: "http://127.0.0.1:3848" },
             acp_connected: true,
             acp_pid: 28012,
             session_id: "aaaaaaaa-0000-4000-8000-000000000001",
@@ -766,8 +765,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         }),
         getBridgeStatus: () => ({
           enabled: true,
-          mode: "acp",
-          acp_daemon: { enabled: false, url: null },
+          acp_daemon: { url: "http://127.0.0.1:9" },
           acp_connected: true,
           acp_pid: 1,
           session_id: "sess-1",
@@ -865,8 +863,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         }),
         getBridgeStatus: () => ({
           enabled: true,
-          mode: "acp",
-          acp_daemon: { enabled: false, url: null },
+          acp_daemon: { url: "http://127.0.0.1:9" },
           acp_connected: true,
           acp_pid: 1,
           session_id: "sess-1",

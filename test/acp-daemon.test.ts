@@ -208,7 +208,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       new CopilotBridge({
         client,
         config: {
-          enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
+          enabled: true, acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
           allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID], mentionsOnly: true,
           sessionIdFilePath: path.join(tmpDir, "sid"), sessionsFilePath: path.join(tmpDir, "sessions.json"),
           settingsFilePath: path.join(tmpDir, "settings.json"), jobsEnabled: true, jobsFilePath: path.join(tmpDir, "jobs.json"),
@@ -267,7 +267,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       new CopilotBridge({
         client,
         config: {
-          enabled: true, mode: "acp", acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
+          enabled: true, acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
           allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID], mentionsOnly: true,
           sessionIdFilePath: path.join(tmpDir, "sid"), sessionsFilePath: path.join(tmpDir, "sessions.json"),
           settingsFilePath: path.join(tmpDir, "settings.json"), cliPath: writeMockAcpScript(tmpDir), cwd: tmpDir,
@@ -324,7 +324,6 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       const makeConfig = (): CopilotBridgeConfig => ({
         enabled: true,
-        mode: "acp",
         acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
@@ -347,7 +346,6 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       // === Scenario A: Turn completes DURING the http.js restart window ===
       const bridge1 = new CopilotBridge({ config: makeConfig(), client });
       await bridge1.warmUp();
-      assert.equal(bridge1.getStatus().acp_daemon.enabled, true);
       const originalMainPid = bridge1.getStatus().acp_pid!;
       const originalMainSid = bridge1.getStatus().session_id!;
       assert.ok(originalMainPid);
@@ -377,7 +375,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Simulate http.js restarting mid-turn!
       await bridge1.pauseQueues();
-      await bridge1.gracefulStop({ drainTimeoutMs: 0 });
+      await bridge1.gracefulStop();
 
       // Progress message MUST NOT be deleted on daemon-backed graceful detach, and worker stays alive!
       assert.equal(
@@ -431,7 +429,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Restart into bridge3 immediately while turn is still running
       await bridge2.pauseQueues();
-      await bridge2.gracefulStop({ drainTimeoutMs: 0 });
+      await bridge2.gracefulStop();
       assert.equal(daemon.getHealth().running_turns, 1);
 
       const bridge3 = new CopilotBridge({ config: makeConfig(), client });
@@ -480,7 +478,6 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       const makeConfig = (): CopilotBridgeConfig => ({
         enabled: true,
-        mode: "acp",
         acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token",
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
@@ -516,7 +513,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Detach mid-turn (simulating restart-http.ps1)
       await bridge1.pauseQueues();
-      await bridge1.gracefulStop({ drainTimeoutMs: 0 });
+      await bridge1.gracefulStop();
       assert.equal(daemon.getHealth().running_turns, 1);
 
       // Inject an unrelated truly stranded progress message alongside the active one

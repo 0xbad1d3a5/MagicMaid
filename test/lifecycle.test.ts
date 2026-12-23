@@ -63,7 +63,6 @@ async function startTeto() {
       DISCORD_BOT_TOKEN: "test-token",
       DISCORD_MCP_PORT: String(port),
       COPILOT_BRIDGE_ENABLED: "true",
-      COPILOT_BRIDGE_MODE: "acp",
       COPILOT_BRIDGE_USER_ROLES: "111111111111111111:admin",
       COPILOT_BRIDGE_ACP_DAEMON_PORT: String(managerPort),
     },

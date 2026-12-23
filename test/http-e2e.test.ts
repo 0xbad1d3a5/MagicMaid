@@ -270,7 +270,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       eventStorePath,
       copilotBridge: {
         enabled: true,
-        mode: "cli",
+        acpDaemonUrl: "http://127.0.0.1:9",
         allowedUserIds: [ADMIN_ID, USER_ID],
         userRoles: { [ADMIN_ID]: "admin", [USER_ID]: "user" },
         sandboxMode: "none",
@@ -321,7 +321,6 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
     assert.equal(healthJson.gateway.connected, true);
     assert.equal(healthJson.gateway.bot_user.username, "LiveGatewayBot");
     assert.equal(healthJson.copilot_bridge.enabled, true);
-    assert.equal(healthJson.copilot_bridge.mode, "cli");
     assert.equal(healthJson.copilot_bridge.acp_connected, false);
     assert.equal(healthJson.copilot_bridge.acp_pid, null);
     assert.equal(healthJson.copilot_bridge.busy, false);

@@ -7,8 +7,6 @@ import type { CopilotBridgeConfig } from "../dist/config.js";
 import {
   CopilotBridge,
   type CopilotBridgeDiscordClient,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import type { JobExecutor } from "../dist/jobs/job-executors.js";
@@ -17,6 +15,7 @@ import type { JobRecord } from "../dist/jobs/job-types.js";
 import { backoffIntervalMs, parseCheckOutput } from "../dist/jobs/job-types.js";
 import { JobManager } from "../dist/jobs/job-manager.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
+import { createTestBridge, type FakeAnswer, type FakePrompt } from "./fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const USER = "111111111111111111";
@@ -109,7 +108,6 @@ function makeEvent(id: string, text: string, extra: Partial<DiscordEventRecord> 
 function makeConfig(tmpDir: string): CopilotBridgeConfig {
   return {
     enabled: true,
-    mode: "cli",
     allowedUserIds: [USER],
     channelIds: [],
     mentionsOnly: true,
@@ -217,11 +215,11 @@ describe("Background jobs end to end", () => {
     const fake = new FakeExecutor();
     const prompts: string[] = [];
     let bridge!: CopilotBridge;
-    const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-      const prompt = req.args[req.args.indexOf("-p") + 1];
+    const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
+      const prompt = req.prompt;
       prompts.push(prompt);
       if (prompt.includes("Background job update")) {
-        return { stdout: "Final comparison: model X 32/34, suite B 5/6", stderr: "", exitCode: 0, timedOut: false };
+        return "Final comparison: model X 32/34, suite B 5/6";
       }
       if (prompt.includes("BENCHMARK")) {
         const res = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", {
@@ -231,23 +229,23 @@ describe("Background jobs end to end", () => {
         });
         assert.equal(res.status, 200);
         assert.equal((res.body as { status: string }).status, "running_in_background");
-        return { stdout: "Short suites done (32/34). The extended run is still going.", stderr: "", exitCode: 0, timedOut: false };
+        return "Short suites done (32/34). The extended run is still going.";
       }
       if (prompt.includes("OPTIMIZE")) {
-        return { stdout: "Optimization plan", stderr: "", exitCode: 0, timedOut: false };
+        return "Optimization plan";
       }
-      return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+      return "ok";
     };
     const makeBridge = () =>
-      new CopilotBridge({
+      createTestBridge({
         config: makeConfig(tmpDir),
         client: discord.client,
-        cliRunner: runner,
+        copilot: runner,
         jobExecutorFactory: () => fake,
         jobTickIntervalMs: 20,
       });
     try {
-      bridge = makeBridge();
+      bridge = await makeBridge();
       bridge.startJobs();
       bridge.handleEvent(makeEvent("600000000000000001", "BENCHMARK model-x against the baseline"), BOT_ID);
       await bridge.waitForIdle();
@@ -263,7 +261,7 @@ describe("Background jobs end to end", () => {
 
       // http.js restarts while the benchmark is still running.
       bridge.stop();
-      bridge = makeBridge();
+      bridge = await makeBridge();
       bridge.startJobs();
 
       bridge.handleEvent(makeEvent("600000000000000002", "!queue OPTIMIZE the server afterwards"), BOT_ID);
@@ -310,14 +308,14 @@ describe("Background jobs end to end", () => {
     const fake = new FakeExecutor();
     const prompts: string[] = [];
     let bridge!: CopilotBridge;
-    const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-      const prompt = req.args[req.args.indexOf("-p") + 1];
+    const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
+      const prompt = req.prompt;
       prompts.push(prompt);
       if (prompt.includes("Background job update")) {
-        return { stdout: "Remote benchmark finished: 6/6", stderr: "", exitCode: 0, timedOut: false };
+        return "Remote benchmark finished: 6/6";
       }
       if (prompt.includes("how is it going?")) {
-        return { stdout: "Status reply", stderr: "", exitCode: 0, timedOut: false };
+        return "Status reply";
       }
       if (prompt.includes("REMOTE")) {
         const res = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "wait", {
@@ -326,18 +324,18 @@ describe("Background jobs end to end", () => {
           checks: [{ command: "ssh gpu-host check", label: "remote suite run" }],
         });
         assert.equal(res.status, 200, JSON.stringify(res.body));
-        return { stdout: "Started on the GPU host.", stderr: "", exitCode: 0, timedOut: false };
+        return "Started on the GPU host.";
       }
       if (prompt.includes("SLOW")) {
         await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "slow thing", job_id: "jslow001" });
-        return { stdout: "Started slow thing.", stderr: "", exitCode: 0, timedOut: false };
+        return "Started slow thing.";
       }
-      return { stdout: "Status reply", stderr: "", exitCode: 0, timedOut: false };
+      return "Status reply";
     };
-    bridge = new CopilotBridge({
+    bridge = await createTestBridge({
       config: makeConfig(tmpDir),
       client: discord.client,
-      cliRunner: runner,
+      copilot: runner,
       jobExecutorFactory: () => fake,
       jobTickIntervalMs: 20,
     });
@@ -395,16 +393,16 @@ describe("Background jobs end to end", () => {
     const runs: Array<Promise<unknown>> = [];
     let bridge!: CopilotBridge;
     const makeBridge = () =>
-      new CopilotBridge({
+      createTestBridge({
         config: makeConfig(tmpDir),
         client: discord.client,
-        cliRunner: async (req) => {
-          const prompt = req.args[req.args.indexOf("-p") + 1];
+        copilot: async (req) => {
+          const prompt = req.prompt;
           if (prompt.split("\n")[1]?.includes("INLINE")) {
             runs.push(bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "held build", job_id: "jheld001" }));
             await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
           }
-          return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
+          return "ok";
         },
         jobExecutorFactory: () => fake,
         jobTickIntervalMs: 20,
@@ -417,7 +415,7 @@ describe("Background jobs end to end", () => {
       return discord.sent.find((m) => m.replyToMessageId === id)!.content;
     };
     try {
-      bridge = makeBridge();
+      bridge = await makeBridge();
       bridge.startJobs();
       bridge.handleEvent(makeEvent("600000000000000030", "INLINE build it"), BOT_ID);
       await waitFor(() => fake.launches.length === 1);
@@ -431,7 +429,7 @@ describe("Background jobs end to end", () => {
       // http.js restarts before the initial wait ends.
       bridge.stop();
       const stopped = bridge;
-      bridge = makeBridge();
+      bridge = await makeBridge();
       bridge.startJobs();
       assert.match(await listJobs(), /^\*\*Active jobs \(1\)\*\*\n.*jheld001(?!.*quick)/);
       stopped.stop();
@@ -499,21 +497,21 @@ describe("Background jobs end to end", () => {
     const prompts: string[] = [];
     let bridge!: CopilotBridge;
     let runFinished!: Promise<unknown>;
-    const runner = async (req: CopilotCliRunRequest): Promise<CopilotCliRunResult> => {
-      const prompt = req.args[req.args.indexOf("-p") + 1];
+    const runner = async (req: FakePrompt): Promise<FakeAnswer> => {
+      const prompt = req.prompt;
       prompts.push(prompt);
       // Later prompts quote pending requests, so match only the user's own message line.
       if (prompt.split("\n")[1]?.includes("INLINE")) {
         runFinished = bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "run", { command: "quick delayed build" });
         await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
-        return { stdout: "", stderr: "aborted", exitCode: 1, timedOut: false };
+        return "aborted";
       }
-      return { stdout: "New topic reply", stderr: "", exitCode: 0, timedOut: false };
+      return "New topic reply";
     };
-    bridge = new CopilotBridge({
+    bridge = await createTestBridge({
       config: makeConfig(tmpDir),
       client: discord.client,
-      cliRunner: runner,
+      copilot: runner,
       jobExecutorFactory: () => fake,
       jobTickIntervalMs: 20,
     });

@@ -12,13 +12,10 @@ import {
   type UserRole,
 } from "../config.js";
 import {
-  appendCopilotPolicyAndModelArgs,
   type AcpMcpServerSpec,
   type CopilotAcpRestrictionOptions,
-  type CopilotPolicyAndModelArgsOptions,
 } from "../acp/copilot-acp.js";
 
-export { appendCopilotPolicyAndModelArgs, type CopilotPolicyAndModelArgsOptions };
 import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_DISK_LIMIT_MB,

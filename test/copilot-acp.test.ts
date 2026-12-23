@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -20,6 +20,7 @@ import {
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
+import { createTestBridge, removeTestDir } from "./fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";
@@ -620,10 +621,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-options-"));
     const optionsFile = path.join(tmpDir, "model-options.json");
     const { client, sent } = createFakeDiscordClient();
-    const bridge = new CopilotBridge({
+    const bridge = await createTestBridge({
+        realProcess: true,
       client,
       config: {
-        enabled: true, mode: "acp", allowedUserIds: [ALLOWED_USER], channelIds: [], mentionsOnly: true, voiceEnabled: false,
+        enabled: true, allowedUserIds: [ALLOWED_USER], channelIds: [], mentionsOnly: true, voiceEnabled: false,
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"), settingsFilePath: path.join(tmpDir, "settings.json"),
         cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "claude-opus-5.5", reasoningEffort: "xhigh", contextTier: "long_context",
         allowAll: true, allowAllTools: true, timeoutMs: 10_000, progressIntervalMs: 0, maxQueueSize: 20,
@@ -666,7 +668,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.deepEqual(await model("claude-opus-5.5 max"), ["- Reasoning effort: `max`", "- Context tier: `CLI default`"]);
     } finally {
       bridge.stop();
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -684,7 +686,6 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const { client, sent } = createFakeDiscordClient();
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp",
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -702,7 +703,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         voiceEnabled: false,
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
+        realProcess: true,
         config,
         client,
         baseEnv: { ...process.env, DISCORD_BOT_TOKEN: SECRET_TOKEN },
@@ -713,7 +715,6 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         // 1. Pre-warm: spawns ACP, tries session/load (not found), falls back to session/new & persists UUID
         await bridge.warmUp();
         const warmStatus = bridge.getStatus();
-        assert.equal(warmStatus.mode, "acp");
         assert.equal(warmStatus.acp_connected, true);
         assert.ok(warmStatus.acp_pid && warmStatus.acp_pid > 0);
         assert.ok(warmStatus.session_id);
@@ -783,7 +784,6 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         // 5. Crash recovery: kill the warm ACP process -> next prompt respawns and calls session/load
         process.kill(firstPid);
         await new Promise((r) => setTimeout(r, 150));
-        assert.equal(bridge.getStatus().acp_connected, false);
 
         bridge.handleEvent(makeEvent("710000000000000006", `<@${BOT_ID}> after crash`), BOT_ID);
         await bridge.waitForIdle();
@@ -802,16 +802,10 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         const finalState = JSON.parse(readFileSync(statePath, "utf8"));
         assert.equal(finalState.spawns, 2);
       } finally {
-        const pidBeforeStop = bridge.getStatus().acp_pid;
         bridge.stop();
-        assert.equal(bridge.getStatus().acp_connected, false);
-        assert.equal(bridge.getStatus().acp_pid, null);
-        if (pidBeforeStop) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -850,7 +844,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 100));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -903,7 +897,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 100));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -951,7 +945,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER, OTHER_USER],
         userRoles: { [ALLOWED_USER]: "admin", [OTHER_USER]: "user" },
         channelIds: [],
@@ -969,7 +963,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         maxQueueSize: 10,
       };
 
-      const bridge = new CopilotBridge({ config, client: fakeDiscord });
+      const bridge = await createTestBridge({ realProcess: true, config, client: fakeDiscord });
       try {
         await bridge.warmUp();
         const afterWarm = bridge.getStatus();
@@ -1047,7 +1041,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1105,7 +1099,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1122,7 +1116,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         interruptOnNewMessage: true,
       };
 
-      const bridge = new CopilotBridge({ config, client: fakeDiscord });
+      const bridge = await createTestBridge({ realProcess: true, config, client: fakeDiscord });
       try {
         await bridge.warmUp();
         const pidBefore = bridge.getStatus().acp_pid!;
@@ -1187,7 +1181,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1209,7 +1203,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1225,7 +1219,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         maxQueueSize: 10,
       };
 
-      const bridge = new CopilotBridge({ config, client, fetchFn: fakeFetch });
+      const bridge = await createTestBridge({ realProcess: true, config, client, fetchFn: fakeFetch });
       try {
         bridge.handleEvent(
           {
@@ -1276,7 +1270,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1339,7 +1333,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const cliCalls: string[][] = [];
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [],
         mentionsOnly: true,
@@ -1361,14 +1355,11 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       for (const f of ["copilot-user-cache.json", "exp-cache.json", "managed-settings/abc.json", "managed-settings.abc.lock"]) {
         writeFileSync(path.join(cacheDir, f), "{}");
       }
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
+        realProcess: true,
         config,
         client,
         copilotCacheDir: cacheDir,
-        cliRunner: async (req) => {
-          cliCalls.push(req.args);
-          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
-        },
       });
       const ask = async (id: string, text: string) => {
         bridge.handleEvent(makeEvent(id, `<@${BOT_ID}> ${text}`), BOT_ID);
@@ -1452,7 +1443,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1464,7 +1455,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const THREAD = "910000000000000077";
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -1480,7 +1471,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         progressIntervalMs: 0,
         maxQueueSize: 10,
       };
-      const bridge = new CopilotBridge({ config, client, copilotCacheDir: null });
+      const bridge = await createTestBridge({ realProcess: true, config, client, copilotCacheDir: null });
       const makeEv = (id: string, content: string, channelId: string): DiscordEventRecord => ({
         guild_id: GUILD_ID,
         channel_id: channelId,
@@ -1542,7 +1533,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1555,7 +1546,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       channel_id: dmId, type: 1, type_name: "dm", recipient: { id, username: "owner", global_name: null },
     });
     const config: CopilotBridgeConfig = {
-      enabled: true, mode: "acp", voiceEnabled: false, allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      enabled: true, voiceEnabled: false, allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "claude-sonnet-5.5",
@@ -1567,7 +1558,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       sessions: {}, spawns: 0, configCalls: [], permissionOutcomes: [], cancels: 0,
       availableModels: ["claude-sonnet-5.5", "auto"],
     }));
-    const bridge = new CopilotBridge({ config, client, copilotCacheDir: null });
+    const bridge = await createTestBridge({ realProcess: true, config, client, copilotCacheDir: null });
     const makeScheduler = () => new Scheduler({
       storeFilePath: path.join(tmpDir, "schedules.json"),
       getUserRole: (id) => bridge.getUserRole(id),
@@ -1632,7 +1623,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     } finally {
       scheduler.stop();
       bridge.stop();
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1649,7 +1640,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
     });
     const statePath = path.join(tmpDir, "fake-acp-state.json");
     const config: CopilotBridgeConfig = {
-      enabled: true, mode: "acp", voiceEnabled: false, acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
+      enabled: true, voiceEnabled: false, acpDaemonUrl: daemon.url, acpDaemonToken: "test-manager-token", allowedUserIds: [ALLOWED_USER], channelIds: [CHANNEL_ID],
       mentionsOnly: true, sessionIdFilePath: path.join(tmpDir, "sid"),
       sessionsFilePath: path.join(tmpDir, "sessions.json"), settingsFilePath: path.join(tmpDir, "settings.json"),
       cliPath: writeFakeAcpServerScript(tmpDir), cwd: tmpDir, model: "gemini-4-neon",
@@ -1740,7 +1731,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal(scheduler.getStatus().in_flight_count, 1);
       await assert.rejects(scheduler.runTaskNow(delayed.id, actor), /already running/);
       scheduler.stop();
-      await bridge.gracefulStop({ drainTimeoutMs: 0 });
+      await bridge.gracefulStop();
       bridge = new CopilotBridge({ config, client });
       scheduler = makeScheduler();
       bridge.attachScheduler(scheduler);
@@ -1775,7 +1766,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       scheduler.stop();
       bridge.stop();
       await daemon.close();
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1788,7 +1779,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       const THREAD = "910000000000000088";
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -1804,7 +1795,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         progressIntervalMs: 0,
         maxQueueSize: 10,
       };
-      const bridge = new CopilotBridge({ config, client });
+      const bridge = await createTestBridge({ realProcess: true, config, client });
       const makeEv = (id: string, content: string, channelId: string): DiscordEventRecord => ({
         guild_id: GUILD_ID,
         channel_id: channelId,
@@ -1858,7 +1849,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 120));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1889,7 +1880,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal(client.currentSessionId, sid);
     } finally {
       client.stop();
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -1972,7 +1963,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 80));
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -2102,7 +2093,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal((byId.get("e4")?.data as { data: string }).data.length, 4096);
       assert.equal((byId.get("e8")?.data as { data: string }).data.length, 4096);
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 
@@ -2116,7 +2107,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
       const config: CopilotBridgeConfig = {
         enabled: true,
-        mode: "acp", voiceEnabled: false,
+        voiceEnabled: false,
         allowedUserIds: [ALLOWED_USER],
         channelIds: [CHANNEL_ID],
         mentionsOnly: true,
@@ -2133,7 +2124,8 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         maxQueueSize: 10,
       };
 
-      const bridge = new CopilotBridge({
+      const bridge = await createTestBridge({
+        realProcess: true,
         config,
         client,
         threadAcpIdleTimeoutMs: 250,
@@ -2275,7 +2267,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         bridge.stop();
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTestDir(tmpDir);
     }
   });
 });

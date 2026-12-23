@@ -9,7 +9,6 @@ import type {
   AcpWorkerState,
 } from "../acp/acp-daemon-protocol.js";
 import {
-  buildSideQuestionCliArgs,
   buildSideQuestionPrompt,
   buildSideQuestionWorkerSpec,
   extractRecentSessionContext,
@@ -27,13 +26,11 @@ import {
   type ProgressState,
 } from "./bridge-format.js";
 import {
-  buildCopilotCliArgs,
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
   DEFAULT_TYPING_INTERVAL_MS,
   downloadDiscordImagesForAcp,
   formatFairNukeTranscript,
-  spawnCopilotCli,
   stripThreadPinPrefix,
   type ActivePromptTurn,
   type HeldQueues,
@@ -44,11 +41,9 @@ import {
   type CopilotBridgeOptions,
   type CopilotBridgeStatus,
   type CopilotBridgeUserStatus,
-  type CopilotCliRunner,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
   type ExecutionLane,
   type NukeSnapshotMessage,
+  type OneOffRequest,
   type PromptScheduledContext,
   type PromptVoiceContext,
   type QueueItem,
@@ -93,7 +88,6 @@ import {
   type CopilotBridgeConfig,
   type UserRole,
 } from "../config.js";
-import { CopilotAcpClient } from "../acp/copilot-acp.js";
 import {
   isThreadChannelType,
   MAX_MESSAGE_LENGTH,
@@ -141,7 +135,6 @@ import { CommandRegistry, createCommands, type CommandCall, type CommandHost, ty
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec } from "../acp/copilot-acp.js";
 
 export {
-  buildCopilotCliArgs,
   buildSanitizedChildEnv,
   extractConciseSentences,
   formatBridgePrompt,
@@ -152,7 +145,6 @@ export {
   resolveCopilotCliInvocation,
   resolveRolePermissions,
   resolveSandboxMcpScriptPath,
-  spawnCopilotCli,
   splitDiscordMessage,
   stripBotMention,
   type BridgeThreadGateway,
@@ -162,9 +154,6 @@ export {
   type CopilotBridgeOptions,
   type CopilotBridgeStatus,
   type CopilotBridgeUserStatus,
-  type CopilotCliRunner,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
   type NukeSnapshotMessage,
   type PersistedProgressEntry,
   type ProgressState,
@@ -172,19 +161,14 @@ export {
   type RoleSandboxConfig,
 };
 
+const ONE_OFF_WORKER_PREFIX = "one-off:";
 const QUIET_SCHEDULE_POST = { silent: true, repliedUser: false, suppressEmbeds: true } as const;
 
 export class CopilotBridge {
   private readonly config: CopilotBridgeConfig;
   private readonly client: CopilotBridgeDiscordClient;
   private readonly tokenProvider?: () => string | undefined;
-  private readonly cliRunner: CopilotCliRunner;
-  private readonly injectedAcpClient?: AcpClientLike;
-  private readonly acpClientFactory?: (
-    userId: string,
-    permissions: RolePermissionProfile,
-  ) => AcpClientLike;
-  private readonly acpDaemonClient: AcpDaemonClient | null;
+  private readonly acpDaemonClient: AcpDaemonClient;
   private readonly reattachedTurnIds = new Set<string>();
   private reattachInFlight: Promise<number> | null = null;
   private daemonReattachSynced = false;
@@ -202,9 +186,9 @@ export class CopilotBridge {
 
   private readonly channelIds: Set<string>;
   private readonly store: BridgeStore;
+  private readonly instanceId = randomUUID();
   private readonly activeProgressEntries = new Map<string, PersistedProgressEntry>();
   private readonly lastSideAnswers = new Map<string, string>();
-  private readonly activeSideQuestionAborts = new Set<AbortController>();
   private readonly activeSideQuestionPromises = new Set<Promise<void>>();
   /** `!ask` questions the Copilot manager hasn't received yet. */
   private readonly startingSideQuestions = new Set<string>();
@@ -240,9 +224,6 @@ export class CopilotBridge {
     this.config = options.config;
     this.client = options.client;
     this.tokenProvider = options.tokenProvider;
-    this.cliRunner = options.cliRunner ?? spawnCopilotCli;
-    this.injectedAcpClient = options.acpClient;
-    this.acpClientFactory = options.acpClientFactory;
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
     this.clearNoticeAutoDeleteMs = options.clearNoticeAutoDeleteMs ?? 5_000;
     const threadBannerOpeningWaitMs = Math.max(
@@ -255,10 +236,8 @@ export class CopilotBridge {
     );
     this.baseEnv = options.baseEnv ?? process.env;
     this.fetchFn = options.fetchFn ?? fetch;
-    this.acpDaemonClient =
-      options.config.mode === "acp" && options.config.acpDaemonUrl?.trim()
-        ? new AcpDaemonClient(options.config.acpDaemonUrl.trim(), this.fetchFn, options.config.acpDaemonToken)
-        : null;
+    if (options.config.enabled && !options.config.acpDaemonUrl) throw new Error("Copilot can't run without the ACP daemon.");
+    this.acpDaemonClient = new AcpDaemonClient(options.config.acpDaemonUrl ?? "", fetch, options.config.acpDaemonToken);
     this.tablePngRenderer = options.tablePngRenderer;
     this.onLog = options.onLog;
 
@@ -313,9 +292,9 @@ export class CopilotBridge {
       log: (m) => this.log(m),
     });
 
-    // Delivered through a per-chat MCP server, which only ACP workers get.
+    // Delivered through a per-chat MCP server.
     this.instructionStore =
-      this.config.enabled && this.config.mode === "acp" && this.config.instructionsDir
+      this.config.enabled && this.config.instructionsDir
         ? new InstructionStore(this.config.instructionsDir)
         : null;
     this.instructions = this.instructionStore
@@ -551,12 +530,6 @@ export class CopilotBridge {
           sessionsDirty = true;
         }
 
-        if (this.config.mode === "cli" && !sessionId) {
-          sessionId = randomUUID();
-          persistedSessions[userId] = sessionId;
-          sessionsDirty = true;
-        }
-
         const userOverride =
           persistedSettings.users[userId] ??
           (userId === this.primaryUserId ? persistedSettings.legacy : undefined);
@@ -603,9 +576,7 @@ export class CopilotBridge {
           activeTurn: null,
         };
 
-        if (this.config.mode === "acp") {
-          runtime.acpClient = this.createAcpClientForUser(runtime);
-        }
+        runtime.acpClient = this.createAcpClientForUser(runtime);
 
         this.userRuntimes.set(userId, runtime);
       }
@@ -623,7 +594,7 @@ export class CopilotBridge {
           .map((u) => `${u.userId}:${u.role}`)
           .join(", ");
         this.log(
-          `Copilot CLI bridge enabled (mode=${this.config.mode}, users=[${roleSummary}], mentions_only=${this.config.mentionsOnly})`,
+          `Copilot bridge enabled (users=[${roleSummary}], mentions_only=${this.config.mentionsOnly})`,
         );
       }
     }
@@ -688,11 +659,7 @@ export class CopilotBridge {
 
     return {
       enabled: this.config.enabled,
-      mode: this.config.mode,
-      acp_daemon: {
-        enabled: Boolean(this.acpDaemonClient),
-        url: this.acpDaemonClient?.baseUrl ?? null,
-      },
+      acp_daemon: { url: this.acpDaemonClient.baseUrl },
       acp_connected: primary?.acpClient ? primary.acpClient.connected : false,
       acp_pid: primary?.acpClient ? primary.acpClient.pid : null,
       session_id: primary?.sessionId ?? null,
@@ -789,18 +756,15 @@ export class CopilotBridge {
       );
     });
 
-    // When backed by the persistent ACP daemon, reattach active/pending turns BEFORE
-    // sweeping stranded progress messages so running daemon turns never have their
-    // active progress message deleted (avoiding 404 Unknown Message on restart).
-    if (this.acpDaemonClient) {
-      await this.reattachPendingTurns().catch((err) => {
-        this.log(
-          `ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-    }
+    // Reattach active/pending turns BEFORE sweeping stranded progress messages so running
+    // daemon turns never have their active progress message deleted.
+    await this.reattachPendingTurns().catch((err) => {
+      this.log(
+        `ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 
-    if (!this.acpDaemonClient || this.daemonReattachSynced) {
+    if (this.daemonReattachSynced) {
       await this.cleanupStrandedProgressMessages().catch((err) => {
         this.log(
           `Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`,
@@ -813,7 +777,7 @@ export class CopilotBridge {
     // After daemon turns are rebound to their requests, resume background job supervision.
     this.startJobs();
 
-    if (this.userRuntimes.size === 0 || this.config.mode !== "acp") {
+    if (this.userRuntimes.size === 0) {
       return;
     }
 
@@ -864,11 +828,35 @@ export class CopilotBridge {
     this.threads.attachGateway(threadGateway);
   }
 
-  /** Runs Copilot outside any chat (`!ask`, `!nuke` reports), with the credits counted for whoever asked. */
-  private runOneOff(userId: string, request: CopilotCliRunRequest): Promise<CopilotCliRunResult> {
-    const sessionId = randomUUID();
-    this.store.rememberSessions([[userId, sessionId]]);
-    return this.cliRunner({ ...request, args: [...request.args, "--session-id", sessionId] });
+  /** A short-lived Copilot process without tools, outside any chat. */
+  private createOneOffClient(userId: string | null, model?: string): RemoteAcpClient {
+    return new RemoteAcpClient({
+      daemon: this.acpDaemonClient,
+      workerKey: `${ONE_OFF_WORKER_PREFIX}${this.instanceId}:${randomUUID()}`,
+      spec: buildSideQuestionWorkerSpec({
+        invocation: resolveCopilotCliInvocation(this.config.cliPath, process.platform, this.baseEnv),
+        cwd: this.config.cwd,
+        env: buildSanitizedChildEnv(this.baseEnv, { copilotGithubToken: this.config.copilotGithubToken }),
+        model,
+        disableMcpServers: resolveSideQuestionDisabledMcpServers(this.config),
+        logLabel: "one-off",
+      }),
+      onSessionIdChanged: (sessionId) => {
+        if (userId) this.store.rememberSessions([[userId, sessionId]]);
+      },
+      onLog: (msg) => this.log(`[one-off] ${msg}`),
+    });
+  }
+
+  /** Runs one prompt outside any chat (`!nuke` reports), with the credits counted for whoever asked. */
+  private async runOneOff(userId: string, request: OneOffRequest): Promise<string | null> {
+    const client = this.createOneOffClient(userId, request.model);
+    try {
+      const result = await client.prompt(request.prompt, { timeoutMs: request.timeoutMs });
+      return result.timedOut ? null : result.text;
+    } finally {
+      client.destroy();
+    }
   }
 
   /** Every Copilot session each person has used through Teto, including reset and deleted chats. */
@@ -1609,19 +1597,11 @@ export class CopilotBridge {
     this.modelOptions = new ModelOptionsStore(
       file,
       async () => {
-        const client = new CopilotAcpClient({
-          ...buildSideQuestionWorkerSpec({
-            invocation: resolveCopilotCliInvocation(this.config.cliPath, process.platform, this.baseEnv),
-            cwd: this.config.cwd,
-            env: buildSanitizedChildEnv(this.baseEnv, { copilotGithubToken: this.config.copilotGithubToken }),
-            disableMcpServers: resolveSideQuestionDisabledMcpServers(this.config),
-            logLabel: "model-options",
-          }),
-        });
+        const client = this.createOneOffClient(null);
         try {
           return await readModelOptions(client);
         } finally {
-          client.stop();
+          client.destroy();
         }
       },
       (message) => this.log(message),
@@ -2042,7 +2022,7 @@ export class CopilotBridge {
       return;
     }
 
-    if (this.acpDaemonClient) this.startingSideQuestions.add(event.id);
+    this.startingSideQuestions.add(event.id);
     const effective = this.modelController.getEffectiveModelSettings(
       runtime,
       threadEntry ?? undefined,
@@ -2084,76 +2064,36 @@ export class CopilotBridge {
     const timeoutMs = this.config.timeoutMs > 0 ? Math.min(Math.max(15_000, this.config.timeoutMs), 120_000) : 120_000;
     const target = { userId: runtime.userId, channelId: event.channel_id, triggerMessageId: event.id, progressMessageId };
 
-    if (this.acpDaemonClient) {
-      const client = this.createSideQuestionClient(
-        runtime.userId,
-        `ask:${event.id}`,
-        buildSideQuestionWorkerSpec({
-          invocation,
-          cwd,
-          env: childEnv,
-          model: effective.model,
-          reasoningEffort: effective.reasoningEffort,
-          disableMcpServers,
-          denyTools: this.config.userDenyTools,
-          logLabel: `user:${runtime.userId}/ask`,
-        }),
-      );
-      let turnId: string | null = null;
-      await this.followSideQuestion(target, client, () => turnId, () =>
-        client.prompt(prompt, {
-          timeoutMs,
-          turnMetadata: { ...target, sideQuestion: true },
-          onTurnStarted: (id) => {
-            turnId = id;
-            this.startingSideQuestions.delete(event.id);
-          },
-        }),
-      );
-      return;
-    }
-
-    const abortController = new AbortController();
-    this.activeSideQuestionAborts.add(abortController);
-    try {
-      const result = await this.runOneOff(runtime.userId, {
-        command: invocation.command,
-        args: [
-          ...invocation.prefixArgs,
-          ...buildSideQuestionCliArgs({
-            prompt,
-            model: effective.model,
-            reasoningEffort: effective.reasoningEffort,
-            disableMcpServers,
-            denyTools: this.config.userDenyTools,
-          }),
-        ],
+    const client = this.createSideQuestionClient(
+      runtime.userId,
+      `ask:${event.id}`,
+      buildSideQuestionWorkerSpec({
+        invocation,
         cwd,
         env: childEnv,
+        model: effective.model,
+        reasoningEffort: effective.reasoningEffort,
+        disableMcpServers,
+        denyTools: this.config.userDenyTools,
+        logLabel: `user:${runtime.userId}/ask`,
+      }),
+    );
+    let turnId: string | null = null;
+    await this.followSideQuestion(target, client, () => turnId, () =>
+      client.prompt(prompt, {
         timeoutMs,
-        signal: abortController.signal,
-        preferStdin: true,
-      });
-      if (this.disposed || abortController.signal.aborted) {
-        if (progressMessageId && this.client.deleteMessage) {
-          await this.client.deleteMessage(event.channel_id, progressMessageId).catch(() => {});
-        }
-        return;
-      }
-      if (result.exitCode !== 0 && !result.timedOut && !result.stdout.trim()) {
-        throw new Error(result.stderr.trim() || `exit ${result.exitCode}`);
-      }
-      await this.postSideAnswer(target, result.timedOut ? null : result.stdout);
-    } catch (err) {
-      await this.postSideFailure(target, err);
-    } finally {
-      this.activeSideQuestionAborts.delete(abortController);
-    }
+        turnMetadata: { ...target, sideQuestion: true },
+        onTurnStarted: (id) => {
+          turnId = id;
+          this.startingSideQuestions.delete(event.id);
+        },
+      }),
+    );
   }
 
   private createSideQuestionClient(userId: string, workerKey: string, spec: AcpWorkerSpec): RemoteAcpClient {
     return new RemoteAcpClient({
-      daemon: this.acpDaemonClient!,
+      daemon: this.acpDaemonClient,
       workerKey,
       spec,
       onSessionIdChanged: (sessionId) => this.store.rememberSessions([[userId, sessionId]]),
@@ -2178,7 +2118,7 @@ export class CopilotBridge {
       if ("err" in outcome) await this.postSideFailure(target, outcome.err);
       else await this.postSideAnswer(target, outcome.result.timedOut ? null : outcome.result.text);
       const id = turnId();
-      if (id) await this.acpDaemonClient?.ackTurn(id).catch(() => {});
+      if (id) await this.acpDaemonClient.ackTurn(id).catch(() => {});
       client.destroy();
     } finally {
       this.sideQuestionClients.delete(client);
@@ -2242,7 +2182,6 @@ export class CopilotBridge {
    */
   async pauseQueues(timeoutMs = 30_000): Promise<void> {
     this.queuesPaused = true;
-    if (!this.acpDaemonClient) return;
     const deadline = Date.now() + timeoutMs;
     const lanes = () => [...this.userRuntimes.values(), ...this.threads.runtimes.values()];
     while ((lanes().some((lane) => lane.starting) || this.startingSideQuestions.size > 0) && Date.now() < deadline) {
@@ -2253,7 +2192,7 @@ export class CopilotBridge {
   private collectQueues(): HeldQueues {
     const held: HeldQueues = [];
     const add = (laneKey: string, lane: ExecutionLane) => {
-      const starting = this.acpDaemonClient && lane.starting ? [lane.starting] : [];
+      const starting = lane.starting ? [lane.starting] : [];
       // Wake-ups for background work are kept by the job manager.
       const items = [...starting, ...(lane.deferred ?? []), ...lane.queue].filter((item) => item.kind !== "continuation");
       if (items.length > 0) held.push({ laneKey, items });
@@ -2295,71 +2234,22 @@ export class CopilotBridge {
     }
   }
 
-  async gracefulStop(options: { drainTimeoutMs?: number } = {}): Promise<void> {
+  /**
+   * Lets go WITHOUT cancelling in-flight turns or deleting their progress messages: the daemon
+   * finishes them, and the next process reattaches and delivers their replies.
+   */
+  async gracefulStop(): Promise<void> {
     if (this.disposed) {
       return;
     }
     this.acceptingNewEvents = false;
     this.heldQueues = this.collectQueues();
-
-    // When backed by the persistent ACP daemon, detach cleanly WITHOUT cancelling
-    // in-flight turns or deleting their progress messages — the daemon finishes them
-    // and the restarted http.js reattaches and delivers their replies seamlessly!
-    if (this.acpDaemonClient) {
-      this.stop();
-      return;
-    }
-
-    const drainTimeoutMs = Math.max(0, options.drainTimeoutMs ?? 0);
-
-    if (drainTimeoutMs > 0 && !this.isAllIdle()) {
-      this.log(`Draining active Copilot bridge turns (up to ${Math.round(drainTimeoutMs / 1000)}s)...`);
-      await Promise.race([
-        this.waitForIdle(),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, drainTimeoutMs);
-          t.unref();
-        }),
-      ]);
-    }
-
-    const cleanups: Promise<void>[] = [];
-    for (const runtime of this.userRuntimes.values()) {
-      runtime.queue.length = 0;
-      if (runtime.activeTurn) {
-        this.interruptActiveTurn(runtime);
-        if (runtime.activeTurn.cleanupPromise) {
-          cleanups.push(runtime.activeTurn.cleanupPromise);
-        }
-      }
-    }
-    for (const tr of this.threads.runtimes.values()) {
-      tr.queue.length = 0;
-      if (tr.activeTurn) {
-        this.interruptActiveTurn(tr);
-        if (tr.activeTurn.cleanupPromise) {
-          cleanups.push(tr.activeTurn.cleanupPromise);
-        }
-      }
-    }
-
-    if (cleanups.length > 0) {
-      await Promise.race([
-        Promise.allSettled(cleanups),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 5_000);
-          t.unref();
-        }),
-      ]);
-    }
-
     this.stop();
   }
 
   stop(): void {
     this.acceptingNewEvents = false;
     this.disposed = true;
-    const detachOnly = Boolean(this.acpDaemonClient);
     this.jobs?.stop();
     this.voiceCoordinator.dispose();
     for (const timer of this.noticeTimers) {
@@ -2367,21 +2257,13 @@ export class CopilotBridge {
     }
     this.noticeTimers.clear();
     this.nukeController.dispose();
-    for (const abort of this.activeSideQuestionAborts) {
-      abort.abort();
-    }
-    this.activeSideQuestionAborts.clear();
     for (const client of this.sideQuestionClients) client.stop();
-    this.threads.stopAllRuntimes(detachOnly);
+    this.threads.stopAllRuntimes();
     for (const runtime of this.userRuntimes.values()) {
       runtime.queue.length = 0;
       runtime.acpClient?.stop();
       if (runtime.activeTurn) {
         runtime.activeTurn.progress.stopTimer();
-        if (!detachOnly) {
-          runtime.activeTurn.interrupted = true;
-          runtime.activeTurn.abortController.abort();
-        }
         runtime.activeTurn = null;
       }
     }
@@ -2690,61 +2572,11 @@ export class CopilotBridge {
   }
 
   private createAcpClientForUser(runtime: UserRuntime): AcpClientLike {
-    if (this.injectedAcpClient && runtime.userId === this.primaryUserId) {
-      return this.injectedAcpClient;
-    }
-    if (this.acpClientFactory) {
-      return this.acpClientFactory(runtime.userId, runtime.permissions);
-    }
-
     const logLabel = `user:${runtime.userId}/${runtime.role}`;
-    if (this.acpDaemonClient) {
-      return new RemoteAcpClient({
-        daemon: this.acpDaemonClient,
-        workerKey: `main:${runtime.userId}`,
-        spec: this.buildWorkerSpecForUser(runtime, logLabel),
-        onSessionIdChanged: (newSessionId) => {
-          runtime.sessionId = newSessionId;
-          this.persistAllSessions();
-        },
-        onLog: (msg) => this.log(`[${logLabel}] ${msg}`),
-      });
-    }
-
-    const invocation = resolveCopilotCliInvocation(
-      this.config.cliPath,
-      process.platform,
-      this.baseEnv,
-    );
-    const cwd = this.ensureUserWorkingDir(runtime.permissions);
-    const policy = this.lanePolicy(runtime, laneKeyForMain(runtime.userId));
-    const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime);
-
-    return new CopilotAcpClient({
-      command: invocation.command,
-      prefixArgs: invocation.prefixArgs,
-      cwd,
-      env: buildSanitizedChildEnv(this.baseEnv, {
-        copilotGithubToken: this.config.copilotGithubToken,
-        customInstructionsDir: runtime.permissions.customInstructionsDir,
-      }),
-      allowAll: runtime.permissions.allowAll,
-      allowAllTools: runtime.permissions.allowAllTools,
-      autoApprovePermissions: runtime.permissions.autoApprovePermissions,
-      mcpServers: policy.mcpServers,
-      restricted: runtime.permissions.restricted,
-      disallowTempDir: runtime.permissions.disallowTempDir,
-      noCustomInstructions: runtime.permissions.noCustomInstructions,
-      disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
-      allowMcpInstructions: Boolean(this.instructionStore),
-      disableMcpServers: runtime.permissions.disableMcpServers,
-      availableTools: policy.availableTools,
-      allowTools: policy.allowTools,
-      denyTools: policy.denyTools,
-      initialModel: effectiveSettings.model,
-      initialReasoningEffort: effectiveSettings.reasoningEffort,
-      initialContextTier: effectiveSettings.contextTier,
-      tokenProvider: this.tokenProvider,
+    return new RemoteAcpClient({
+      daemon: this.acpDaemonClient,
+      workerKey: `main:${runtime.userId}`,
+      spec: this.buildWorkerSpecForUser(runtime, logLabel),
       onSessionIdChanged: (newSessionId) => {
         runtime.sessionId = newSessionId;
         this.persistAllSessions();
@@ -2754,62 +2586,12 @@ export class CopilotBridge {
   }
 
   private createAcpClientForThread(runtime: UserRuntime, threadId: string): AcpClientLike {
-    if (this.acpClientFactory) {
-      return this.acpClientFactory(runtime.userId, runtime.permissions);
-    }
-
     const threadEntry = this.threads.sessions.get(threadId);
-    const effectiveSettings = this.modelController.getEffectiveModelSettings(runtime, threadEntry);
     const logLabel = `user:${runtime.userId}/thread:${threadId}`;
-    if (this.acpDaemonClient) {
-      return new RemoteAcpClient({
-        daemon: this.acpDaemonClient,
-        workerKey: `thread:${threadId}`,
-        spec: this.buildWorkerSpecForUser(runtime, logLabel, threadEntry),
-        onSessionIdChanged: (newSessionId) => {
-          const entry = this.threads.sessions.get(threadId);
-          if (entry && entry.session_id !== newSessionId) {
-            entry.session_id = newSessionId;
-            this.threads.persistSessions();
-          }
-        },
-        onLog: (msg) => this.log(`[${logLabel}] ${msg}`),
-      });
-    }
-
-    const invocation = resolveCopilotCliInvocation(
-      this.config.cliPath,
-      process.platform,
-      this.baseEnv,
-    );
-    const cwd = this.ensureUserWorkingDir(runtime.permissions);
-    const policy = this.lanePolicy(runtime, laneKeyForThread(threadId));
-
-    return new CopilotAcpClient({
-      command: invocation.command,
-      prefixArgs: invocation.prefixArgs,
-      cwd,
-      env: buildSanitizedChildEnv(this.baseEnv, {
-        copilotGithubToken: this.config.copilotGithubToken,
-        customInstructionsDir: runtime.permissions.customInstructionsDir,
-      }),
-      allowAll: runtime.permissions.allowAll,
-      allowAllTools: runtime.permissions.allowAllTools,
-      autoApprovePermissions: runtime.permissions.autoApprovePermissions,
-      mcpServers: policy.mcpServers,
-      restricted: runtime.permissions.restricted,
-      disallowTempDir: runtime.permissions.disallowTempDir,
-      noCustomInstructions: runtime.permissions.noCustomInstructions,
-      disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
-      allowMcpInstructions: Boolean(this.instructionStore),
-      disableMcpServers: runtime.permissions.disableMcpServers,
-      availableTools: policy.availableTools,
-      allowTools: policy.allowTools,
-      denyTools: policy.denyTools,
-      initialModel: effectiveSettings.model,
-      initialReasoningEffort: effectiveSettings.reasoningEffort,
-      initialContextTier: effectiveSettings.contextTier,
-      tokenProvider: this.tokenProvider,
+    return new RemoteAcpClient({
+      daemon: this.acpDaemonClient,
+      workerKey: `thread:${threadId}`,
+      spec: this.buildWorkerSpecForUser(runtime, logLabel, threadEntry),
       onSessionIdChanged: (newSessionId) => {
         const entry = this.threads.sessions.get(threadId);
         if (entry && entry.session_id !== newSessionId) {
@@ -3178,6 +2960,11 @@ export class CopilotBridge {
     }
   }
 
+  private workerOf(lane: ExecutionLane): AcpClientLike {
+    if (!lane.acpClient) throw new Error("This chat has no Copilot worker.");
+    return lane.acpClient;
+  }
+
   private async executeReset(
     runtime: UserRuntime,
     event: DiscordEventRecord,
@@ -3186,12 +2973,7 @@ export class CopilotBridge {
     const threadEntry = threadRuntime ? this.threads.sessions.get(threadRuntime.threadId) : undefined;
 
     if (threadRuntime && threadEntry) {
-      let newSessionId: string;
-      if (this.config.mode === "acp" && threadRuntime.acpClient) {
-        newSessionId = await threadRuntime.acpClient.resetSession();
-      } else {
-        newSessionId = randomUUID();
-      }
+      const newSessionId = await this.workerOf(threadRuntime).resetSession();
       threadEntry.session_id = newSessionId;
       threadEntry.last_used_at = new Date().toISOString();
       this.threads.persistSessions();
@@ -3207,14 +2989,8 @@ export class CopilotBridge {
       return;
     }
 
-    let newSessionId: string;
-    if (this.config.mode === "acp" && runtime.acpClient) {
-      newSessionId = await runtime.acpClient.resetSession();
-      runtime.sessionId = newSessionId;
-    } else {
-      newSessionId = randomUUID();
-      runtime.sessionId = newSessionId;
-    }
+    const newSessionId = await this.workerOf(runtime).resetSession();
+    runtime.sessionId = newSessionId;
     this.persistAllSessions();
     runtime.lastError = null;
     this.log(`[user:${runtime.userId}] Started new main Copilot bridge session ${newSessionId}`);
@@ -3304,28 +3080,14 @@ export class CopilotBridge {
       if (!gate.ok) return;
     }
 
-    const useAcp = this.config.mode === "acp" && Boolean(lane.acpClient);
-    const backendLabel = useAcp ? "Copilot ACP" : "Copilot CLI";
-
-    if (!useAcp) {
-      if (threadEntry) {
-        if (!threadEntry.session_id) {
-          threadEntry.session_id = randomUUID();
-          this.threads.persistSessions();
-        }
-      } else if (!runtime.sessionId) {
-        runtime.sessionId = randomUUID();
-        this.persistAllSessions();
-      }
-    }
-
+    const acp = this.workerOf(lane);
     const typingTimer = scheduledContext ? undefined : this.startTyping(event.channel_id);
 
     const abortController = new AbortController();
     let daemonTurnId: string | null = null;
     let createdProgressMsgId: string | null = null;
     const syncDaemonProgressId = (tid: string | null, msgId: string | null) => {
-      if (!tid || !msgId || !this.acpDaemonClient) return;
+      if (!tid || !msgId) return;
       void this.acpDaemonClient.updateTurnMetadata(tid, { progressMessageId: msgId }).catch(() => {});
     };
 
@@ -3412,122 +3174,57 @@ export class CopilotBridge {
 
     let toolStarted = false;
     const settings = this.modelController.getEffectiveModelSettings(runtime, threadEntry);
-    const runAttempt = async (model: string | null) => {
+    const runAttempt = async (): Promise<{ timedOut: boolean; cancelled: boolean; rawOutput: string }> => {
       abortController.signal.throwIfAborted();
-      let timedOut = false;
-      let cancelled = false;
-      let errorMessage: string | null = null;
-      let rawOutput = "";
-
-      if (useAcp && lane.acpClient) {
-        if (!scheduledContext) {
-          const preferredSessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
-          await this.modelController.ensureLaneModel(lane.acpClient, preferredSessionId, settings);
-          abortController.signal.throwIfAborted();
-        }
-        const downloadedImages = await downloadDiscordImagesForAcp(
-          event,
-          this.fetchFn,
-          (m) => this.log(m),
-          abortController.signal,
-        );
-        const acpImages =
-          extraImages && extraImages.length > 0
-            ? [...extraImages, ...downloadedImages]
-            : downloadedImages;
-        const preferredSid = threadEntry ? threadEntry.session_id : runtime.sessionId;
-        const result = await lane.acpClient.prompt(prompt, {
-          preferredSessionId: preferredSid,
-          timeoutMs: this.config.timeoutMs,
-          signal: abortController.signal,
-          images: acpImages.length > 0 ? acpImages : undefined,
-          onProgress: (update) => {
-            if (update.kind === "tool") toolStarted = true;
-            progress.record(update);
-          },
-          turnMetadata,
-          onTurnStarted: (tid) => {
-            daemonTurnId = tid;
-            lane.starting = null;
-            syncDaemonProgressId(tid, createdProgressMsgId);
-          },
-        });
-        if (threadEntry) {
-          if (
-            lane.acpClient.currentSessionId &&
-            lane.acpClient.currentSessionId !== threadEntry.session_id
-          ) {
-            threadEntry.session_id = lane.acpClient.currentSessionId;
-          }
-          threadEntry.last_used_at = new Date().toISOString();
-          this.threads.persistSessions();
-        } else if (
-          lane.acpClient.currentSessionId &&
-          lane.acpClient.currentSessionId !== runtime.sessionId
-        ) {
-          runtime.sessionId = lane.acpClient.currentSessionId;
-          this.persistAllSessions();
-        }
-        timedOut = result.timedOut;
-        cancelled = Boolean(result.cancelled);
-        rawOutput = result.text;
-      } else {
-        const activeCliSessionId = threadEntry ? threadEntry.session_id! : runtime.sessionId!;
-        const invocation = resolveCopilotCliInvocation(
-          this.config.cliPath,
-          process.platform,
-          this.baseEnv,
-        );
-        const cwd = this.ensureUserWorkingDir(runtime.permissions);
-        const cliArgs = [
-          ...invocation.prefixArgs,
-          ...buildCopilotCliArgs({
-            sessionId: activeCliSessionId,
-            prompt,
-            model,
-            reasoningEffort: settings.reasoningEffort,
-            contextTier: settings.contextTier,
-            allowAll: runtime.permissions.allowAll,
-            allowAllTools: runtime.permissions.allowAllTools,
-            restricted: runtime.permissions.restricted,
-            disallowTempDir: runtime.permissions.disallowTempDir,
-            noCustomInstructions: runtime.permissions.noCustomInstructions,
-            disableBuiltinMcps: runtime.permissions.disableBuiltinMcps,
-            disableMcpServers: runtime.permissions.disableMcpServers,
-            availableTools: runtime.permissions.availableTools,
-            allowTools: runtime.permissions.allowTools,
-            denyTools: runtime.permissions.denyTools,
-          }),
-        ];
-        const childEnv = buildSanitizedChildEnv(this.baseEnv, {
-          copilotGithubToken: this.config.copilotGithubToken,
-          customInstructionsDir: runtime.permissions.customInstructionsDir,
-        });
-        const result = await this.cliRunner({
-          command: invocation.command,
-          args: cliArgs,
-          cwd,
-          env: childEnv,
-          timeoutMs: this.config.timeoutMs,
-          signal: abortController.signal,
-        });
-        timedOut = result.timedOut;
-        rawOutput = result.stdout;
-        if (!timedOut && result.exitCode !== 0) {
-          const rawErr = (result.stderr || result.stdout || "").trim();
-          const firstLine = rawErr.split(/\r?\n/)[0] ?? "";
-          const sanitized = redactToken(firstLine, this.tokenProvider?.()).slice(0, 300);
-          errorMessage = sanitized
-            ? `Copilot CLI failed (exit ${result.exitCode ?? "unknown"}): ${sanitized}`
-            : `Copilot CLI failed (exit ${result.exitCode ?? "unknown"}).`;
-        }
-        if (threadEntry) {
-          threadEntry.last_used_at = new Date().toISOString();
-          this.threads.persistSessions();
-        }
+      if (!scheduledContext) {
+        const preferredSessionId = threadEntry ? threadEntry.session_id : runtime.sessionId;
+        await this.modelController.ensureLaneModel(acp, preferredSessionId, settings);
+        abortController.signal.throwIfAborted();
       }
-
-      return { timedOut, cancelled, errorMessage, rawOutput };
+      const downloadedImages = await downloadDiscordImagesForAcp(
+        event,
+        this.fetchFn,
+        (m) => this.log(m),
+        abortController.signal,
+      );
+      const acpImages =
+        extraImages && extraImages.length > 0
+          ? [...extraImages, ...downloadedImages]
+          : downloadedImages;
+      const preferredSid = threadEntry ? threadEntry.session_id : runtime.sessionId;
+      const result = await acp.prompt(prompt, {
+        preferredSessionId: preferredSid,
+        timeoutMs: this.config.timeoutMs,
+        signal: abortController.signal,
+        images: acpImages.length > 0 ? acpImages : undefined,
+        onProgress: (update) => {
+          if (update.kind === "tool") toolStarted = true;
+          progress.record(update);
+        },
+        turnMetadata,
+        onTurnStarted: (tid) => {
+          daemonTurnId = tid;
+          lane.starting = null;
+          syncDaemonProgressId(tid, createdProgressMsgId);
+        },
+      });
+      if (threadEntry) {
+        if (
+          acp.currentSessionId &&
+          acp.currentSessionId !== threadEntry.session_id
+        ) {
+          threadEntry.session_id = acp.currentSessionId;
+        }
+        threadEntry.last_used_at = new Date().toISOString();
+        this.threads.persistSessions();
+      } else if (
+        acp.currentSessionId &&
+        acp.currentSessionId !== runtime.sessionId
+      ) {
+        runtime.sessionId = acp.currentSessionId;
+        this.persistAllSessions();
+      }
+      return { timedOut: result.timedOut, cancelled: Boolean(result.cancelled), rawOutput: result.text };
     };
 
     let detachedDuringShutdown = false;
@@ -3573,28 +3270,28 @@ export class CopilotBridge {
       if (run?.review) {
         prompt += `\nThis is a review run: even for ${SCHEDULE_NO_REPLY}, append the required private ${PLAN_MARKER} line. Only the result before it is delivered.`;
       }
-      if (useAcp && scriptReply === undefined && !activeTurn.interrupted) {
+      if (scriptReply === undefined && !activeTurn.interrupted) {
         await this.ensureInstructionsCurrent(runtime, threadRuntime);
       }
       const executeModel = () => scheduledContext
         ? this.modelController.runScheduledPrompt({
             context: scheduledContext,
             settings,
-            acp: useAcp ? lane.acpClient : null,
+            acp,
             sessionId: threadEntry ? threadEntry.session_id : runtime.sessionId,
             runAttempt,
             canRetry: () => !toolStarted && !activeTurn.interrupted && !this.disposed,
             beforeFallback: async () => {
               lane.starting = startingItem;
-              if (daemonTurnId && this.acpDaemonClient) {
+              if (daemonTurnId) {
                 await this.acpDaemonClient.ackTurn(daemonTurnId);
                 daemonTurnId = null;
               }
             },
           })
-        : runAttempt(settings.model);
-      const { timedOut, cancelled, errorMessage, rawOutput } = scriptReply !== undefined
-        ? { timedOut: false, cancelled: false, errorMessage: null, rawOutput: scriptReply }
+        : runAttempt();
+      const { timedOut, cancelled, rawOutput } = scriptReply !== undefined
+        ? { timedOut: false, cancelled: false, rawOutput: scriptReply }
         : await executeModel();
 
       if (activeTurn.interrupted || cancelled) {
@@ -3603,7 +3300,7 @@ export class CopilotBridge {
         if (scheduledContext && !this.disposed) {
           await this.reportScheduledFailure(scheduledContext, event.channel_id, event.id, null, "Cancelled.");
         }
-        if (daemonTurnId && this.acpDaemonClient) {
+        if (daemonTurnId) {
           void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
         }
         return;
@@ -3618,9 +3315,7 @@ export class CopilotBridge {
         channelId: event.channel_id,
         triggerMessageId: event.id,
         progressMessageId,
-        backendLabel,
         timedOut,
-        errorMessage,
         rawOutput,
         voiceContext,
         voiceOnlyTurn,
@@ -3628,7 +3323,7 @@ export class CopilotBridge {
         jobRequestId,
         laneKey,
       });
-      if (daemonTurnId && this.acpDaemonClient && !this.disposed) {
+      if (daemonTurnId && !this.disposed) {
         void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
       }
     } catch (err) {
@@ -3646,7 +3341,7 @@ export class CopilotBridge {
         if (scheduledContext && !this.disposed) {
           await this.reportScheduledFailure(scheduledContext, event.channel_id, event.id, null, "Cancelled.");
         }
-        if (daemonTurnId && this.acpDaemonClient) {
+        if (daemonTurnId) {
           void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
         }
         return;
@@ -3662,11 +3357,10 @@ export class CopilotBridge {
         channelId: event.channel_id,
         triggerMessageId: event.id,
         progressMessageId,
-        backendLabel,
         err,
         scheduledContext,
       });
-      if (daemonTurnId && this.acpDaemonClient) {
+      if (daemonTurnId) {
         void this.acpDaemonClient.ackTurn(daemonTurnId).catch(() => {});
       }
     } finally {
@@ -3781,9 +3475,7 @@ export class CopilotBridge {
     channelId: string;
     triggerMessageId: string;
     progressMessageId: string | null;
-    backendLabel: string;
     timedOut: boolean;
-    errorMessage: string | null;
     rawOutput: string;
     voiceContext?: PromptVoiceContext;
     voiceOnlyTurn: boolean;
@@ -3794,7 +3486,7 @@ export class CopilotBridge {
     const { jobRequestId, laneKey, ...outcome } = params;
     const decision =
       this.jobs && jobRequestId
-        ? this.jobs.endTurn(jobRequestId, { errored: params.timedOut || Boolean(params.errorMessage) })
+        ? this.jobs.endTurn(jobRequestId, { errored: params.timedOut })
         : "final";
     if (decision === "suspend") {
       const text = params.rawOutput.trim();
@@ -3856,9 +3548,7 @@ export class CopilotBridge {
     channelId: string;
     triggerMessageId: string;
     progressMessageId: string | null;
-    backendLabel: string;
     timedOut: boolean;
-    errorMessage: string | null;
     rawOutput: string;
     voiceContext?: PromptVoiceContext;
     voiceOnlyTurn: boolean;
@@ -3872,9 +3562,7 @@ export class CopilotBridge {
       channelId,
       triggerMessageId,
       progressMessageId,
-      backendLabel,
       timedOut,
-      errorMessage,
       rawOutput,
       voiceContext,
       voiceOnlyTurn,
@@ -3896,11 +3584,11 @@ export class CopilotBridge {
     }
 
     let sanitizedOut = redactToken(rawOutput.trim(), this.tokenProvider?.());
-    const timeoutMessage = `${backendLabel} timed out after ${Math.round(this.config.timeoutMs / 1000)}s.`;
+    const timeoutMessage = `Copilot timed out after ${Math.round(this.config.timeoutMs / 1000)}s.`;
     if (scheduledContext) {
       const run = scheduledContext.run;
       const task = this.scheduler?.getTask(scheduledContext.taskId);
-      if (run && !timedOut && !errorMessage && (run.review || sanitizedOut.includes(PLAN_MARKER))) {
+      if (run && !timedOut && (run.review || sanitizedOut.includes(PLAN_MARKER))) {
         try {
           const lane = params.threadRuntime ?? runtime;
           sanitizedOut = run.review && task
@@ -3919,7 +3607,7 @@ export class CopilotBridge {
       const failedReply = isModelUnavailableReplyText(sanitizedOut) ||
         sanitizedOut === "Error: No response was returned. Send your message again to retry." ||
         /^(?:⚠️\s*)?(?:Error:\s*)?Execution failed:/i.test(sanitizedOut);
-      const failure = timedOut ? timeoutMessage : errorMessage || run?.scriptError ||
+      const failure = timedOut ? timeoutMessage : run?.scriptError ||
         (failedReply ? sanitizedOut : !sanitizedOut ? "Copilot returned no output." : null);
       if (failure) {
         await this.reportScheduledFailure(scheduledContext, channelId, triggerMessageId, progressMessageId, failure);
@@ -3955,27 +3643,6 @@ export class CopilotBridge {
       this.log(`[user:${runtime.userId}] ${msg}`);
       void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
       await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [`⚠️ ${msg}`]);
-      return;
-    }
-
-    if (errorMessage) {
-      if (isModelUnavailableError(errorMessage)) {
-        await this.handleModelUnavailable({
-          runtime,
-          threadRuntime: params.threadRuntime,
-          channelId,
-          triggerMessageId,
-          progressMessageId,
-          reason: errorMessage,
-        });
-        return;
-      }
-      (params.threadRuntime ?? runtime).lastError = errorMessage;
-      this.log(`[user:${runtime.userId}] ${errorMessage}`);
-      void this.client.addReaction(channelId, triggerMessageId, "❌").catch(() => {});
-      await this.postFinalChunks(channelId, triggerMessageId, progressMessageId, [
-        `⚠️ ${errorMessage}`,
-      ]);
       return;
     }
 
@@ -4057,7 +3724,6 @@ export class CopilotBridge {
     channelId: string;
     triggerMessageId: string;
     progressMessageId: string | null;
-    backendLabel: string;
     err: unknown;
     scheduledContext?: PromptScheduledContext;
   }): Promise<void> {
@@ -4067,7 +3733,6 @@ export class CopilotBridge {
       channelId,
       triggerMessageId,
       progressMessageId,
-      backendLabel,
       err,
       scheduledContext,
     } = params;
@@ -4093,7 +3758,7 @@ export class CopilotBridge {
       });
       return;
     }
-    const msg = `Failed to run ${backendLabel}: ${safeErr}`;
+    const msg = `Failed to run Copilot: ${safeErr}`;
     if (threadRuntime) {
       threadRuntime.lastError = msg;
     } else {
@@ -4113,7 +3778,7 @@ export class CopilotBridge {
    * any in-flight/completed turns that ran across an `http.js` restart.
    */
   async reattachPendingTurns(): Promise<number> {
-    if (!this.config.enabled || !this.acpDaemonClient || this.disposed) {
+    if (!this.config.enabled || this.disposed) {
       return 0;
     }
     if (this.reattachInFlight) {
@@ -4130,7 +3795,7 @@ export class CopilotBridge {
   }
 
   private async performReattachPendingTurns(): Promise<number> {
-    if (!this.config.enabled || !this.acpDaemonClient || this.disposed) {
+    if (!this.config.enabled || this.disposed) {
       return 0;
     }
 
@@ -4186,8 +3851,10 @@ export class CopilotBridge {
     }
 
     for (const { workerKey } of workers) {
-      // An `!ask` that was answered right before the restart.
-      if (workerKey.startsWith("ask:") && !pending.some((turn) => turn.workerKey === workerKey)) {
+      // An `!ask` that was answered right before the restart, or something the previous process was waiting for.
+      const answered = workerKey.startsWith("ask:") && !pending.some((turn) => turn.workerKey === workerKey);
+      const abandoned = workerKey.startsWith(ONE_OFF_WORKER_PREFIX) && !workerKey.startsWith(`${ONE_OFF_WORKER_PREFIX}${this.instanceId}:`);
+      if (answered || abandoned) {
         void this.acpDaemonClient.deleteWorker(workerKey).catch(() => {});
       }
     }
@@ -4331,7 +3998,6 @@ export class CopilotBridge {
           channelId: meta.channelId,
           triggerMessageId: meta.triggerMessageId,
           progressMessageId: progressMsgId,
-          backendLabel: "Copilot ACP",
           err: new Error(turn.error ?? "Turn failed while bridge was restarting"),
           scheduledContext,
         });
@@ -4344,9 +4010,7 @@ export class CopilotBridge {
           channelId: meta.channelId,
           triggerMessageId: meta.triggerMessageId,
           progressMessageId: progressMsgId,
-          backendLabel: "Copilot ACP",
           timedOut: turn.result.timedOut,
-          errorMessage: null,
           rawOutput: turn.result.text,
           voiceContext,
           voiceOnlyTurn,
@@ -4357,7 +4021,7 @@ export class CopilotBridge {
       }
       endJobTurn({ interrupted: true });
       this.jobs?.refreshIndicator(laneKey);
-      if (!this.disposed && this.acpDaemonClient) {
+      if (!this.disposed) {
         await this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
       }
       return;
@@ -4387,11 +4051,9 @@ export class CopilotBridge {
       footer: this.jobs ? () => this.jobs?.progressFooter(laneKey) ?? null : undefined,
       onMessageCreated: (msgId) => {
         this.registerActiveProgress(meta.channelId, msgId, runtime.userId);
-        if (this.acpDaemonClient) {
-          void this.acpDaemonClient
-            .updateTurnMetadata(turn.turnId, { progressMessageId: msgId })
-            .catch(() => {});
-        }
+        void this.acpDaemonClient
+          .updateTurnMetadata(turn.turnId, { progressMessageId: msgId })
+          .catch(() => {});
       },
       onLog: (m) =>
         this.log(
@@ -4430,9 +4092,7 @@ export class CopilotBridge {
         endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         await reportCancellation();
-        if (this.acpDaemonClient) {
-          void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
-        }
+        void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
         return;
       }
       const progressMessageId = await progress.finish();
@@ -4444,9 +4104,7 @@ export class CopilotBridge {
         channelId: meta.channelId,
         triggerMessageId: meta.triggerMessageId,
         progressMessageId,
-        backendLabel: "Copilot ACP",
         timedOut: result.timedOut,
-        errorMessage: null,
         rawOutput: result.text,
         voiceContext,
         voiceOnlyTurn,
@@ -4454,7 +4112,7 @@ export class CopilotBridge {
         jobRequestId,
         laneKey,
       });
-      if (!this.disposed && this.acpDaemonClient) {
+      if (!this.disposed) {
         await this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
       }
     } catch (err) {
@@ -4468,9 +4126,7 @@ export class CopilotBridge {
         endJobTurn({ interrupted: true });
         await (activeTurn.cleanupPromise ?? this.deleteInterruptedProgress(activeTurn));
         await reportCancellation();
-        if (this.acpDaemonClient) {
-          void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
-        }
+        void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
         return;
       }
       endJobTurn({ errored: true });
@@ -4482,13 +4138,10 @@ export class CopilotBridge {
           channelId: meta.channelId,
           triggerMessageId: meta.triggerMessageId,
           progressMessageId,
-          backendLabel: "Copilot ACP",
           err,
           scheduledContext,
         });
-        if (this.acpDaemonClient) {
-          void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
-        }
+        void this.acpDaemonClient.ackTurn(turn.turnId).catch(() => {});
       }
     } finally {
       if (!detachedDuringShutdown) {

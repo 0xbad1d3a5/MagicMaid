@@ -35,10 +35,6 @@ export const VALID_CONTEXT_TIERS = ["default", "long_context"] as const;
 
 export type ContextTier = (typeof VALID_CONTEXT_TIERS)[number];
 
-export const VALID_BRIDGE_MODES = ["acp", "cli"] as const;
-
-export type CopilotBridgeMode = (typeof VALID_BRIDGE_MODES)[number];
-
 export const VALID_USER_ROLES = ["admin", "user"] as const;
 
 export type UserRole = (typeof VALID_USER_ROLES)[number];
@@ -79,7 +75,6 @@ export type TokenSource = "env" | "dotenv" | "missing";
 
 export interface CopilotBridgeConfig {
   enabled: boolean;
-  mode: CopilotBridgeMode;
   /** The Copilot manager main Teto started. Set at runtime, not from settings. */
   acpDaemonUrl?: string;
   acpDaemonToken?: string;
@@ -340,14 +335,6 @@ export function parseContextTier(raw: string | undefined): ContextTier | undefin
   return (VALID_CONTEXT_TIERS as readonly string[]).includes(normalized)
     ? (normalized as ContextTier)
     : undefined;
-}
-
-export function parseBridgeMode(raw: string | undefined): CopilotBridgeMode {
-  if (!raw) {
-    return "acp";
-  }
-  const normalized = raw.trim().toLowerCase();
-  return normalized === "cli" ? "cli" : "acp";
 }
 
 export function parseUserRole(raw: string | undefined): UserRole | undefined {
@@ -691,7 +678,6 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
 
   const copilotBridge: CopilotBridgeConfig = {
     enabled: parseBoolean(readSetting("COPILOT_BRIDGE_ENABLED"), false),
-    mode: parseBridgeMode(readSetting("COPILOT_BRIDGE_MODE")),
     allowedUserIds,
     userRoles,
     channelIds: parseCsvList(readSetting("COPILOT_BRIDGE_CHANNEL_IDS")),

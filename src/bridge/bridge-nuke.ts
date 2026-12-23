@@ -22,8 +22,7 @@ import {
   REPOSTER_WEBHOOK_NAME,
   withThreadPinPrefix,
   type CopilotBridgeDiscordClient,
-  type CopilotCliRunRequest,
-  type CopilotCliRunResult,
+  type OneOffRequest,
   type ExecutionLane,
   type NukeCarryOverPost,
   type NukeSnapshotMessage,
@@ -32,7 +31,6 @@ import {
   type UserRuntime,
 } from "./bridge-helpers.js";
 import { isModelUnavailableError, isModelUnavailableReplyText } from "./bridge-model-health.js";
-import { buildSanitizedChildEnv, resolveCopilotCliInvocation } from "./bridge-roles.js";
 import type {
   BridgeStore,
   PersistedBannerVideoRef,
@@ -53,7 +51,8 @@ export interface NukeControllerDeps {
   readonly client: CopilotBridgeDiscordClient;
   readonly store: BridgeStore;
   /** Runs Copilot once, counting the credits for `userId`. */
-  readonly runOneOff: (userId: string, request: CopilotCliRunRequest) => Promise<CopilotCliRunResult>;
+  /** Resolves to null when it takes too long. */
+  readonly runOneOff: (userId: string, request: OneOffRequest) => Promise<string | null>;
   readonly tokenProvider?: () => string | undefined;
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly fetchFn: typeof fetch;
@@ -2107,40 +2106,7 @@ export class NukeController {
       "</channel_messages>",
     ].join("\n");
 
-    const invocation = resolveCopilotCliInvocation(
-      this.deps.config.cliPath,
-      process.platform,
-      this.deps.baseEnv,
-    );
     const model = this.deps.config.nukeSummaryModel || "auto";
-    const cliArgs = [
-      ...invocation.prefixArgs,
-      "-p",
-      fullPrompt,
-      "--silent",
-      "--no-auto-update",
-      "--available-tools=",
-      "--no-custom-instructions",
-      "--disable-builtin-mcps",
-      "--deny-tool",
-      "shell",
-      "--deny-tool",
-      "write",
-      "--deny-tool",
-      "read",
-      "--deny-tool",
-      "url",
-      "--deny-tool",
-      "memory",
-      "--model",
-      model,
-      "--context",
-      "default",
-    ];
-    const childEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
-      copilotGithubToken: this.deps.config.copilotGithubToken,
-    });
-
     const selectedItems: Array<{
       index: number;
       keep_text?: boolean;
@@ -2149,29 +2115,19 @@ export class NukeController {
     }> = [];
     let extractedNotes = "";
 
-    const res = await this.deps.runOneOff(userId, {
-      command: invocation.command,
-      args: cliArgs,
-      cwd: this.deps.config.cwd,
-      env: childEnv,
-      timeoutMs: NUKE_SUMMARY_TIMEOUT_MS,
-      preferStdin: true,
-    });
-
-    const rawOut = res.stdout.trim();
-    const rawErrCombined = `${res.stderr ?? ""}\n${rawOut}`.trim();
-    if (
-      (!res.timedOut && res.exitCode !== 0 && isModelUnavailableError(rawErrCombined)) ||
-      isModelUnavailableReplyText(rawOut)
-    ) {
-      const cleanReason = redactToken(
-        rawErrCombined.split(/\r?\n/)[0] || rawOut,
-        this.deps.tokenProvider?.(),
-      ).slice(0, 260);
-      throw new ModelUnavailableError(model, cleanReason);
+    let rawOut = "";
+    try {
+      rawOut = (await this.deps.runOneOff(userId, { prompt: fullPrompt, model, timeoutMs: NUKE_SUMMARY_TIMEOUT_MS }))?.trim() ?? "";
+    } catch (err) {
+      const reason = redactToken(err instanceof Error ? err.message : String(err), this.deps.tokenProvider?.());
+      if (isModelUnavailableError(reason)) throw new ModelUnavailableError(model, reason.split(/\r?\n/)[0].slice(0, 260));
+      this.deps.log(`!nuke carry-over selection failed: ${reason}`);
+    }
+    if (isModelUnavailableReplyText(rawOut)) {
+      throw new ModelUnavailableError(model, redactToken(rawOut, this.deps.tokenProvider?.()).slice(0, 260));
     }
 
-    if (!res.timedOut && res.exitCode === 0 && rawOut.length > 0) {
+    if (rawOut.length > 0) {
       const stripped = rawOut
         .replace(/^```(?:json)?\s*/i, "")
         .replace(/\s*```$/i, "")
@@ -2309,63 +2265,21 @@ export class NukeController {
         "</channel_transcript>",
       ].join("\n");
 
-      const invocation = resolveCopilotCliInvocation(
-        this.deps.config.cliPath,
-        process.platform,
-        this.deps.baseEnv,
-      );
       const model = this.deps.config.nukeSummaryModel || "auto";
-      const cliArgs = [
-        ...invocation.prefixArgs,
-        "-p",
-        fullPrompt,
-        "--silent",
-        "--no-auto-update",
-        "--available-tools=",
-        "--no-custom-instructions",
-        "--disable-builtin-mcps",
-        "--deny-tool",
-        "shell",
-        "--deny-tool",
-        "write",
-        "--deny-tool",
-        "read",
-        "--deny-tool",
-        "url",
-        "--deny-tool",
-        "memory",
-        "--model",
-        model,
-        "--context",
-        "default",
-      ];
-      const childEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
-        copilotGithubToken: this.deps.config.copilotGithubToken,
-      });
-
-      const res = await this.deps.runOneOff(userId, {
-        command: invocation.command,
-        args: cliArgs,
-        cwd: this.deps.config.cwd,
-        env: childEnv,
-        timeoutMs: NUKE_SUMMARY_TIMEOUT_MS,
-        preferStdin: true,
-      });
-
-      const rawSummary = redactToken(res.stdout.trim(), this.deps.tokenProvider?.());
-      const combinedErr = redactToken(
-        `${res.stderr ?? ""}\n${res.stdout ?? ""}`.trim(),
-        this.deps.tokenProvider?.(),
-      );
-      if (
-        (!res.timedOut && res.exitCode !== 0 && isModelUnavailableError(combinedErr)) ||
-        isModelUnavailableReplyText(rawSummary)
-      ) {
-        const cleanReason = combinedErr.split(/\r?\n/)[0]?.slice(0, 220) || rawSummary;
-        return `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${cleanReason}\`). Switch the summary model or run \`!model refresh\` to re-check the list.`;
+      const unavailable = (reason: string) =>
+        `${NUKE_SUMMARY_HEADER}\n⚠️ Summary model \`${model}\` is currently unavailable from GitHub Copilot (\`${reason.split(/\r?\n/)[0].slice(0, 220)}\`). Switch the summary model or run \`!model refresh\` to re-check the list.`;
+      let rawSummary: string;
+      try {
+        const text = await this.deps.runOneOff(userId, { prompt: fullPrompt, model, timeoutMs: NUKE_SUMMARY_TIMEOUT_MS });
+        rawSummary = redactToken(text?.trim() ?? "", this.deps.tokenProvider?.());
+      } catch (err) {
+        const reason = redactToken(err instanceof Error ? err.message : String(err), this.deps.tokenProvider?.());
+        if (isModelUnavailableError(reason)) return unavailable(reason);
+        throw err;
       }
+      if (isModelUnavailableReplyText(rawSummary)) return unavailable(rawSummary);
 
-      if (!res.timedOut && res.exitCode === 0 && rawSummary.length > 0) {
+      if (rawSummary.length > 0) {
         const prefix = `${NUKE_SUMMARY_HEADER}\n`;
         const maxBody = MAX_MESSAGE_LENGTH - prefix.length;
         const body =
@@ -2373,9 +2287,7 @@ export class NukeController {
         return `${prefix}${body}`;
       }
 
-      this.deps.log(
-        `!nuke summary CLI did not succeed (timedOut=${res.timedOut}, exitCode=${res.exitCode ?? "null"})`,
-      );
+      this.deps.log("!nuke summary took too long or was empty");
     } catch (err) {
       this.deps.log(
         `Failed to generate !nuke summary: ${err instanceof Error ? err.message : String(err)}`,

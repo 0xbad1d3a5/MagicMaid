@@ -140,7 +140,6 @@ async function setup() {
     },
     config: {
       enabled: true,
-      mode: "acp",
       acpDaemonUrl: daemon.url,
       acpDaemonToken: "test-manager-token",
       allowedUserIds: [ADMIN, USER],

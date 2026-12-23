@@ -640,14 +640,13 @@ export class ModelController {
   async runScheduledPrompt<T extends {
     timedOut: boolean;
     cancelled: boolean;
-    errorMessage: string | null;
     rawOutput: string;
   }>(options: {
     context: AcpScheduledContext;
     settings: AcpModelSettings;
-    acp: AcpClientLike | null;
+    acp: AcpClientLike;
     sessionId: string | null;
-    runAttempt: (model: string | null) => Promise<T>;
+    runAttempt: () => Promise<T>;
     canRetry: () => boolean;
     beforeFallback: () => Promise<void>;
   }): Promise<T> {
@@ -682,9 +681,9 @@ export class ModelController {
             }
           }
         }
-        const result = await runAttempt(preferred);
+        const result = await runAttempt();
         if (preferred === "auto" || result.timedOut || result.cancelled || !canRetry() ||
-            !(isModelUnavailableError(result.errorMessage) || isModelUnavailableReplyText(result.rawOutput))) {
+            !isModelUnavailableReplyText(result.rawOutput)) {
           return result;
         }
       } catch (err) {
@@ -705,7 +704,7 @@ export class ModelController {
           throw new Error("Copilot could not select the `auto` fallback.");
         }
       }
-      return await runAttempt("auto");
+      return await runAttempt();
     } finally {
       if (restore && acp && !this.deps.isDisposed()) {
         await this.restoreScheduledModel(acp, settings, context);
@@ -739,8 +738,8 @@ export class ModelController {
     },
   ): Promise<{ availableModels: string[]; lastError: string | null }> {
     const acp = target ? target.acp : runtime.acpClient;
-    if (!acp || this.deps.config.mode !== "acp" || typeof acp.restart !== "function") {
-      return { availableModels: [], lastError: "ACP mode is not active; cannot restart ACP process." };
+    if (!acp) {
+      return { availableModels: [], lastError: "This chat has no Copilot worker." };
     }
     // Copilot CLI caches account info and enterprise settings on disk; drop them so nothing is stale.
     this.deps.clearCopilotCaches?.();

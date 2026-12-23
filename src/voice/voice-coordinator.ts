@@ -40,7 +40,6 @@ import {
   type CopilotBridgeConfig,
   type ReasoningEffort,
 } from "../config.js";
-import { CopilotAcpClient } from "../acp/copilot-acp.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/discord.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
@@ -51,7 +50,7 @@ export interface VoiceCoordinatorDeps {
   readonly client: CopilotBridgeDiscordClient;
   readonly tokenProvider?: () => string | undefined;
   readonly baseEnv: NodeJS.ProcessEnv;
-  readonly acpDaemonClient: AcpDaemonClient | null;
+  readonly acpDaemonClient: AcpDaemonClient;
   readonly voiceAcpClientFactory?: (
     userId: string,
     model: string,
@@ -1742,10 +1741,6 @@ export class VoiceCoordinator {
       );
       return runtime.voiceAcpClient;
     }
-    if (this.deps.config.mode !== "acp") {
-      return null;
-    }
-
     const invocation = resolveCopilotCliInvocation(
       this.deps.config.cliPath,
       process.platform,
@@ -1760,68 +1755,38 @@ export class VoiceCoordinator {
     const denyTools = [...(this.deps.config.userDenyTools ?? DEFAULT_USER_DENY_TOOLS)];
     const voicePrefixArgs = [...invocation.prefixArgs, VOICE_NO_TOOLS_ARG];
 
-    if (this.deps.acpDaemonClient) {
-      const envRecord: Record<string, string> = {};
-      for (const [k, v] of Object.entries(sanitizedEnv)) {
-        if (typeof v === "string") {
-          envRecord[k] = v;
-        }
+    const envRecord: Record<string, string> = {};
+    for (const [k, v] of Object.entries(sanitizedEnv)) {
+      if (typeof v === "string") {
+        envRecord[k] = v;
       }
-      runtime.voiceAcpClient = new RemoteAcpClient({
-        daemon: this.deps.acpDaemonClient,
-        workerKey: `voice:${runtime.userId}`,
-        spec: {
-          command: invocation.command,
-          prefixArgs: voicePrefixArgs,
-          cwd,
-          env: envRecord,
-          allowAll: false,
-          allowAllTools: false,
-          autoApprovePermissions: false,
-          mcpServers: [],
-          restricted: true,
-          disallowTempDir: true,
-          noCustomInstructions: true,
-          disableBuiltinMcps: true,
-          disableMcpServers,
-          availableTools: [],
-          denyTools,
-          initialModel: runtime.voiceModel,
-          initialReasoningEffort: runtime.voiceReasoningEffort,
-          initialContextTier: "default",
-          logLabel: `user:${runtime.userId}/voice-fast`,
-        },
-        onSessionIdChanged: (newSessionId) => {
-          runtime.voiceSessionId = newSessionId;
-          this.deps.rememberSession(runtime.userId, newSessionId);
-        },
-        onLog: (msg) => this.deps.log(`[user:${runtime.userId}/voice-fast] ${msg}`),
-      });
-      return runtime.voiceAcpClient;
     }
-
     // Lightweight fast voice ACP client: low-latency model, low reasoning, zero tool/MCP overhead.
     // Bigger tasks needing tools or deep reasoning are delegated to the user's main session ACP.
-    runtime.voiceAcpClient = new CopilotAcpClient({
-      command: invocation.command,
-      prefixArgs: voicePrefixArgs,
-      cwd,
-      env: sanitizedEnv,
-      allowAll: false,
-      allowAllTools: false,
-      autoApprovePermissions: false,
-      mcpServers: [],
-      restricted: true,
-      disallowTempDir: true,
-      noCustomInstructions: true,
-      disableBuiltinMcps: true,
-      disableMcpServers,
-      availableTools: [],
-      denyTools,
-      initialModel: runtime.voiceModel,
-      initialReasoningEffort: runtime.voiceReasoningEffort,
-      initialContextTier: "default",
-      tokenProvider: this.deps.tokenProvider,
+    runtime.voiceAcpClient = new RemoteAcpClient({
+      daemon: this.deps.acpDaemonClient,
+      workerKey: `voice:${runtime.userId}`,
+      spec: {
+        command: invocation.command,
+        prefixArgs: voicePrefixArgs,
+        cwd,
+        env: envRecord,
+        allowAll: false,
+        allowAllTools: false,
+        autoApprovePermissions: false,
+        mcpServers: [],
+        restricted: true,
+        disallowTempDir: true,
+        noCustomInstructions: true,
+        disableBuiltinMcps: true,
+        disableMcpServers,
+        availableTools: [],
+        denyTools,
+        initialModel: runtime.voiceModel,
+        initialReasoningEffort: runtime.voiceReasoningEffort,
+        initialContextTier: "default",
+        logLabel: `user:${runtime.userId}/voice-fast`,
+      },
       onSessionIdChanged: (newSessionId) => {
         runtime.voiceSessionId = newSessionId;
         this.deps.rememberSession(runtime.userId, newSessionId);
