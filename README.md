@@ -416,6 +416,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_HOST` | No | `unix:///run/discord-sandbox-docker.sock` (wsl) | Optional Docker daemon host URI (`-H`). |
 | `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `magic-maid-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t magic-maid-sandbox:latest -f docker/sandbox.Dockerfile .`). |
 | `COPILOT_BRIDGE_SANDBOX_NETWORK` | No | `none` | Docker network mode for user sandboxes (`none` = air-gapped from host, LAN, VPN, and internet). |
+| `COPILOT_BRIDGE_SANDBOX_USER_MOUNTS` | No | *(none)* | Extra folders per user, as JSON: `{"userId":["/source:/target:ro"]}`. Adding or removing one recreates that user's container, which stops anything running in it. Apply changes with `!restart full`, because Copilot processes that are already running keep the old value. To remove everything, set it to `{}` instead of deleting the variable. |
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT` | No | `256` | Max process count inside each user sandbox container. |

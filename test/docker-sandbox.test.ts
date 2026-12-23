@@ -302,6 +302,35 @@ describe("DockerSandbox helpers & container hardening", () => {
     }
   });
 
+  it("recreates the container when it still has a mount that was removed from the settings", async () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "dmcp-sb-stale-"));
+    const shared = "/srv/shared:/shared:ro";
+    const commandsFor = async (binds: string[], extraMounts: string[]) => {
+      const commands: string[] = [];
+      const sb = new DockerSandbox({
+        userId: "200000000000000002",
+        workspaceDir: ws,
+        network: "none",
+        extraMounts,
+        dockerRunner: async (dockerArgs) => {
+          commands.push(dockerArgs[0]);
+          const stdout = dockerArgs[0] === "inspect" ? `true|true|none|${JSON.stringify(binds)}\n` : "";
+          return { stdout, stderr: "", exitCode: 0, timedOut: false };
+        },
+      });
+      await sb.ensureRunning();
+      return commands;
+    };
+    try {
+      const workspace = "C:\\data\\workspace:/workspace:rw";
+      assert.deepEqual(await commandsFor([workspace, shared], []), ["inspect", "rm", "run"]);
+      assert.deepEqual(await commandsFor([workspace, shared], [shared]), ["inspect"]);
+      assert.deepEqual(await commandsFor([workspace], []), ["inspect"]);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it("supports Docker-managed volume workspace mode and custom DNS without touching host workspace dir", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dmcp-sb-vol-"));
     const unusedHostWorkspace = path.join(tmpDir, "should-not-exist");

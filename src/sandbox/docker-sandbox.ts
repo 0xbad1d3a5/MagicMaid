@@ -632,11 +632,12 @@ export class DockerSandbox {
             } else if (currentBinds.includes(volumeWorkspaceSpec)) {
               mountsMatch = false;
             }
-            for (const reqMount of this.extraMounts) {
-              if (!currentBinds.includes(reqMount)) {
-                mountsMatch = false;
-                break;
-              }
+            const currentExtras = currentBinds.filter((bind) => !/:\/workspace(:[^:]*)?$/.test(bind));
+            if (
+              this.extraMounts.some((mount) => !currentExtras.includes(mount)) ||
+              currentExtras.some((mount) => !this.extraMounts.includes(mount))
+            ) {
+              mountsMatch = false;
             }
           } else if (this.extraMounts.length > 0 || this.workspaceMode === "volume") {
             mountsMatch = false;
