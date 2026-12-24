@@ -6,7 +6,7 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { CommandCall } from "../commands/commands.js";
 import type { RenderedTableFile } from "../replies/tables.js";
 
-export const MAX_INSTRUCTIONS_BYTES = 8 * 1024;
+export const MAX_INSTRUCTIONS_BYTES = 64 * 1024;
 const ATTACHMENT_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 
 /** One plain Markdown file per user. Each chat's `teto` MCP server reads its owner's file when it starts. */
@@ -69,7 +69,7 @@ export function formatInstructions(userText: string | null): string | null {
 const USAGE = [
   "**Custom instructions** become part of the system prompt in all your chats, threads included.",
   "• `!instructions` — Show yours",
-  "• `!instructions set <text>` — Replace them (or attach one `.md`/`.txt` file, up to 8 KB)",
+  `• \`!instructions set <text>\` — Replace them (or attach one \`.md\`/\`.txt\` file, up to ${MAX_INSTRUCTIONS_BYTES / 1024} KB)`,
   "• `!instructions clear` — Remove them",
 ].join("\n");
 

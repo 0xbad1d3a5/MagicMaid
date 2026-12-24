@@ -309,7 +309,7 @@ The tags make clear who wrote what. They lower the risk of hidden instructions, 
 
 Each user's `!instructions` text becomes part of the real system prompt in their main chat and all their threads. Each chat's `teto` MCP server returns it as MCP server instructions, and workers start with `--allow-all-mcp-server-instructions` so Copilot includes it.
 
-- **Content.** Up to 8 KB, as text or one `.md`/`.txt` attachment (which also preserves indentation). Voice, `!ask`, and `!nuke` summaries don't use them.
+- **Content.** Up to 64 KB, as text or one `.md`/`.txt` attachment (which also preserves indentation). Voice, `!ask`, and `!nuke` summaries don't use them.
 - **Permissions.** Users manage only their own; see [Permissions](#permissions). Instructions can't grant tools; those stay limited by the worker's flags.
 - **Applying changes.** Copilot reads instructions only when a session starts or resumes. Each worker records what it loaded, and before every turn Teto compares that with the current file and restarts the worker on the same session if they differ. Conversation history, queued messages, and background jobs are kept, and direct edits to the file are picked up too.
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
