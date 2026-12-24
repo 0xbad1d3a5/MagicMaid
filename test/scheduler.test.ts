@@ -73,7 +73,7 @@ function createBridgeConfig(tmpDir: string, overrides: Partial<CopilotBridgeConf
     mentionsOnly: true,
     sessionIdFilePath: path.join(tmpDir, "session-id"),
     sessionsFilePath: path.join(tmpDir, "sessions.json"),
-    activeProgressFilePath: path.join(tmpDir, "active-progress.json"),
+    owedAnswersFilePath: path.join(tmpDir, "owed-answers.json"),
     pendingNukesFilePath: path.join(tmpDir, "pending-nukes.json"),
     schedulesFilePath: path.join(tmpDir, "schedules.json"),
     sandboxRootDir: path.join(tmpDir, "sandboxes"),

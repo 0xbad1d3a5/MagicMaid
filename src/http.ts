@@ -14,7 +14,6 @@ import { getDependencyStatus } from "./service/dependencies.js";
 import { watchDowntime } from "./service/downtime.js";
 import { getProjectRoot } from "./core/paths.js";
 import { CopilotBridge } from "./bridge/copilot-bridge.js";
-import type { HeldQueues } from "./bridge/chats.js";
 import { DiscordClient } from "./discord/rest-client.js";
 import { EventRingBuffer } from "./discord/events.js";
 import { DiscordGateway, type WebSocketFactory } from "./discord/gateway.js";
@@ -177,7 +176,6 @@ export async function startDiscordHttpServer(
     });
   copilotBridge.attachScheduler(scheduler);
   if (services) copilotBridge.attachLifecycle(services.lifecycle);
-  if (Array.isArray(services?.queues)) copilotBridge.holdQueues(services.queues as HeldQueues);
   if (services?.holding) copilotBridge.setHolding(true);
   const lolTracker = services ? new LolTracker(services.tokens) : undefined;
 
@@ -1027,7 +1025,7 @@ export async function startDiscordHttpServer(
     await visionRelay?.close({ preserveSession: true }).catch(() => {});
     voiceManager.dispose();
     gateway.stop();
-    await copilotBridge.gracefulStop();
+    copilotBridge.stop();
     eventStore.dispose();
 
     await new Promise<void>((resolve) => {
@@ -1078,7 +1076,6 @@ if (isExecutedDirectly()) {
       isIdle: () => running.copilotBridge.canRestartFully(),
       hold: (on) => running.copilotBridge.setHolding(on),
       pause: () => running.copilotBridge.pauseQueues(),
-      takeQueues: () => running.copilotBridge.takeHeldQueues(),
       announce: async (news) => {
         // Only call a restart successful once Teto can receive messages again.
         for (let i = 0; news.kind === "done" && !running.gateway.getStatus().connected; i++) {

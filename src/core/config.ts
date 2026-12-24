@@ -89,7 +89,7 @@ export interface CopilotBridgeConfig {
   sessionId?: string;
   sessionIdFilePath: string;
   sessionsFilePath?: string;
-  activeProgressFilePath?: string;
+  owedAnswersFilePath?: string;
   pendingNukesFilePath?: string;
   schedulesFilePath?: string;
   /** Background jobs: requests stay open while tracked work runs (default on). */
@@ -595,12 +595,12 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
       : path.resolve(getProjectRoot(), rawSessionsFile)
     : path.join(getProjectRoot(), ".data", "copilot-sessions.json");
 
-  const rawActiveProgressFile = readSetting("COPILOT_BRIDGE_ACTIVE_PROGRESS_FILE")?.trim();
-  const activeProgressFilePath = rawActiveProgressFile
-    ? path.isAbsolute(rawActiveProgressFile)
-      ? rawActiveProgressFile
-      : path.resolve(getProjectRoot(), rawActiveProgressFile)
-    : path.join(getProjectRoot(), ".data", "active-progress.json");
+  const rawOwedAnswersFile = readSetting("COPILOT_BRIDGE_OWED_ANSWERS_FILE")?.trim();
+  const owedAnswersFilePath = rawOwedAnswersFile
+    ? path.isAbsolute(rawOwedAnswersFile)
+      ? rawOwedAnswersFile
+      : path.resolve(getProjectRoot(), rawOwedAnswersFile)
+    : path.join(getProjectRoot(), ".data", "owed-answers.json");
 
   const rawPendingNukesFile = readSetting("COPILOT_BRIDGE_PENDING_NUKES_FILE")?.trim();
   const pendingNukesFilePath = rawPendingNukesFile
@@ -688,7 +688,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sessionId: readSetting("COPILOT_BRIDGE_SESSION_ID")?.trim() || undefined,
     sessionIdFilePath,
     sessionsFilePath,
-    activeProgressFilePath,
+    owedAnswersFilePath,
     pendingNukesFilePath,
     schedulesFilePath,
     jobsEnabled: parseBoolean(readSetting("COPILOT_BRIDGE_JOBS_ENABLED"), true),

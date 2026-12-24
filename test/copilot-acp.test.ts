@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
+import { AcpDaemonClient } from "../dist/acp/remote-acp-client.js";
 import {
   buildCopilotAcpArgs,
   CopilotAcpClient,
@@ -1736,7 +1737,13 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
       assert.equal(scheduler.getStatus().in_flight_count, 1);
       await assert.rejects(scheduler.runTaskNow(delayed.id, actor), /already running/);
       scheduler.stop();
-      await bridge.gracefulStop();
+      bridge.stop();
+      // As if it crashed before saving that this message is no longer queued. It must not run twice.
+      const [{ metadata }] = await new AcpDaemonClient(daemon.url, fetch, "test-manager-token").listPendingTurns();
+      const event = { id: metadata!.triggerMessageId, channel_id: threadId, author: { id: ALLOWED_USER }, content: "", attachments: [] };
+      writeFileSync(path.join(tmpDir, "queued-messages.json"), JSON.stringify({
+        chats: [{ laneKey: `thread:${threadId}`, items: [{ kind: "prompt", event, cleanedText: "Summarize", scheduledContext: metadata!.scheduledContext }] }],
+      }));
       bridge = new CopilotBridge({ config, client });
       scheduler = makeScheduler();
       bridge.attachScheduler(scheduler);

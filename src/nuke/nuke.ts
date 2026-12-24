@@ -164,7 +164,7 @@ export class NukeController {
       if (!threads.isChildThreadOf(chat.threadId!, event.channel_id)) continue;
       const running = chat.busy || chat.activeTurn;
       if (!running && !chat.has((item) => item.kind === "prompt" || item.kind === "reset")) continue;
-      const state = running ? "An active Copilot turn is currently running" : "A Copilot turn is queued";
+      const state = running ? "An active Copilot turn is currently running" : "A message is queued";
       return `⚠️ ${state} in thread <#${chat.threadId}> (<@${chat.person.userId}>) — wait for it to finish before running \`!nuke\` in this channel.`;
     }
     return this.unpostedProblem((id) => id === event.channel_id || threads.isChildThreadOf(id, event.channel_id));

@@ -73,6 +73,8 @@ export interface ChatHost {
   /** True while a `!queue` message still waits for the background work it was queued behind. */
   mustWait(item: QueueItem): boolean;
   waitingChanged(chat: Chat): void;
+  /** What `pending` returns has changed. */
+  queueChanged(): void;
   dropped(items: QueueItem[]): void;
   createWorker(chat: Chat): AcpClientLike;
   dismissProgress(turn: ActiveTurn): Promise<void>;
@@ -91,9 +93,7 @@ export class Chat implements ChatRef {
   readonly label: string;
   lastError: string | null = null;
   activeTurn: ActiveTurn | null = null;
-  /** Taken from the queue, but not yet running where it would survive a restart. */
-  starting: QueueItem | null = null;
-
+  private startingItem: QueueItem | null = null;
   private queue: QueueItem[] = [];
   /** `!queue` messages held back until the requests they wait for are answered. */
   private waiting: QueueItem[] = [];
@@ -130,6 +130,16 @@ export class Chat implements ChatRef {
   /** True while something is being dealt with, not counting what still waits in the queue. */
   get working(): boolean {
     return this.busy || this.draining;
+  }
+
+  /** Taken from the queue, but not yet running where it would survive a restart. */
+  get starting(): QueueItem | null {
+    return this.startingItem;
+  }
+
+  set starting(item: QueueItem | null) {
+    this.startingItem = item;
+    this.host.queueChanged();
   }
 
   get idle(): boolean {
@@ -176,6 +186,7 @@ export class Chat implements ChatRef {
     // Resets and model changes that are already waiting still go first.
     const next = interrupts ? this.queue.findIndex((i) => i.kind === "prompt" || i.kind === "continuation") : -1;
     this.queue.splice(next === -1 ? this.queue.length : next, 0, item);
+    this.host.queueChanged();
     this.start();
   }
 
@@ -183,6 +194,7 @@ export class Chat implements ChatRef {
   sendBeforeQueued(items: readonly QueueItem[]): void {
     const firstQueued = this.queue.findIndex(isQueuedMessage);
     this.queue.splice(firstQueued === -1 ? this.queue.length : firstQueued, 0, ...items);
+    this.host.queueChanged();
     this.start();
   }
 
@@ -203,6 +215,7 @@ export class Chat implements ChatRef {
   remove(items: ReadonlySet<QueueItem>): void {
     this.queue = this.queue.filter((item) => !items.has(item));
     this.waiting = this.waiting.filter((item) => !items.has(item));
+    this.host.queueChanged();
   }
 
   /** Forgets every prompt that hasn't started. */
@@ -249,6 +262,7 @@ export class Chat implements ChatRef {
       for (let item = this.next(); item; item = this.next()) {
         if (this.host.mustWait(item)) {
           this.waiting.push(item);
+          this.host.queueChanged();
           this.host.waitingChanged(this);
           continue;
         }
@@ -331,6 +345,7 @@ export class Chat implements ChatRef {
     const worker = this.currentWorker;
     this.currentWorker = null;
     this.closed = true;
+    this.host.queueChanged();
     if (worker?.destroy) worker.destroy();
     else worker?.stop();
     this.host.closed(this);

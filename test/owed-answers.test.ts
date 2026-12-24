@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -237,7 +237,7 @@ describe("Answers during an outage, end to end", () => {
 
   it("lets the chat go on, survives a restart, and holds back !nuke", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "teto-owed-"));
-    const file = path.join(dir, "active-progress.json");
+    const file = path.join(dir, "owed-answers.json");
     const { client, state } = fakeDiscord();
     let nuked = 0;
     client.nukeChannel = async () => {
@@ -383,18 +383,16 @@ describe("Answers during an outage, end to end", () => {
         if (content.includes("Scheduled task failed")) throw http(503);
       };
       await bridge.executeScheduledPrompt({ ...task, dm_owner: false } as never);
-      await until(() => existsSync(path.join(dir, "active-progress.json")), "the saved result");
+      await until(() => existsSync(path.join(dir, "owed-answers.json")), "the saved result");
       const ranFor = checks;
       const paused = Date.now();
       await bridge.pauseQueues();
       assert.ok(Date.now() - paused < 1_000, "a restart doesn't wait for it");
-      await bridge.gracefulStop();
-      const held = bridge.takeHeldQueues();
-      assert.deepEqual([held, finished], [[], []]);
+      bridge.stop();
+      assert.deepEqual([existsSync(path.join(dir, "queued-messages.json")), finished], [false, []]);
 
       state.before = () => {};
       const next = await start();
-      next.holdQueues(held);
       await next.warmUp();
       await next.waitForIdle();
       assert.equal(state.texts().filter((t) => t.includes("Scheduled task failed")).length, 1);
@@ -434,7 +432,7 @@ describe("Answers during an outage, end to end", () => {
       bridge.handleEvent(message("600000000000000042", "!stop"), BOT);
       // Long enough for the manager to confirm that it's cancelled.
       await new Promise((resolve) => setTimeout(resolve, 100));
-      await bridge.gracefulStop();
+      bridge.stop();
       deleting();
       await new Promise((resolve) => setTimeout(resolve, 50));
       client.deleteMessage = remove;
@@ -447,12 +445,51 @@ describe("Answers during an outage, end to end", () => {
     }
   });
 
+  it("carries on with !queue messages after a crash, but not with the one that was running", async () => {
+    const [dir, afterCrash] = ["teto-crashing-", "teto-crashed-"].map((name) => mkdtempSync(path.join(os.tmpdir(), name)));
+    const { client, state } = fakeDiscord();
+    const files = ["queued-messages.json", "owed-answers.json"];
+    const start = (where: string, answer: (n: string, signal?: AbortSignal) => Promise<string>) =>
+      open({ config: config(where), client, copilot: ({ prompt, signal }) => answer(/question (\d)/.exec(prompt)![1], signal) });
+    try {
+      const asked: string[] = [];
+      const bridge = await start(dir, async (n, signal) => {
+        asked.push(n);
+        return new Promise((resolve) => signal!.addEventListener("abort", () => resolve(""), { once: true }));
+      });
+      const queued = () => (existsSync(path.join(dir, files[0])) ? JSON.parse(readFileSync(path.join(dir, files[0]), "utf8")).chats[0].items.length : 0);
+      bridge.handleEvent(message("600000000000000051", "question 1"), BOT);
+      await until(() => asked.length === 1 && queued() === 0 && state.shown.size === 1);
+      bridge.handleEvent(message("600000000000000059", "!queue question 9"), BOT);
+      await until(() => queued() === 1);
+      bridge.handleEvent(message("600000000000000058", "!queue clear"), BOT);
+      await until(() => queued() === 0);
+      bridge.handleEvent(message("600000000000000052", "!queue question 2"), BOT);
+      bridge.handleEvent(message("600000000000000053", "!queue question 3"), BOT);
+      await until(() => queued() === 2);
+      // What's on disk at this moment is all that a crash leaves.
+      for (const file of files) copyFileSync(path.join(dir, file), path.join(afterCrash, file));
+      const askedAgain: string[] = [];
+      const next = await start(afterCrash, async (n) => (askedAgain.push(n), `answer ${n}`));
+      await next.warmUp();
+      await next.waitForIdle();
+      assert.deepEqual(askedAgain, ["2", "3"]);
+      const replies = [...state.shown.values()].filter((m) => /^answer|interrupted/.test(m.content));
+      assert.deepEqual(replies.map((m) => m.replyTo).sort(), ["51", "52", "53"].map((n) => `6000000000000000${n}`));
+      assert.match(replies.find((m) => m.replyTo?.endsWith("51"))!.content, /interrupted/);
+      for (const file of files) assert.equal(existsSync(path.join(afterCrash, file)), false, file);
+    } finally {
+      await cleanUp(dir);
+      await removeTestDir(afterCrash);
+    }
+  });
+
   it("tells you after a crash that your message was interrupted", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "teto-crash-"));
     const { client, state } = fakeDiscord();
     state.shown.set(WORKING, { channel: CHANNEL, content: "Working…" });
     writeFileSync(
-      path.join(dir, "active-progress.json"),
+      path.join(dir, "owed-answers.json"),
       JSON.stringify({ entries: [{ channel_id: CHANNEL, message_id: WORKING, user_id: USER, started_at: "", reply_to: QUESTION }] }),
     );
     const bridge = await open({ config: config(dir), client });

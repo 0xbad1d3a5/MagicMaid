@@ -1394,7 +1394,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         allowAllTools: false,
         sessionIdFilePath: path.join(tmpDir, "session-id"),
         sessionsFilePath: path.join(tmpDir, "sessions.json"),
-        activeProgressFilePath: path.join(tmpDir, "progress.json"),
+        owedAnswersFilePath: path.join(tmpDir, "progress.json"),
         pendingNukesFilePath: path.join(tmpDir, "nukes.json"),
         sandboxRootDir: path.join(tmpDir, "sandboxes"),
         settingsFilePath: path.join(tmpDir, "settings.json"),

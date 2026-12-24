@@ -17,7 +17,6 @@ interface Info {
   manager: number;
   managerUrl: string;
   key: string;
-  queues?: string[];
   holding: boolean;
 }
 
@@ -100,7 +99,7 @@ describe("Teto lifecycle", () => {
       assert.deepEqual(await teto.get("/restart?mode=quick"), upToDate);
       const second = await teto.replaced(teto.first);
       assert.deepEqual([second.manager, second.key], [teto.first.manager, teto.first.key]);
-      assert.deepEqual(second.queues, [`${teto.first.pid} paused=true`], "queued messages move to the new process");
+      assert.equal(readFileSync(path.join(teto.dir, "closed.log"), "utf8"), `${teto.first.pid} paused=true\n`, "nothing starts any more by then");
       await until("the old process to exit", () => !isAlive(teto.first.pid));
 
       writeFileSync(path.join(teto.dir, "BROKEN"), "");

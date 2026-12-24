@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { OwedAnswer } from "../replies/owed-answers.js";
+import type { QueuedMessages } from "./chats.js";
 import {
   parseContextTier,
   parseReasoningEffort,
@@ -73,7 +74,8 @@ export class BridgeStore {
   private readonly sessionHistoryFilePath: string;
   private readonly threadSessionsFilePath: string;
   private readonly settingsFilePath: string;
-  private readonly activeProgressFilePath: string;
+  private readonly owedAnswersFilePath: string;
+  private readonly queuedMessagesFilePath: string;
   private readonly pendingNukesFilePath: string;
   private readonly bannerVideoRefsFilePath: string;
   private readonly sessionOwnersFilePath: string;
@@ -88,7 +90,7 @@ export class BridgeStore {
     sessionHistoryFilePath?: string;
     threadSessionsFilePath?: string;
     settingsFilePath: string;
-    activeProgressFilePath: string;
+    owedAnswersFilePath: string;
     pendingNukesFilePath?: string;
     bannerVideoRefsFilePath?: string;
     onLog: (message: string) => void;
@@ -103,13 +105,14 @@ export class BridgeStore {
       options.threadSessionsFilePath ??
       path.join(path.dirname(options.sessionsFilePath), "copilot-thread-sessions.json");
     this.settingsFilePath = options.settingsFilePath;
-    this.activeProgressFilePath = options.activeProgressFilePath;
+    this.owedAnswersFilePath = options.owedAnswersFilePath;
+    this.queuedMessagesFilePath = path.join(path.dirname(options.owedAnswersFilePath), "queued-messages.json");
     this.pendingNukesFilePath =
       options.pendingNukesFilePath ??
-      path.join(path.dirname(options.activeProgressFilePath), "pending-nukes.json");
+      path.join(path.dirname(options.owedAnswersFilePath), "pending-nukes.json");
     this.bannerVideoRefsFilePath =
       options.bannerVideoRefsFilePath ??
-      path.join(path.dirname(options.activeProgressFilePath), "banner-video-refs.json");
+      path.join(path.dirname(options.owedAnswersFilePath), "banner-video-refs.json");
     this.sessionOwnersFilePath = path.join(path.dirname(options.sessionsFilePath), "session-owners.json");
     this.onLog = options.onLog;
   }
@@ -439,28 +442,51 @@ export class BridgeStore {
 
   readOwedAnswers(): OwedAnswer[] {
     try {
-      if (!existsSync(this.activeProgressFilePath)) return [];
-      const parsed = JSON.parse(readFileSync(this.activeProgressFilePath, "utf8")) as { entries?: unknown } | null;
+      if (!existsSync(this.owedAnswersFilePath)) return [];
+      const parsed = JSON.parse(readFileSync(this.owedAnswersFilePath, "utf8")) as { entries?: unknown } | null;
       if (!parsed || !Array.isArray(parsed.entries)) return [];
       return (parsed.entries as Array<Partial<OwedAnswer> | null>).filter(
         (e): e is OwedAnswer =>
           typeof e?.channel_id === "string" && (typeof e.message_id === "string" || typeof e.answer?.text === "string"),
       );
     } catch (err) {
-      this.onLog(`Failed to read unposted answers: ${err instanceof Error ? err.message : String(err)}`);
+      this.onLog(`Failed to read owed answers: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
   }
 
   saveOwedAnswers(entries: OwedAnswer[]): void {
     if (entries.length === 0) {
-      this.removeFileIfExists(this.activeProgressFilePath, "active progress file");
+      this.removeFileIfExists(this.owedAnswersFilePath, "owed answers file");
       return;
     }
     try {
-      atomicWriteFileSync(this.activeProgressFilePath, `${JSON.stringify({ entries }, null, 2)}\n`);
+      atomicWriteFileSync(this.owedAnswersFilePath, `${JSON.stringify({ entries }, null, 2)}\n`);
     } catch (err) {
-      this.onLog(`Failed to save unposted answers: ${err instanceof Error ? err.message : String(err)}`);
+      this.onLog(`Failed to save owed answers: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  readQueuedMessages(): QueuedMessages {
+    try {
+      if (!existsSync(this.queuedMessagesFilePath)) return [];
+      const parsed = JSON.parse(readFileSync(this.queuedMessagesFilePath, "utf8")) as { chats?: unknown } | null;
+      return Array.isArray(parsed?.chats) ? (parsed.chats as QueuedMessages) : [];
+    } catch (err) {
+      this.onLog(`Failed to read queued messages: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  }
+
+  saveQueuedMessages(chats: QueuedMessages): void {
+    if (chats.length === 0) {
+      this.removeFileIfExists(this.queuedMessagesFilePath, "queued messages file");
+      return;
+    }
+    try {
+      atomicWriteFileSync(this.queuedMessagesFilePath, `${JSON.stringify({ chats }, null, 2)}\n`);
+    } catch (err) {
+      this.onLog(`Failed to save queued messages: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

@@ -454,7 +454,7 @@ export class ThreadOpening {
       this.pending.delete(entry.thread_id);
 
       // Replay any deferred Copilot-triggering events BEFORE resolving idle waiters so
-      // waitForIdle() / gracefulStop() wait for the opening prompt's turn to complete too.
+      // waitForIdle() waits for the opening prompt's turn to complete too.
       if (!this.deps.isDisposed() && this.deps.isAcceptingNewEvents()) {
         for (const deferred of initState.deferredBotEvents) {
           const reposted = repostedByOrigId.get(deferred.event.id);

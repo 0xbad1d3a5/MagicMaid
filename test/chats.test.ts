@@ -20,6 +20,7 @@ function setup(idleTimeoutMs = 0) {
   };
   const chats = new Chats({
     threads: new Map([[entry.thread_id, entry]]),
+    store: { readQueuedMessages: () => [], saveQueuedMessages: () => {} },
     idleTimeoutMs,
     host: {
       run: (_chat, item) => work((item as { requestId: string }).requestId),

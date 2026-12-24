@@ -207,7 +207,7 @@ async function setup() {
   };
   /** http.js reload: the daemon and its workers stay up. */
   const reload = async () => {
-    await bridge.gracefulStop();
+    bridge.stop();
     bridge = makeBridge();
     await bridge.reattachPendingTurns();
   };

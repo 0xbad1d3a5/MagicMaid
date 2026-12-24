@@ -351,7 +351,7 @@ export class ChatCommands {
     if (!chat.hasRoom(config.maxQueueSize)) {
       void outbox.send(
         event.channel_id,
-        `${threadEntry ? "Thread" : "Bridge"} queue is full (${config.maxQueueSize} pending). Wait for a slot or use \`!queue clear\`.`,
+        `Too many messages are queued in this chat (${config.maxQueueSize}). Wait for one to start, or use \`!queue clear\`.`,
         event.id,
       );
       return;

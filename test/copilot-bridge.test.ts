@@ -1390,12 +1390,12 @@ describe("CopilotBridge behavior", () => {
   it("persists active progress messages, unregisters on completion, and cleans up stranded progress messages on startup", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-stranded-"));
     try {
-      const activeProgressFile = path.join(tmpDir, "active-progress.json");
+      const owedAnswersFile = path.join(tmpDir, "owed-answers.json");
       const { client, calls } = createFakeDiscordClient();
 
       // Simulate two stranded progress messages left behind by an abrupt crash/reboot
       writeFileSync(
-        activeProgressFile,
+        owedAnswersFile,
         JSON.stringify({
           entries: [
             {
@@ -1428,12 +1428,12 @@ describe("CopilotBridge behavior", () => {
       const bridge = await createTestBridge({
         config: makeConfig(tmpDir, {
           progressIntervalMs: 5_000,
-          activeProgressFilePath: activeProgressFile,
+          owedAnswersFilePath: owedAnswersFile,
         }),
         client,
         copilot: async () => {
           await new Promise((r) => setTimeout(r, 30));
-          sawProgressOnDiskDuringTurn = existsSync(activeProgressFile);
+          sawProgressOnDiskDuringTurn = existsSync(owedAnswersFile);
           return "Fresh reply";
         },
       });
@@ -1448,16 +1448,16 @@ describe("CopilotBridge behavior", () => {
         ),
         true,
       );
-      assert.equal(existsSync(activeProgressFile), false);
+      assert.equal(existsSync(owedAnswersFile), false);
 
-      // Normal turn writes active-progress.json while running and removes it once finalized
+      // Normal turn writes owed-answers.json while running and removes it once finalized
       bridge.handleEvent(
         makeEvent({ id: "600000000000000090", content: `<@${BOT_ID}> hello` }),
         BOT_ID,
       );
       await bridge.waitForIdle();
       assert.equal(sawProgressOnDiskDuringTurn, true);
-      assert.equal(existsSync(activeProgressFile), false);
+      assert.equal(existsSync(owedAnswersFile), false);
 
       bridge.stop();
     } finally {

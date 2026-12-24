@@ -3,14 +3,15 @@ import { laneKeyForMain } from "../jobs/job-types.js";
 import { Chat, type ChatHost, type Person, type QueueGate, type QueueItem } from "./chat.js";
 import type { PersistedThreadSession } from "./store.js";
 
-/** What was still queued in each chat when Teto restarted. */
-export type HeldQueues = Array<{ laneKey: string; items: QueueItem[] }>;
+/** What waits for Copilot in each chat. It's saved, so a restart or crash doesn't lose it. */
+export type QueuedMessages = Array<{ laneKey: string; items: QueueItem[] }>;
 
 export interface ChatsDeps {
   /** Every known thread, open or not. */
   readonly threads: ReadonlyMap<string, PersistedThreadSession>;
   readonly idleTimeoutMs: number;
-  readonly host: Omit<ChatHost, "gate" | "closed">;
+  readonly store: { readQueuedMessages(): QueuedMessages; saveQueuedMessages(chats: QueuedMessages): void };
+  readonly host: Omit<ChatHost, "gate" | "closed" | "queueChanged">;
 }
 
 export function actorOf(person: Person): Actor {
@@ -27,12 +28,16 @@ export class Chats {
   private paused = false;
   /** A full restart is waiting for running replies, so `!queue` messages and automatic work wait until after it. */
   private holding = false;
-  private held: HeldQueues = [];
+  /** From the previous process. They start once its running turns are attached again. */
+  private held: QueuedMessages;
+  private saving = false;
 
   constructor(private readonly deps: ChatsDeps) {
+    this.held = deps.store.readQueuedMessages();
     this.host = {
       ...deps.host,
       gate: () => this.gate(),
+      queueChanged: () => this.queueChanged(),
       closed: (chat) => {
         if (chat.threadId) this.openThreads.delete(chat.threadId);
       },
@@ -125,19 +130,34 @@ export class Chats {
     this.paused = true;
   }
 
-  /** Queues from the previous process. They start once its running turns are attached again. */
-  hold(held: HeldQueues): void {
-    this.held = held;
+  /** Several changes at once are saved together. */
+  private queueChanged(): void {
+    if (this.saving || this.stopped) return;
+    this.saving = true;
+    queueMicrotask(() => {
+      this.saving = false;
+      if (!this.stopped) this.saveQueued();
+    });
   }
 
-  /** After `stop`: what the next process has to carry on with. */
-  takeHeld(): HeldQueues {
-    return this.held.splice(0);
+  private saveQueued(): void {
+    const queued = this.all().map((chat) => ({ laneKey: chat.key, items: chat.pending() }));
+    this.deps.store.saveQueuedMessages([...this.held, ...queued.filter(({ items }) => items.length > 0)]);
   }
 
-  restoreHeld(restored: (items: QueueItem[]) => void): void {
-    if (this.stopped) return;
-    for (const { laneKey, items } of this.takeHeld()) {
+  /** The manager already has this message. A crash can come before that is saved, and it would run twice. */
+  alreadyRunning(messageId: string): void {
+    this.held = this.held
+      .map(({ laneKey, items }) => ({ laneKey, items: items.filter((i) => !("event" in i) || i.event.id !== messageId) }))
+      .filter(({ items }) => items.length > 0);
+    this.queueChanged();
+  }
+
+  /** Puts back what was queued when the previous process ended. */
+  restoreQueued(restored: (items: QueueItem[]) => void): void {
+    if (this.stopped || this.held.length === 0) return;
+    this.queueChanged();
+    for (const { laneKey, items } of this.held.splice(0)) {
       const chat = this.byKey(laneKey, true);
       if (!chat) {
         this.host.log(`[${laneKey}] Dropped ${items.length} queued message(s): the chat no longer exists.`);
@@ -150,12 +170,8 @@ export class Chats {
   }
 
   /** Lets go of every chat. Running replies continue in the manager. */
-  stop(keepQueues: boolean): void {
-    if (keepQueues) {
-      this.held = this.all()
-        .map((chat) => ({ laneKey: chat.key, items: chat.pending() }))
-        .filter(({ items }) => items.length > 0);
-    }
+  stop(): void {
+    this.saveQueued();
     this.stopped = true;
     for (const chat of this.all()) chat.detach();
     this.openThreads.clear();

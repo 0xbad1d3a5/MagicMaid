@@ -1117,8 +1117,7 @@ export class VoiceCoordinator {
 
     const chat = this.deps.chats.for(speaker.person.userId, targetThread);
     if (!chat.hasRoom(this.deps.config.maxQueueSize)) {
-      const queue = targetThread ? "Thread" : "Main";
-      await this.deps.outbox.send(targetChannelId, `${queue} queue is full. Voice task not queued.`, effectiveTriggerId);
+      await this.deps.outbox.send(targetChannelId, "Too many messages are queued here, so your voice request wasn't added.", effectiveTriggerId);
       return;
     }
     chat.send({

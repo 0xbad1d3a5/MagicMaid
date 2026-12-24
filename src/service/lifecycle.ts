@@ -32,8 +32,6 @@ interface Handover {
   managerUrl?: string;
   /** Fingerprint of the code the manager was started with. */
   managerCode?: string;
-  /** Messages that were still queued. */
-  queues?: unknown;
   /** A full restart that was still waiting for chats to finish. */
   fullRestart?: PendingFullRestart;
   restarted?: { mode: RestartMode } & RestartRequest;
@@ -66,21 +64,17 @@ export interface MainServices {
   tokens: ChatTokens;
   manager: { url: string; token: string } | null;
   lifecycle: TetoLifecycle;
-  /** What `takeQueues` returned in the process this one replaces. */
-  queues?: unknown;
   /** A full restart is waiting, so queued and automatic work may not start. */
   holding?: boolean;
 }
 
 export interface MainServer {
-  /** No reply is running. Queued work doesn't count, because it is handed over. */
+  /** No reply is running. Queued messages don't count, because they're saved. */
   isIdle(): boolean;
   /** Stops queued and automatic work from starting, or lets it run again. Direct messages still run. */
   hold(on: boolean): void;
   /** Starts nothing new, and waits for anything that couldn't survive a restart yet. */
   pause(): Promise<void>;
-  /** Messages still queued after `close`. */
-  takeQueues(): unknown;
   /** Tells people about a restart. Never fails. */
   announce(news: RestartNews): Promise<void>;
   close(): Promise<void>;
@@ -380,7 +374,6 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
       if (mode === "full") await link?.leave("shutdown");
       link?.close();
       const next: Handover = {
-        queues: server.takeQueues(),
         ...(mode === "quick" ? { key: key.toString("base64"), managerUrl: manager?.url, managerCode } : {}),
         ...(mode === "quick" && fullRestart ? { fullRestart } : {}),
         restarted: { mode, ...request },
@@ -439,7 +432,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
         server.hold(true);
         if (!server.isIdle()) void server.announce({ kind: "waiting", ...fullRestart });
         void restartWhenIdle(fullRestart);
-        return { message: "Full restart queued. It happens when no chat is busy, and gives up after 2 hours." };
+        return { message: "Full restart planned. It happens when no chat is busy, and gives up after 2 hours." };
       }
       committing = true;
       let child: ChildProcess;
@@ -460,7 +453,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     },
   };
 
-  server = await start({ tokens, manager, lifecycle, queues: handover?.queues, holding: Boolean(handover?.fullRestart) });
+  server = await start({ tokens, manager, lifecycle, holding: Boolean(handover?.fullRestart) });
   if (handover?.restarted) void server.announce({ kind: "done", ...handover.restarted });
   if (handover?.fullRestart) {
     fullRestart = handover.fullRestart;

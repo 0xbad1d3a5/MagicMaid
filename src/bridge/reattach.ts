@@ -111,6 +111,7 @@ export class Reattacher {
         return false;
       }
       claim();
+      chats.alreadyRunning(meta.triggerMessageId);
       this.deps.log(
         `Reattaching ACP daemon turn ${turn.turnId.slice(0, 8)} (${turn.status}) for user=${meta.userId} channel=${meta.channelId}`,
       );

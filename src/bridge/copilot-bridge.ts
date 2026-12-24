@@ -41,7 +41,7 @@ import type { VoiceTranscribeStateEvent, VoiceTranscriptEvent } from "../voice/v
 import { Banners } from "./banners.js";
 import { ChatCommands } from "./chat-commands.js";
 import type { Chat, QueueItem } from "./chat.js";
-import { actorOf, Chats, type HeldQueues } from "./chats.js";
+import { actorOf, Chats } from "./chats.js";
 import {
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
@@ -159,7 +159,7 @@ export class CopilotBridge {
       explicitLegacySessionId: config.sessionId,
       sessionsFilePath: config.sessionsFilePath ?? path.join(dataDir, "copilot-sessions.json"),
       settingsFilePath: config.settingsFilePath,
-      activeProgressFilePath: config.activeProgressFilePath ?? path.join(dataDir, "active-progress.json"),
+      owedAnswersFilePath: config.owedAnswersFilePath ?? path.join(dataDir, "owed-answers.json"),
       pendingNukesFilePath: config.pendingNukesFilePath ?? path.join(dataDir, "pending-nukes.json"),
       onLog: log,
     });
@@ -202,6 +202,7 @@ export class CopilotBridge {
 
     this.chats = new Chats({
       threads: this.threads.sessions,
+      store: this.store,
       idleTimeoutMs: Math.max(0, options.threadAcpIdleTimeoutMs ?? DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS),
       host: {
         run: (chat, item) => this.runItem(chat, item),
@@ -688,7 +689,7 @@ export class CopilotBridge {
     // Before the cleanup, so the progress messages of replies that are still running stay.
     await attempt("Picking up running replies", this.reattachPendingTurns());
     await attempt("Posting unfinished answers", this.cleanupStrandedProgressMessages());
-    this.restoreHeldQueues();
+    this.restoreQueued();
     // Running replies belong to their requests again, so background work can be supervised.
     this.startJobs();
 
@@ -715,12 +716,12 @@ export class CopilotBridge {
     try {
       return await this.reattacher.run();
     } finally {
-      this.restoreHeldQueues();
+      this.restoreQueued();
     }
   }
 
-  private restoreHeldQueues(): void {
-    this.chats.restoreHeld((items) => this.schedules.restored(items));
+  private restoreQueued(): void {
+    this.chats.restoreQueued((items) => this.schedules.restored(items));
   }
 
   async cleanupStrandedProgressMessages(): Promise<number> {
@@ -760,17 +761,7 @@ export class CopilotBridge {
     while (starting() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
   }
 
-  /** After `gracefulStop`: what the next process has to carry on with. */
-  takeHeldQueues(): HeldQueues {
-    return this.chats.takeHeld();
-  }
-
-  /** Queues from the previous process. They start once its running turns are attached again. */
-  holdQueues(held: HeldQueues): void {
-    this.chats.hold(held);
-  }
-
-  /** True when stopping every Copilot process wouldn't cut anything off. Queued work is handed over. */
+  /** True when stopping every Copilot process wouldn't cut anything off. Queued messages are saved. */
   canRestartFully(): boolean {
     return (
       this.opening.idle &&
@@ -794,18 +785,11 @@ export class CopilotBridge {
   }
 
   /**
-   * Lets go WITHOUT cancelling in-flight turns or deleting their progress messages: the daemon
-   * finishes them, and the next process reattaches and delivers their replies.
+   * Lets go without cancelling anything: the Copilot manager finishes running turns, and the next process posts
+   * their answers and carries on with queued messages.
    */
-  async gracefulStop(): Promise<void> {
-    if (!this.stopped) this.shutDown(true);
-  }
-
   stop(): void {
-    this.shutDown(false);
-  }
-
-  private shutDown(keepQueues: boolean): void {
+    if (this.stopped) return;
     this.accepting = false;
     this.stopped = true;
     this.jobs?.stop();
@@ -813,7 +797,7 @@ export class CopilotBridge {
     this.outbox.stop();
     this.opening.stop();
     this.questions.stop();
-    this.chats.stop(keepQueues);
+    this.chats.stop();
     for (const resolve of this.idleResolvers.splice(0)) resolve();
   }
 

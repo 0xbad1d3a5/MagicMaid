@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -236,12 +236,11 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       await bridge.pauseQueues();
       assert.equal(daemon.getHealth().running_turns, 2, "the starting message reached the manager first");
       say(6, "!queue sent while restarting");
-      await bridge.gracefulStop();
-      const held = JSON.parse(JSON.stringify(bridge.takeHeldQueues()));
-      assert.deepEqual(held.map((h: { items: unknown[] }) => h.items.length), [3, 1]);
+      bridge.stop();
+      const saved = JSON.parse(readFileSync(path.join(tmpDir, "queued-messages.json"), "utf8"));
+      assert.deepEqual(saved.chats.map((c: { items: unknown[] }) => c.items.length), [3, 1]);
 
       bridge = makeBridge();
-      bridge.holdQueues(held);
       await bridge.warmUp();
       // Discord's READY reattaches once more, by now with a restored message running.
       for (let i = 0; i < 200 && !answered().includes(id(1)); i++) await new Promise((r) => setTimeout(r, 10));
@@ -295,7 +294,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       await bridge.pauseQueues();
       assert.equal(daemon.getHealth().running_turns, 2);
       assert.equal(bridge.canRestartFully(), false);
-      await bridge.gracefulStop();
+      bridge.stop();
       await until("one answer while Teto is gone", () => daemon.getHealth().running_turns === 1);
       assert.deepEqual([answers(during), answers(across)], [0, 0]);
 
@@ -331,7 +330,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
         sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
         settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
-        activeProgressFilePath: path.join(tmpDir, "active-progress.json"),
+        owedAnswersFilePath: path.join(tmpDir, "owed-answers.json"),
         cliPath,
         cwd: tmpDir,
         model: "gemini-4-neon",
@@ -375,7 +374,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Simulate http.js restarting mid-turn!
       await bridge1.pauseQueues();
-      await bridge1.gracefulStop();
+      bridge1.stop();
 
       // Progress message MUST NOT be deleted on daemon-backed graceful detach, and worker stays alive!
       assert.equal(
@@ -429,7 +428,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Restart into bridge3 immediately while turn is still running
       await bridge2.pauseQueues();
-      await bridge2.gracefulStop();
+      bridge2.stop();
       assert.equal(daemon.getHealth().running_turns, 1);
 
       const bridge3 = new CopilotBridge({ config: makeConfig(), client });
@@ -474,7 +473,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
     try {
       const cliPath = writeMockAcpScript(tmpDir);
       const { client, sent, edited, deleted } = createFakeDiscordClient();
-      const activeProgressFilePath = path.join(tmpDir, "active-progress.json");
+      const owedAnswersFilePath = path.join(tmpDir, "owed-answers.json");
 
       const makeConfig = (): CopilotBridgeConfig => ({
         enabled: true,
@@ -485,7 +484,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
         sessionIdFilePath: path.join(tmpDir, "copilot-session-id"),
         sessionsFilePath: path.join(tmpDir, "copilot-sessions.json"),
         settingsFilePath: path.join(tmpDir, "copilot-bridge-settings.json"),
-        activeProgressFilePath,
+        owedAnswersFilePath,
         cliPath,
         cwd: tmpDir,
         model: "gemini-4-neon",
@@ -513,13 +512,13 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
 
       // Detach mid-turn (simulating restart-http.ps1)
       await bridge1.pauseQueues();
-      await bridge1.gracefulStop();
+      bridge1.stop();
       assert.equal(daemon.getHealth().running_turns, 1);
 
       // Inject an unrelated truly stranded progress message alongside the active one
       const strandedMsgId = "980000000000000999";
       writeFileSync(
-        activeProgressFilePath,
+        owedAnswersFilePath,
         JSON.stringify({
           entries: [
             {
