@@ -660,7 +660,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
 
     const fakeClient: CopilotBridgeDiscordClient = {
       sendMessage: async (channelId, content, opts) => {
-        const id = `m-${Math.random().toString(36).slice(2, 8)}`;
+        const id = `5${String(Math.floor(Math.random() * 1e17)).padStart(17, "0")}`;
         if (channelId === TEXT_CHANNEL_ID) {
           sentToText.push({ id, content: content ?? "", replyTo: opts?.replyToMessageId });
         }
@@ -1281,7 +1281,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
 
     const fakeClient: CopilotBridgeDiscordClient = {
       sendMessage: async (channelId, content, opts) => {
-        const id = `m-${Math.random().toString(36).slice(2, 8)}`;
+        const id = `5${String(Math.floor(Math.random() * 1e17)).padStart(17, "0")}`;
         (sentByChannel[channelId] ??= []).push({
           id,
           content: content ?? "",

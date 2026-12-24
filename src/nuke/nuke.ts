@@ -54,6 +54,8 @@ interface NukeJob {
   readonly place: "channel" | "thread";
   readonly keep: string | undefined;
   ackMessageId?: string;
+  /** The placeholder that the report replaces. */
+  reportMessageId?: string;
   messages: NukeSnapshotMessage[];
   /** What the report is about. Null when there won't be one. */
   transcript: string | null;
@@ -138,6 +140,7 @@ export class NukeController {
       if (thread) await this.nukeThread(job, thread);
       else await this.nukeChannel(job, botUserId);
     } catch (err) {
+      if (job.reportMessageId) this.deps.outbox.owed.forget(job.reportMessageId);
       await this.reportFailure(job, err);
     } finally {
       this.nuking.delete(event.channel_id);
@@ -164,7 +167,13 @@ export class NukeController {
       const state = running ? "An active Copilot turn is currently running" : "A Copilot turn is queued";
       return `⚠️ ${state} in thread <#${chat.threadId}> (<@${chat.person.userId}>) — wait for it to finish before running \`!nuke\` in this channel.`;
     }
-    return null;
+    return this.unpostedProblem((id) => id === event.channel_id || threads.isChildThreadOf(id, event.channel_id));
+  }
+
+  /** An answer that waits for Discord would lose its channel. */
+  private unpostedProblem(matches: (channelId: string) => boolean): string | null {
+    const channelId = this.deps.outbox.owed.unpostedIn(matches);
+    return channelId ? `⚠️ An answer is still being posted in <#${channelId}> — wait for it before running \`!nuke\`.` : null;
   }
 
   private threadProblem(event: DiscordEventRecord, thread: PersistedThreadSession): string | null {
@@ -174,7 +183,7 @@ export class NukeController {
     if (this.nuking.has(thread.parent_channel_id)) {
       return `⚠️ The parent channel (<#${thread.parent_channel_id}>) is currently being nuked — wait for it to finish before running \`!nuke\` here.`;
     }
-    return null;
+    return this.unpostedProblem((id) => id === event.channel_id);
   }
 
   // ---- The channel version
@@ -186,13 +195,12 @@ export class NukeController {
     await this.readMessages(job, (transcript) => this.addArchivedThreads(transcript, archived));
     if (!(await this.pickCarryOver(job))) return;
 
-    let reportId: string | undefined;
     let filled = false;
     const fill = async (channelId: string) => {
       filled = true;
       await banners.post(channelId, { mode: "upload" });
       // Reserved right away, so nobody can write above the report while it's being written.
-      reportId = await this.reserveReport(job, channelId);
+      await this.reserveReport(job, channelId);
       await this.postCarryOver(job, channelId);
     };
     const startedAt = new Date().toISOString();
@@ -236,7 +244,7 @@ export class NukeController {
     }
     const carried = await this.carryOverThreads(active, result.guild_id, newId);
     if (goneIds.size > 0) threads.persistSessions();
-    outbox.forgetProgressIn((id) => id === oldId || goneIds.has(id));
+    outbox.owed.forgetIn((id) => id === oldId || goneIds.has(id));
 
     this.deps.log(
       `[user:${person.userId}] Nuked channel #${result.name} (${oldId} -> ${newId}, overwrites=${result.overwrites_copied}, activeThreadsCarried=${carried}, archivedThreadsSummarized=${archived.length})`,
@@ -252,7 +260,7 @@ export class NukeController {
         notes.length > 0 ? ` (${notes.join("; ")})` : ""
       }. *(Use \`!reset\` to reset your Copilot session.)*`,
     );
-    await this.writeReport(job, newId, reportId);
+    await this.writeReport(job, newId);
   }
 
   /** Open and pinned threads move to the new channel. Archived ones only appear in the report. */
@@ -411,12 +419,11 @@ export class NukeController {
       .createThread!(parentId, { name, type, autoArchiveDuration })
       .finally(() => this.carryingOverParents.delete(parentId));
 
-    let reportId: string | undefined;
     let entry: PersistedThreadSession;
     try {
       await this.addOwner(created.id, old.owner_user_id);
       await banners.post(created.id, { mode: "thread-forward", parentChannelId: parentId });
-      reportId = await this.reserveReport(job, created.id);
+      await this.reserveReport(job, created.id);
       await this.postCarryOver(job, created.id);
 
       // Only now, so nothing that changed in the thread meanwhile is lost.
@@ -443,7 +450,7 @@ export class NukeController {
     }
     this.deps.onThreadRemapped(old.thread_id, created.id, parentId);
     chats.openThread(old.thread_id)?.close("thread nuked");
-    outbox.forgetProgressIn((id) => id === old.thread_id);
+    outbox.owed.forgetIn((id) => id === old.thread_id);
 
     this.deps.log(
       `[user:${job.person.userId}] Nuked thread "${entry.name}" (${old.thread_id} -> ${created.id}, session=${entry.session_id ?? "pending"})`,
@@ -453,7 +460,7 @@ export class NukeController {
       created.id,
       `💥 Thread cleared — Copilot session preserved${session}${entry.pinned ? " · pinned" : ""}. *(Use \`!reset\` to reset this thread's session.)*`,
     );
-    await this.writeReport(job, created.id, reportId);
+    await this.writeReport(job, created.id);
   }
 
   // ---- Steps both versions share
@@ -503,9 +510,10 @@ export class NukeController {
     }
   }
 
-  /** Downloads what should be kept. Returns false if the model for that is gone, so nothing may be deleted. */
+  /** Downloads what should be kept. Returns false if the model for that is gone. Nothing may be deleted if this fails. */
   private async pickCarryOver(job: NukeJob): Promise<boolean> {
-    if (!job.keep || job.messages.length === 0) return true;
+    if (!job.keep) return true;
+    if (job.messages.length === 0) throw new Error("I couldn't read any messages here to keep, so nothing was deleted.");
     const { event, person } = job;
     try {
       job.carryOver = await this.deps.report.selectCarryOver(person.userId, job.messages, job.keep, event.reply_to_message_id);
@@ -517,14 +525,15 @@ export class NukeController {
         await this.deps.models.reportModelUnavailable(chat, event.channel_id, event.id, model, err.message, null, "nuke");
         return false;
       }
-      this.deps.log(`Failed to prepare !nuke carry-over items: ${errorText(err)}`);
+      throw err;
     }
+    if (job.carryOver.length === 0) throw new Error("I couldn't find what you asked to keep, so nothing was deleted.");
     return true;
   }
 
-  /** Posts a placeholder for the report, or the whole report if nothing happened. Returns what to fill in later. */
-  private async reserveReport(job: NukeJob, channelId: string): Promise<string | undefined> {
-    if (job.transcript === null) return undefined;
+  /** Posts a placeholder for the report, or the whole report if nothing happened. */
+  private async reserveReport(job: NukeJob, channelId: string): Promise<void> {
+    if (job.transcript === null) return;
     const isQuiet = !job.transcript.trim();
     try {
       const sent = await this.deps.client.sendMessage(
@@ -534,23 +543,22 @@ export class NukeController {
           : `${NUKE_SUMMARY_HEADER}\n*Preparing my report for Goshujin-sama…* 🪶`,
         { silent: true },
       );
-      return isQuiet ? undefined : sent.id;
+      if (isQuiet) return;
+      job.reportMessageId = sent.id;
+      this.deps.outbox.owed.track(sent.id, { channelId, userId: job.person.userId, edit: true });
     } catch (err) {
       this.deps.log(`Failed to post !nuke summary placeholder: ${errorText(err)}`);
-      return undefined;
     }
   }
 
-  private async writeReport(job: NukeJob, channelId: string, messageId: string | undefined): Promise<void> {
-    if (!messageId || !job.transcript) return;
-    try {
-      const report = await this.deps.report.write(job.person.userId, job.transcript);
-      await this.deps.client.editMessage(channelId, messageId, report);
-    } catch (err) {
-      this.deps.log(`Failed to fill !nuke summary report: ${errorText(err)}`);
-    }
+  private async writeReport(job: NukeJob, channelId: string): Promise<void> {
+    const { reportMessageId: temporaryMessageId, transcript } = job;
+    if (!temporaryMessageId || !transcript) return;
+    const text = await this.deps.report.write(job.person.userId, transcript);
+    await this.deps.outbox.owed.post({ id: `report:${temporaryMessageId}`, channelId, temporaryMessageId, text }).tried;
   }
 
+  /** Before anything is deleted, so it throws if something can't be kept. */
   private async postCarryOver(job: NukeJob, channelId: string): Promise<void> {
     for (const { content, files } of job.carryOver) {
       try {
@@ -559,7 +567,7 @@ export class NukeController {
           await this.deps.client.sendMessage(channelId, chunk, { silent: true, files: i === 0 && files?.length ? files : undefined });
         }
       } catch (err) {
-        this.deps.log(`Failed to post !nuke carried-over item: ${errorText(err)}`);
+        throw new Error(`I couldn't post what you asked to keep, so nothing was deleted. ${errorText(err)}`);
       }
     }
   }

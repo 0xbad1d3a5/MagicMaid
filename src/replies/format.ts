@@ -13,13 +13,6 @@ export interface ProgressState {
   sawThought: boolean;
 }
 
-export interface PersistedProgressEntry {
-  channel_id: string;
-  message_id: string;
-  user_id: string;
-  started_at: string;
-}
-
 export interface ProgressDiscordClient {
   sendMessage: DiscordClient["sendMessage"];
   editMessage: DiscordClient["editMessage"];

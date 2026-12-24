@@ -94,8 +94,14 @@ export class Reattacher {
     }
     if (!chats.people.has(meta.userId)) return false;
 
+    // It's still being answered, so its progress message isn't a leftover.
+    const claim = () => {
+      const { progressMessageId, channelId, userId, triggerMessageId } = meta;
+      if (progressMessageId) outbox.owed.track(progressMessageId, { channelId, userId, replyTo: triggerMessageId });
+    };
     let work: Promise<void>;
     if (meta.sideQuestion) {
+      claim();
       work = questions.resume(turn);
     } else {
       const chat: Chat | null = chats.byKey(turn.workerKey, true);
@@ -104,8 +110,7 @@ export class Reattacher {
         void daemon.deleteWorker(turn.workerKey).catch(() => {});
         return false;
       }
-      // Protects the progress message from being cleaned up as a leftover, without overwriting the saved leftovers.
-      if (meta.progressMessageId) outbox.trackProgress(meta.channelId, meta.progressMessageId, meta.userId, false);
+      claim();
       this.deps.log(
         `Reattaching ACP daemon turn ${turn.turnId.slice(0, 8)} (${turn.status}) for user=${meta.userId} channel=${meta.channelId}`,
       );

@@ -1,26 +1,34 @@
 import type { CopilotBridgeDiscordClient } from "../bridge/helpers.js";
 import type { ActiveTurn } from "../bridge/chat.js";
 import type { BridgeStore } from "../bridge/store.js";
-import type { PersistedProgressEntry } from "./format.js";
-import type { RenderedTableFile } from "./tables.js";
+import { OwedAnswers, type OwedAnswersDeps } from "./owed-answers.js";
+import type { RenderedTableFile, TablePngRenderer } from "./tables.js";
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export interface OutboxDeps {
   readonly client: CopilotBridgeDiscordClient;
-  readonly store: Pick<BridgeStore, "readActiveProgress" | "persistActiveProgress">;
+  readonly store: Pick<BridgeStore, "readOwedAnswers" | "saveOwedAnswers">;
   readonly typingIntervalMs: number;
   readonly noticeLifetimeMs: number;
+  readonly renderPng?: TablePngRenderer;
+  readonly answerRetryDelaysMs?: readonly number[];
+  readonly schedules: OwedAnswersDeps["schedules"];
+  /** Nothing is being posted any more. */
+  settled(): void;
   log(message: string): void;
 }
 
-/** Posts to Discord, and keeps track of the temporary messages that have to disappear again. */
+/** Posts to Discord. Answers go through `owed`, which makes sure they arrive. */
 export class Outbox {
-  private readonly progress = new Map<string, PersistedProgressEntry>();
+  readonly owed: OwedAnswers;
   private readonly noticeTimers = new Set<ReturnType<typeof setTimeout>>();
   private stopped = false;
 
-  constructor(private readonly deps: OutboxDeps) {}
+  constructor(private readonly deps: OutboxDeps) {
+    const { client, store, renderPng, answerRetryDelaysMs: retryDelaysMs, schedules, settled, log } = deps;
+    this.owed = new OwedAnswers({ client, store, renderPng, retryDelaysMs, schedules, settled, log });
+  }
 
   /** Returns the message's ID, or null if it couldn't be sent. */
   async send(
@@ -52,51 +60,6 @@ export class Outbox {
       this.deps.log(`Failed to edit message ${messageId}: ${errorText(err)}`);
       return false;
     }
-  }
-
-  /** Posts a final reply in place of its progress message. Returns the first message's ID if all of it was posted. */
-  async post(
-    channelId: string,
-    triggerMessageId: string | undefined,
-    progressMessageId: string | null,
-    chunks: string[],
-    files?: RenderedTableFile[],
-  ): Promise<string | null> {
-    if (chunks.length === 0) return null;
-    const filesFor = (index: number) => (files?.length && index === chunks.length - 1 ? files : undefined);
-    let firstMessageId: string | null = null;
-    let progressGone = true;
-
-    if (progressMessageId) {
-      // A fresh reply pings the user when the answer arrives. Edits never notify anyone.
-      progressGone = await this.delete(channelId, progressMessageId, "progress message; falling back to in-place edit");
-      if (!progressGone) {
-        try {
-          await this.deps.client.editMessage(channelId, progressMessageId, chunks[0], {
-            suppressEmbeds: true,
-            files: filesFor(0),
-            replaceAttachments: true,
-          });
-          firstMessageId = progressMessageId;
-          progressGone = true;
-        } catch (err) {
-          this.deps.log(`Failed to edit progress message with final reply; falling back to new reply: ${errorText(err)}`);
-        }
-      }
-      if (progressGone) this.forgetProgress(progressMessageId);
-    }
-
-    let delivered = true;
-    for (let i = firstMessageId ? 1 : 0; i < chunks.length; i++) {
-      const id = await this.send(channelId, chunks[i], i === 0 ? triggerMessageId : undefined, filesFor(i));
-      if (!id) delivered = false;
-      if (i === 0) firstMessageId = id;
-    }
-    // Sending waits until Discord works again, so this can too. Otherwise the next start removes it.
-    if (progressMessageId && !progressGone && (await this.delete(channelId, progressMessageId, "leftover progress message"))) {
-      this.forgetProgress(progressMessageId);
-    }
-    return delivered ? firstMessageId : null;
   }
 
   private async delete(channelId: string, messageId: string, what: string): Promise<boolean> {
@@ -145,63 +108,36 @@ export class Outbox {
     this.noticeTimers.add(timer);
   }
 
-  /** Remembers a progress message, so it's removed even if Teto crashes. `save: false` keeps the older file as is. */
-  trackProgress(channelId: string, messageId: string, userId: string, save = true): void {
-    this.progress.set(messageId, {
-      channel_id: channelId,
-      message_id: messageId,
-      user_id: userId,
-      started_at: new Date().toISOString(),
-    });
-    if (save) this.saveProgress();
-  }
-
-  forgetProgress(messageId: string): void {
-    if (this.progress.delete(messageId)) this.saveProgress();
-  }
-
-  /** For channels and threads that no longer exist. */
-  forgetProgressIn(isGone: (channelId: string) => boolean): void {
-    const gone = [...this.progress.values()].filter((entry) => isGone(entry.channel_id));
-    for (const entry of gone) this.progress.delete(entry.message_id);
-    if (gone.length > 0) this.saveProgress();
-  }
-
-  private saveProgress(): void {
-    this.deps.store.persistActiveProgress([...this.progress.values()]);
-  }
-
   /** Removes the progress message of a reply that was stopped. */
   async dismissProgress(turn: ActiveTurn): Promise<void> {
     const messageId = await turn.progress.dismiss();
     if (!messageId) return;
     await this.retire(turn.channelId, messageId, `interrupted progress message ${messageId}`, "⚠️ Interrupted.");
-    this.forgetProgress(messageId);
+    this.owed.forget(messageId);
   }
 
   /** Removes the progress message of a reply that isn't posted as text. */
   async discardProgress(channelId: string, messageId: string | null): Promise<void> {
     if (!messageId) return;
     await this.deps.client.deleteMessage?.(channelId, messageId).catch(() => {});
-    this.forgetProgress(messageId);
+    this.owed.forget(messageId);
   }
 
-  /** Removes progress messages left over from a previous process. */
-  async cleanUpStranded(): Promise<number> {
-    const stranded = this.deps.store.readActiveProgress().filter((entry) => !this.progress.has(entry.message_id));
-    if (stranded.length === 0) return 0;
+  /** Posts what a previous process still owed, and removes its leftover progress messages. Returns how many it removed. */
+  async finishLeftovers(isHandled: ((messageId: string) => boolean) | null): Promise<number> {
     let cleaned = 0;
-    for (const entry of stranded) {
-      const what = `stranded progress message ${entry.message_id}`;
-      if (await this.retire(entry.channel_id, entry.message_id, what, "⚠️ Interrupted by server restart.")) cleaned += 1;
+    for (const { channel_id, message_id } of await this.owed.resume(isHandled)) {
+      const what = `stranded progress message ${message_id}`;
+      if (await this.retire(channel_id, message_id!, what, "⚠️ Interrupted by server restart.")) cleaned += 1;
+      this.owed.forget(message_id!);
     }
-    this.saveProgress();
     if (cleaned > 0) this.deps.log(`Cleaned up ${cleaned} stranded progress message(s) from previous run`);
     return cleaned;
   }
 
   stop(): void {
     this.stopped = true;
+    this.owed.stop();
     for (const timer of this.noticeTimers) clearTimeout(timer);
     this.noticeTimers.clear();
   }

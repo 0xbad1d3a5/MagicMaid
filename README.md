@@ -208,7 +208,7 @@ The shared HTTP/Gateway server (`dist/http.js`) includes an optional **multi-use
 - **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if no allowlisted users/roles are configured, all incoming messages are ignored.
 - **Per-user parallel queues & interrupt-by-default:** Users run concurrently without blocking each other. By default (`COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE=true`), sending a new message while your own turn is running cancels the in-flight turn via ACP `session/cancel`, deletes its temporary `⏳` progress message, and starts the new instruction immediately.
 - **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN`.
-- **Discord feedback, crash recovery & chunking:** Keeps Discord's typing indicator active, sends a silent uncolored `⏳ Working…` reply (`replied_user: false`, `flags: 4096`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, then deletes it and posts a fresh reply with the final answer so Discord notifies on completion. Active `⏳` message IDs are persisted atomically to `.data/active-progress.json` so any message stranded by a crash/reboot is automatically cleaned up on startup.
+- **Discord feedback, crash recovery & chunking:** Keeps Discord's typing indicator active, sends a silent uncolored `⏳ Working…` reply (`replied_user: false`, `flags: 4096`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, then posts the final answer as a fresh reply, so Discord notifies on completion, and deletes it. See [Delivering answers](#delivering-answers) for outages and crashes.
 
 ### Enable in `.env` (or Windows User Env Vars)
 
@@ -258,7 +258,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
   - The current program, state hash, usage totals and three recent outcomes live in the schedule record. Deleting the schedule removes them. Programs select trusted operations, not arbitrary model-generated shell commands. The Python reader runs in the owner's Docker sandbox or the authorized admin workspace, never on the host for sandbox users.
   - Model reviews run in the same session after three more intervals, then six, twelve, etc., capped at one week and evaluated at the next scheduled run. Collector failures trigger diagnosis in that run, reset backoff and are reported even if repaired. The owner receives a DM on activation, repair or mode change even with result DMs disabled. These notices are silent when the check has nothing to report.
   - `!schedule inspect <id>` in the target chat shows mode, review time, recent execution durations, measured AI credits and estimated savings. Costs use local session usage for the run window; missing data is marked unavailable. `!schedule optimize <id>` runs a recurring prompt with immediate review without shifting the normal schedule.
-- `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded before deleting the old channel), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions). Main channels are admin-only; anyone can nuke their own thread.
+- `@Bot !nuke [instructions]` — Clones the channel with all permission overwrites preserved, stages the banner/lyrics/Maid's Report (plus any items/attachments requested in optional `<instructions>`, downloaded and posted before the old channel is deleted; if any of it can't be, nothing is deleted), and deletes the old channel (requires `Manage Channels` + `Manage Roles`; preserves all Copilot sessions). Main channels are admin-only; anyone can nuke their own thread.
 
 Bridge status is also available from the `get_gateway_status` MCP tool under `copilot_bridge`.
 
@@ -315,6 +315,16 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 
 **Host instructions stay private.** Copilot ignores `--no-custom-instructions` with `--acp`, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
+
+### Delivering Answers
+
+`src/replies/owed-answers.ts` keeps one list of every answer Teto still owes, from the moment its `⏳ Working…` message appears until Discord has all of it. The list is on disk, usually with no entries or one.
+
+- **What's in it.** Copilot's answers, `!ask`, scheduled results, failure notices, and `!nuke` reports, which fill in their placeholder. Everything else (command replies, live progress, voice status) is sent directly and tried for about a minute.
+- **Discord has problems.** Teto keeps trying for up to a day, at least once a minute, and the chat goes on meanwhile. Answers in the same channel stay in order.
+- **Restarts and crashes.** Finished answers continue from the first part that isn't confirmed. If Copilot was still working when Teto crashed, Teto replies that it was interrupted, unless the message is still queued or its background job continues.
+- **No duplicates.** Each part has a fixed nonce, so Discord ignores a repeat within a few minutes.
+- **Refusals.** If Discord refuses a message or the channel is gone, it's logged and dropped.
 
 ### Background Jobs
 
@@ -409,7 +419,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
 | `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
 | `COPILOT_BRIDGE_SESSIONS_FILE` | No | `.data/copilot-sessions.json` | Persistent per-user session ID map (auto-migrates legacy `.data/copilot-session-id` for the primary admin). |
-| `COPILOT_BRIDGE_ACTIVE_PROGRESS_FILE` | No | `.data/active-progress.json` | Persists in-flight `⏳` progress message IDs so any message stranded by a crash/reboot is automatically deleted or marked interrupted on startup. |
+| `COPILOT_BRIDGE_ACTIVE_PROGRESS_FILE` | No | `.data/active-progress.json` | The answers Teto still owes, with their `⏳` messages. See [Delivering answers](#delivering-answers). |
 | `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for per-user sandbox workspaces (`user` role). |
 | `COPILOT_BRIDGE_SANDBOX_MODE` | No | `docker` | Sandbox runtime for `user` role: `docker` (hardened Linux container via sandbox MCP, zero host tools/tokens) or `none` (chat-only). |
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND` | No | `desktop` | Docker backend: `desktop` (Docker Desktop) or `wsl` (headless WSL2 `discord-sandbox-dockerd.service` that works before Windows logon). |

@@ -182,6 +182,8 @@ export interface CopilotBridgeOptions {
   clearNoticeAutoDeleteMs?: number;
   threadBannerOpeningWaitMs?: number;
   threadAcpIdleTimeoutMs?: number;
+  /** Waits between tries to post an answer while Discord has problems. */
+  answerRetryDelaysMs?: readonly number[];
   /** Copilot CLI cache dir cleared by `!model refresh` (null disables clearing). */
   copilotCacheDir?: string | null;
   baseEnv?: NodeJS.ProcessEnv;

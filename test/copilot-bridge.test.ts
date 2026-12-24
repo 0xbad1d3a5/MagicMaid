@@ -18,7 +18,6 @@ import {
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { readPrompt } from "../dist/replies/discord-text.js";
 import { formatBridgePrompt } from "../dist/replies/format.js";
-import { Outbox } from "../dist/replies/outbox.js";
 import { createTestBridge, until, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
 
 const readRequest = (prompt: string) => readPrompt(prompt)?.request;
@@ -2401,37 +2400,6 @@ describe("CopilotBridge behavior", () => {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
-
-  it("removes the progress message after posting the answer if Discord refused to before", async () => {
-    let discordIsUp = false;
-    const log: string[] = [];
-    let saved: Array<{ message_id: string }> = [];
-    const down = () => {
-      if (!discordIsUp) throw new Error("HTTP 503");
-    };
-    const outbox = new Outbox({
-      client: {
-        editMessage: async () => down(),
-        deleteMessage: async (_channel: string, id: string) => {
-          down();
-          log.push(`deleted ${id}`);
-        },
-        sendMessage: async (_channel: string, content: string) => {
-          discordIsUp = true;
-          log.push(content);
-          return { id: "2" };
-        },
-      } as unknown as CopilotBridgeDiscordClient,
-      store: { readActiveProgress: () => [], persistActiveProgress: (entries) => void (saved = entries) },
-      typingIntervalMs: 1_000,
-      noticeLifetimeMs: 0,
-      log: () => {},
-    });
-    outbox.trackProgress(CHANNEL_ID, "1", ALLOWED_USER);
-    assert.equal(await outbox.post(CHANNEL_ID, "0", "1", ["start", "end"]), "2");
-    assert.deepEqual(log, ["start", "end", "deleted 1"]);
-    assert.deepEqual(saved, []);
   });
 
   it("keeps quoted text inside its own block, whatever it contains", () => {

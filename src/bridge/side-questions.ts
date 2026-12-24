@@ -4,9 +4,8 @@ import { RemoteAcpClient, type AcpDaemonClient } from "../acp/remote-acp-client.
 import { buildSanitizedChildEnv, resolveCopilotCliInvocation } from "../access/roles.js";
 import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
-import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { ModelController } from "../models/model-controller.js";
-import { quoteOf, splitDiscordMessage } from "../replies/format.js";
+import { quoteOf } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
 import {
   buildSideQuestionPrompt,
@@ -58,9 +57,9 @@ export class SideQuestions {
   }
 
   ask(event: DiscordEventRecord, chat: ChatRef, question: string): void {
-    const target = { userId: chat.person.userId, channelId: event.channel_id, triggerMessageId: event.id };
+    const target: AcpTurnMetadata = { userId: chat.person.userId, channelId: event.channel_id, triggerMessageId: event.id };
     this.track(
-      this.start(event, chat, question)
+      this.start(event, chat, question, target)
         .catch((err) => this.postFailure(target, err))
         .finally(() => this.startingIds.delete(event.id)),
     );
@@ -90,19 +89,15 @@ export class SideQuestions {
       });
   }
 
-  private async start(event: DiscordEventRecord, chat: ChatRef, question: string): Promise<void> {
+  private async start(event: DiscordEventRecord, chat: ChatRef, question: string, target: AcpTurnMetadata): Promise<void> {
     const { config, baseEnv, outbox } = this.deps;
     const { userId, permissions } = chat.person;
     const cacheKey = `${userId}:${event.channel_id}`;
     if (!question) {
       const previous = this.lastAnswers.get(cacheKey);
       if (previous) {
-        const chunks = splitDiscordMessage(
-          `-# 💬 Last side question (\`!ask\`)\n\n${previous}`,
-          MAX_MESSAGE_LENGTH,
-        );
-        await outbox.post(event.channel_id, event.id, null, chunks);
-        return;
+        const text = `-# 💬 Last side question (\`!ask\`)\n\n${previous}`;
+        return outbox.owed.post({ channelId: event.channel_id, replyTo: event.id, text }).tried;
       }
       await outbox.send(
         event.channel_id,
@@ -116,14 +111,14 @@ export class SideQuestions {
     const effective = this.deps.models.settingsFor(chat);
     const modelLabel = effective.model ?? "default";
     const emoji = config.progressEmoji?.trim() || "⏳";
-    let progressMessageId: string | null = null;
     try {
       const sent = await this.deps.client.sendMessage(
         event.channel_id,
         `${emoji} **Side question…** (\`!ask\` · \`${modelLabel}\`)`,
         { replyToMessageId: event.id, silent: true },
       );
-      progressMessageId = sent.id;
+      target.progressMessageId = sent.id;
+      outbox.owed.track(sent.id, { channelId: event.channel_id, userId, replyTo: event.id });
     } catch {
       // Non-fatal if progress indicator fails to post
     }
@@ -148,7 +143,6 @@ export class SideQuestions {
     });
     // 0 means no limit for normal replies, but a side question should be quick.
     const timeoutMs = config.timeoutMs > 0 ? Math.min(Math.max(15_000, config.timeoutMs), 120_000) : 120_000;
-    const target = { userId, channelId: event.channel_id, triggerMessageId: event.id, progressMessageId };
 
     const client = this.createClient(
       userId,
@@ -201,9 +195,9 @@ export class SideQuestions {
         (err: unknown) => ({ err }),
       );
       if (this.deps.isStopped()) return;
-      if ("err" in outcome) await this.postFailure(target, outcome.err);
-      else await this.postAnswer(target, outcome.result.timedOut ? null : outcome.result.text);
       const id = turnId();
+      if ("err" in outcome) await this.postFailure(target, outcome.err, id);
+      else await this.postAnswer(target, outcome.result.timedOut ? null : outcome.result.text, id);
       if (id) await this.deps.daemon.ackTurn(id).catch(() => {});
       client.destroy();
     } finally {
@@ -212,22 +206,24 @@ export class SideQuestions {
   }
 
   /** `null` means it took too long. */
-  private async postAnswer(target: AcpTurnMetadata, text: string | null): Promise<void> {
+  private async postAnswer(target: AcpTurnMetadata, text: string | null, id: string | null): Promise<void> {
     const answer = text === null ? "" : this.deps.redact(text.trim());
     if (answer) this.lastAnswers.set(`${target.userId}:${target.channelId}`, answer);
-    const chunks =
+    const reply =
       text === null
-        ? ["⚠️ Side question timed out."]
+        ? "⚠️ Side question timed out."
         : answer
-          ? splitDiscordMessage(`-# 💬 Side question (\`!ask\` · not added to session)\n\n${answer}`, MAX_MESSAGE_LENGTH)
-          : ["*(No text output for side question.)*"];
-    await this.deps.outbox.post(target.channelId, target.triggerMessageId, target.progressMessageId ?? null, chunks);
+          ? `-# 💬 Side question (\`!ask\` · not added to session)\n\n${answer}`
+          : "*(No text output for side question.)*";
+    await this.post(target, reply, id);
   }
 
-  private async postFailure(target: AcpTurnMetadata, err: unknown): Promise<void> {
-    const reason = this.deps.redact(errorText(err)).slice(0, 400);
-    await this.deps.outbox.post(target.channelId, target.triggerMessageId, target.progressMessageId ?? null, [
-      `⚠️ Side question failed: ${reason}`,
-    ]);
+  private postFailure(target: AcpTurnMetadata, err: unknown, id: string | null = null): Promise<void> {
+    return this.post(target, `⚠️ Side question failed: ${this.deps.redact(errorText(err)).slice(0, 400)}`, id);
+  }
+
+  private post(target: AcpTurnMetadata, text: string, id: string | null): Promise<void> {
+    const { channelId, triggerMessageId: replyTo, progressMessageId: temporaryMessageId } = target;
+    return this.deps.outbox.owed.post({ id, channelId, replyTo, temporaryMessageId, text }).tried;
   }
 }

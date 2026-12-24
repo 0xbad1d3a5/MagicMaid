@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import type { PersistedProgressEntry } from "../replies/format.js";
+import type { OwedAnswer } from "../replies/owed-answers.js";
 import {
   parseContextTier,
   parseReasoningEffort,
@@ -437,56 +437,30 @@ export class BridgeStore {
     }
   }
 
-  readActiveProgress(): PersistedProgressEntry[] {
+  readOwedAnswers(): OwedAnswer[] {
     try {
-      if (!existsSync(this.activeProgressFilePath)) {
-        return [];
-      }
-      const raw = readFileSync(this.activeProgressFilePath, "utf8");
-      const parsed = JSON.parse(raw) as { entries?: unknown } | null;
-      if (!parsed || !Array.isArray(parsed.entries)) {
-        return [];
-      }
-      const out: PersistedProgressEntry[] = [];
-      for (const item of parsed.entries) {
-        if (
-          item &&
-          typeof item === "object" &&
-          typeof (item as PersistedProgressEntry).channel_id === "string" &&
-          typeof (item as PersistedProgressEntry).message_id === "string"
-        ) {
-          const entry = item as PersistedProgressEntry;
-          out.push({
-            channel_id: entry.channel_id,
-            message_id: entry.message_id,
-            user_id: typeof entry.user_id === "string" ? entry.user_id : "",
-            started_at: typeof entry.started_at === "string" ? entry.started_at : "",
-          });
-        }
-      }
-      return out;
-    } catch (err) {
-      this.onLog(
-        `Failed to read active progress file: ${err instanceof Error ? err.message : String(err)}`,
+      if (!existsSync(this.activeProgressFilePath)) return [];
+      const parsed = JSON.parse(readFileSync(this.activeProgressFilePath, "utf8")) as { entries?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.entries)) return [];
+      return (parsed.entries as Array<Partial<OwedAnswer> | null>).filter(
+        (e): e is OwedAnswer =>
+          typeof e?.channel_id === "string" && (typeof e.message_id === "string" || typeof e.answer?.text === "string"),
       );
+    } catch (err) {
+      this.onLog(`Failed to read unposted answers: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
   }
 
-  persistActiveProgress(entries: PersistedProgressEntry[]): void {
+  saveOwedAnswers(entries: OwedAnswer[]): void {
     if (entries.length === 0) {
       this.removeFileIfExists(this.activeProgressFilePath, "active progress file");
       return;
     }
     try {
-      atomicWriteFileSync(
-        this.activeProgressFilePath,
-        `${JSON.stringify({ entries }, null, 2)}\n`,
-      );
+      atomicWriteFileSync(this.activeProgressFilePath, `${JSON.stringify({ entries }, null, 2)}\n`);
     } catch (err) {
-      this.onLog(
-        `Failed to persist active progress file: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      this.onLog(`Failed to save unposted answers: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

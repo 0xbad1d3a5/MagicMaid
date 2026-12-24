@@ -295,6 +295,11 @@ export class JobManager {
     return this.waitedJobs(req.id).some((j) => j.state === "running" || !j.reported);
   }
 
+  /** True if Teto carries on with this message's request by itself. */
+  isOngoing(messageId: string): boolean {
+    return [...this.requests.values()].some((r) => r.trigger.messageId === messageId && isOpenRequestState(r.state));
+  }
+
   isOpen(requestId: string): boolean {
     const req = this.requests.get(requestId);
     return Boolean(req && isOpenRequestState(req.state));
@@ -415,11 +420,12 @@ export class JobManager {
       this.requests.set(requestId, req);
     }
     if (!req || req.laneKey !== laneKey) return false;
+    const continuation = req.wakeCount > 0 || req.state === "wake_pending";
     req.state = "working";
     this.bindings.set(laneKey, {
       requestId,
-      continuation: req.wakeCount > 0,
-      userTriggered: req.wakeCount === 0,
+      continuation,
+      userTriggered: !continuation,
       scheduled: Boolean(fallback?.scheduled),
       reportedThisTurn: new Set(),
     });

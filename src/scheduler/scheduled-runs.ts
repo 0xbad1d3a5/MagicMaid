@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FinishedTurn } from "../replies/delivery.js";
 import type { Outbox } from "../replies/outbox.js";
+import type { AnsweredSchedule, PostedResult } from "../replies/owed-answers.js";
 import type { Chat, QueueItem } from "../bridge/chat.js";
 import type { Chats } from "../bridge/chats.js";
 import { stripThreadPinPrefix, type CopilotBridgeDiscordClient, type PromptScheduledContext } from "../bridge/helpers.js";
@@ -224,16 +225,17 @@ export class ScheduledRuns {
     return null;
   }
 
-  async finish(
+  private async finish(
     context: PromptScheduledContext,
     channelId: string,
     promptId: string | undefined,
     error: string | null,
     messageId: string | null,
     excerpt?: string,
+    finishedAt = Date.now(),
   ): Promise<void> {
     const run = context.run;
-    const metric = run && (await this.measure(context, channelId, error ? "failed" : excerpt ? "reported" : "silent"));
+    const metric = run && (await this.measure(context, channelId, error ? "failed" : excerpt ? "reported" : "silent", finishedAt));
     const scheduler = this.deps.scheduler();
     const notice =
       promptId && scheduler?.finishPrompt(context.taskId, promptId, error, run && metric ? { run, metric } : undefined);
@@ -252,9 +254,9 @@ export class ScheduledRuns {
     context: PromptScheduledContext,
     channelId: string,
     outcome: RunMetric["outcome"],
+    end: number,
   ): Promise<RunMetric> {
     const run = context.run!;
-    const end = Date.now();
     const thread = this.deps.threads.sessions.get(channelId);
     const sessionId = thread ? thread.session_id : this.deps.chats.ifOpen(context.ownerUserId, null)?.sessionId;
     let credits: number | null = run.mode === "script" ? 0 : null;
@@ -289,8 +291,26 @@ export class ScheduledRuns {
     const text = lines.join("\n");
     this.deps.log(`Schedule ${context.taskId} failed: ${error}`);
     await this.reopenThread(channelId);
-    const firstId = await this.deps.outbox.post(channelId, undefined, progressMessageId, [text]);
-    await this.finish(context, channelId, promptId, error, firstId, text);
+    await this.report(context, channelId, promptId, progressMessageId, text, error);
+  }
+
+  /** Posts how a run went. It's recorded once Discord has it. */
+  report(
+    context: PromptScheduledContext,
+    channelId: string,
+    promptId: string | undefined,
+    temporaryMessageId: string | null,
+    text: string,
+    error: string | null = null,
+  ): Promise<void> {
+    const id = promptId && `schedule:${promptId}`;
+    const schedule = { context, prompt_id: promptId, error };
+    return this.deps.outbox.owed.post({ id, channelId, temporaryMessageId, text, schedule }).tried;
+  }
+
+  async record({ context, prompt_id, error }: AnsweredSchedule, { channelId, messageId, text, finishedAt }: PostedResult): Promise<void> {
+    const undelivered = messageId ? null : "Copilot finished, but Discord could not deliver the full reply. Check before retrying.";
+    await this.finish(context, channelId, prompt_id, error ?? undelivered, messageId, text, Date.parse(finishedAt));
   }
 
   private async reopenThread(channelId: string): Promise<void> {

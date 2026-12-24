@@ -559,7 +559,10 @@ export class DiscordClient {
         return undefined as T;
       }
 
-      const rawText = await response.text();
+      const rawText = await response.text().catch((err: unknown) => {
+        const reason = redactToken(err instanceof Error ? err.message : String(err), secretToRedact);
+        throw new DiscordApiError(`Lost the connection to Discord (${method} ${safeEndpoint}): ${reason}`, { status: 0 });
+      });
       let parsedBody: unknown;
       if (rawText) {
         try {
@@ -901,6 +904,10 @@ export class DiscordClient {
       suppressEmbeds?: boolean;
       embeds?: DiscordEmbed[];
       files?: Array<{ filename: string; data: Uint8Array; contentType?: string }>;
+      /** Discord doesn't post a message again if it had one with the same nonce in the last few minutes. */
+      nonce?: string;
+      /** False when the caller tries again itself. */
+      retry?: boolean;
     } = {},
   ): Promise<MessageSummary> {
     const safeChannelId = assertSnowflake(channelId, "channel_id");
@@ -915,8 +922,7 @@ export class DiscordClient {
       );
     }
 
-    // With a nonce, Discord returns the first message instead of posting it twice when a failed try did arrive.
-    const payload: Record<string, unknown> = { nonce: randomBytes(12).toString("hex"), enforce_nonce: true };
+    const payload: Record<string, unknown> = { nonce: options.nonce ?? randomBytes(12).toString("hex"), enforce_nonce: true };
     if (content && content.length > 0) {
       payload.content = content;
     }
@@ -966,7 +972,7 @@ export class DiscordClient {
         return summarizeMessage(await this.request<DiscordMessage>("POST", `/channels/${safeChannelId}/messages`, request));
       } catch (err) {
         const discordIsDown = err instanceof DiscordApiError && (err.status === 0 || err.status >= 500);
-        if (!discordIsDown || attempt >= SEND_RETRY_DELAYS_MS.length) throw err;
+        if (!discordIsDown || options.retry === false || attempt >= SEND_RETRY_DELAYS_MS.length) throw err;
         await this.sleepFn(SEND_RETRY_DELAYS_MS[attempt]);
       }
     }

@@ -548,6 +548,7 @@ describe("DiscordClient", () => {
     const answers = [
       () => jsonResponse({}, 503),
       () => { throw new TypeError("fetch failed"); },
+      () => Object.assign(jsonResponse({}, 503), { text: async () => { throw new TypeError("terminated"); } }),
       () => jsonResponse({ id: MESSAGE_ID, channel_id: CHANNEL_ID, author: { id: REPLY_ID, username: "bot" }, content: "answer", timestamp: "" }),
       () => jsonResponse({ message: "Invalid Form Body", code: 50035 }, 400),
     ];
@@ -560,13 +561,13 @@ describe("DiscordClient", () => {
       },
     });
     assert.equal((await client.sendMessage(CHANNEL_ID, "answer")).id, MESSAGE_ID);
-    assert.deepEqual(waits, [1_000, 2_000]);
+    assert.deepEqual(waits, [1_000, 2_000, 4_000]);
     assert.ok(bodies[0].nonce && bodies[0].enforce_nonce);
     assert.equal(new Set(bodies.map((b) => b.nonce)).size, 1, "Discord recognizes the repeat");
 
     await assert.rejects(client.sendMessage(CHANNEL_ID, "answer"), /HTTP 400|Invalid Form Body/);
-    assert.equal(bodies.length, 4, "a refused message isn't sent again");
-    assert.notEqual(bodies[3].nonce, bodies[0].nonce);
+    assert.equal(bodies.length, 5, "a refused message isn't sent again");
+    assert.notEqual(bodies[4].nonce, bodies[0].nonce);
   });
 
   it("formats actionable errors for missing token, 401, 403, and never leaks the token", async () => {

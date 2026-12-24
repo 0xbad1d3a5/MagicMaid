@@ -286,7 +286,7 @@ export class TurnRunner {
       if (scheduled && !this.deps.isStopped()) {
         await schedules.fail(scheduled, channelId, triggerMessageId, null, "Cancelled.");
       }
-      await acknowledge();
+      if (!this.deps.isStopped()) await acknowledge();
     };
 
     const showsActivity = !scheduled && (!resumed || resumed.status === "running");
@@ -299,7 +299,7 @@ export class TurnRunner {
       if (!result) return;
       if (live.interrupted || result.cancelled) return await cancelled();
       const progressMessageId = await live.progress.finish();
-      const finished = { ...turn, progressMessageId, timedOut: result.timedOut, text: result.text, footer: null };
+      const finished = { ...turn, turnId: live.id, progressMessageId, timedOut: result.timedOut, text: result.text, footer: null };
       if (endJob({ errored: result.timedOut }) === "suspend") await delivery.update(finished);
       else await delivery.answer({ ...finished, footer: jobs?.finalFooter(chat.key, jobRequestId) ?? null });
       if (!this.deps.isStopped()) await acknowledge();
@@ -313,8 +313,8 @@ export class TurnRunner {
       endJob({ errored: true });
       const progressMessageId = await live.progress.finish();
       if (this.deps.isStopped()) return;
-      await delivery.failure(turn, progressMessageId, err);
-      await acknowledge();
+      await delivery.failure({ ...turn, turnId: live.id }, progressMessageId, err);
+      if (!this.deps.isStopped()) await acknowledge();
     } finally {
       if (detached) live.progress.stopTimer();
       else {
@@ -346,7 +346,7 @@ export class TurnRunner {
       tokenProvider: this.deps.tokenProvider,
       footer: () => this.deps.jobs()?.progressFooter(chat.key) ?? null,
       onMessageCreated: (messageId) => {
-        outbox.trackProgress(channelId, messageId, chat.person.userId);
+        outbox.owed.track(messageId, { channelId, userId: chat.person.userId, replyTo: triggerMessageId });
         this.shareProgressMessage(live());
       },
       onLog: (m) => this.deps.log(`${chat.label} ${m}`),

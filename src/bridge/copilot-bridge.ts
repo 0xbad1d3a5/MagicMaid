@@ -27,7 +27,6 @@ import {
   formatProgressMessage,
   splitDiscordMessage,
   stripBotMention,
-  type PersistedProgressEntry,
   type ProgressState,
 } from "../replies/format.js";
 import { Outbox } from "../replies/outbox.js";
@@ -86,7 +85,6 @@ export {
   type CopilotBridgeStatus,
   type CopilotBridgeUserStatus,
   type NukeSnapshotMessage,
-  type PersistedProgressEntry,
   type ProgressState,
   type RolePermissionProfile,
   type RoleSandboxConfig,
@@ -171,6 +169,13 @@ export class CopilotBridge {
       store: this.store,
       typingIntervalMs: options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS,
       noticeLifetimeMs: options.clearNoticeAutoDeleteMs ?? 5_000,
+      renderPng: options.tablePngRenderer,
+      answerRetryDelaysMs: options.answerRetryDelaysMs,
+      schedules: {
+        pending: ({ context, prompt_id }) => prompt_id && this.schedules.resumed(context, prompt_id),
+        record: (schedule, result) => this.schedules.record(schedule, result),
+      },
+      settled,
       log,
     });
 
@@ -682,7 +687,7 @@ export class CopilotBridge {
     await attempt("Recovering an unfinished !nuke", this.recoverPendingNukes());
     // Before the cleanup, so the progress messages of replies that are still running stay.
     await attempt("Picking up running replies", this.reattachPendingTurns());
-    if (this.reattacher.synced) await attempt("Cleaning up progress messages", this.cleanupStrandedProgressMessages());
+    await attempt("Posting unfinished answers", this.cleanupStrandedProgressMessages());
     this.restoreHeldQueues();
     // Running replies belong to their requests again, so background work can be supervised.
     this.startJobs();
@@ -719,7 +724,12 @@ export class CopilotBridge {
   }
 
   async cleanupStrandedProgressMessages(): Promise<number> {
-    return this.config.enabled && !this.stopped ? this.outbox.cleanUpStranded() : 0;
+    if (!this.config.enabled || this.stopped) return 0;
+    const isQueued = (id: string) =>
+      this.chats.all().some((chat) => chat.pending().some((item) => "event" in item && item.event.id === id));
+    // Without the manager's list, running replies would look like interrupted ones.
+    const isHandled = this.reattacher.synced ? (id: string) => isQueued(id) || Boolean(this.jobs?.isOngoing(id)) : null;
+    return this.outbox.finishLeftovers(isHandled);
   }
 
   /** Finishes or undoes a `!nuke` that a crash interrupted, so no duplicate channels are left. */
@@ -771,7 +781,7 @@ export class CopilotBridge {
   }
 
   private get idle(): boolean {
-    return this.opening.idle && this.questions.idle && this.chats.idle;
+    return this.opening.idle && this.questions.idle && this.chats.idle && this.outbox.owed.idle;
   }
 
   waitForIdle(): Promise<void> {

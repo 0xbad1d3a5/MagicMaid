@@ -694,12 +694,9 @@ export class ModelController {
       "",
       "Switch with `!model <name>` and resend, or run `!model refresh` to re-check the list.",
     ].join("\n");
-    await this.deps.outbox.post(
-      channelId,
-      triggerMessageId,
-      progressMessageId,
-      splitDiscordMessage(text, MAX_MESSAGE_LENGTH),
-    );
+    await this.deps.outbox.owed.post({
+      id: `unavailable:${triggerMessageId}`, channelId, replyTo: triggerMessageId, temporaryMessageId: progressMessageId, text,
+    }).tried;
   }
 
   /** Replaces the "Refreshing…" status message in place with the final result (overflow chunks follow as replies). */
@@ -726,9 +723,9 @@ export class ModelController {
     const { person, thread } = chat;
     const scopeLabel = scopeOf(chat);
     const current = this.settingsFor(chat);
-    const statusMessageId = await this.deps.outbox.post(event.channel_id, event.id, null, [
-      `🔄 Refreshing the Copilot model list for ${scopeLabel}…`,
-    ]);
+    const statusMessageId = await this.deps.outbox.send(
+      event.channel_id, `🔄 Refreshing the Copilot model list for ${scopeLabel}…`, event.id,
+    );
     const refresh = await this.refreshCatalog(chat);
     if (refresh.availableModels.length === 0) {
       await this.replaceStatusMessage(

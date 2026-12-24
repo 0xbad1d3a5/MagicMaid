@@ -1,9 +1,7 @@
 import type { Chat } from "../bridge/chat.js";
 import type { PromptScheduledContext, PromptVoiceContext } from "../bridge/helpers.js";
-import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import { isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
-import { splitDiscordMessage } from "./format.js";
 import type { Outbox } from "./outbox.js";
 import { formatDiscordTables, type TablePngRenderer } from "./tables.js";
 
@@ -16,6 +14,8 @@ export interface ReplyTarget {
   /** The answer is spoken, so it's only posted when it has something to look at. */
   readonly voiceOnly: boolean;
   readonly scheduled?: PromptScheduledContext;
+  /** Copilot's turn, once it started. */
+  readonly turnId?: string | null;
 }
 
 export interface FinishedTurn extends ReplyTarget {
@@ -74,8 +74,7 @@ export class Delivery {
 
     chat.lastError = null;
     if (!text) {
-      await outbox.post(channelId, triggerMessageId, progressMessageId, ["(Copilot completed with no text output.)"]);
-      return;
+      return this.post(turn, progressMessageId, "(Copilot completed with no text output.)");
     }
 
     if (voiceContext) this.deps.speak(voiceContext, chat, text);
@@ -84,35 +83,12 @@ export class Delivery {
       ? `-# Used \`auto\` for this run because \`${scheduled.fallbackFrom}\` was unavailable.\n`
       : "";
     const reply = `${intro}${text}${turn.footer ? `\n${turn.footer}` : ""}`;
-    const formatted = await formatDiscordTables(reply, {
-      renderPng: this.deps.renderPng,
-      onLog: (m) => this.deps.log(`[user:${chat.person.userId}] ${m}`),
-    });
-
-    const hasSomethingToSee = formatted.pngTableCount > 0 || /```|https?:\/\//i.test(text);
-    if (voiceOnly && !hasSomethingToSee) {
-      await outbox.discardProgress(channelId, progressMessageId);
-      return;
+    if (voiceOnly && !/```|https?:\/\//i.test(text)) {
+      const { pngTableCount } = await formatDiscordTables(reply, { renderPng: this.deps.renderPng });
+      if (pngTableCount === 0) return outbox.discardProgress(channelId, progressMessageId);
     }
-
-    let firstId: string | null = null;
-    for (const [index, section] of formatted.sections.entries()) {
-      const isFirst = index === 0;
-      const id = await outbox.post(
-        channelId,
-        isFirst && !voiceOnly && !scheduled ? triggerMessageId : undefined,
-        isFirst ? progressMessageId : null,
-        section.text ? splitDiscordMessage(section.text, MAX_MESSAGE_LENGTH) : [""],
-        section.file ? [section.file] : undefined,
-      );
-      if (scheduled && !id) {
-        await schedules.fail(scheduled, channelId, triggerMessageId, null,
-          "Copilot finished, but Discord could not deliver the full reply. Check before retrying.");
-        return;
-      }
-      if (isFirst) firstId = id;
-    }
-    if (scheduled) await schedules.finish(scheduled, channelId, triggerMessageId, null, firstId, reply);
+    if (scheduled) await schedules.report(scheduled, channelId, triggerMessageId, progressMessageId, reply);
+    else await this.post(turn, progressMessageId, reply);
   }
 
   /** The turn failed before Copilot returned anything. */
@@ -132,7 +108,14 @@ export class Delivery {
     turn.chat.lastError = message;
     this.deps.log(`${turn.chat.label} ${message}`);
     this.deps.outbox.react(turn.channelId, turn.triggerMessageId, "❌");
-    await this.deps.outbox.post(turn.channelId, turn.triggerMessageId, progressMessageId, [`⚠️ ${message}`]);
+    await this.post(turn, progressMessageId, `⚠️ ${message}`);
+  }
+
+  /** Doesn't wait any longer once Discord turns out to have problems, so the chat can go on. */
+  private post(turn: ReplyTarget, temporaryMessageId: string | null, text: string): Promise<void> {
+    const { turnId, channelId, triggerMessageId, voiceOnly } = turn;
+    const replyTo = voiceOnly ? undefined : triggerMessageId;
+    return this.deps.outbox.owed.post({ id: turnId, channelId, replyTo, temporaryMessageId, text }).tried;
   }
 
   private count(chat: Chat): void {
