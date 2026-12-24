@@ -84,6 +84,17 @@ export interface SandboxInfo {
   extra_mounts?: string[];
 }
 
+export interface SandboxUsage {
+  startedAt: string;
+  diskBytes: number;
+  diskLimitBytes: number;
+  memoryBytes: number;
+  /** null when unlimited, as with `processLimit`. */
+  memoryLimitBytes: number | null;
+  processes: number;
+  processLimit: number | null;
+}
+
 export function toWslPath(hostPath: string): string {
   const trimmed = hostPath.trim();
   const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(trimmed);
@@ -490,6 +501,14 @@ const PY_MEASURE_WORKSPACE = [
   "print(f'{total} {target_bytes}')",
 ].join("\n");
 
+// Page cache the kernel can drop isn't counted as used memory, as in `docker stats`.
+const PY_MEASURE_USAGE = [
+  PY_MEASURE_WORKSPACE,
+  "cg = lambda name: open('/sys/fs/cgroup/' + name).read()",
+  "cache = dict(line.split() for line in cg('memory.stat').splitlines())['inactive_file']",
+  "print(max(0, int(cg('memory.current')) - int(cache)), cg('memory.max').strip(), cg('pids.current').strip(), cg('pids.max').strip())",
+].join("\n");
+
 interface ContainerState {
   running: boolean;
   readOnlyRootfs: boolean;
@@ -715,6 +734,41 @@ export class DockerSandbox {
       workspace_mode: this.workspaceMode,
       ...(this.workspaceMode === "volume" ? { workspace_volume: this.workspaceVolumeName } : {}),
       ...(this.extraMounts.length > 0 ? { extra_mounts: [...this.extraMounts] } : {}),
+    };
+  }
+
+  /** What the container is using, or null if it isn't running. Never starts or creates it. */
+  async readUsage(signal?: AbortSignal): Promise<SandboxUsage | null> {
+    const options = { timeoutMs: 10_000, signal };
+    const state = await this.dockerRunner(
+      ["inspect", "--format", "{{.State.Running}} {{.State.StartedAt}}", this.containerName],
+      options,
+    );
+    if (state.exitCode !== 0) {
+      if (/no such (object|container)/i.test(state.stderr)) return null;
+      throw new Error(`Docker couldn't be read: ${state.stderr.trim() || `exit ${state.exitCode}`}`);
+    }
+    const [running, startedAt] = state.stdout.trim().split(" ");
+    if (running !== "true") return null;
+
+    const res = await this.dockerRunner(
+      ["exec", "-u", "1000:1000", this.containerName, "python3", "-c", PY_MEASURE_USAGE],
+      options,
+    );
+    const values = res.stdout.trim().split(/\s+/);
+    if (res.exitCode !== 0 || values.length !== 6) {
+      throw new Error(`Sandbox usage couldn't be read: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
+    }
+    const [disk, , memory, memoryLimit, processes, processLimit] = values;
+    const limit = (value: string) => (value === "max" ? null : Number(value));
+    return {
+      startedAt,
+      diskBytes: Number(disk),
+      diskLimitBytes: this.diskLimitBytes,
+      memoryBytes: Number(memory),
+      memoryLimitBytes: limit(memoryLimit),
+      processes: Number(processes),
+      processLimit: limit(processLimit),
     };
   }
 

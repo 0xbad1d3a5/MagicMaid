@@ -623,6 +623,35 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.equal(calls, 3);
       });
 
+      await t.test("shows sandbox use against its limits without changing the headline", async () => {
+        const mb = 1024 ** 2;
+        const usage = {
+          startedAt: "2026-01-10T00:00:00.500Z", diskBytes: 533 * mb, diskLimitBytes: 4096 * mb,
+          memoryBytes: 42 * mb, memoryLimitBytes: 2048 * mb, processes: 54, processLimit: 256,
+        };
+        const card = async (...reads: Array<() => Promise<typeof usage | null>>) => {
+          const getSandboxes = () => reads.map((readUsage, i) => ({ userId: String(i + 1), readUsage }));
+          const dashboard = new StatusDashboard({ ...options, providers: { ...options.providers, getSandboxes } });
+          const { embeds } = await dashboard.buildEmbed();
+          dashboard.stop();
+          assert.match(embeds[0].description!, /🟢 Operational/);
+          assert.equal(embeds[2].title, "Sandboxes");
+          return embeds[2];
+        };
+        const healthy = await card(async () => usage, async () => null);
+        assert.equal(healthy.color, 0x2ecc71);
+        assert.equal(
+          healthy.description,
+          "🟢 <@1> · container started <t:1768003200:R>\n" +
+            "\u2003**Disk:** `█░░░░░░░░░` **13%** (`530 MB / 4.0 GB`)\n" +
+            "\u2003**Memory:** `40 MB / 2.0 GB` · **Processes:** `54 / 256`\n\n" +
+            "⚪ <@2> · not running (starts with the next command)",
+        );
+        const busy = await card(async () => ({ ...usage, processes: 240 }), async () => { throw new Error("Docker is down"); });
+        assert.equal(busy.color, 0xe74c3c, "the fullest limit decides, not only disk");
+        assert.match(busy.description!, /^🔴 <@1>[^]*⚪ <@2> · unknown$/);
+      });
+
       await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {
         const dashboard = new StatusDashboard({
           ...options,

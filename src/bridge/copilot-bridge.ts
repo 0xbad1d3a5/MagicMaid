@@ -673,6 +673,12 @@ export class CopilotBridge {
     };
   }
 
+  getSandboxes(): DockerSandbox[] {
+    return [...this.chats.people].flatMap(([userId, { permissions }]) =>
+      permissions.sandbox ? [new DockerSandbox({ ...permissions.sandbox, userId })] : [],
+    );
+  }
+
   /** Every Copilot session each person has used through Teto, including reset and deleted chats. */
   getSessionsByUser(): Record<string, string[]> {
     return this.store.sessionsByUser();

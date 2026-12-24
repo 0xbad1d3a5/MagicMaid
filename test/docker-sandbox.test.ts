@@ -216,6 +216,36 @@ describe("DockerSandbox helpers & container hardening", () => {
     }
   });
 
+  it("reads usage without starting a container, and tells a missing one from a Docker failure", async () => {
+    const reply = (stdout: string, stderr = "") => ({ stdout, stderr, exitCode: stderr ? 1 : 0, timedOut: false });
+    const read = async (inspect: ReturnType<typeof reply>, exec = reply("")) => {
+      const commands: string[] = [];
+      const sandbox = new DockerSandbox({
+        userId: "1",
+        workspaceDir: "unused",
+        workspaceMode: "volume",
+        diskLimitMb: 4096,
+        dockerRunner: async ([command]) => {
+          commands.push(command);
+          return command === "inspect" ? inspect : exec;
+        },
+      });
+      return { usage: await sandbox.readUsage(), commands };
+    };
+    const running = reply("true 2026-01-10T00:00:00Z\n");
+    assert.deepEqual(await read(running, reply("1000 0\n2000 max 54 256\n")), {
+      usage: {
+        startedAt: "2026-01-10T00:00:00Z", diskBytes: 1000, diskLimitBytes: 4096 * 1024 ** 2,
+        memoryBytes: 2000, memoryLimitBytes: null, processes: 54, processLimit: 256,
+      },
+      commands: ["inspect", "exec"],
+    });
+    assert.deepEqual(await read(reply("false 2026-01-10T00:00:00Z\n")), { usage: null, commands: ["inspect"] });
+    assert.deepEqual(await read(reply("", "Error: No such object: x")), { usage: null, commands: ["inspect"] });
+    await assert.rejects(read(reply("", "Cannot connect to the Docker daemon")), /Cannot connect/);
+    await assert.rejects(read(running, reply("", "exec failed")), /exec failed/);
+  });
+
   it("converts Windows paths to WSL paths and builds wsl.exe docker invocations for headless WSL2 backend", () => {
     assert.equal(
       toWslPath("C:\\MagicMaid\\.data\\sandboxes\\200000000000000002\\workspace"),

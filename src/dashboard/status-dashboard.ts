@@ -25,7 +25,8 @@ import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../disco
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { formatModelBadge, syncModelApplicationEmojis } from "../models/model-badges.js";
-import { RefreshWindow } from "./refresh-window.js";
+import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
+import { RefreshWindow, type Reading } from "./refresh-window.js";
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const HEARTBEAT_REFRESH_MS = 5 * 60 * 1000; // Refresh timestamp at least every 5m even if unchanged
@@ -87,6 +88,7 @@ export interface StatusDashboardProviders {
   getThreadSessions: () => PersistedThreadSession[];
   /** Every Copilot session each person has used, so credits don't drop when a chat is reset or deleted. */
   getSessionsByUser: () => Record<string, string[]>;
+  getSandboxes?: () => ReadonlyArray<Pick<DockerSandbox, "userId" | "readUsage">>;
   getThreadRuntimeStatus: (threadId: string) => {
     connected: boolean;
     pid: number | null;
@@ -178,6 +180,47 @@ function buildModelsCard(models: readonly CopilotModel[] | null, display: ModelD
     title: `Available Models (${unique.length})`,
     description: lines.join("\n").slice(0, 4096),
     color: COLOR_OK,
+  };
+}
+
+type SandboxReading = { userId: string; usage: Reading<{ running: SandboxUsage | null }> };
+
+function formatBytes(bytes: number): string {
+  const mb = bytes / 1024 ** 2;
+  // Steps of 10 MB, so small changes don't edit the status message.
+  return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
+}
+
+function buildSandboxCard(sandboxes: readonly SandboxReading[]): DiscordEmbed {
+  let worst = 0;
+  let unknown = false;
+  const blocks = sandboxes.map(({ userId, usage }) => {
+    if (!usage.data) {
+      unknown = true;
+      return `⚪ <@${userId}> · unknown`;
+    }
+    const u = usage.data.running;
+    if (!u) return `⚪ <@${userId}> · not running (starts with the next command)`;
+    const disk = u.diskBytes / u.diskLimitBytes;
+    const fullest = Math.max(
+      disk,
+      u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
+      u.processLimit ? u.processes / u.processLimit : 0,
+    );
+    worst = Math.max(worst, fullest);
+    const dot = fullest >= 0.9 ? "🔴" : fullest >= 0.75 ? "🟡" : "🟢";
+    const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
+    const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
+    return [
+      `${dot} <@${userId}> · container started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
+      `\u2003**Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
+      `\u2003**Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
+    ].join("\n");
+  });
+  return {
+    title: "Sandboxes",
+    description: blocks.join("\n\n").slice(0, 4096),
+    color: worst >= 0.9 ? COLOR_DEGRADED : worst >= 0.75 ? COLOR_WARN : unknown ? COLOR_UNKNOWN : COLOR_OK,
   };
 }
 
@@ -751,19 +794,25 @@ export class StatusDashboard {
     const window = new RefreshWindow((message) => this.log(message));
     this.activeWindow = window;
     try {
-      const [daemon, asr, tts, gpu, models, { usage, chart }] = await Promise.all([
+      const [daemon, asr, tts, gpu, models, sandboxes, { usage, chart }] = await Promise.all([
         window.probe("ACP daemon", this.acpDaemonUrl && `${this.acpDaemonUrl}/health`, daemonHealth, (input, init) =>
           this.fetchFn(input, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${this.acpDaemonToken}` } })),
         window.probe("ASR", this.asrHealthUrl, asrHealth, this.fetchFn),
         window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
         window.probe(this.gpuLabel, this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
         this.collectModels(window),
+        Promise.all((this.providers.getSandboxes?.() ?? []).map(async (sandbox): Promise<SandboxReading> => ({
+          userId: sandbox.userId,
+          usage: await window.read(`Sandbox ${sandbox.userId}`, async (signal) => ({
+            running: await sandbox.readUsage(signal),
+          })),
+        }))),
         this.collectCopilotUsage(window).then(async (usage) => ({
           usage,
           chart: await this.collectChart(window, usage),
         })),
       ]);
-      return { daemon, asr, tts, gpu, models, usage, chart };
+      return { daemon, asr, tts, gpu, models, sandboxes, usage, chart };
     } finally {
       window.close();
       this.activeWindow = null;
@@ -788,7 +837,7 @@ export class StatusDashboard {
     const httpUptime = this.providers.getHttpUptimeSeconds();
     const mcpSessions = this.providers.getActiveMcpSessions();
 
-    const { daemon, asr, tts, gpu, models, usage, chart } = await this.collectSources();
+    const { daemon, asr, tts, gpu, models, sandboxes, usage, chart } = await this.collectSources();
     const degraded = !gw.connected || daemon.state === "offline";
     const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
     const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
@@ -1043,6 +1092,7 @@ export class StatusDashboard {
       },
     ];
 
+    if (sandboxes.length > 0) embeds.push(buildSandboxCard(sandboxes));
     embeds.push(buildModelsCard(models, this.modelDisplay));
 
     embeds.push({

@@ -521,6 +521,7 @@ export async function startDiscordHttpServer(
         getBridgeStatus: () => copilotBridge.getStatus(),
         getThreadSessions: () => copilotBridge.getThreadSessions(),
         getSessionsByUser: () => copilotBridge.getSessionsByUser(),
+        getSandboxes: () => copilotBridge.getSandboxes(),
         getThreadRuntimeStatus: (tid) => copilotBridge.getThreadRuntimeStatus(tid),
         getThreadScheduleCount: (tid) => scheduler.countActiveSchedulesForThread(tid),
         getVoiceStatus: () => voiceManager.getStatus(),
