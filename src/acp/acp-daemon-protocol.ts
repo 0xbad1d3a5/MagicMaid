@@ -24,10 +24,10 @@ export interface AcpScheduledContext {
 
 export interface AcpTurnMetadata {
   userId: string;
+  guildId?: string | null;
   channelId: string;
   triggerMessageId: string;
   threadId?: string | null;
-  progressMessageId?: string | null;
   voiceOnly?: boolean;
   voiceContext?: {
     guildId: string;

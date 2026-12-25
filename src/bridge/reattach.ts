@@ -28,10 +28,8 @@ export interface ReattacherDeps {
 export class Reattacher {
   private readonly createdAtMs = Date.now();
   private readonly following = new Set<string>();
-  /** Messages whose reply was picked up. The manager may not know yet which progress message belongs to one. */
-  readonly resumedMessageIds = new Set<string>();
   private inFlight: Promise<number> | null = null;
-  /** True once the manager was reached, so it's known which progress messages are still in use. */
+  /** True once the manager was reached, so it's known what is still being answered. */
   synced = false;
 
   constructor(private readonly deps: ReattacherDeps) {}
@@ -96,11 +94,10 @@ export class Reattacher {
     }
     if (!chats.people.has(meta.userId)) return false;
 
-    this.resumedMessageIds.add(meta.triggerMessageId);
-    // It's still being answered, so its progress message isn't a leftover.
+    // It's still being answered, so it wasn't interrupted.
     const claim = () => {
-      const { progressMessageId, channelId, userId, triggerMessageId } = meta;
-      if (progressMessageId) outbox.owed.track(progressMessageId, { channelId, userId, replyTo: triggerMessageId });
+      const { channelId, userId, triggerMessageId: replyTo, scheduledContext, voiceOnly } = meta;
+      if (!scheduledContext && !voiceOnly) outbox.owed.started({ channelId, userId, replyTo });
     };
     let work: Promise<void>;
     if (meta.sideQuestion) {

@@ -26,12 +26,13 @@ import { Delivery } from "../replies/delivery.js";
 import {
   extractConciseSentences,
   formatBridgePrompt,
-  formatProgressMessage,
+  describeProgress,
   splitDiscordMessage,
   stripBotMention,
   type ProgressState,
 } from "../replies/format.js";
 import { Outbox } from "../replies/outbox.js";
+import { StatusBoard, type Activity } from "../replies/status-board.js";
 import { DockerSandbox } from "../sandbox/docker-sandbox.js";
 import { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { PromptDispatch, ScheduleChannelResolution, ScheduledTask, Scheduler } from "../scheduler/scheduler.js";
@@ -73,7 +74,7 @@ export {
   extractConciseSentences,
   formatBridgePrompt,
   formatFairNukeTranscript,
-  formatProgressMessage,
+  describeProgress,
   isModelUnavailableError,
   isModelUnavailableReplyText,
   resolveCopilotCliInvocation,
@@ -107,6 +108,7 @@ export class CopilotBridge {
 
   private readonly store: BridgeStore;
   private readonly outbox: Outbox;
+  private readonly status: StatusBoard;
   private readonly threads: ThreadController;
   private readonly chats: Chats;
   private readonly models: ModelController;
@@ -184,6 +186,17 @@ export class CopilotBridge {
       log,
     });
 
+    this.status = new StatusBoard({
+      client,
+      store: this.store,
+      intervalMs: config.progressIntervalMs,
+      moveDelayMs: options.statusMoveDelayMs,
+      emoji: config.progressEmoji,
+      activities: () => this.activities(),
+      isThread: (id) => this.threads.sessions.has(id),
+      log,
+    });
+
     this.threads = new ThreadController({
       config,
       client,
@@ -213,10 +226,9 @@ export class CopilotBridge {
       host: {
         run: (chat, item) => this.runItem(chat, item),
         mustWait,
-        waitingChanged: (chat) => this.jobs?.refreshIndicator(chat.key),
+        statusChanged: () => this.status.refresh(),
         dropped: (items) => this.schedules.dropped(items),
         createWorker: (chat) => this.workers.forChat(chat),
-        dismissProgress: (turn) => this.outbox.dismissProgress(turn),
         saveSession: (chat) => (chat.thread ? this.threads.persistSessions() : this.saveMainSessions()),
         settled,
         log,
@@ -296,7 +308,6 @@ export class CopilotBridge {
 
     this.turns = new TurnRunner({
       config,
-      client,
       daemon: this.daemon,
       fetchFn,
       outbox: this.outbox,
@@ -304,17 +315,17 @@ export class CopilotBridge {
         outbox: this.outbox,
         schedules: this.schedules,
         timeoutMs: config.timeoutMs,
-        progressEmoji: config.progressEmoji,
         renderPng: options.tablePngRenderer,
         speak: (voiceContext, chat, text) => this.voice.speakReply(voiceContext, chat, text),
-        reportModelUnavailable: ({ chat, channelId, triggerMessageId }, progressMessageId, reason) => {
+        reportModelUnavailable: ({ chat, channelId, triggerMessageId }, reason) => {
           const model = this.models.settingsFor(chat).model ?? "configured default";
-          return this.models.reportModelUnavailable(chat, channelId, triggerMessageId, model, reason, progressMessageId, "chat");
+          return this.models.reportModelUnavailable(chat, channelId, triggerMessageId, model, reason, "chat");
         },
         redact,
         isStopped,
         log,
       }),
+      status: this.status,
       schedules: this.schedules,
       models: this.models,
       workers: this.workers,
@@ -346,13 +357,13 @@ export class CopilotBridge {
 
     this.questions = new SideQuestions({
       config,
-      client,
       daemon: this.daemon,
       baseEnv,
       chats: this.chats,
       workers: this.workers,
       models: this.models,
       outbox: this.outbox,
+      status: this.status,
       rememberSession,
       settled,
       redact,
@@ -438,6 +449,7 @@ export class CopilotBridge {
       voice: this.voice,
       opening: this.opening,
       outbox: this.outbox,
+      status: this.status,
       redact,
       isAccepting,
       isStopped,
@@ -464,14 +476,7 @@ export class CopilotBridge {
             dataDir: path.dirname(jobsFilePath),
             tokens: this.chatTokens,
             storeFilePath: jobsFilePath,
-            client: {
-              sendMessage: (channelId, content, opts) => client.sendMessage(channelId, content, opts),
-              editMessage: (channelId, messageId, content, opts) => client.editMessage(channelId, messageId, content, opts),
-              deleteMessage: client.deleteMessage
-                ? (channelId, messageId) => client.deleteMessage!(channelId, messageId)
-                : undefined,
-            },
-            waitingEmoji: config.progressEmoji,
+            client,
             tokenProvider: this.tokenProvider,
             getOwner: (userId, sandboxed) => {
               if (!this.chats.people.has(userId)) return null;
@@ -481,7 +486,7 @@ export class CopilotBridge {
             roleInLane: (key, userId) => this.chats.copilotActor(key, userId)?.role ?? null,
             enqueueContinuation: (request) => this.continueRequest(request),
             onRequestClosed: (key) => this.chats.byKey(key)?.releaseWaiting(),
-            isLaneBusy: (key) => Boolean(this.chats.byKey(key)?.activeTurn),
+            statusChanged: () => this.status.refresh(),
             laneQueuedCount: (key) => this.chats.byKey(key)?.queuedCount ?? 0,
             powershellPath: config.jobsPowershellPath,
             executorFactory: options.jobExecutorFactory,
@@ -601,7 +606,7 @@ export class CopilotBridge {
       chat.lastError = reason;
       this.log(`${chat.label} Unexpected error in ${item.kind}: ${reason}`);
       if (item.kind === "prompt" && item.scheduledContext) {
-        await this.schedules.fail(item.scheduledContext, item.event.channel_id, item.event.id, null, reason);
+        await this.schedules.fail(item.scheduledContext, item.event.channel_id, item.event.id, reason);
       }
     }
   }
@@ -727,9 +732,9 @@ export class CopilotBridge {
       work.catch((err) => this.log(`${what} failed: ${errorText(err)}`));
 
     await attempt("Recovering an unfinished !nuke", this.recoverPendingNukes());
-    // Before the cleanup, so the progress messages of replies that are still running stay.
+    // First, so replies that are still running don't look like interrupted ones.
     await attempt("Picking up running replies", this.reattachPendingTurns());
-    await attempt("Posting unfinished answers", this.cleanupStrandedProgressMessages());
+    await attempt("Posting unfinished answers", this.postUnfinishedAnswers());
     this.restoreQueued();
     // Running replies belong to their requests again, so background work can be supervised.
     this.startJobs();
@@ -765,14 +770,26 @@ export class CopilotBridge {
     this.chats.restoreQueued((items) => this.schedules.restored(items));
   }
 
-  async cleanupStrandedProgressMessages(): Promise<number> {
-    if (!this.config.enabled || this.stopped) return 0;
+  /** Posts what the previous process still owed, and says which replies were cut off. */
+  async postUnfinishedAnswers(): Promise<void> {
+    if (!this.config.enabled || this.stopped) return;
     const isQueued = (id: string) =>
       this.chats.all().some((chat) => chat.pending().some((item) => "event" in item && item.event.id === id));
     // Without the manager's list, running replies would look like interrupted ones.
-    const { synced, resumedMessageIds } = this.reattacher;
-    const isHandled = synced ? (id: string) => isQueued(id) || resumedMessageIds.has(id) || Boolean(this.jobs?.isOngoing(id)) : null;
-    return this.outbox.finishLeftovers(isHandled);
+    const isHandled = this.reattacher.synced ? (id: string) => isQueued(id) || Boolean(this.jobs?.isOngoing(id)) : null;
+    this.status.start();
+    await this.outbox.owed.resume(isHandled);
+  }
+
+  /** Everything Teto is doing right now that people can see. */
+  private activities(): Activity[] {
+    const working = this.chats.all().flatMap((chat) => {
+      const activity = this.turns.activityIn(chat);
+      return activity ? [{ key: chat.key, activity }] : [];
+    });
+    const isWorking = (key: string, channelId: string) =>
+      working.some((w) => w.key === key && w.activity.channelId === channelId);
+    return [...working.map((w) => w.activity), ...(this.jobs?.activities(isWorking) ?? []), ...this.questions.activities()];
   }
 
   /** Finishes or undoes a `!nuke` that a crash interrupted, so no duplicate channels are left. */
@@ -817,9 +834,9 @@ export class CopilotBridge {
     return this.opening.idle && this.questions.idle && this.chats.idle && this.outbox.owed.idle;
   }
 
-  waitForIdle(): Promise<void> {
-    if (this.idle) return Promise.resolve();
-    return new Promise((resolve) => this.idleResolvers.push(resolve));
+  async waitForIdle(): Promise<void> {
+    if (!this.idle) await new Promise<void>((resolve) => this.idleResolvers.push(resolve));
+    await this.status.settle();
   }
 
   private resolveIdleWaiters(): void {
@@ -830,22 +847,25 @@ export class CopilotBridge {
    * Lets go without cancelling anything: the Copilot manager finishes running turns, and the next process posts
    * their answers and carries on with queued messages.
    */
-  stop(): void {
-    if (this.stopped) return;
+  stop(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     this.accepting = false;
     this.stopped = true;
     this.jobs?.stop();
     this.voice.dispose();
     this.outbox.stop();
+    const settled = this.status.stop();
     this.opening.stop();
     this.questions.stop();
     this.chats.stop();
     for (const resolve of this.idleResolvers.splice(0)) resolve();
+    return settled;
   }
 
   // ---- Discord events
 
   handleEvent(event: DiscordEventRecord, botUserId?: string | null, botRoleIds?: readonly string[]): void {
+    this.status.noticed(event.channel_id, event.id);
     this.router.handleEvent(event, botUserId, botRoleIds);
   }
 
@@ -970,10 +990,6 @@ export class CopilotBridge {
 
   get jobsEnabled(): boolean {
     return Boolean(this.jobs);
-  }
-
-  async settleJobIndicators(): Promise<void> {
-    await this.jobs?.settleIndicators();
   }
 
   /** Token-authenticated tool API used by the `teto` and `sandbox` MCP servers. */

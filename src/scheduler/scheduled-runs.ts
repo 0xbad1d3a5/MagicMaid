@@ -84,7 +84,7 @@ export class ScheduledRuns {
       return { queuedPromptId: event.id };
     } catch (err) {
       const reason = this.deps.redact(errorText(err)).slice(0, 300);
-      await this.fail(context, task.channel_id, undefined, null, reason);
+      await this.fail(context, task.channel_id, undefined, reason);
       throw new Error(reason);
     }
   }
@@ -109,7 +109,7 @@ export class ScheduledRuns {
   dropped(items: readonly QueueItem[]): void {
     for (const item of items) {
       if (item.kind === "prompt" && item.scheduledContext) {
-        void this.fail(item.scheduledContext, item.event.channel_id, item.event.id, null, "Cancelled while queued.");
+        void this.fail(item.scheduledContext, item.event.channel_id, item.event.id, "Cancelled while queued.");
       }
     }
   }
@@ -168,11 +168,11 @@ export class ScheduledRuns {
 
   /** Decides what a finished run posts. Returns null when it's already dealt with: failed, or nothing to report. */
   async settle(context: PromptScheduledContext, turn: FinishedTurn, answer: string, timeoutMessage: string): Promise<string | null> {
-    const { chat, channelId, triggerMessageId, progressMessageId, timedOut } = turn;
+    const { chat, channelId, triggerMessageId, timedOut } = turn;
     const run = context.run;
     let text = answer;
-    const fail = async (reason: string, progressId: string | null = progressMessageId) => {
-      await this.fail(context, channelId, triggerMessageId, progressId, reason);
+    const fail = async (reason: string) => {
+      await this.fail(context, channelId, triggerMessageId, reason);
       return null;
     };
     if (run && !timedOut && (run.review || text.includes(PLAN_MARKER))) {
@@ -211,7 +211,7 @@ export class ScheduledRuns {
       );
       receiptId = receipt.id;
     } catch (err) {
-      return fail(`Check ran, but the status message failed: ${errorText(err)}`, null);
+      return fail(`Check ran, but the status message failed: ${errorText(err)}`);
     }
     await this.finish(context, channelId, triggerMessageId, null, receiptId);
     this.deps.log(`Schedule ${context.taskId} completed without notification (${triggerMessageId}).`);
@@ -267,7 +267,6 @@ export class ScheduledRuns {
     context: PromptScheduledContext,
     channelId: string,
     promptId: string | undefined,
-    progressMessageId: string | null,
     reason: string,
   ): Promise<void> {
     const detail = this.deps.redact(reason).trim().slice(0, 350);
@@ -284,7 +283,7 @@ export class ScheduledRuns {
     const text = lines.join("\n");
     this.deps.log(`Schedule ${context.taskId} failed: ${error}`);
     await this.reopenThread(channelId);
-    await this.report(context, channelId, promptId, progressMessageId, text, error);
+    await this.report(context, channelId, promptId, text, error);
   }
 
   /** Posts how a run went. It's recorded once Discord has it. */
@@ -292,13 +291,12 @@ export class ScheduledRuns {
     context: PromptScheduledContext,
     channelId: string,
     promptId: string | undefined,
-    temporaryMessageId: string | null,
     text: string,
     error: string | null = null,
   ): Promise<void> {
     const id = promptId && `schedule:${promptId}`;
     const schedule = { context, prompt_id: promptId, error };
-    return this.deps.outbox.owed.post({ id, channelId, temporaryMessageId, text, schedule }).tried;
+    return this.deps.outbox.owed.post({ id, channelId, text, schedule }).tried;
   }
 
   async record({ context, prompt_id, error }: AnsweredSchedule, { channelId, messageId, text, finishedAt }: PostedResult): Promise<void> {

@@ -9,7 +9,7 @@ import { extractRecentSessionContext } from "../dist/bridge/ask.js";
 import {
   buildSanitizedChildEnv,
   formatFairNukeTranscript,
-  formatProgressMessage,
+  describeProgress,
   splitDiscordMessage,
   stripBotMention,
   type CopilotBridgeDiscordClient,
@@ -664,8 +664,9 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
 
       assert.equal(calls.sent.length, 2);
-      assert.equal(calls.sent[0].content, "⏳ Working…");
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000060");
+      const link = (id: string) => `[question](<https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}>)`;
+      assert.equal(calls.sent[0].content, `⏳ <@${ALLOWED_USER}> · Working… · ${link("600000000000000060")}`);
+      assert.equal(calls.sent[0].silent, true);
       assert.equal(calls.sent[0].repliedUser, false);
       assert.equal(calls.deleted.length, 1);
       assert.equal(calls.deleted[0].messageId, calls.sent[0].id);
@@ -715,20 +716,20 @@ describe("CopilotBridge behavior", () => {
       bridgeCustomEmoji.handleEvent(makeEvent({ id: "600000000000000070" }), BOT_ID);
       await bridgeCustomEmoji.waitForIdle();
 
-      assert.equal(calls3.sent[0].content, `${introEmoji} ${introLine}`);
+      const line = (emoji: string) => `${emoji} <@${ALLOWED_USER}> · ${introLine} · ${link("600000000000000070")}`;
+      assert.equal(calls3.sent[0].content, line(introEmoji));
       assert.equal(calls3.edited.length, 1);
-      assert.equal(calls3.edited[0].content, `${customEmoji} ${introLine}`);
+      assert.equal(calls3.edited[0].content, line(customEmoji));
       assert.equal(calls3.edited[0].repliedUser, false);
       assert.equal(calls3.sent[1].content, "Custom emoji answer");
       assert.equal(
-        formatProgressMessage(
+        describeProgress(
           { latestMessageText: "Checking logs.", activeTool: null, lastCompletedTool: null, sawThought: true },
           5,
           undefined,
-          customEmoji,
           introLine,
         ),
-        `${customEmoji} Checking logs. (5s)`,
+        "Checking logs. (5s)",
       );
       bridgeCustomEmoji.stop();
 
@@ -750,7 +751,7 @@ describe("CopilotBridge behavior", () => {
       }
       const pickedProgressLines = calls4.sent
         .filter((m) => m.content.startsWith(customEmoji))
-        .map((m) => m.content);
+        .map((m) => /Line \w/.exec(m.content)![0]);
       assert.equal(pickedProgressLines.length, 4);
       assert.equal(new Set(pickedProgressLines.slice(0, 3)).size, 3);
       assert.notEqual(pickedProgressLines[2], pickedProgressLines[3]);
@@ -857,7 +858,6 @@ describe("CopilotBridge behavior", () => {
 
       // First message was silent progress; second is the fresh final reply that notifies
       assert.equal(calls.sent.length, 2);
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000061");
       assert.equal(calls.sent[0].repliedUser, false);
       assert.equal(calls.sent[0].silent, true);
       assert.match(calls.sent[0].content, /^⏳ /);
@@ -877,7 +877,7 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls.sent[1].repliedUser, undefined);
 
       // Verify progress formatter never dumps >2 sentences and redacts tokens
-      const formatted = formatProgressMessage(
+      const formatted = describeProgress(
         {
           latestMessageText: `First sentence with ${SECRET_TOKEN}. Second sentence here. Third sentence excluded.`,
           activeTool: "powershell",
@@ -889,7 +889,7 @@ describe("CopilotBridge behavior", () => {
       );
       assert.equal(formatted.includes(SECRET_TOKEN), false);
       assert.equal(formatted.includes("Third sentence"), false);
-      assert.match(formatted, /^⏳ First sentence.*Running powershell \(10s\)$/);
+      assert.match(formatted, /^First sentence.*Running powershell \(10s\)$/);
 
       bridge.stop();
     } finally {
@@ -920,8 +920,7 @@ describe("CopilotBridge behavior", () => {
 
       // First send was silent progress; deleted on finish; chunk 1 replies fresh; chunk 2+ follow up
       assert.ok(calls.sent.length >= 3);
-      assert.match(calls.sent[0].content, /^⏳ Working…/);
-      assert.equal(calls.sent[0].replyToMessageId, "600000000000000062");
+      assert.match(calls.sent[0].content, /^⏳ .*Working…/);
       assert.equal(calls.sent[0].repliedUser, false);
       const progressMsgId = calls.sent[0].id;
 
@@ -1138,7 +1137,7 @@ describe("CopilotBridge behavior", () => {
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(calls.sent.length, 1);
       const p1Id = calls.sent[0].id;
-      assert.equal(calls.sent[0].content, "⏳ Working…");
+      assert.match(calls.sent[0].content, /^⏳ .*Working…/);
 
       bridge.handleEvent(
         makeEvent({ id: "600000000000000081", content: `<@${BOT_ID}> STEER_TASK` }),
@@ -1387,42 +1386,14 @@ describe("CopilotBridge behavior", () => {
     }
   });
 
-  it("persists active progress messages, unregisters on completion, and cleans up stranded progress messages on startup", async () => {
+  it("keeps a list of what it is working on, and removes a crashed process's status message on startup", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-bridge-stranded-"));
     try {
       const owedAnswersFile = path.join(tmpDir, "owed-answers.json");
       const { client, calls } = createFakeDiscordClient();
 
-      // Simulate two stranded progress messages left behind by an abrupt crash/reboot
-      writeFileSync(
-        owedAnswersFile,
-        JSON.stringify({
-          entries: [
-            {
-              channel_id: CHANNEL_ID,
-              message_id: "599999999999999901",
-              user_id: ALLOWED_USER,
-              started_at: "2026-01-01T00:00:00.000Z",
-            },
-            {
-              channel_id: CHANNEL_ID,
-              message_id: "599999999999999902",
-              user_id: ALLOWED_USER,
-              started_at: "2026-01-01T00:00:01.000Z",
-            },
-          ],
-        }),
-        "utf8",
-      );
-
-      // Fail delete on the second message to verify edit fallback
-      const origDelete = client.deleteMessage!;
-      client.deleteMessage = async (ch, mid) => {
-        if (mid === "599999999999999902") {
-          throw new Error("Discord 50013 missing delete perm");
-        }
-        return origDelete(ch, mid);
-      };
+      const statusFile = path.join(tmpDir, "status-messages.json");
+      writeFileSync(statusFile, JSON.stringify({ channels: { [CHANNEL_ID]: ["599999999999999901"] } }), "utf8");
 
       let sawProgressOnDiskDuringTurn = false;
       const bridge = await createTestBridge({
@@ -1438,17 +1409,10 @@ describe("CopilotBridge behavior", () => {
         },
       });
 
-      // warmUp() cleans stranded progress messages even in CLI mode
       await bridge.warmUp();
-      assert.equal(calls.deleted.some((d) => d.messageId === "599999999999999901"), true);
-      assert.equal(
-        calls.edited.some(
-          (e) =>
-            e.messageId === "599999999999999902" && /Interrupted by server restart/i.test(e.content),
-        ),
-        true,
-      );
-      assert.equal(existsSync(owedAnswersFile), false);
+      await bridge.waitForIdle();
+      assert.deepEqual(calls.deleted.map((d) => d.messageId), ["599999999999999901"]);
+      assert.equal(existsSync(statusFile), false);
 
       // Normal turn writes owed-answers.json while running and removes it once finalized
       bridge.handleEvent(

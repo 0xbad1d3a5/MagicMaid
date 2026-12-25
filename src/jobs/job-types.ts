@@ -96,19 +96,10 @@ export interface JobRequestRecord {
   lastProgressText: string | null;
 }
 
-export interface WaitIndicatorRecord {
-  laneKey: string;
-  channelId: string;
-  messageId: string;
-  anchorRequestId: string;
-  lastText: string;
-}
-
 export interface JobStoreData {
   version: 1;
   requests: JobRequestRecord[];
   jobs: JobRecord[];
-  indicators: WaitIndicatorRecord[];
 }
 
 export const MAX_WAKES_PER_REQUEST = 20;
@@ -221,6 +212,9 @@ export function formatDuration(ms: number): string {
   const min = totalMin % 60;
   return min ? `${hours}h ${min}m` : `${hours}h`;
 }
+
+/** How many `!queue` messages wait behind something, if any. */
+export const queuedNote = (count: number) => (count > 0 ? [`${count} message${count === 1 ? "" : "s"} queued`] : []);
 
 export function clampText(text: string, max: number): string {
   if (text.length <= max) return text;

@@ -226,7 +226,7 @@ export class ModelController {
     if (args.length === 1 && args[0].toLowerCase() === "refresh") {
       const chat = this.deps.chats.for(person.userId, thread);
       if (chat.busy || chat.queueLength > 0) {
-        reply(`⏳ Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`);
+        reply(`Model refresh queued — it will run after the current turn in ${scopeLabel} finishes.`);
       }
       chat.send({ kind: "refresh_models", event });
       return;
@@ -526,7 +526,6 @@ export class ModelController {
     triggerMessageId: string,
     favoredModel: string,
     reason: string,
-    progressMessageId: string | null,
     actionKind: "chat" | "nuke",
   ): Promise<void> {
     const scopeLabel = scopeOf(chat);
@@ -547,7 +546,7 @@ export class ModelController {
       "Switch with `!model <name>` and resend, or run `!model refresh` to re-check the list.",
     ].join("\n");
     await this.deps.outbox.owed.post({
-      id: `unavailable:${triggerMessageId}`, channelId, replyTo: triggerMessageId, temporaryMessageId: progressMessageId, text,
+      id: `unavailable:${triggerMessageId}`, channelId, replyTo: triggerMessageId, text,
     }).tried;
   }
 
@@ -623,7 +622,7 @@ export class ModelController {
   async checkAvailable(chat: Chat, channelId: string, triggerMessageId: string, actionKind: "chat" | "nuke"): Promise<boolean> {
     const report = (model: string, what: string) =>
       this.reportModelUnavailable(
-        chat, channelId, triggerMessageId, model, `${what} \`${model}\` is missing from the Copilot model list.`, null, actionKind,
+        chat, channelId, triggerMessageId, model, `${what} \`${model}\` is missing from the Copilot model list.`, actionKind,
       );
     const missing = this.getUnavailableModel(chat);
     if (missing) {

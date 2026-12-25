@@ -7,20 +7,22 @@ import type { JobManager } from "../jobs/job-manager.js";
 import type { ModelController } from "../models/model-controller.js";
 import type { Delivery, ReplyTarget } from "../replies/delivery.js";
 import { DiscordTextMarker } from "../replies/discord-text.js";
-import { formatBridgePrompt, onlyMentions, quoteOf, TurnProgressTracker } from "../replies/format.js";
+import { formatBridgePrompt, onlyMentions, quoteOf, TurnProgress } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
+import type { Activity, StatusBoard } from "../replies/status-board.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
-import { downloadDiscordImagesForAcp, type CopilotBridgeDiscordClient } from "./helpers.js";
+import { queuedNote } from "../jobs/job-types.js";
+import { downloadDiscordImagesForAcp } from "./helpers.js";
 import type { Workers } from "./workers.js";
 
 export interface TurnRunnerDeps {
   readonly config: CopilotBridgeConfig;
-  readonly client: CopilotBridgeDiscordClient;
   readonly daemon: AcpDaemonClient;
   readonly fetchFn: typeof fetch;
   readonly outbox: Outbox;
   readonly delivery: Delivery;
+  readonly status: Pick<StatusBoard, "refresh">;
   readonly schedules: ScheduledRuns;
   readonly models: ModelController;
   readonly workers: Workers;
@@ -31,6 +33,7 @@ export interface TurnRunnerDeps {
 }
 
 interface Turn extends ReplyTarget {
+  readonly guildId: string | null;
   readonly jobRequestId: string | null;
   /** Set when the previous process started the turn. */
   readonly resumed?: AcpTurnSummary;
@@ -41,6 +44,9 @@ interface LiveTurn extends ActiveTurn {
   /** The turn's ID in the Copilot manager, once it has one. */
   id: string | null;
 }
+
+/** How long a new reply is shown with its own emoji. */
+const introMs = (config: CopilotBridgeConfig) => (config.progressIntroEmoji ? (config.progressIntroDurationMs ?? 1_800) : 0);
 
 /** What a request is about, for the job list and for picking it up again later. */
 function summarize({ event, cleanedText, note, labels = {} }: PromptItem): string {
@@ -95,7 +101,7 @@ export class TurnRunner {
       channelId: event.channel_id,
       triggerMessageId: event.id,
       threadId: chat.threadId,
-      progressMessageId: null,
+      guildId: event.guild_id,
       voiceOnly,
       voiceContext: voiceContext ?? null,
       scheduledContext: scheduled ?? null,
@@ -104,7 +110,7 @@ export class TurnRunner {
     };
 
     const target: Turn = {
-      chat, channelId: event.channel_id, triggerMessageId: event.id, voiceContext, voiceOnly, scheduled, jobRequestId,
+      chat, guildId: event.guild_id, channelId: event.channel_id, triggerMessageId: event.id, voiceContext, voiceOnly, scheduled, jobRequestId,
     };
     await this.follow(target, async (turn) => {
       const { signal } = turn.abortController;
@@ -142,7 +148,6 @@ export class TurnRunner {
           onTurnStarted: (id) => {
             turn.id = id;
             chat.starting = null;
-            this.shareProgressMessage(turn);
           },
         });
         chat.useSession(worker.currentSessionId);
@@ -195,6 +200,7 @@ export class TurnRunner {
     const scheduled = meta.scheduledContext ?? undefined;
     const turn: Turn = {
       chat,
+      guildId: meta.guildId ?? null,
       channelId: meta.channelId,
       triggerMessageId: meta.triggerMessageId,
       voiceContext: meta.voiceContext ?? undefined,
@@ -255,19 +261,28 @@ export class TurnRunner {
     work: (live: LiveTurn) => Promise<AcpPromptResult | null>,
     afterwards?: () => Promise<void>,
   ): Promise<void> {
-    const { chat, channelId, triggerMessageId, scheduled, voiceOnly, jobRequestId, resumed } = turn;
-    const { outbox, delivery, schedules } = this.deps;
+    const { chat, guildId, channelId, triggerMessageId, scheduled, voiceOnly, jobRequestId, resumed } = turn;
+    const { outbox, delivery, schedules, status, config } = this.deps;
     const jobs = this.deps.jobs();
+    const showsActivity = !scheduled && (!resumed || resumed.status === "running");
     const live: LiveTurn = {
       id: resumed?.turnId ?? null,
       channelId,
       abortController: new AbortController(),
-      progress: this.trackProgress(turn, () => live),
+      progress: new TurnProgress(resumed?.startedAtMs ?? Date.now(), {
+        intro: resumed ? undefined : this.nextIntro(),
+        tokenProvider: this.deps.tokenProvider,
+      }),
       interrupted: false,
-      cleanupPromise: null,
+      question: showsActivity && !voiceOnly ? { guildId, messageId: triggerMessageId } : null,
       jobRequestId,
     };
     chat.activeTurn = live;
+    if (live.question) {
+      outbox.owed.started({ channelId, userId: chat.person.userId, replyTo: triggerMessageId });
+      status.refresh();
+      status.refresh(introMs(config));
+    }
 
     let jobEnded = false;
     const endJob = (outcome: { interrupted?: boolean; errored?: boolean }): "final" | "suspend" => {
@@ -282,26 +297,22 @@ export class TurnRunner {
     };
     const cancelled = async () => {
       endJob({ interrupted: true });
-      await (live.cleanupPromise ?? outbox.dismissProgress(live));
-      if (scheduled && !this.deps.isStopped()) {
-        await schedules.fail(scheduled, channelId, triggerMessageId, null, "Cancelled.");
-      }
-      if (!this.deps.isStopped()) await acknowledge();
+      if (this.deps.isStopped()) return;
+      if (scheduled) await schedules.fail(scheduled, channelId, triggerMessageId, "Cancelled.");
+      else outbox.owed.forget(triggerMessageId);
+      await acknowledge();
     };
 
-    const showsActivity = !scheduled && (!resumed || resumed.status === "running");
     const stopTyping = showsActivity ? outbox.startTyping(channelId) : () => {};
-    if (showsActivity && !voiceOnly) live.progress.start();
 
     let detached = false;
     try {
       const result = await work(live);
       if (!result) return;
       if (live.interrupted || result.cancelled) return await cancelled();
-      const progressMessageId = await live.progress.finish();
-      const finished = { ...turn, turnId: live.id, progressMessageId, timedOut: result.timedOut, text: result.text, footer: null };
+      const finished = { ...turn, turnId: live.id, timedOut: result.timedOut, text: result.text };
       if (endJob({ errored: result.timedOut }) === "suspend") await delivery.update(finished);
-      else await delivery.answer({ ...finished, footer: jobs?.finalFooter(chat.key, jobRequestId) ?? null });
+      else await delivery.answer(finished);
       if (!this.deps.isStopped()) await acknowledge();
     } catch (err) {
       if (err instanceof AcpClientDetachedError) {
@@ -311,53 +322,33 @@ export class TurnRunner {
       }
       if (live.interrupted) return await cancelled();
       endJob({ errored: true });
-      const progressMessageId = await live.progress.finish();
       if (this.deps.isStopped()) return;
-      await delivery.failure({ ...turn, turnId: live.id }, progressMessageId, err);
+      await delivery.failure({ ...turn, turnId: live.id }, err);
       if (!this.deps.isStopped()) await acknowledge();
     } finally {
-      if (detached) live.progress.stopTimer();
-      else {
-        await afterwards?.();
-        await live.progress.finish();
-      }
+      if (!detached) await afterwards?.();
       stopTyping();
       endJob({ interrupted: true });
       if (chat.activeTurn === live) chat.activeTurn = null;
-      if (!detached) jobs?.refreshIndicator(chat.key);
+      status.refresh();
     }
   }
 
-  private trackProgress(turn: Turn, live: () => LiveTurn): TurnProgressTracker {
-    const { config, client, outbox } = this.deps;
-    const { chat, channelId, triggerMessageId, resumed } = turn;
-    const intro = resumed ? undefined : this.nextIntro();
-    return new TurnProgressTracker({
-      client,
-      channelId,
-      triggerMessageId,
-      intervalMs: config.progressIntervalMs,
-      emoji: config.progressEmoji,
-      introEmoji: config.progressIntroEmoji,
-      introDurationMs: config.progressIntroDurationMs,
-      introTexts: intro ? [intro] : undefined,
-      existingMessageId: resumed?.metadata?.progressMessageId ?? null,
-      startedAtMs: resumed?.startedAtMs,
-      tokenProvider: this.deps.tokenProvider,
-      footer: () => this.deps.jobs()?.progressFooter(chat.key) ?? null,
-      onMessageCreated: (messageId) => {
-        outbox.owed.track(messageId, { channelId, userId: chat.person.userId, replyTo: triggerMessageId });
-        this.shareProgressMessage(live());
-      },
-      onLog: (m) => this.deps.log(`${chat.label} ${m}`),
-    });
-  }
-
-  /** Tells the manager which progress message belongs to a turn, so the next process can carry on with it. */
-  private shareProgressMessage(turn: LiveTurn): void {
-    const progressMessageId = turn.progress.messageId;
-    if (!turn.id || !progressMessageId) return;
-    void this.deps.daemon.updateTurnMetadata(turn.id, { progressMessageId }).catch(() => {});
+  /** What the chat's running reply is doing, if that's shown. */
+  activityIn(chat: Chat): Activity | null {
+    const { config } = this.deps;
+    const turn = chat.activeTurn;
+    if (!turn?.question || turn.interrupted) return null;
+    const isNew = Date.now() - turn.progress.startedAtMs < introMs(config);
+    const pending = [...(this.deps.jobs()?.pendingWork(chat.key) ?? []), ...queuedNote(chat.queuedCount)];
+    return {
+      channelId: turn.channelId,
+      userId: chat.person.userId,
+      text: turn.progress.describe(),
+      emoji: isNew ? config.progressIntroEmoji : undefined,
+      details: pending.length > 0 ? [pending.join(" · ")] : [],
+      question: turn.question,
+    };
   }
 
   private async buildPrompt(turn: Turn, event: DiscordEventRecord, item: PromptItem, note: string): Promise<string> {

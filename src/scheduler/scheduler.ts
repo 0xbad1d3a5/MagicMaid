@@ -1120,7 +1120,7 @@ export function formatSchedulesListForDiscord(
     const mode = task.automation ? ` · ${automationMode(task.automation.program)}` : "";
     lines.push(`  ↳ *${preview}${ellipsis}*${mode}`);
     if (task.pending_prompt_id) {
-      lines.push("  ⏳ Waiting for the scheduled reply.");
+      lines.push("  Waiting for the scheduled reply.");
     } else if (task.last_error) {
       lines.push(`  ❌ Last run failed: ${task.last_error.replace(/\s+/g, " ").slice(0, 180)}`);
     }

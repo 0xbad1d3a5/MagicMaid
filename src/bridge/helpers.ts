@@ -58,9 +58,9 @@ export function decodeSnowflakeTimestampMs(id: string): number | null {
 }
 
 /** For jobs that go on after the chat that waited for them moved on. */
-export function stoppedWaitingNote(jobIds: readonly string[], emoji = "⏳"): string {
+export function stoppedWaitingNote(jobIds: readonly string[]): string {
   const jobs = `${jobIds.length} background job${jobIds.length === 1 ? "" : "s"}`;
-  return `-# ${emoji} Stopped waiting for ${jobs} (${jobIds.map((id) => `\`${id}\``).join(", ")}). Still running, \`!jobs stop <id>\` ends one.`;
+  return `-# Stopped waiting for ${jobs} (${jobIds.map((id) => `\`${id}\``).join(", ")}). Still running, \`!jobs stop <id>\` ends one.`;
 }
 
 export const MAX_NUKE_CARRY_OVER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB per attachment
@@ -189,6 +189,8 @@ export interface CopilotBridgeOptions {
   clearNoticeAutoDeleteMs?: number;
   threadBannerOpeningWaitMs?: number;
   threadAcpIdleTimeoutMs?: number;
+  /** How long the status message waits before it moves below a new message. */
+  statusMoveDelayMs?: number;
   /** Waits between tries to post an answer while Discord has problems. */
   answerRetryDelaysMs?: readonly number[];
   /** Copilot CLI cache dir cleared by `!model refresh` (null disables clearing). */

@@ -6,7 +6,9 @@ import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { ModelController } from "../models/model-controller.js";
 import { quoteOf } from "../replies/format.js";
+import { formatDuration } from "../jobs/job-types.js";
 import type { Outbox } from "../replies/outbox.js";
+import type { Activity, StatusBoard } from "../replies/status-board.js";
 import {
   buildSideQuestionPrompt,
   buildSideQuestionWorkerSpec,
@@ -15,20 +17,19 @@ import {
 } from "./ask.js";
 import type { ChatRef } from "./chat.js";
 import type { Chats } from "./chats.js";
-import type { CopilotBridgeDiscordClient } from "./helpers.js";
 import type { Workers } from "./workers.js";
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export interface SideQuestionsDeps {
   readonly config: CopilotBridgeConfig;
-  readonly client: CopilotBridgeDiscordClient;
   readonly daemon: AcpDaemonClient;
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly chats: Chats;
   readonly workers: Workers;
   readonly models: ModelController;
   readonly outbox: Outbox;
+  readonly status: Pick<StatusBoard, "refresh">;
   rememberSession(userId: string, sessionId: string): void;
   /** Nothing is being answered any more. */
   settled(): void;
@@ -41,6 +42,8 @@ export interface SideQuestionsDeps {
 export class SideQuestions {
   private readonly lastAnswers = new Map<string, string>();
   private readonly running = new Set<Promise<void>>();
+  /** Questions being answered, with when they were asked. */
+  private readonly open = new Map<AcpTurnMetadata, number>();
   /** Questions the Copilot manager hasn't received yet. */
   private readonly startingIds = new Set<string>();
   private readonly clients = new Set<RemoteAcpClient>();
@@ -57,7 +60,12 @@ export class SideQuestions {
   }
 
   ask(event: DiscordEventRecord, chat: ChatRef, question: string): void {
-    const target: AcpTurnMetadata = { userId: chat.person.userId, channelId: event.channel_id, triggerMessageId: event.id };
+    const target: AcpTurnMetadata = {
+      userId: chat.person.userId,
+      guildId: event.guild_id,
+      channelId: event.channel_id,
+      triggerMessageId: event.id,
+    };
     this.track(
       this.start(event, chat, question, target)
         .catch((err) => this.postFailure(target, err))
@@ -70,6 +78,7 @@ export class SideQuestions {
     const meta = turn.metadata!;
     // The process already exists, so its spec isn't needed again.
     const client = this.createClient(meta.userId, turn.workerKey, {} as AcpWorkerSpec);
+    this.show(meta, turn.startedAtMs);
     const task = this.follow(meta, client, () => turn.turnId, () => client.attachTurn(turn.turnId));
     this.track(task);
     return task;
@@ -77,6 +86,20 @@ export class SideQuestions {
 
   stop(): void {
     for (const client of this.clients) client.stop();
+  }
+
+  private show(target: AcpTurnMetadata, startedAtMs: number): void {
+    this.open.set(target, startedAtMs);
+    this.deps.status.refresh();
+  }
+
+  activities(): Activity[] {
+    return [...this.open].map(([{ guildId = null, channelId, userId, triggerMessageId }, startedAtMs]) => ({
+      channelId,
+      userId,
+      text: `Side question (${formatDuration(Date.now() - startedAtMs)})`,
+      question: { guildId, messageId: triggerMessageId },
+    }));
   }
 
   private track(task: Promise<void>): void {
@@ -109,19 +132,8 @@ export class SideQuestions {
 
     this.startingIds.add(event.id);
     const effective = this.deps.models.settingsFor(chat);
-    const modelLabel = effective.model ?? "default";
-    const emoji = config.progressEmoji?.trim() || "⏳";
-    try {
-      const sent = await this.deps.client.sendMessage(
-        event.channel_id,
-        `${emoji} **Side question…** (\`!ask\` · \`${modelLabel}\`)`,
-        { replyToMessageId: event.id, silent: true },
-      );
-      target.progressMessageId = sent.id;
-      outbox.owed.track(sent.id, { channelId: event.channel_id, userId, replyTo: event.id });
-    } catch {
-      // Non-fatal if progress indicator fails to post
-    }
+    this.show(target, Date.now());
+    outbox.owed.started({ channelId: event.channel_id, userId, replyTo: event.id });
 
     const sessionId = chat.thread ? chat.thread.session_id : this.deps.chats.main(userId).sessionId;
     const sessionContext = extractRecentSessionContext(sessionId);
@@ -223,7 +235,10 @@ export class SideQuestions {
   }
 
   private post(target: AcpTurnMetadata, text: string, id: string | null): Promise<void> {
-    const { channelId, triggerMessageId: replyTo, progressMessageId: temporaryMessageId } = target;
-    return this.deps.outbox.owed.post({ id, channelId, replyTo, temporaryMessageId, text }).tried;
+    const { channelId, triggerMessageId: replyTo } = target;
+    return this.deps.outbox.owed.post({ id, channelId, replyTo, text }).tried.finally(() => {
+      this.open.delete(target);
+      this.deps.status.refresh();
+    });
   }
 }

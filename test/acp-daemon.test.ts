@@ -401,7 +401,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const bridge2 = new CopilotBridge({ config: makeConfig(), client });
       const reattachedA = await bridge2.reattachPendingTurns();
       assert.equal(reattachedA, 1);
-      await bridge2.cleanupStrandedProgressMessages();
+      await bridge2.postUnfinishedAnswers();
       await new Promise((r) => setTimeout(r, 80));
 
       // Verify bridge2 delivered the completed reply, cleaned up progressA, and kept the exact same PIDs!
@@ -422,7 +422,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       );
       await new Promise((r) => setTimeout(r, 110));
       const progressB = sent.find(
-        (m) => m.channelId === CHANNEL_ID && m.replyToMessageId === "810000000000000002" && m.silent,
+        (m) => m.channelId === CHANNEL_ID && m.content.includes("810000000000000002") && m.silent,
       );
       assert.ok(progressB);
 
@@ -434,9 +434,8 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const bridge3 = new CopilotBridge({ config: makeConfig(), client });
       const reattachedB = await bridge3.reattachPendingTurns();
       assert.equal(reattachedB, 1);
-      // cleanupStrandedProgressMessages MUST NOT delete progressB because bridge3 reattached it!
-      const cleaned = await bridge3.cleanupStrandedProgressMessages();
-      assert.equal(cleaned, 0);
+      // It's still running, so its status message stays.
+      await bridge3.postUnfinishedAnswers();
       assert.equal(deleted.some((d) => d.messageId === progressB.id), false);
 
       await bridge3.waitForIdle();
@@ -467,7 +466,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
     }
   });
 
-  it("warmUp() reattaches running daemon turns before cleaning stranded progress messages (no 404 race)", async () => {
+  it("warmUp() keeps the status message of a turn that is still running, and removes others", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magic-maid-acp-warmup-"));
     const daemon = await startAcpDaemonServer({ token: "test-manager-token", host: "127.0.0.1", port: 0, onLog: () => {} });
     try {
@@ -506,7 +505,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       await new Promise((r) => setTimeout(r, 120));
 
       const activeProgress = sent.find(
-        (m) => m.channelId === CHANNEL_ID && m.replyToMessageId === "820000000000000001" && m.silent,
+        (m) => m.channelId === CHANNEL_ID && m.content.includes("820000000000000001") && m.silent,
       );
       assert.ok(activeProgress, "Expected silent progress message for in-flight turn");
 
@@ -515,34 +514,17 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       bridge1.stop();
       assert.equal(daemon.getHealth().running_turns, 1);
 
-      // Inject an unrelated truly stranded progress message alongside the active one
+      // One from another channel, where nothing is running any more.
       const strandedMsgId = "980000000000000999";
-      writeFileSync(
-        owedAnswersFilePath,
-        JSON.stringify({
-          entries: [
-            {
-              channel_id: CHANNEL_ID,
-              message_id: activeProgress.id,
-              user_id: ALLOWED_USER,
-              started_at: new Date().toISOString(),
-            },
-            {
-              channel_id: CHANNEL_ID,
-              message_id: strandedMsgId,
-              user_id: ALLOWED_USER,
-              started_at: new Date().toISOString(),
-            },
-          ],
-        }),
-        "utf8",
-      );
+      const statusFile = path.join(path.dirname(owedAnswersFilePath), "status-messages.json");
+      const { channels } = JSON.parse(readFileSync(statusFile, "utf8"));
+      assert.deepEqual(channels, { [CHANNEL_ID]: [activeProgress.id] });
+      writeFileSync(statusFile, JSON.stringify({ channels: { ...channels, "980000000000000001": [strandedMsgId] } }), "utf8");
 
       // Restarted bridge calls warmUp() BEFORE gateway READY calls reattachPendingTurns()
       const bridge2 = new CopilotBridge({ config: makeConfig(), client });
       await bridge2.warmUp();
 
-      // Active turn's progress message MUST NOT be deleted by warmUp(), while the stranded one IS cleaned up!
       assert.equal(
         deleted.some((d) => d.messageId === activeProgress.id),
         false,

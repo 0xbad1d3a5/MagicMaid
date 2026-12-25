@@ -34,7 +34,7 @@ MagicMaid/
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
 │   ├── bridge/            # Discord <-> Copilot: message routing, chats and their queues, replies in progress, !ask
 │   ├── nuke/              # !nuke: replacing channels and threads, Maid's Report
-│   ├── replies/           # Posting to Discord: answers, errors, progress messages, tables
+│   ├── replies/           # Posting to Discord: answers, errors, the status message, tables
 │   ├── acp/               # Copilot ACP protocol, client for the manager, session pruner
 │   ├── models/            # Model choice, options, outages, icons
 │   ├── sandbox/           # Per-user Docker sandboxes
@@ -206,9 +206,9 @@ The shared HTTP/Gateway server (`dist/http.js`) includes an optional **multi-use
   - `admin`: full host access (`--allow-all` or `--allow-all-tools`) in `COPILOT_BRIDGE_CWD`.
   - `user`: zero host shell/file/MCP tools; connects only to a dedicated `sandbox` MCP server backed by a hardened per-user Linux Docker container (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, `--network=none`, UID 1000, 2 CPU / 2 GB RAM / 256 PIDs, 1 GB `/workspace` quota, bounded tmpfs). Supports both Docker Desktop (`desktop`) and headless WSL2 `discord-sandbox-dockerd.service` (`wsl`, works before Windows logon).
 - **Fail-closed by default:** `COPILOT_BRIDGE_ENABLED` defaults to `false`. Even when enabled, if no allowlisted users/roles are configured, all incoming messages are ignored.
-- **Per-user parallel queues & interrupt-by-default:** Users run concurrently without blocking each other. By default (`COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE=true`), sending a new message while your own turn is running cancels the in-flight turn via ACP `session/cancel`, deletes its temporary `⏳` progress message, and starts the new instruction immediately.
+- **Per-user parallel queues & interrupt-by-default:** Users run concurrently without blocking each other. By default (`COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE=true`), sending a new message while your own turn is running cancels the in-flight turn via ACP `session/cancel` and starts the new instruction immediately.
 - **No-shell process spawning:** Spawns Node/Copilot directly with `shell: false` (never `cmd.exe`), strips `DISCORD_BOT_TOKEN` from the child environment, and passes `--secret-env-vars=DISCORD_BOT_TOKEN,COPILOT_GITHUB_TOKEN`.
-- **Discord feedback, crash recovery & chunking:** Keeps Discord's typing indicator active, sends a silent uncolored `⏳ Working…` reply (`replied_user: false`, `flags: 4096`) and edits it in place every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, then posts the final answer as a fresh reply, so Discord notifies on completion, and deletes it. See [Delivering answers](#delivering-answers) for outages and crashes.
+- **Discord feedback, crash recovery & chunking:** Keeps Discord's typing indicator active and shows progress in one silent [status message](#status-message), then posts the answer as a fresh reply, so Discord notifies on completion. See [Delivering answers](#delivering-answers) for outages and crashes.
 
 ### Enable in `.env` (or Windows User Env Vars)
 
@@ -242,7 +242,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
   - An option the model doesn't have becomes the next lower one it does have (or its lowest), and the reply says so. Teto learns each model's options from Copilot, without running a prompt, and keeps them in `.data/model-options.json` for a day.
   - Before each message (and `!nuke`), Teto checks that chat's current Copilot model list. If the chat's model isn't on it, or Copilot rejects it, Teto replies once with the available models and runs nothing. There are no automatic retries or saved pauses; switch with `!model <name>` or re-check with `!model refresh`. Teto also confirms Copilot actually switched the chat to its model.
 - `@Bot !model refresh` — Deletes Copilot CLI's disposable account and enterprise-settings caches, restarts the current chat's (main or thread) Copilot ACP worker so the model list is fetched live, then shows it and flags any of your chats set to a model that's no longer available. Queues behind an active turn instead of interrupting it. Running workers also re-pull account settings hourly on their own.
-- `@Bot !stop` (or `!cancel`) — Cancels only your active turn and removes its `⏳` progress message. Pending messages continue in order. With no active turn, it stops waiting on the background request you replied to (or the most recent one); its processes keep running. Admins can use `!stop @someone`: in that person's thread it stops that thread, anywhere else all their replies in progress.
+- `@Bot !stop` (or `!cancel`) — Cancels only your active turn. Pending messages continue in order. With no active turn, it stops waiting on the background request you replied to (or the most recent one); its processes keep running. Admins can use `!stop @someone`: in that person's thread it stops that thread, anywhere else all their replies in progress.
 - `@Bot !queue <message>` — Appends a message without interrupting. It runs only after every request that was still open when you sent it is fully answered, including requests waiting on background jobs. Use whitespace (a space, tab, or newline) after `!queue`. Punctuation immediately after `!queue` makes it a normal message. By default a normal message interrupts the active turn and runs before pending messages, preserving their order. Queued messages are saved, so they survive restarts, crashes and power cuts, but not a session reset.
 - `@Bot !queue list` — Shows your pending messages in this channel or thread, in order.
 - `@Bot !queue clear` — Removes those pending messages without stopping the active turn or cancelling scheduled tasks.
@@ -341,11 +341,20 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 - **What stays.** Files, commands that already ran and Discord messages. Copilot can still read those messages, or find the original session in its history, if it goes looking.
 - **How it's copied.** ACP can't do it, so Teto briefly starts `copilot --headless` and calls `sessions.fork`, which Copilot marks as experimental. No model runs, so it costs nothing.
 
+### Status Message
+
+`src/replies/status-board.ts` keeps one message at the bottom of each channel or thread where Teto is busy. No status message means nothing is running there, apart from scheduled prompts, which don't show one.
+
+- **What's in it.** A line per reply, `!ask`, or request that waits for background work: what's happening, for how long, and a link to the question. Channels also name the person. Smaller lines count background jobs and queued messages.
+- **Where it is.** It's edited in place while nobody writes. A second after a new message from anyone, it's posted again below it and the old one is deleted.
+- **How it stays right.** Nothing has to report that it's finished. Every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, and right away when something changes, what's shown is compared with what's really running. Its message IDs are in `status-messages.json`, next to `owed-answers.json`, so a restart or crash doesn't leave one behind.
+- **Not included.** Voice status is in the voice chat, and `!nuke` reports fill in their own placeholder.
+
 ### Delivering Answers
 
-`src/replies/owed-answers.ts` keeps one list of every answer Teto still owes, from the moment its `⏳ Working…` message appears until Discord has all of it. The list is on disk, usually with no entries or one.
+`src/replies/owed-answers.ts` keeps one list of every answer Teto still owes, from the moment Copilot starts on it until Discord has all of it. The list is on disk, usually with no entries or one.
 
-- **What's in it.** Copilot's answers, `!ask`, scheduled results, failure notices, and `!nuke` reports, which fill in their placeholder. Everything else (command replies, live progress, voice status) is sent directly and tried for about a minute.
+- **What's in it.** Copilot's answers, `!ask`, scheduled results, failure notices, and `!nuke` reports, which fill in their placeholder. Everything else (command replies, voice status) is sent directly and tried for about a minute.
 - **Discord has problems.** Teto keeps trying for up to a day, at least once a minute, and the chat goes on meanwhile. Answers in the same channel stay in order.
 - **Restarts and crashes.** Finished answers continue from the first part that isn't confirmed. If Copilot was still working when Teto crashed, Teto replies that it was interrupted, unless the message is still queued or its background job continues.
 - **Not to be confused with `!queue`.** *Queued messages* are yours and wait for Copilot. *Owed answers* are Copilot's and wait for Discord. Queued messages are saved separately, in `queued-messages.json` in the same folder, and continue after a restart or crash.
@@ -358,7 +367,7 @@ A Discord request isn't finished just because a Copilot turn ended. When tracked
 
 - **Tracked commands.** Sandbox `run_command` and the admin `teto-run_command` (Windows PowerShell) return output normally. If the command is still running after `wait_seconds` (max 120), it is never killed: it becomes a background job with an ID. Sandbox jobs run under `docker exec -d` in the user's container (`/workspace/.teto-jobs/<id>`); admin jobs run under a detached runner (`.data/jobs/runs/<id>`). Both record the real exit code, so they survive `http.js` restarts.
 - **Checks and timed check-ins.** `background_job_wait` accepts job IDs, check commands, and/or `wake_after_seconds`. A check prints `TETO_DONE exit=<n>` when the work has finished or `TETO_PENDING <progress>` while it hasn't; anything else means "couldn't check" and is retried. This covers work Teto can't see directly, such as a `nohup` run on a remote GPU host over SSH. Checks run in the owner's environment (inside the sandbox for `user` roles) with the agreed backoff: 1s for the first 15s, then 3s, 5s, 15s, 1m, 2m, 5m, 10m, 15m, 20m, and 30m after 8 hours. Failures wake the model early; a check that keeps failing for 15 minutes wakes it to decide. The default 12-hour deadline only prompts a reassessment and never stops anything.
-- **Discord.** While a request waits, one `⏳` indicator per chat shows its status, the number of running jobs, and queued messages. Text the model wrote before suspending is posted as a `-# ⏳ Progress update`. Other messages are answered immediately with a footer such as `-# ⏳ 2 background jobs still running`, and their prompt includes a short summary of the pending work. After 20 automatic check-ins Teto pauses the request and asks the user.
+- **Discord.** While a request waits, the [status message](#status-message) says what for. Text the model wrote before suspending is posted as a `-# Progress update`. Other messages are answered immediately, and their prompt includes a short summary of the pending work. After 20 automatic check-ins Teto pauses the request and asks the user.
 - **Tools.** Every worker gets a `teto` MCP server whose job tools are bound to its chat by an HMAC token: `background_job_wait`, `background_job_list`, `background_job_status`, `background_job_release`, `background_job_stop`, and `background_request_cancel`. Releasing a service (server, tunnel, VPN) stops waiting without stopping it.
 - **State.** Requests and jobs persist in `.data/jobs.json`. `!nuke` remaps them to the new channel or thread, `!reset` and thread deletion cancel them, and finished jobs are kept for 7 days.
 
@@ -445,7 +454,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_CHANNEL_IDS` | No | *(all guild channels)* | Optional comma-separated server channel ID allowlist for the bridge. |
 | `COPILOT_BRIDGE_MENTIONS_ONLY` | No | `true` | Only trigger the bridge when the bot is mentioned. |
 | `COPILOT_BRIDGE_SESSIONS_FILE` | No | `.data/copilot-sessions.json` | Persistent per-user session ID map (auto-migrates legacy `.data/copilot-session-id` for the primary admin). |
-| `COPILOT_BRIDGE_OWED_ANSWERS_FILE` | No | `.data/owed-answers.json` | The answers Teto still owes, with their `⏳` messages. See [Delivering answers](#delivering-answers). |
+| `COPILOT_BRIDGE_OWED_ANSWERS_FILE` | No | `.data/owed-answers.json` | The answers Teto still owes. See [Delivering answers](#delivering-answers). |
 | `COPILOT_BRIDGE_SANDBOX_DIR` | No | `.data/sandboxes` | Base directory for per-user sandbox workspaces (`user` role). |
 | `COPILOT_BRIDGE_SANDBOX_MODE` | No | `docker` | Sandbox runtime for `user` role: `docker` (hardened Linux container via sandbox MCP, zero host tools/tokens) or `none` (chat-only). |
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND` | No | `desktop` | Docker backend: `desktop` (Docker Desktop) or `wsl` (headless WSL2 `discord-sandbox-dockerd.service` that works before Windows logon). |
@@ -468,8 +477,8 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_ALLOW_ALL` | No | `false` | Pass `--allow-all` (tools, paths, and URLs) for `admin` users. |
 | `COPILOT_BRIDGE_ALLOW_ALL_TOOLS` | No | `true` | Pass `--allow-all-tools` for `admin` users when `COPILOT_BRIDGE_ALLOW_ALL` is `false`. |
 | `COPILOT_BRIDGE_TIMEOUT_MS` | No | `0` | Timeout per turn in milliseconds (`0` = no timeout). |
-| `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | Sends an immediate `⏳ Working…` reply and edits it every N ms with a 1–2 sentence progress update (`0` disables). |
-| `COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE` | No | `true` | Interrupts a user's in-flight turn when they send a new message and deletes the interrupted progress message (`!queue <msg>` queues without interrupting; `!stop` cancels). |
+| `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS` | No | `5000` | How often the [status message](#status-message) is brought up to date (`0` disables it). |
+| `COPILOT_BRIDGE_INTERRUPT_ON_NEW_MESSAGE` | No | `true` | Interrupts a user's in-flight turn when they send a new message (`!queue <msg>` queues without interrupting; `!stop` cancels). |
 | `COPILOT_BRIDGE_INSTRUCTIONS_DIR` | No | `.data/instructions` | Per-user `!instructions` files. |
 | `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` | No | *(none)* | Copilot instruction folder(s), comma-separated, loaded by admin workers only. |
 | `COPILOT_BRIDGE_JOBS_ENABLED` | No | `true` | Background jobs: keep requests open while tracked work runs and resume them automatically. |

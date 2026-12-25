@@ -15,7 +15,7 @@ const GUILD = "333333333333333333";
 const CHANNEL = "444444444444444444";
 const NEW_CHANNEL = "444444444444444499";
 const QUESTION = "600000000000000001";
-const WORKING = "500000000000000900";
+const REPORT = "500000000000000900";
 
 const http = (status: number) => Object.assign(new Error(`HTTP ${status}`), { status });
 
@@ -82,12 +82,11 @@ function owedAnswers(client: CopilotBridgeDiscordClient, saved: { entries: OwedA
 const twoParts = `${"a".repeat(1_500)}\n\n${"b".repeat(1_500)}`;
 
 describe("Answers Teto still owes", () => {
-  it("keeps Working… until all of an answer is there, and posts nothing twice when a confirmation gets lost", async () => {
+  it("keeps an answer until all of it is there, and posts nothing twice when a confirmation gets lost", async () => {
     const { client, state } = fakeDiscord();
     const saved = { entries: [] as OwedAnswer[] };
     const owed = owedAnswers(client, saved);
-    state.shown.set(WORKING, { channel: CHANNEL, content: "Working…" });
-    owed.track(WORKING, { channelId: CHANNEL, userId: USER, replyTo: QUESTION });
+    owed.started({ channelId: CHANNEL, userId: USER, replyTo: QUESTION });
 
     let failures = 3;
     const problems: string[][] = [];
@@ -97,10 +96,9 @@ describe("Answers Teto still owes", () => {
         throw http(503);
       }
     };
-    const delivery = owed.post({ id: "turn-1", channelId: CHANNEL, replyTo: QUESTION, temporaryMessageId: WORKING, text: twoParts });
+    const delivery = owed.post({ id: "turn-1", channelId: CHANNEL, replyTo: QUESTION, text: twoParts });
     await delivery.tried;
     assert.equal(saved.entries[0].answer?.posted, 1, "it's waiting, and the first part is ticked off");
-    assert.ok(state.shown.has(WORKING));
     assert.equal(owed.unpostedIn((id) => id === CHANNEL), CHANNEL);
 
     const firstId = await delivery.posted;
@@ -135,31 +133,30 @@ describe("Answers Teto still owes", () => {
 
   it("says what was interrupted by a crash, unless it's answered anyway", async () => {
     const { client, state } = fakeDiscord();
-    const [queued, running, report, old] = ["1", "2", "3", "4"].map((n) => `50000000000000090${n}`);
-    const [queuedQuestion, runningQuestion] = ["600000000000000002", "600000000000000003"];
-    for (const id of [WORKING, queued, running, report, old]) state.shown.set(id, { channel: CHANNEL, content: id });
+    const [queued, running] = ["600000000000000002", "600000000000000003"];
+    state.shown.set(REPORT, { channel: CHANNEL, content: "Preparing…" });
     const entry = { channel_id: CHANNEL, user_id: USER, started_at: "" };
     const saved = {
       entries: [
-        { ...entry, message_id: WORKING, reply_to: QUESTION },
-        { ...entry, message_id: queued, reply_to: queuedQuestion },
-        { ...entry, message_id: running, reply_to: runningQuestion },
-        { ...entry, message_id: report, edit: true },
-        { ...entry, message_id: old },
+        { ...entry, reply_to: QUESTION },
+        { ...entry, reply_to: queued },
+        { ...entry, reply_to: running },
+        { ...entry, message_id: REPORT },
       ] as OwedAnswer[],
     };
     const owed = owedAnswers(client, saved);
-    owed.track(running, { channelId: CHANNEL, userId: USER, replyTo: runningQuestion });
-    const outdated = await owed.resume((id) => id === queuedQuestion);
+    owed.started({ channelId: CHANNEL, userId: USER, replyTo: running });
+    await owed.resume((id) => id === queued);
     await until(() => owed.idle);
 
-    assert.deepEqual(outdated.map((e) => e.message_id), [queued, old]);
-    assert.equal(state.shown.has(WORKING), false);
     const notice = [...state.shown.values()].filter((m) => m.replyTo);
     assert.deepEqual(notice.map((m) => m.replyTo), [QUESTION]);
     assert.match(notice[0].content, /interrupted and may have done part/);
-    assert.match(state.shown.get(report)!.content, /interrupted while writing this report/);
-    assert.equal(state.shown.get(running)!.content, running);
+    assert.match(state.shown.get(REPORT)!.content, /interrupted while writing this report/);
+    assert.deepEqual(saved.entries.map((e) => e.reply_to), [running], "it's still being answered");
+    owed.forget(running);
+    owed.started({ channelId: CHANNEL, userId: USER, replyTo: "a-scheduled-prompt" });
+    assert.deepEqual(saved.entries, [], "there's no message to reply to after a crash");
   });
 
   it("stops when Discord refuses an answer, and lets the next one through", async () => {
@@ -181,14 +178,14 @@ describe("Answers Teto still owes", () => {
   it("fills a placeholder in place, or posts a new message if it's gone", async () => {
     const { client, state } = fakeDiscord();
     const owed = owedAnswers(client, { entries: [] });
-    state.shown.set(WORKING, { channel: CHANNEL, content: "Preparing…" });
-    owed.track(WORKING, { channelId: CHANNEL, userId: USER, edit: true });
-    assert.equal(await owed.post({ channelId: CHANNEL, temporaryMessageId: WORKING, text: "Report" }).posted, WORKING);
+    state.shown.set(REPORT, { channel: CHANNEL, content: "Preparing…" });
+    owed.reserve(REPORT, { channelId: CHANNEL, userId: USER });
+    assert.equal(await owed.post({ channelId: CHANNEL, placeholderId: REPORT, text: "Report" }).posted, REPORT);
     assert.deepEqual(state.texts(), ["Report"]);
 
     const gone = "500000000000000901";
-    owed.track(gone, { channelId: CHANNEL, userId: USER, edit: true });
-    assert.notEqual(await owed.post({ channelId: CHANNEL, temporaryMessageId: gone, text: "Late report" }).posted, gone);
+    owed.reserve(gone, { channelId: CHANNEL, userId: USER });
+    assert.notEqual(await owed.post({ channelId: CHANNEL, placeholderId: gone, text: "Late report" }).posted, gone);
     assert.deepEqual(state.texts(), ["Report", "Late report"]);
   });
 });
@@ -487,10 +484,9 @@ describe("Answers during an outage, end to end", () => {
   it("tells you after a crash that your message was interrupted", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "teto-crash-"));
     const { client, state } = fakeDiscord();
-    state.shown.set(WORKING, { channel: CHANNEL, content: "Working…" });
     writeFileSync(
       path.join(dir, "owed-answers.json"),
-      JSON.stringify({ entries: [{ channel_id: CHANNEL, message_id: WORKING, user_id: USER, started_at: "", reply_to: QUESTION }] }),
+      JSON.stringify({ entries: [{ channel_id: CHANNEL, user_id: USER, started_at: "", reply_to: QUESTION }] }),
     );
     const bridge = await open({ config: config(dir), client });
     try {

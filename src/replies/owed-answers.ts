@@ -31,10 +31,8 @@ export interface OwedAnswer {
   started_at?: string;
   /** The message it replies to. */
   reply_to?: string;
-  /** The temporary message shown until then, such as "Working…". */
+  /** A placeholder that the answer replaces, such as "Preparing my report…". */
   message_id?: string;
-  /** The answer replaces the temporary message, instead of being posted before that's deleted. */
-  edit?: boolean;
   answer?: {
     id: string;
     text: string;
@@ -51,7 +49,8 @@ export interface NewAnswer {
   id?: string | null;
   channelId: string;
   replyTo?: string;
-  temporaryMessageId?: string | null;
+  /** A message from `reserve` that the answer replaces. */
+  placeholderId?: string;
   text: string;
   schedule?: AnsweredSchedule;
 }
@@ -80,16 +79,17 @@ interface Delivery {
 }
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const validId = (id: string | undefined) => (id && /^\d{17,22}$/.test(id) ? id : undefined);
+/** Scheduled prompts and some voice requests have made-up ones. */
+export const validId = (id: string | undefined) => (id && /^\d{17,22}$/.test(id) ? id : undefined);
 
 /** Anything else is Discord refusing the request, and asking again won't change that. */
-function isTemporary(err: unknown): boolean {
+export function isTemporary(err: unknown): boolean {
   const status = (err as { status?: unknown } | null)?.status;
   return typeof status === "number" && (status === 0 || status === 429 || status >= 500);
 }
 
 /**
- * Every answer from the moment its "Working…" message appears until Discord has all of it. The list is on disk, so
+ * Every answer from the moment Copilot starts on it until Discord has all of it. The list is on disk, so
  * an outage, a restart or a crash doesn't lose an answer.
  */
 export class OwedAnswers {
@@ -126,29 +126,30 @@ export class OwedAnswers {
     this.save();
   }
 
-  /** Copilot started on an answer, and this message is shown until it's there. */
-  track(temporaryMessageId: string, entry: { channelId: string; userId: string; replyTo?: string; edit?: boolean }): void {
-    const known = this.list.find((e) => e.message_id === temporaryMessageId);
+  /** Copilot is working on an answer to this message. */
+  started(entry: { channelId: string; userId: string; replyTo: string }): void {
+    if (!validId(entry.replyTo)) return;
+    const known = this.list.find((e) => e.reply_to === entry.replyTo);
     if (known) {
       if (!known.answer) this.leftovers.delete(known);
-      known.reply_to ??= validId(entry.replyTo);
-      this.save();
       return;
     }
-    this.list.push({
-      channel_id: entry.channelId,
-      message_id: temporaryMessageId,
-      user_id: entry.userId,
-      started_at: new Date().toISOString(),
-      reply_to: validId(entry.replyTo),
-      edit: entry.edit,
-    });
+    this.add({ channel_id: entry.channelId, user_id: entry.userId, reply_to: entry.replyTo });
+  }
+
+  /** The answer will replace this message. */
+  reserve(placeholderId: string, entry: { channelId: string; userId: string }): void {
+    this.add({ channel_id: entry.channelId, user_id: entry.userId, message_id: placeholderId });
+  }
+
+  private add(entry: OwedAnswer): void {
+    this.list.push({ ...entry, started_at: new Date().toISOString() });
     this.save();
   }
 
-  /** There won't be an answer after all. */
-  forget(temporaryMessageId: string): void {
-    this.remove((entry) => entry.message_id === temporaryMessageId && !entry.answer);
+  /** There won't be an answer to this message, or in this placeholder, after all. */
+  forget(messageId: string): void {
+    this.remove((entry) => !entry.answer && (entry.reply_to === messageId || entry.message_id === messageId));
   }
 
   /** For channels and threads that no longer exist. */
@@ -164,17 +165,15 @@ export class OwedAnswers {
   /** Saves a finished answer, then posts it. */
   post(answer: NewAnswer): Delivery {
     const id = answer.id ?? randomUUID();
-    const temporaryId = answer.temporaryMessageId ?? undefined;
+    const { placeholderId, replyTo } = answer;
     let entry =
       this.list.find((e) => e.answer?.id === id) ??
-      this.list.find((e) => temporaryId && e.message_id === temporaryId && !e.answer);
+      this.list.find((e) => !e.answer && (placeholderId ? e.message_id === placeholderId : replyTo && e.reply_to === replyTo));
     if (!entry) {
-      entry = { channel_id: answer.channelId, message_id: temporaryId, reply_to: validId(answer.replyTo) };
+      entry = { channel_id: answer.channelId, message_id: placeholderId, reply_to: validId(replyTo) };
       this.list.push(entry);
     }
     this.leftovers.delete(entry);
-    // A schedule's result isn't a reply, although its prompt has an ID.
-    if (!answer.replyTo) delete entry.reply_to;
     entry.answer ??= {
       id,
       text: answer.text,
@@ -187,28 +186,23 @@ export class OwedAnswers {
   }
 
   /**
-   * Carries on with what the previous process left behind. Returns the ones that only have a message to clean up.
-   * `isHandled` is true for messages that get an answer anyway, such as ones that were still queued. While that isn't
-   * known, it's null, and only finished answers are posted.
+   * Carries on with what the previous process left behind. `isHandled` is true for messages that get an answer anyway,
+   * such as ones that were still queued. While that isn't known, it's null, and only finished answers are posted.
    */
-  async resume(isHandled: ((messageId: string) => boolean) | null): Promise<OwedAnswer[]> {
-    const { list } = this;
-    const left = [...this.leftovers].filter((entry) => list.includes(entry) && (entry.answer || isHandled));
-    for (const entry of left) this.leftovers.delete(entry);
-    const outdated: OwedAnswer[] = [];
+  async resume(isHandled: ((messageId: string) => boolean) | null): Promise<void> {
+    const left = this.list.filter((entry) => this.leftovers.has(entry) && (entry.answer || isHandled));
     const deliveries: Array<Promise<void>> = [];
     for (const entry of left) {
+      this.leftovers.delete(entry);
       if (!entry.answer) {
-        const { reply_to } = entry;
-        const lost =
-          entry.edit || (reply_to && !isHandled!(reply_to) && !list.some((e) => e !== entry && e.reply_to === reply_to));
-        if (!lost) {
-          outdated.push(entry);
+        const { message_id: placeholderId, reply_to } = entry;
+        if (!placeholderId && (!reply_to || isHandled!(reply_to))) {
+          this.remove((e) => e === entry);
           continue;
         }
         entry.answer = {
-          id: `interrupted:${entry.message_id}`,
-          text: entry.edit ? REPORT_INTERRUPTED : INTERRUPTED,
+          id: `interrupted:${placeholderId ?? reply_to}`,
+          text: placeholderId ? REPORT_INTERRUPTED : INTERRUPTED,
           finished_at: new Date().toISOString(),
           posted: 0,
         };
@@ -218,7 +212,6 @@ export class OwedAnswers {
       deliveries.push(this.deliver(entry).tried);
     }
     await Promise.all(deliveries);
-    return outdated;
   }
 
   /** One at a time per channel, so parts of different answers don't mix. */
@@ -285,7 +278,7 @@ export class OwedAnswers {
   private async postPart(entry: OwedAnswer, index: number, text: string, file?: RenderedTableFile): Promise<string> {
     const { client, log } = this.deps;
     const files = file ? [file] : undefined;
-    if (index === 0 && entry.edit && entry.message_id) {
+    if (index === 0 && entry.message_id) {
       try {
         await client.editMessage(entry.channel_id, entry.message_id, text, { suppressEmbeds: true, files });
         return entry.message_id;

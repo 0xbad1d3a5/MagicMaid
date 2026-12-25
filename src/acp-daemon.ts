@@ -643,7 +643,7 @@ export async function startAcpDaemonServer(
       }
     }
 
-    // Turn-scoped routes: /turns/:turnId/(cancel|ack|metadata)
+    // Turn-scoped routes: /turns/:turnId/(cancel|ack)
     const turnMatch = /^\/turns\/([^/]+)\/([a-z-]+)$/.exec(pathname);
     if (turnMatch) {
       const turnId = decodeURIComponent(turnMatch[1]);
@@ -665,20 +665,6 @@ export async function startAcpDaemonServer(
       if (method === "POST" && action === "ack") {
         turn.acked = true;
         sendJson(res, 200, { ok: true });
-        return;
-      }
-
-      if (method === "PATCH" && action === "metadata") {
-        const patch = body as Partial<AcpTurnMetadata>;
-        turn.metadata = {
-          ...(turn.metadata ?? {
-            userId: "",
-            channelId: "",
-            triggerMessageId: "",
-          }),
-          ...patch,
-        };
-        sendJson(res, 200, { ok: true, metadata: turn.metadata });
         return;
       }
     }

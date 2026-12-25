@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -118,7 +118,7 @@ function makeConfig(tmpDir: string): CopilotBridgeConfig {
     allowAll: false,
     allowAllTools: true,
     timeoutMs: 30_000,
-    progressIntervalMs: 0,
+    progressIntervalMs: 20,
     maxQueueSize: 20,
     jobsEnabled: true,
     progressEmoji: HOURGLASS,
@@ -258,15 +258,13 @@ describe("Background jobs end to end", () => {
         },
       }, BOT_ID);
       await bridge.waitForIdle();
-      await bridge.settleJobIndicators();
 
-      const interim = discord.sent.find((m) => m.content.startsWith(`-# ${HOURGLASS} Progress update`));
+      const interim = discord.sent.find((m) => m.content.startsWith("-# Progress update\n"));
       assert.ok(interim, "partial results are posted as a progress update");
       assert.match(interim.content, /Short suites done/);
       assert.equal(interim.replyToMessageId, "600000000000000001");
-      const indicator = discord.sent.find((m) => m.content.startsWith(HOURGLASS) && m.content.includes("Waiting for 1 background job"));
-      assert.ok(indicator, "a waiting indicator replaces the hourglass");
-      assert.equal(indicator.replyToMessageId, "600000000000000001");
+      const isWaiting = (m: { content: string }) => m.content.startsWith(HOURGLASS) && m.content.includes("Waiting for 1 background job");
+      assert.ok([...discord.sent, ...discord.edited].some(isWaiting), "the status message says what it's waiting for");
 
       // http.js restarts while the benchmark is still running.
       bridge.stop();
@@ -275,7 +273,6 @@ describe("Background jobs end to end", () => {
 
       bridge.handleEvent(makeEvent("600000000000000002", "!queue OPTIMIZE the server afterwards"), BOT_ID);
       await bridge.waitForIdle();
-      await bridge.settleJobIndicators();
       assert.equal(prompts.some((p) => p.includes("OPTIMIZE")), false, "!queue waits for the whole request");
       assert.ok(
         [...discord.sent, ...discord.edited].some((m) => m.content.includes("1 message queued")),
@@ -301,10 +298,10 @@ describe("Background jobs end to end", () => {
       assert.equal(prompts.filter((p) => p.includes("Background job update")).length, 1, "one wake, one answer");
       assert.deepEqual(fake.launches, ["bench model-x --suite extended"], "the benchmark is never relaunched");
 
-      await bridge.settleJobIndicators();
+      await bridge.waitForIdle();
       await sleep(400);
       const store = JSON.parse(readFileSync(path.join(tmpDir, "jobs.json"), "utf8"));
-      assert.equal(store.indicators.length, 0);
+      assert.equal(existsSync(path.join(tmpDir, "status-messages.json")), false, "nothing is running, so nothing is shown");
       assert.equal(store.jobs[0].state, "succeeded");
     } finally {
       bridge.stop();
@@ -355,16 +352,16 @@ describe("Background jobs end to end", () => {
       bridge.handleEvent(makeEvent("600000000000000011", "REMOTE run the suite on the GPU host"), BOT_ID);
       await bridge.waitForIdle();
       await waitFor(() => fake.checkRuns >= 1);
-      await bridge.settleJobIndicators();
-      assert.ok(discord.sent.some((m) => m.content.startsWith(`${HOURGLASS} Benchmarking on the GPU host…`)));
+      await bridge.waitForIdle();
+      assert.ok([...discord.sent, ...discord.edited].some((m) => m.content.startsWith(HOURGLASS) && m.content.includes("Benchmarking on the GPU host…")));
 
-      // An unrelated message is answered now, with the pending work in its context and a footer.
+      // An unrelated message is answered now, with the pending work in its context.
       bridge.handleEvent(makeEvent("600000000000000012", "how is it going?"), BOT_ID);
       await bridge.waitForIdle();
       const statusPrompt = prompts.find((p) => p.includes("how is it going?"))!;
       assert.match(statusPrompt, /Background work still pending/);
       assert.match(statusPrompt, /remote suite run/);
-      assert.ok(discord.sent.some((m) => m.content === `Status reply\n-# ${HOURGLASS} 1 background job still running`));
+      assert.ok(discord.sent.some((m) => m.content === "Status reply"));
 
       const list = await bridge.handleJobsApi(bridge.chatTokenFor(LANE, USER)!, "list", {});
       assert.equal((list.body as { jobs: unknown[] }).jobs.length, 1);
@@ -462,7 +459,7 @@ describe("Background jobs end to end", () => {
     });
     const list = (jobs: Array<Partial<JobRecord>>) => {
       const storeFilePath = path.join(tmpDir, "jobs.json");
-      writeFileSync(storeFilePath, JSON.stringify({ version: 1, requests: [], jobs, indicators: [] }));
+      writeFileSync(storeFilePath, JSON.stringify({ version: 1, requests: [], jobs }));
       const manager = new JobManager({
         dataDir: tmpDir, tokens: new ChatTokens(), now: () => now, log: () => {},
       } as unknown as ConstructorParameters<typeof JobManager>[0]);
@@ -535,10 +532,8 @@ describe("Background jobs end to end", () => {
       await sleep(300);
       await bridge.waitForIdle();
       assert.equal(prompts.some((p) => p.includes("Background job update")), false);
-      await bridge.settleJobIndicators();
       const repliesToAbandoned = discord.sent.filter((m) => m.replyToMessageId === "600000000000000021");
-      // Only the transient waiting indicator may have pointed at it, and it is gone now.
-      assert.ok(repliesToAbandoned.every((m) => m.content.startsWith(HOURGLASS) && discord.deleted.includes(m.id)));
+      assert.deepEqual(repliesToAbandoned, []);
       assert.ok(discord.sent.some((m) => m.content.startsWith("New topic reply")));
     } finally {
       bridge.stop();

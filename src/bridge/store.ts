@@ -78,6 +78,7 @@ export class BridgeStore {
   private readonly settingsFilePath: string;
   private readonly owedAnswersFilePath: string;
   private readonly queuedMessagesFilePath: string;
+  private readonly statusMessagesFilePath: string;
   private readonly pendingNukesFilePath: string;
   private readonly bannerVideoRefsFilePath: string;
   private readonly sessionOwnersFilePath: string;
@@ -109,6 +110,7 @@ export class BridgeStore {
     this.settingsFilePath = options.settingsFilePath;
     this.owedAnswersFilePath = options.owedAnswersFilePath;
     this.queuedMessagesFilePath = path.join(path.dirname(options.owedAnswersFilePath), "queued-messages.json");
+    this.statusMessagesFilePath = path.join(path.dirname(options.owedAnswersFilePath), "status-messages.json");
     this.pendingNukesFilePath =
       options.pendingNukesFilePath ??
       path.join(path.dirname(options.owedAnswersFilePath), "pending-nukes.json");
@@ -451,7 +453,7 @@ export class BridgeStore {
       if (!parsed || !Array.isArray(parsed.entries)) return [];
       return (parsed.entries as Array<Partial<OwedAnswer> | null>).filter(
         (e): e is OwedAnswer =>
-          typeof e?.channel_id === "string" && (typeof e.message_id === "string" || typeof e.answer?.text === "string"),
+          typeof e?.channel_id === "string" && [e.reply_to, e.message_id, e.answer?.text].some((value) => typeof value === "string"),
       );
     } catch (err) {
       this.onLog(`Failed to read owed answers: ${err instanceof Error ? err.message : String(err)}`);
@@ -468,6 +470,32 @@ export class BridgeStore {
       atomicWriteFileSync(this.owedAnswersFilePath, `${JSON.stringify({ entries }, null, 2)}\n`);
     } catch (err) {
       this.onLog(`Failed to save owed answers: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Which messages say what Teto is doing, by channel. */
+  readStatusMessages(): Record<string, string[]> {
+    try {
+      if (!existsSync(this.statusMessagesFilePath)) return {};
+      const parsed = JSON.parse(readFileSync(this.statusMessagesFilePath, "utf8")) as { channels?: unknown } | null;
+      const isIdList = (entry: [string, unknown]): entry is [string, string[]] =>
+        Array.isArray(entry[1]) && entry[1].every((id) => typeof id === "string");
+      return Object.fromEntries(Object.entries(parsed?.channels ?? {}).filter(isIdList));
+    } catch (err) {
+      this.onLog(`Failed to read status messages: ${err instanceof Error ? err.message : String(err)}`);
+      return {};
+    }
+  }
+
+  saveStatusMessages(channels: Record<string, string[]>): void {
+    if (Object.keys(channels).length === 0) {
+      this.removeFileIfExists(this.statusMessagesFilePath, "status messages file");
+      return;
+    }
+    try {
+      atomicWriteFileSync(this.statusMessagesFilePath, `${JSON.stringify({ channels }, null, 2)}\n`);
+    } catch (err) {
+      this.onLog(`Failed to save status messages: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

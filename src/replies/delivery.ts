@@ -19,21 +19,17 @@ export interface ReplyTarget {
 }
 
 export interface FinishedTurn extends ReplyTarget {
-  readonly progressMessageId: string | null;
   readonly timedOut: boolean;
   readonly text: string;
-  /** Extra line below the answer, such as background jobs that are still running. */
-  readonly footer: string | null;
 }
 
 export interface DeliveryDeps {
   readonly outbox: Outbox;
   readonly schedules: ScheduledRuns;
   readonly timeoutMs: number;
-  readonly progressEmoji?: string;
   readonly renderPng?: TablePngRenderer;
   speak(voiceContext: PromptVoiceContext, chat: Chat, text: string): void;
-  reportModelUnavailable(turn: ReplyTarget, progressMessageId: string | null, reason: string): Promise<void>;
+  reportModelUnavailable(turn: ReplyTarget, reason: string): Promise<void>;
   redact(text: string): string;
   isStopped(): boolean;
   log(message: string): void;
@@ -46,18 +42,14 @@ export class Delivery {
   /** The turn ended, but its request still waits for background work, so this isn't the answer yet. */
   async update(turn: FinishedTurn): Promise<void> {
     const text = turn.text.trim();
-    if (text) {
-      const label = `-# ${this.deps.progressEmoji?.trim() || "⏳"} Progress update · still working on this request`;
-      await this.answer({ ...turn, text: `${label}\n${text}`, footer: null });
-      return;
-    }
-    await this.deps.outbox.discardProgress(turn.channelId, turn.progressMessageId);
+    if (text) return this.answer({ ...turn, text: `-# Progress update\n${text}` });
+    this.deps.outbox.owed.forget(turn.triggerMessageId);
     this.count(turn.chat);
   }
 
   async answer(turn: FinishedTurn): Promise<void> {
-    const { chat, channelId, triggerMessageId, progressMessageId, scheduled, voiceContext, voiceOnly } = turn;
-    const { outbox, schedules } = this.deps;
+    const { chat, channelId, triggerMessageId, scheduled, voiceContext, voiceOnly } = turn;
+    const { schedules } = this.deps;
     this.count(chat);
     chat.touch();
     if (this.deps.isStopped()) return;
@@ -69,53 +61,51 @@ export class Delivery {
       if (settled === null) return;
       text = settled;
     }
-    if (turn.timedOut) return this.reportFailure(turn, progressMessageId, timeoutMessage);
-    if (isModelUnavailableReplyText(text)) return this.deps.reportModelUnavailable(turn, progressMessageId, text);
+    if (turn.timedOut) return this.reportFailure(turn, timeoutMessage);
+    if (isModelUnavailableReplyText(text)) return this.deps.reportModelUnavailable(turn, text);
 
     chat.lastError = null;
-    if (!text) {
-      return this.post(turn, progressMessageId, "(Copilot completed with no text output.)");
-    }
+    if (!text) return this.post(turn, "(Copilot completed with no text output.)");
 
     if (voiceContext) this.deps.speak(voiceContext, chat, text);
 
     const intro = scheduled?.fallbackFrom
       ? `-# Used \`auto\` for this run because \`${scheduled.fallbackFrom}\` was unavailable.\n`
       : "";
-    const reply = `${intro}${text}${turn.footer ? `\n${turn.footer}` : ""}`;
+    const reply = `${intro}${text}`;
     if (voiceOnly && !/```|https?:\/\//i.test(text)) {
       const { pngTableCount } = await formatDiscordTables(reply, { renderPng: this.deps.renderPng });
-      if (pngTableCount === 0) return outbox.discardProgress(channelId, progressMessageId);
+      if (pngTableCount === 0) return;
     }
-    if (scheduled) await schedules.report(scheduled, channelId, triggerMessageId, progressMessageId, reply);
-    else await this.post(turn, progressMessageId, reply);
+    if (scheduled) await schedules.report(scheduled, channelId, triggerMessageId, reply);
+    else await this.post(turn, reply);
   }
 
   /** The turn failed before Copilot returned anything. */
-  async failure(turn: ReplyTarget, progressMessageId: string | null, err: unknown): Promise<void> {
+  async failure(turn: ReplyTarget, err: unknown): Promise<void> {
     this.count(turn.chat);
     const reason = this.deps.redact(err instanceof Error ? err.message : String(err)).slice(0, 300);
     if (turn.scheduled) {
-      await this.deps.schedules.fail(turn.scheduled, turn.channelId, turn.triggerMessageId, progressMessageId, reason);
+      await this.deps.schedules.fail(turn.scheduled, turn.channelId, turn.triggerMessageId, reason);
     } else if (isModelUnavailableError(reason)) {
-      await this.deps.reportModelUnavailable(turn, progressMessageId, reason);
+      await this.deps.reportModelUnavailable(turn, reason);
     } else {
-      await this.reportFailure(turn, progressMessageId, `Failed to run Copilot: ${reason}`);
+      await this.reportFailure(turn, `Failed to run Copilot: ${reason}`);
     }
   }
 
-  private async reportFailure(turn: ReplyTarget, progressMessageId: string | null, message: string): Promise<void> {
+  private async reportFailure(turn: ReplyTarget, message: string): Promise<void> {
     turn.chat.lastError = message;
     this.deps.log(`${turn.chat.label} ${message}`);
     this.deps.outbox.react(turn.channelId, turn.triggerMessageId, "❌");
-    await this.post(turn, progressMessageId, `⚠️ ${message}`);
+    await this.post(turn, `⚠️ ${message}`);
   }
 
   /** Doesn't wait any longer once Discord turns out to have problems, so the chat can go on. */
-  private post(turn: ReplyTarget, temporaryMessageId: string | null, text: string): Promise<void> {
+  private post(turn: ReplyTarget, text: string): Promise<void> {
     const { turnId, channelId, triggerMessageId, voiceOnly } = turn;
     const replyTo = voiceOnly ? undefined : triggerMessageId;
-    return this.deps.outbox.owed.post({ id: turnId, channelId, replyTo, temporaryMessageId, text }).tried;
+    return this.deps.outbox.owed.post({ id: turnId, channelId, replyTo, text }).tried;
   }
 
   private count(chat: Chat): void {

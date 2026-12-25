@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
-import type { JobRecord, JobRequestRecord, JobStoreData, WaitIndicatorRecord } from "./job-types.js";
+import type { JobRecord, JobRequestRecord, JobStoreData } from "./job-types.js";
 
 /** Durable request/job ledger kept separate from schedules (`.data\jobs.json`). */
 export class JobStore {
@@ -15,7 +15,7 @@ export class JobStore {
   }
 
   load(): JobStoreData {
-    const empty: JobStoreData = { version: 1, requests: [], jobs: [], indicators: [] };
+    const empty: JobStoreData = { version: 1, requests: [], jobs: [] };
     if (!existsSync(this.filePath)) {
       return empty;
     }
@@ -25,8 +25,7 @@ export class JobStore {
         version: 1,
         requests: Array.isArray(parsed.requests) ? (parsed.requests as JobRequestRecord[]) : [],
         jobs: Array.isArray(parsed.jobs) ? (parsed.jobs as JobRecord[]) : [],
-        indicators: Array.isArray(parsed.indicators) ? (parsed.indicators as WaitIndicatorRecord[]) : [],
-      };
+        };
     } catch (err) {
       this.onLog(`Failed to load background jobs from ${this.filePath}: ${err instanceof Error ? err.message : String(err)}`);
       return empty;

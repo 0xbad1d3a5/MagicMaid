@@ -1,5 +1,4 @@
 import type { CopilotBridgeDiscordClient } from "../bridge/helpers.js";
-import type { ActiveTurn } from "../bridge/chat.js";
 import type { BridgeStore } from "../bridge/store.js";
 import { OwedAnswers, type OwedAnswersDeps } from "./owed-answers.js";
 import type { RenderedTableFile, TablePngRenderer } from "./tables.js";
@@ -62,29 +61,6 @@ export class Outbox {
     }
   }
 
-  private async delete(channelId: string, messageId: string, what: string): Promise<boolean> {
-    if (!this.deps.client.deleteMessage) return false;
-    try {
-      await this.deps.client.deleteMessage(channelId, messageId);
-      return true;
-    } catch (err) {
-      this.deps.log(`Failed to delete ${what}: ${errorText(err)}`);
-      return false;
-    }
-  }
-
-  /** Deletes a message, or says why it's stale if it can't be deleted. */
-  private async retire(channelId: string, messageId: string, what: string, note: string): Promise<boolean> {
-    if (await this.delete(channelId, messageId, what)) return true;
-    try {
-      await this.deps.client.editMessage(channelId, messageId, note);
-      return true;
-    } catch (err) {
-      this.deps.log(`Failed to edit ${what}: ${errorText(err)}`);
-      return false;
-    }
-  }
-
   react(channelId: string, messageId: string, emoji: string): void {
     void this.deps.client.addReaction(channelId, messageId, emoji).catch(() => {});
   }
@@ -106,33 +82,6 @@ export class Outbox {
     }, this.deps.noticeLifetimeMs);
     timer.unref();
     this.noticeTimers.add(timer);
-  }
-
-  /** Removes the progress message of a reply that was stopped. */
-  async dismissProgress(turn: ActiveTurn): Promise<void> {
-    const messageId = await turn.progress.dismiss();
-    if (!messageId) return;
-    await this.retire(turn.channelId, messageId, `interrupted progress message ${messageId}`, "⚠️ Interrupted.");
-    this.owed.forget(messageId);
-  }
-
-  /** Removes the progress message of a reply that isn't posted as text. */
-  async discardProgress(channelId: string, messageId: string | null): Promise<void> {
-    if (!messageId) return;
-    await this.deps.client.deleteMessage?.(channelId, messageId).catch(() => {});
-    this.owed.forget(messageId);
-  }
-
-  /** Posts what a previous process still owed, and removes its leftover progress messages. Returns how many it removed. */
-  async finishLeftovers(isHandled: ((messageId: string) => boolean) | null): Promise<number> {
-    let cleaned = 0;
-    for (const { channel_id, message_id } of await this.owed.resume(isHandled)) {
-      const what = `stranded progress message ${message_id}`;
-      if (await this.retire(channel_id, message_id!, what, "⚠️ Interrupted by server restart.")) cleaned += 1;
-      this.owed.forget(message_id!);
-    }
-    if (cleaned > 0) this.deps.log(`Cleaned up ${cleaned} stranded progress message(s) from previous run`);
-    return cleaned;
   }
 
   stop(): void {

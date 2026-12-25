@@ -1147,7 +1147,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         await new Promise((r) => setTimeout(r, 80));
         assert.equal(sent.length, 1);
         const firstProgressId = sent[0].id;
-        assert.equal(sent[0].content, "⏳ Working…");
+        assert.match(sent[0].content, /^⏳ .*Working…/);
 
         bridge.handleEvent(makeEvent("600000000000000103", `<@${BOT_ID}> !queue queued follow-up`), BOT_ID);
 

@@ -3,7 +3,6 @@ import type {
   AcpClientLike,
   AcpDaemonHealth,
   AcpPromptOptions,
-  AcpTurnMetadata,
   AcpTurnStreamEvent,
   AcpTurnSummary,
   AcpWorkerSpec,
@@ -118,15 +117,6 @@ export class AcpDaemonClient {
       "POST",
       `/turns/${encodeURIComponent(turnId)}/cancel`,
       {},
-      { timeoutMs: 5_000 },
-    );
-  }
-
-  async updateTurnMetadata(turnId: string, patch: Partial<AcpTurnMetadata>): Promise<void> {
-    await this.requestJson(
-      "PATCH",
-      `/turns/${encodeURIComponent(turnId)}/metadata`,
-      patch,
       { timeoutMs: 5_000 },
     );
   }

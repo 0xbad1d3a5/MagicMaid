@@ -296,9 +296,9 @@ export async function startDiscordHttpServer(
           }
           copilotBridge.startJobs();
           try {
-            await copilotBridge.cleanupStrandedProgressMessages();
+            await copilotBridge.postUnfinishedAnswers();
           } catch (err) {
-            log(`Stranded progress cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+            log(`Unfinished answers error: ${err instanceof Error ? err.message : String(err)}`);
           }
         })();
         void copilotBridge.recoverPendingNukes().catch((err) => {
@@ -1027,8 +1027,9 @@ export async function startDiscordHttpServer(
     await visionRelay?.close({ preserveSession: true }).catch(() => {});
     voiceManager.dispose();
     gateway.stop();
-    copilotBridge.stop();
+    const bridgeStopped = copilotBridge.stop();
     eventStore.dispose();
+    await bridgeStopped;
 
     await new Promise<void>((resolve) => {
       httpServer.close(() => resolve());

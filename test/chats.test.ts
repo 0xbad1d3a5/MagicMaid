@@ -26,10 +26,9 @@ function setup(idleTimeoutMs = 0) {
     host: {
       run: (_chat, item) => work((item as { requestId: string }).requestId),
       mustWait: () => false,
-      waitingChanged: () => {},
+      statusChanged: () => {},
       dropped: () => {},
       createWorker: () => ({ stop: () => {} }) as never,
-      dismissProgress: async () => {},
       saveSession: () => {},
       settled: () => {},
       log: () => {},

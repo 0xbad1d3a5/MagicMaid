@@ -4,7 +4,7 @@ import type { RolePermissionProfile } from "../access/roles.js";
 import type { UserRole } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { laneKeyForMain, laneKeyForThread } from "../jobs/job-types.js";
-import type { TurnProgressTracker } from "../replies/format.js";
+import type { TurnProgress } from "../replies/format.js";
 import type { PromptScheduledContext, PromptVoiceContext } from "./helpers.js";
 import type { PersistedThreadSession } from "./store.js";
 
@@ -57,9 +57,10 @@ export type PromptItem = Extract<QueueItem, { kind: "prompt" }>;
 export interface ActiveTurn {
   channelId: string;
   abortController: AbortController;
-  progress: TurnProgressTracker;
+  progress: TurnProgress;
   interrupted: boolean;
-  cleanupPromise: Promise<void> | null;
+  /** The message it answers. Null when nothing is shown while it runs, such as for schedules. */
+  question: { guildId: string | null; messageId: string } | null;
   /** Background-job request this turn works on (null when jobs are disabled or not applicable). */
   jobRequestId: string | null;
 }
@@ -73,12 +74,12 @@ export interface ChatHost {
   run(chat: Chat, item: QueueItem): Promise<void>;
   /** True while a `!queue` message still waits for the background work it was queued behind. */
   mustWait(item: QueueItem): boolean;
-  waitingChanged(chat: Chat): void;
+  /** What the chat is doing or waiting for may have changed. */
+  statusChanged(): void;
   /** What `pending` returns has changed. */
   queueChanged(): void;
   dropped(items: QueueItem[]): void;
   createWorker(chat: Chat): AcpClientLike;
-  dismissProgress(turn: ActiveTurn): Promise<void>;
   saveSession(chat: Chat): void;
   /** The chat stopped running things, for now. */
   settled(chat: Chat): void;
@@ -242,7 +243,7 @@ export class Chat implements ChatRef {
     if (ready.length === 0) return;
     this.waiting = this.waiting.filter((item) => !ready.includes(item));
     this.sendBeforeQueued(ready);
-    this.host.waitingChanged(this);
+    this.host.statusChanged();
   }
 
   /** Everything the next process has to carry on with. Wake-ups for background work are kept by the job manager. */
@@ -257,7 +258,7 @@ export class Chat implements ChatRef {
     if (!turn || turn.interrupted) return false;
     turn.interrupted = true;
     turn.abortController.abort();
-    turn.cleanupPromise ??= this.host.dismissProgress(turn);
+    this.host.statusChanged();
     return true;
   }
 
@@ -274,7 +275,7 @@ export class Chat implements ChatRef {
         if (this.host.mustWait(item)) {
           this.waiting.push(item);
           this.host.queueChanged();
-          this.host.waitingChanged(this);
+          this.host.statusChanged();
           continue;
         }
         this.running = true;
@@ -369,7 +370,6 @@ export class Chat implements ChatRef {
     this.queue.length = 0;
     // Before the turn is dropped, so its client reports being detached rather than cancelled.
     this.currentWorker?.stop();
-    this.activeTurn?.progress.stopTimer();
     this.activeTurn = null;
   }
 }

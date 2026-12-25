@@ -2,7 +2,7 @@ import { can } from "../access/policy.js";
 import { DiscordTextMarker, oneLine, promptIntro } from "./discord-text.js";
 import { redactToken, type SandboxMode, type UserRole } from "../core/config.js";
 import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
-import { MAX_MESSAGE_LENGTH, type DiscordClient } from "../discord/rest-client.js";
+import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 
@@ -11,11 +11,6 @@ export interface ProgressState {
   activeTool: string | null;
   lastCompletedTool: string | null;
   sawThought: boolean;
-}
-
-export interface ProgressDiscordClient {
-  sendMessage: DiscordClient["sendMessage"];
-  editMessage: DiscordClient["editMessage"];
 }
 
 export function stripBotMention(
@@ -313,13 +308,11 @@ export function extractConciseSentences(rawText: string, maxChars = 220): string
   return `${cut.trimEnd()}…`;
 }
 
-export const DEFAULT_PROGRESS_EMOJI = "⏳";
-
-export function formatProgressMessage(
+/** What a running reply is doing, in one or two sentences. */
+export function describeProgress(
   state: ProgressState,
   elapsedSeconds: number,
   token?: string,
-  emoji?: string,
   idleText?: string,
 ): string {
   const msgSummary = extractConciseSentences(state.latestMessageText, 190);
@@ -346,31 +339,13 @@ export function formatProgressMessage(
     body = "Working…";
   }
 
-  const prefixEmoji = emoji?.trim() || DEFAULT_PROGRESS_EMOJI;
   const sanitized = redactToken(body, token);
   const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
-  if (elapsedSeconds <= 0) {
-    return `${prefixEmoji} ${clamped}`;
-  }
-  const safeElapsed = Math.max(1, Math.round(elapsedSeconds));
-  return `${prefixEmoji} ${clamped} (${safeElapsed}s)`;
+  return elapsedSeconds > 0 ? `${clamped} (${elapsedSeconds}s)` : clamped;
 }
 
-export class TurnProgressTracker {
-  private readonly client: ProgressDiscordClient;
-  private readonly channelId: string;
-  private readonly triggerMessageId: string;
-  private readonly intervalMs: number;
-  private readonly emoji?: string;
-  private readonly introEmoji?: string;
-  private readonly introDurationMs: number;
-  private readonly idleText?: string;
-  private readonly tokenProvider?: () => string | undefined;
-  private readonly onMessageCreated?: (messageId: string) => void;
-  private readonly footer?: () => string | null;
-  private readonly onLog: (message: string) => void;
-
-  private readonly startedAtMs: number;
+/** Follows what a running reply is doing. */
+export class TurnProgress {
   private readonly state: ProgressState = {
     latestMessageText: "",
     activeTool: null,
@@ -378,78 +353,16 @@ export class TurnProgressTracker {
     sawThought: false,
   };
 
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private introTimer: ReturnType<typeof setTimeout> | null = null;
-  private inIntro: boolean;
-  private progressMessageId: string | null = null;
-  private inFlight: Promise<void> | null = null;
-  private stopped = false;
-  private dismissed = false;
-
-  constructor(options: {
-    client: ProgressDiscordClient;
-    channelId: string;
-    triggerMessageId: string;
-    intervalMs: number;
-    emoji?: string;
-    introEmoji?: string;
-    introDurationMs?: number;
-    introTexts?: readonly string[];
-    existingMessageId?: string | null;
-    startedAtMs?: number;
-    tokenProvider?: () => string | undefined;
-    onMessageCreated?: (messageId: string) => void;
-    /** Optional extra line (e.g. other background jobs still running in this conversation). */
-    footer?: () => string | null;
-    onLog: (message: string) => void;
-  }) {
-    this.client = options.client;
-    this.channelId = options.channelId;
-    this.triggerMessageId = options.triggerMessageId;
-    this.intervalMs = options.intervalMs;
-    this.emoji = options.emoji;
-    this.introEmoji = options.introEmoji?.trim() || undefined;
-    this.introDurationMs = Math.max(0, options.introDurationMs ?? 1_800);
-    const cleanedIntroTexts = (options.introTexts ?? [])
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    this.idleText =
-      cleanedIntroTexts.length > 0
-        ? cleanedIntroTexts[Math.floor(Math.random() * cleanedIntroTexts.length)]
-        : undefined;
-    this.startedAtMs =
-      typeof options.startedAtMs === "number" && Number.isFinite(options.startedAtMs)
-        ? options.startedAtMs
-        : Date.now();
-    this.progressMessageId = options.existingMessageId?.trim() || null;
-    this.inIntro = Boolean(
-      !this.progressMessageId && this.introEmoji && this.introDurationMs > 0,
-    );
-    this.tokenProvider = options.tokenProvider;
-    this.onMessageCreated = options.onMessageCreated;
-    this.footer = options.footer;
-    this.onLog = options.onLog;
-  }
-
-  start(): void {
-    if (this.intervalMs <= 0 || this.stopped) {
-      return;
-    }
-    void this.tick(true);
-    this.timer = setInterval(() => {
-      void this.tick(false);
-    }, this.intervalMs);
-  }
-
-  /** The posted progress message, if there is one. */
-  get messageId(): string | null {
-    return this.progressMessageId;
-  }
+  constructor(
+    readonly startedAtMs: number,
+    private readonly options: {
+      /** Shown until Copilot does something. */
+      intro?: string;
+      tokenProvider?: () => string | undefined;
+    } = {},
+  ) {}
 
   record(update: AcpProgressUpdate): void {
-    if (this.stopped) {
-      return;
-    }
     if (update.kind === "message" && update.text) {
       this.state.latestMessageText = update.text;
       return;
@@ -477,113 +390,8 @@ export class TurnProgressTracker {
     }
   }
 
-  stopTimer(): void {
-    this.stopped = true;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.introTimer !== null) {
-      clearTimeout(this.introTimer);
-      this.introTimer = null;
-    }
-  }
-
-  async finish(): Promise<string | null> {
-    this.stopTimer();
-    if (this.inFlight) {
-      await this.inFlight;
-    }
-    return this.progressMessageId;
-  }
-
-  async dismiss(): Promise<string | null> {
-    const msgId = await this.finish();
-    if (this.dismissed) {
-      return null;
-    }
-    this.dismissed = true;
-    this.progressMessageId = null;
-    return msgId;
-  }
-
-  private scheduleIntroSwap(): void {
-    if (!this.inIntro || this.stopped || this.introTimer !== null) {
-      return;
-    }
-    this.introTimer = setTimeout(() => {
-      this.introTimer = null;
-      this.inIntro = false;
-      if (this.stopped || !this.progressMessageId) {
-        return;
-      }
-      if (this.inFlight) {
-        void this.inFlight.finally(() => {
-          if (!this.stopped && this.progressMessageId) {
-            void this.tick(true);
-          }
-        });
-      } else {
-        void this.tick(true);
-      }
-    }, this.introDurationMs);
-    this.introTimer.unref?.();
-  }
-
-  private async tick(immediate = false): Promise<void> {
-    if (this.stopped || this.inFlight !== null) {
-      return;
-    }
-
-    const elapsedSeconds = immediate
-      ? 0
-      : Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
-    const activeEmoji = this.inIntro && this.introEmoji ? this.introEmoji : this.emoji;
-    const baseText = formatProgressMessage(
-      this.state,
-      elapsedSeconds,
-      this.tokenProvider?.(),
-      activeEmoji,
-      this.idleText,
-    );
-    let footerText: string | null = null;
-    try {
-      footerText = this.footer?.() ?? null;
-    } catch {
-      footerText = null;
-    }
-    const text = footerText ? `${baseText}\n-# ${footerText}` : baseText;
-
-    const op = (async () => {
-      try {
-        if (!this.progressMessageId) {
-          const sent = await this.client.sendMessage(this.channelId, text, {
-            replyToMessageId: this.triggerMessageId,
-            repliedUser: false,
-            silent: true,
-          });
-          this.progressMessageId = sent.id;
-          this.onMessageCreated?.(sent.id);
-          this.scheduleIntroSwap();
-        } else {
-          await this.client.editMessage(this.channelId, this.progressMessageId, text, {
-            repliedUser: false,
-          });
-        }
-      } catch (err) {
-        this.onLog(
-          `Progress update failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    })();
-
-    this.inFlight = op;
-    try {
-      await op;
-    } finally {
-      if (this.inFlight === op) {
-        this.inFlight = null;
-      }
-    }
+  describe(): string {
+    const { tokenProvider, intro } = this.options;
+    return describeProgress(this.state, Math.round((Date.now() - this.startedAtMs) / 1000), tokenProvider?.(), intro);
   }
 }

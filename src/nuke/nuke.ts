@@ -522,7 +522,7 @@ export class NukeController {
         await this.removeAcknowledgement(job);
         const chat = this.deps.chats.main(person.userId);
         const model = person.settings.model ?? err.modelName;
-        await this.deps.models.reportModelUnavailable(chat, event.channel_id, event.id, model, err.message, null, "nuke");
+        await this.deps.models.reportModelUnavailable(chat, event.channel_id, event.id, model, err.message, "nuke");
         return false;
       }
       throw err;
@@ -545,17 +545,17 @@ export class NukeController {
       );
       if (isQuiet) return;
       job.reportMessageId = sent.id;
-      this.deps.outbox.owed.track(sent.id, { channelId, userId: job.person.userId, edit: true });
+      this.deps.outbox.owed.reserve(sent.id, { channelId, userId: job.person.userId });
     } catch (err) {
       this.deps.log(`Failed to post !nuke summary placeholder: ${errorText(err)}`);
     }
   }
 
   private async writeReport(job: NukeJob, channelId: string): Promise<void> {
-    const { reportMessageId: temporaryMessageId, transcript } = job;
-    if (!temporaryMessageId || !transcript) return;
+    const { reportMessageId: placeholderId, transcript } = job;
+    if (!placeholderId || !transcript) return;
     const text = await this.deps.report.write(job.person.userId, transcript);
-    await this.deps.outbox.owed.post({ id: `report:${temporaryMessageId}`, channelId, temporaryMessageId, text }).tried;
+    await this.deps.outbox.owed.post({ id: `report:${placeholderId}`, channelId, placeholderId, text }).tried;
   }
 
   /** Before anything is deleted, so it throws if something can't be kept. */

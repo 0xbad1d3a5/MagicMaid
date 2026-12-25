@@ -819,7 +819,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       const handoff = sentToText.find((m) => /handed off from/i.test(m.content));
       assert.ok(handoff, "Expected receiving session to print incoming delegated message");
       assert.match(handoff.content, /Refactor the render pipeline and run tests/);
-      const working = sentToText.find((m) => m.replyTo === handoff.id && /Working/i.test(m.content));
+      const working = sentToText.find((m) => m.content.includes(handoff.id) && /Working/i.test(m.content));
       assert.ok(working, "Expected receiving session to display working progress message");
       const finalReply = sentToText.find(
         (m) => m.replyTo === handoff.id && /Render pipeline refactored/i.test(m.content),
@@ -1461,7 +1461,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       const handoff = threadMsgs.find((m) => /handed off from/i.test(m.content));
       assert.ok(handoff, "Expected handoff message posted inside target thread");
       assert.ok(
-        threadMsgs.some((m) => m.replyTo === handoff.id && /Working/i.test(m.content)),
+        threadMsgs.some((m) => m.content.includes(handoff.id) && /Working/i.test(m.content)),
         "Expected working progress message inside target thread",
       );
       assert.ok(

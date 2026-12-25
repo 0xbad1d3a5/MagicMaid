@@ -173,7 +173,7 @@ export class ChatCommands {
         const { event, person, threadEntry } = call;
         const stillRunning = this.deps.jobs()?.cancelLane(laneKeyFor(call), "The conversation was reset with !reset.") ?? [];
         if (stillRunning.length > 0) {
-          void outbox.send(event.channel_id, stoppedWaitingNote(stillRunning, this.deps.config.progressEmoji?.trim() || undefined), event.id);
+          void outbox.send(event.channel_id, stoppedWaitingNote(stillRunning), event.id);
         }
         const chat = chats.for(person.userId, threadEntry);
         chat.interrupt();
