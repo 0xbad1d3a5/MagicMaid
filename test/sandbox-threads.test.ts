@@ -106,7 +106,7 @@ describe("!sandbox", () => {
       await until(() => t.runs.length === 1, "the sandboxed request");
       await bridge.waitForIdle();
       const [thread] = t.threads;
-      assert.deepEqual([thread.parent, thread.name], [CHANNEL, "📦 what does this repo do?"]);
+      assert.deepEqual([thread.parent, thread.name], [CHANNEL, "❒ what does this repo do?"]);
       const anchor = t.sent.find((m) => m.channel === thread.id)!;
       assert.match(anchor.content, /what does this repo do\?/);
       assert.ok(t.sent.some((m) => m.channel === thread.id && m.content.endsWith("done 1") && m.replyTo === anchor.id));

@@ -7,7 +7,8 @@ import type { CopilotBridgeDiscordClient } from "./helpers.js";
 import type { PersistedThreadSession } from "./store.js";
 import type { ThreadController } from "./threads.js";
 
-const NAME_PREFIX = "📦 ";
+/** Not an emoji, so it takes the text colour in the channel list, like the pin. */
+const NAME_PREFIX = "❒ ";
 const MAX_NAME_LENGTH = 90;
 const MAX_REQUEST_PREVIEW = 1_700;
 
