@@ -191,36 +191,27 @@ function formatBytes(bytes: number): string {
   return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
-function buildSandboxCard(sandboxes: readonly SandboxReading[]): DiscordEmbed {
-  let worst = 0;
-  let unknown = false;
-  const blocks = sandboxes.map(({ userId, usage }) => {
-    if (!usage.data) {
-      unknown = true;
-      return `⚪ <@${userId}> · unknown`;
-    }
-    const u = usage.data.running;
-    if (!u) return `⚪ <@${userId}> · not running (starts with the next command)`;
-    const disk = u.diskBytes / u.diskLimitBytes;
-    const fullest = Math.max(
-      disk,
-      u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
-      u.processLimit ? u.processes / u.processLimit : 0,
-    );
-    worst = Math.max(worst, fullest);
-    const dot = fullest >= 0.9 ? "🔴" : fullest >= 0.75 ? "🟡" : "🟢";
-    const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
-    const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
-    return [
-      `${dot} <@${userId}> · container started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
-      `\u2003**Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
-      `\u2003**Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
-    ].join("\n");
-  });
+/** The lines under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
+function describeSandbox({ data }: SandboxReading["usage"]): { lines: string[]; fullness: number } {
+  if (!data) return { lines: ["\u2003⚪ **Sandbox:** unknown"], fullness: 0 };
+  const u = data.running;
+  if (!u) return { lines: ["\u2003⚪ **Sandbox:** not running (starts with the next command)"], fullness: 0 };
+  const disk = u.diskBytes / u.diskLimitBytes;
+  const fullness = Math.max(
+    disk,
+    u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
+    u.processLimit ? u.processes / u.processLimit : 0,
+  );
+  const dot = fullness >= 0.9 ? "🔴" : fullness >= 0.75 ? "🟡" : "🟢";
+  const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
+  const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
   return {
-    title: "Sandboxes",
-    description: blocks.join("\n\n").slice(0, 4096),
-    color: worst >= 0.9 ? COLOR_DEGRADED : worst >= 0.75 ? COLOR_WARN : unknown ? COLOR_UNKNOWN : COLOR_OK,
+    lines: [
+      `\u2003${dot} **Sandbox:** started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
+      `\u2003\u2003**Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
+      `\u2003\u2003**Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
+    ],
+    fullness,
   };
 }
 
@@ -930,6 +921,7 @@ export class StatusDashboard {
     }
 
     const userThreadBlocks: string[] = [];
+    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage)]));
     const listedModels = new Set((bridge.available_models ?? []).map((m) => m.toLowerCase()));
     const missingMark = (model: string | null | undefined) =>
       model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";
@@ -980,7 +972,7 @@ export class StatusDashboard {
       if (ownedThreads.length > 8) {
         tLines.push(`\u2003…and ${ownedThreads.length - 8} more.`);
       }
-      userThreadBlocks.push(tLines.length > 0 ? `${headerLine}\n${tLines.join("\n")}` : headerLine);
+      userThreadBlocks.push([headerLine, ...(sandboxByUser.get(u.user_id)?.lines ?? []), ...tLines].join("\n"));
     }
     const usersAndThreadsDescription =
       userThreadBlocks.length > 0 ? userThreadBlocks.join("\n\n") : "No users configured.";
@@ -1050,11 +1042,14 @@ export class StatusDashboard {
 
     const threadsBusy = activeThreads.some((t) => this.providers.getThreadRuntimeStatus(t.thread_id)?.busy);
     const anyModelMissing = bridge.users.some((u) => Boolean(u.model_outage));
-    const usersThreadsColor = anyModelMissing
+    const fullestSandbox = Math.max(0, ...[...sandboxByUser.values()].map(({ fullness }) => fullness));
+    const usersThreadsColor = anyModelMissing || fullestSandbox >= 0.9
       ? COLOR_DEGRADED
-      : bridge.users.some((u) => u.busy) || threadsBusy
-        ? COLOR_ACTIVE
-        : COLOR_OK;
+      : fullestSandbox >= 0.75
+        ? COLOR_WARN
+        : bridge.users.some((u) => u.busy) || threadsBusy
+          ? COLOR_ACTIVE
+          : COLOR_OK;
 
     const statusFields = [
       {
@@ -1092,7 +1087,6 @@ export class StatusDashboard {
       },
     ];
 
-    if (sandboxes.length > 0) embeds.push(buildSandboxCard(sandboxes));
     embeds.push(buildModelsCard(models, this.modelDisplay));
 
     embeds.push({
