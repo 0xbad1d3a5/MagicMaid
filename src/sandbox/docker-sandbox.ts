@@ -253,6 +253,8 @@ export function buildDockerRunArgs(options: {
   return [
     "run",
     "-d",
+    // Cleans up orphaned processes that ended. Otherwise they stay and count toward the process limit.
+    "--init",
     "--name",
     options.containerName,
     "--hostname",

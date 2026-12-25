@@ -51,6 +51,7 @@ describe("DockerSandbox helpers & container hardening", () => {
     assert.equal(args[0], "run");
     assert.ok(args.includes("--user"));
     assert.equal(args[args.indexOf("--user") + 1], "1000:1000");
+    assert.ok(args.includes("--init"));
     assert.ok(args.includes("--read-only"));
     assert.ok(args.includes("--cap-drop=ALL"));
     assert.ok(args.includes("--security-opt=no-new-privileges:true"));

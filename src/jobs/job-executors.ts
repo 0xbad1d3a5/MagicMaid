@@ -92,7 +92,7 @@ function sandboxRunDir(jobId: string): string {
   return `${SANDBOX_JOBS_ROOT}/${jobId}`;
 }
 
-// Zombies (exited but unreaped) are not alive: the sandbox's PID 1 never reaps orphans.
+// Zombies (exited but unreaped) are not alive. Containers from before `--init` never reap orphans.
 const SANDBOX_HELPERS = String.raw`
 alive() {
   [ -r "/proc/$pg/stat" ] && [ -f "$d/start" ] || return 1
