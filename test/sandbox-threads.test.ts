@@ -102,6 +102,7 @@ describe("!sandbox", () => {
     const t = await setup();
     let { bridge } = t;
     try {
+      assert.deepEqual(bridge.getSandboxes().map((sandbox) => sandbox.userId), [ADMIN], "it's permanent, so it's always in the status");
       t.say(bridge, "!sandbox what does this repo do?", ADMIN_THREAD);
       await until(() => t.runs.length === 1, "the sandboxed request");
       await bridge.waitForIdle();

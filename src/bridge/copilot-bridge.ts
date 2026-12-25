@@ -708,11 +708,7 @@ export class CopilotBridge {
   }
 
   getSandboxes(): DockerSandbox[] {
-    const threads = this.threads.getThreadSessions();
-    const users = [...this.chats.people.values()].filter(
-      ({ userId, role }) => role === "user" || threads.some((t) => t.sandboxed && t.owner_user_id === userId),
-    );
-    return users.flatMap(({ userId }) => {
+    return [...this.chats.people.keys()].flatMap((userId) => {
       const { sandbox } = this.chats.sandboxAccess(userId);
       return sandbox ? [new DockerSandbox({ ...sandbox, userId })] : [];
     });
