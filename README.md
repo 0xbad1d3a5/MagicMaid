@@ -46,7 +46,7 @@ MagicMaid/
 │   └── dashboard/         # Optional locked #status channel, Copilot usage/quota
 ├── python/                # Runtime Python helpers (quota fetch, usage chart, table PNG renderer, vendor fetcher)
 ├── plugins/lol-tracker/   # Standalone out-of-process LoL minimap tracker plugin
-├── docker/                # sandbox.Dockerfile and qwen3-asr container
+├── docker/                # sandbox.Dockerfile, pixels (opens images from sandboxes) and qwen3-asr container
 ├── scripts/               # Startup, recovery, and setup PowerShell scripts
 ├── test/                  # Automated Node test suite
 ├── vendor.lock.json       # Pinned URLs + SHA-256 for third-party binaries (never committed)
@@ -361,6 +361,14 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 - **No duplicates.** Each part has a fixed nonce, so Discord ignores a repeat within a few minutes.
 - **Refusals.** If Discord refuses a message or the channel is gone, it's logged and dropped.
 
+### Images from a Sandbox
+
+Copilot can look at a PNG, JPEG or WebP file in its sandbox with `view_image`, for example a screenshot it took there. Anything else, such as a PDF page, has to be converted to an image in the sandbox first.
+
+- **The original never gets out.** `src/sandbox/safe-image.ts` gives it to a throwaway container (`docker/pixels`, one small Go program without network, storage or privileges), which only returns pixels. Teto checks that their number matches the image's size and makes a new PNG from them, so malicious or hidden data in the file is lost.
+- **Limits.** 20 MB, 24 megapixels, 10 seconds, and one image at a time per chat. Large images are made smaller.
+- **Only looking.** The image goes to the model and isn't posted on Discord.
+
 ### Background Jobs
 
 A Discord request isn't finished just because a Copilot turn ended. When tracked work is still running, the request stays open, Teto waits without calling the model, then resumes the model and posts **one** final answer as a reply to the original message.
@@ -460,14 +468,14 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND` | No | `desktop` | Docker backend: `desktop` (Docker Desktop) or `wsl` (headless WSL2 `discord-sandbox-dockerd.service` that works before Windows logon). |
 | `COPILOT_BRIDGE_SANDBOX_WSL_DISTRO` | No | `Ubuntu` | WSL2 distro name used when `COPILOT_BRIDGE_SANDBOX_DOCKER_BACKEND=wsl`. |
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_HOST` | No | `unix:///run/discord-sandbox-docker.sock` (wsl) | Optional Docker daemon host URI (`-H`). |
-| `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `magic-maid-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t magic-maid-sandbox:latest -f docker/sandbox.Dockerfile .`). |
+| `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `magic-maid-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t magic-maid-sandbox:latest -f docker/sandbox.Dockerfile .`). To [view images](#images-from-a-sandbox), also build `docker build -t magic-maid-pixels:latest docker/pixels`. |
 | `COPILOT_BRIDGE_SANDBOX_NETWORK` | No | `none` | Docker network mode for user sandboxes (`none` = air-gapped from host, LAN, VPN, and internet). |
 | `COPILOT_BRIDGE_SANDBOX_USER_NETWORKS` | No | *(none)* | Docker network per user instead of the default one, as `userId:network` pairs separated by commas. |
 | `COPILOT_BRIDGE_SANDBOX_USER_MOUNTS` | No | *(none)* | Extra folders per user, as JSON: `{"userId":["/source:/target:ro"]}`. Adding or removing one recreates that user's container, which stops anything running in it. Apply changes with `!restart full`, because Copilot processes that are already running keep the old value. To remove everything, set it to `{}` instead of deleting the variable. |
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT` | No | `256` | Max process count inside each user sandbox container. |
-| `COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB` | No | `1024` | Persistent `/workspace` disk quota in MB (default 1 GB), paired with `--read-only` rootfs, bounded tmpfs (`/tmp` 256 MB, `/home/sandbox` 128 MB), and `--ulimit fsize`. Teto measures this while commands run, so it can be exceeded for a while. For a hard limit with the `wsl` backend and `volume` mode, run `wsl -d Ubuntu -u root -- bash scripts/limit-sandbox-disk.sh <user-id>` once per user while their chats are idle. It moves their files to their own 1280 MB disk and keeps a backup. |
+| `COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB` | No | `1024` | Persistent `/workspace` disk quota in MB (default 1 GB), paired with `--read-only` rootfs, bounded tmpfs (`/tmp` 256 MB, `/home/sandbox` 128 MB), and `--ulimit fsize`. Teto measures this while commands run, so it can be exceeded for a while. Then it stops the command that keeps filling the disk, and everything else in the sandbox keeps running. If the disk still fills up by another 10% of the limit after five tries, it recreates the container. For a hard limit with the `wsl` backend and `volume` mode, run `wsl -d Ubuntu -u root -- bash scripts/limit-sandbox-disk.sh <user-id>` once per user while their chats are idle. It moves their files to their own 1280 MB disk and keeps a backup. |
 | `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |
 | `COPILOT_BRIDGE_CWD` | No | `C:\MagicMaid` | Working directory for `admin` Copilot CLI runs. |

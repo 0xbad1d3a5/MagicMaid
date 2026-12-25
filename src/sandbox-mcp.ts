@@ -19,6 +19,7 @@ import {
   type SandboxDockerBackendType,
   type SandboxWorkspaceModeType,
 } from "./sandbox/docker-sandbox.js";
+import { MAX_IMAGE_BYTES, rebuildImage } from "./sandbox/safe-image.js";
 import {
   RUN_COMMAND_GUIDANCE,
   createJobsApiClient,
@@ -30,6 +31,7 @@ export const SANDBOX_MCP_SERVER_NAME = "sandbox";
 export const SANDBOX_MCP_TOOL_NAMES = [
   "sandbox-run_command",
   "sandbox-read_file",
+  "sandbox-view_image",
   "sandbox-write_file",
   "sandbox-list_files",
   "sandbox-sandbox_info",
@@ -153,6 +155,37 @@ export function createSandboxMcpServer(
     },
     async ({ path: filePath, start_line, end_line }) =>
       runTool(() => sandbox.readFile(filePath, { startLine: start_line, endLine: end_line })),
+  );
+
+  // One at a time, so a chat can't start many containers at once.
+  let lastImage: Promise<unknown> = Promise.resolve();
+  server.registerTool(
+    "view_image",
+    {
+      title: "View Sandbox Image",
+      description:
+        "See a PNG, JPEG or WebP file from your sandbox as an image, for example a screenshot or chart you made there. " +
+        "Convert other files to an image first, such as a PDF page or a video frame. Large images are shown smaller, so for details crop the part you need.",
+      inputSchema: {
+        path: z.string().min(1).describe("Image path inside the sandbox container (relative to /workspace or absolute)."),
+      },
+    },
+    async ({ path: filePath }) => {
+      const image = lastImage.then(async () => rebuildImage(sandbox.dockerRunner, await sandbox.readBytes(filePath, MAX_IMAGE_BYTES)));
+      lastImage = image.catch(() => {});
+      try {
+        const { png, width, height, originalWidth, originalHeight } = await image;
+        const shown = width === originalWidth ? "" : `, shown at ${width}x${height}`;
+        return {
+          content: [
+            { type: "text", text: `${filePath}: ${originalWidth}x${originalHeight}${shown}` },
+            { type: "image", data: png.toString("base64"), mimeType: "image/png" },
+          ],
+        };
+      } catch (err) {
+        return fail(err);
+      }
+    },
   );
 
   server.registerTool(

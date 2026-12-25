@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 export const DEFAULT_SANDBOX_IMAGE = "magic-maid-sandbox:latest";
 export const DEFAULT_SANDBOX_NETWORK = "none";
@@ -18,8 +19,15 @@ export const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 30_000;
 export const MAX_SANDBOX_EXEC_TIMEOUT_MS = 120_000;
 export const MAX_SANDBOX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_SANDBOX_WRITE_BYTES = 512 * 1024;
-const QUOTA_POLL_INTERVAL_MS = 400;
-const VOLUME_QUOTA_POLL_INTERVAL_MS = 800;
+export const DISK_LIMIT_NOTICE = "Workspace disk quota exceeded";
+const DISK_CHECK_INTERVAL_MS = 400;
+const VOLUME_DISK_CHECK_INTERVAL_MS = 800;
+/** Less than this doesn't count as filling the disk. Teto's own files for a command are smaller. */
+const DISK_GROWTH_BYTES = 1024 * 1024;
+/** The container is recreated if stopping writers this often didn't help, and the disk got this much fuller (as a share of its limit). */
+const MAX_SEARCHES = 5;
+const MAX_EXCESS = 0.1;
+const EXCESS_FORGOTTEN_MS = 10 * 60_000;
 
 export type SandboxDockerBackendType = "desktop" | "wsl";
 export type SandboxWorkspaceModeType = "host" | "volume";
@@ -29,12 +37,19 @@ export interface DockerRunResult {
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;
+  /** Set when `maxOutputBytes` was given. */
+  rawStdout?: Buffer;
 }
 
-export type DockerCommandRunner = (
-  args: string[],
-  options?: { input?: string; timeoutMs?: number; signal?: AbortSignal },
-) => Promise<DockerRunResult>;
+export interface DockerRunOptions {
+  input?: string | Buffer;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** For output that isn't text. More than this is cut off. */
+  maxOutputBytes?: number;
+}
+
+export type DockerCommandRunner = (args: string[], options?: DockerRunOptions) => Promise<DockerRunResult>;
 
 export interface DockerSandboxOptions {
   userId: string;
@@ -298,10 +313,7 @@ export function buildDockerRunArgs(options: {
 
 export function spawnDockerCommand(
   args: string[],
-  options: {
-    input?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
+  options: DockerRunOptions & {
     dockerBackend?: SandboxDockerBackendType;
     wslDistro?: string;
     dockerHost?: string;
@@ -319,6 +331,7 @@ export function spawnDockerCommand(
       stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
+    const maxStdoutBytes = options.maxOutputBytes ?? MAX_SANDBOX_OUTPUT_BYTES;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
@@ -376,8 +389,8 @@ export function spawnDockerCommand(
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdoutBytes < MAX_SANDBOX_OUTPUT_BYTES) {
-        const remaining = MAX_SANDBOX_OUTPUT_BYTES - stdoutBytes;
+      if (stdoutBytes < maxStdoutBytes) {
+        const remaining = maxStdoutBytes - stdoutBytes;
         const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
         stdoutChunks.push(slice);
         stdoutBytes += slice.length;
@@ -410,15 +423,22 @@ export function spawnDockerCommand(
       if (settled) return;
       settled = true;
       cleanup();
-      let stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const rawStdout = Buffer.concat(stdoutChunks);
       let stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (options.maxOutputBytes !== undefined) {
+        resolve({ stdout: "", stderr, exitCode: code, timedOut, rawStdout });
+        return;
+      }
+      let stdout = rawStdout.toString("utf8");
       if (stdoutTruncated) stdout += "\n...[stdout truncated at 64 KiB]";
       if (stderrTruncated) stderr += "\n...[stderr truncated at 64 KiB]";
       resolve({ stdout, stderr, exitCode: code, timedOut });
     });
 
     if (options.input !== undefined && child.stdin) {
-      child.stdin.end(options.input, "utf8");
+      // It can end without reading everything. Its exit code says why.
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.input);
     }
   });
 }
@@ -511,6 +531,62 @@ const PY_MEASURE_USAGE = [
   "print(max(0, int(cg('memory.current')) - int(cache)), cg('memory.max').strip(), cg('pids.current').strip(), cg('pids.max').strip())",
 ].join("\n");
 
+/**
+ * Stops what keeps writing the most to disk. Linux counts that for each process. Everything a
+ * command starts is in one session, unless it left it on purpose. A job is told why in its run directory.
+ */
+const PY_STOP_WRITER = [
+  "import glob, os, signal, sys, time",
+  "def sessions():",
+  "    found = {}",
+  "    for pid in filter(str.isdigit, os.listdir('/proc')):",
+  "        try:",
+  "            state, _, _, session = open(f'/proc/{pid}/stat', 'rb').read().rsplit(b')', 1)[1].split()[:4]",
+  "            written = next(int(line.split()[1]) for line in open(f'/proc/{pid}/io', 'rb') if line.startswith(b'write_bytes'))",
+  "        except (OSError, StopIteration, ValueError, IndexError):",
+  "            continue",
+  "        if state != b'Z' and int(session) not in (0, 1, os.getsid(0)):",
+  "            entry = found.setdefault(int(session), [0, []])",
+  "            entry[0] += written",
+  "            entry[1].append(int(pid))",
+  "    return found",
+  "def writer():",
+  "    last, total, times = sessions(), {}, {}",
+  "    for _ in range(20):",
+  "        time.sleep(0.5)",
+  "        now = sessions()",
+  "        for session, (written, _) in now.items():",
+  "            more = written - last[session][0] if session in last else 0",
+  "            if more > 0:",
+  "                total[session] = total.get(session, 0) + more",
+  "                times[session] = times.get(session, 0) + 1",
+  "        last = now",
+  "        # Once isn't enough: when a child ends, everything it ever wrote is added to its parent.",
+  "        steady = [s for s in total if times[s] > 1 and total[s] >= 256 * 1024]",
+  "        if steady: return max(steady, key=total.get)",
+  "def end(sig):",
+  "    for pid in rest():",
+  "        try: os.kill(pid, sig)",
+  "        except OSError: pass",
+  "session = writer()",
+  "if session is None: sys.exit()",
+  "job = None",
+  "for path in filter(os.path.isfile, glob.glob('/workspace/.teto-jobs/*/pid')):",
+  "    if open(path, 'rb').read(20).strip() == str(session).encode(): job = os.path.dirname(path)",
+  "if job: open(job + '/notice', 'w').write(sys.argv[1])",
+  "# A job's first process ends by itself once the others are gone, and records the exit code.",
+  "keep = [session] if job else []",
+  "rest = lambda: [pid for pid in sessions().get(session, [0, []])[1] if pid not in keep]",
+  "end(signal.SIGTERM)",
+  "for _ in range(12):",
+  "    if not rest(): break",
+  "    time.sleep(0.25)",
+  "end(signal.SIGKILL)",
+  "if job: time.sleep(1)",
+  "keep = []",
+  "end(signal.SIGKILL)",
+].join("\n");
+
 interface ContainerState {
   running: boolean;
   readOnlyRootfs: boolean;
@@ -539,7 +615,13 @@ export class DockerSandbox {
   readonly dockerBackend: SandboxDockerBackendType;
   readonly wslDistro: string;
   readonly dockerHost?: string;
-  private readonly dockerRunner: DockerCommandRunner;
+  readonly dockerRunner: DockerCommandRunner;
+  /** What was in the workspace at the last check. While it's over the limit, small growth isn't counted yet. */
+  private lastDiskBytes: number | null = null;
+  private excess = { searches: 0, bytes: 0, at: 0 };
+  /** How often this has recreated the container, which stops everything in it. */
+  resets = 0;
+  private checkingDisk = false;
 
   constructor(options: DockerSandboxOptions) {
     this.userId = options.userId;
@@ -617,7 +699,7 @@ export class DockerSandbox {
     }
     const res = await this.dockerRunner(args, { timeoutMs: 10_000 });
     if (res.exitCode !== 0) {
-      return { totalBytes: 0, targetBytes: 0 };
+      throw new Error(`The workspace couldn't be measured: ${res.stderr.trim().slice(0, 300) || `exit ${res.exitCode}`}`);
     }
     const [rawTotal, rawTarget] = res.stdout.trim().split(/\s+/);
     const totalBytes = Number.parseInt(rawTotal ?? "", 10);
@@ -699,6 +781,12 @@ export class DockerSandbox {
     const created = await this.dockerRunner(runArgs, { timeoutMs: 30_000 });
     if (created.exitCode !== 0) {
       const detail = (created.stderr || created.stdout).trim();
+      // Another command is creating it at the same moment.
+      for (let i = 0; i < 10 && /name .* already in use/i.test(detail); i++) {
+        await sleep(500);
+        const other = await this.inspectContainer();
+        if (other?.running && this.matchesSettings(other)) return;
+      }
       throw new Error(
         `Failed to start Docker sandbox container '${this.containerName}' (image: ${this.image}): ${detail || `exit ${created.exitCode}`}`,
       );
@@ -706,6 +794,7 @@ export class DockerSandbox {
   }
 
   async resetContainer(): Promise<void> {
+    this.resets += 1;
     await this.dockerRunner(["rm", "-f", this.containerName], { timeoutMs: 15_000 });
     await this.ensureRunning();
   }
@@ -828,8 +917,59 @@ export class DockerSandbox {
     );
   }
 
-  get quotaPollIntervalMs(): number {
-    return this.workspaceMode === "volume" ? VOLUME_QUOTA_POLL_INTERVAL_MS : QUOTA_POLL_INTERVAL_MS;
+  /** Checks the disk limit while a command runs. Returns a function that ends it. */
+  watchDisk(): () => void {
+    const intervalMs = this.workspaceMode === "volume" ? VOLUME_DISK_CHECK_INTERVAL_MS : DISK_CHECK_INTERVAL_MS;
+    const timer = setInterval(() => void this.enforceDiskLimit().catch(() => {}), intervalMs);
+    return () => clearInterval(timer);
+  }
+
+  /**
+   * Over the limit, whatever is still filling the workspace is stopped. Everyone's chats share it, so the rest of what
+   * runs there goes on, and so do commands that don't write much, such as the ones that delete files.
+   */
+  async enforceDiskLimit(): Promise<void> {
+    if (this.checkingDisk) return;
+    this.checkingDisk = true;
+    try {
+      const { totalBytes } = await this.measureWorkspaceUsage();
+      const growth = this.lastDiskBytes === null ? 0 : totalBytes - this.lastDiskBytes;
+      if (totalBytes <= this.diskLimitBytes) this.excess.searches = this.excess.bytes = 0;
+      else if (this.lastDiskBytes !== null && growth >= 0 && growth < DISK_GROWTH_BYTES) return;
+      else if (growth >= DISK_GROWTH_BYTES) return await this.stopWriter(totalBytes);
+      this.lastDiskBytes = totalBytes;
+    } finally {
+      this.checkingDisk = false;
+    }
+  }
+
+  private async stopWriter(totalBytes: number): Promise<void> {
+    const before = this.lastDiskBytes ?? totalBytes;
+    const command = ["timeout", "-k", "2", "25", "python3", "-c", PY_STOP_WRITER, this.diskLimitNotice(totalBytes)];
+    await this.execArgv(command, { timeoutMs: 30_000 });
+    this.lastDiskBytes = (await this.measureWorkspaceUsage()).totalBytes;
+
+    // If it keeps filling up, the writer is hidden or always started again. Only a new container surely stops that.
+    if (Date.now() - this.excess.at > EXCESS_FORGOTTEN_MS) this.excess = { searches: 0, bytes: 0, at: 0 };
+    this.excess.searches += 1;
+    this.excess.bytes += Math.max(0, this.lastDiskBytes - before);
+    this.excess.at = Date.now();
+    if (this.excess.searches < MAX_SEARCHES || this.excess.bytes < this.diskLimitBytes * MAX_EXCESS) return;
+    this.excess = { searches: 0, bytes: 0, at: 0 };
+    await this.resetContainer();
+  }
+
+  /** For whoever just ran a command, if the last check found the workspace over its limit and it still is. */
+  async overDiskLimitNotice(): Promise<string | null> {
+    const lastBytes = this.lastDiskBytes ?? 0;
+    if (lastBytes <= this.diskLimitBytes) return null;
+    // It can't be measured while the container is being recreated because of that.
+    const { totalBytes } = await this.measureWorkspaceUsage().catch(() => ({ totalBytes: lastBytes }));
+    return totalBytes > this.diskLimitBytes ? this.diskLimitNotice(totalBytes) : null;
+  }
+
+  private diskLimitNotice(usedBytes: number): string {
+    return `${DISK_LIMIT_NOTICE} (${bytesToMb(usedBytes)} MB / ${this.diskLimitMb} MB). Delete files in /workspace to free space.`;
   }
 
   async exec(
@@ -844,30 +984,7 @@ export class DockerSandbox {
         : DEFAULT_SANDBOX_EXEC_TIMEOUT_MS;
     const timeoutMs = Math.max(1_000, Math.min(MAX_SANDBOX_EXEC_TIMEOUT_MS, rawTimeoutMs));
 
-    const beforeBytes = (await this.measureWorkspaceUsage()).totalBytes;
-    const abortController = new AbortController();
-    let quotaExceeded = false;
-    let pollInFlight = false;
-    const pollIntervalMs =
-      this.workspaceMode === "volume" ? VOLUME_QUOTA_POLL_INTERVAL_MS : QUOTA_POLL_INTERVAL_MS;
-
-    const watcher = setInterval(() => {
-      if (pollInFlight || quotaExceeded) {
-        return;
-      }
-      pollInFlight = true;
-      void this.measureWorkspaceUsage()
-        .then(({ totalBytes: currentBytes }) => {
-          if (currentBytes > this.diskLimitBytes && currentBytes > beforeBytes) {
-            quotaExceeded = true;
-            abortController.abort();
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          pollInFlight = false;
-        });
-    }, pollIntervalMs);
+    const stopWatching = this.watchDisk();
 
     let res: DockerRunResult;
     try {
@@ -883,31 +1000,23 @@ export class DockerSandbox {
           "-lc",
           command,
         ],
-        { timeoutMs, signal: abortController.signal },
+        { timeoutMs },
       );
     } finally {
-      clearInterval(watcher);
+      stopWatching();
     }
 
-    const afterBytes = (await this.measureWorkspaceUsage()).totalBytes;
-    if (!quotaExceeded && afterBytes > this.diskLimitBytes && afterBytes > beforeBytes) {
-      quotaExceeded = true;
-    }
-
-    if (quotaExceeded) {
-      // Recycle container to ensure no backgrounded writer keeps filling /workspace
-      await this.resetContainer().catch(() => {});
-    }
-
+    const { totalBytes: afterBytes } = await this.measureWorkspaceUsage().catch(() => ({ totalBytes: this.lastDiskBytes ?? 0 }));
+    const quotaExceeded = afterBytes > this.diskLimitBytes;
     const usedMb = bytesToMb(afterBytes);
     let stderr = res.stderr;
     if (quotaExceeded) {
-      const notice = `Workspace disk quota exceeded (${usedMb} MB / ${this.diskLimitMb} MB). Delete files in /workspace to free space.`;
+      const notice = this.diskLimitNotice(afterBytes);
       stderr = stderr ? `${stderr.trimEnd()}\n${notice}` : notice;
     }
 
     return {
-      exit_code: quotaExceeded ? 1 : res.exitCode,
+      exit_code: res.exitCode,
       timed_out: res.timedOut,
       quota_exceeded: quotaExceeded,
       workdir,
@@ -945,6 +1054,21 @@ export class DockerSandbox {
       throw new Error((res.stderr || res.stdout || `Failed to read ${target}`).trim());
     }
     return { path: target, content: res.stdout };
+  }
+
+  /** A file as it is, unlike `readFile`, which is for text. */
+  async readBytes(filePath: string, maxBytes: number): Promise<Buffer> {
+    await this.ensureRunning();
+    const target = normalizeSandboxPath(filePath, "/workspace");
+    const res = await this.dockerRunner(
+      ["exec", "-u", "1000:1000", "-w", "/workspace", this.containerName, "timeout", "10", "head", "-c", String(maxBytes + 1), "--", target],
+      { timeoutMs: 15_000, maxOutputBytes: maxBytes + 1 },
+    );
+    if (res.timedOut) throw new Error(`Reading ${target} took too long.`);
+    if (res.exitCode !== 0) throw new Error(res.stderr.trim() || `Failed to read ${target}`);
+    const bytes = res.rawStdout ?? Buffer.alloc(0);
+    if (bytes.length > maxBytes) throw new Error(`${target} is larger than ${bytesToMb(maxBytes)} MB.`);
+    return bytes;
   }
 
   async writeFile(filePath: string, content: string): Promise<{ path: string; bytes: number }> {

@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
+import { DISK_LIMIT_NOTICE, type DockerSandbox } from "../sandbox/docker-sandbox.js";
 import { resolveDistEntrypoint } from "../core/paths.js";
 import type { JobExecutorKind, JobRecord } from "./job-types.js";
 
@@ -55,7 +55,8 @@ export interface JobExecutor {
   stop(job: JobRecord): Promise<string>;
   runCheck(command: string, timeoutMs: number, signal: AbortSignal): Promise<CheckRunResult>;
   removeRunDir(job: JobRecord): Promise<void>;
-  checkQuota?(): Promise<{ over: boolean; usedMb: number; limitMb: number }>;
+  /** Stops whatever is filling the disk, if there is a limit and it's exceeded. */
+  enforceDiskLimit?(): Promise<void>;
 }
 
 const OUTPUT_TAIL_BYTES = 30_000;
@@ -149,6 +150,7 @@ tail -c ${OUTPUT_TAIL_BYTES} "$d/stdout" 2>/dev/null
 echo
 echo "$nonce STDERR"
 tail -c ${OUTPUT_TAIL_BYTES} "$d/stderr" 2>/dev/null
+[ -f "$d/notice" ] && { echo; cat "$d/notice"; }
 echo
 echo "$nonce END"
 if [ -f "$d/exit" ]; then rm -rf "$d"; fi
@@ -201,6 +203,7 @@ tail -c "$n" "$d/stdout" 2>/dev/null
 echo
 echo "$nonce STDERR"
 tail -c "$n" "$d/stderr" 2>/dev/null
+[ -f "$d/notice" ] && { echo; cat "$d/notice"; }
 echo
 echo "$nonce END"
 `;
@@ -223,30 +226,8 @@ export class DockerJobExecutor implements JobExecutor {
     const runDir = sandboxRunDir(job.id);
     const nonce = `TETO_${randomBytes(6).toString("hex")}`;
     const waitSec = Math.max(1, Math.round(waitMs / 1000));
-    const beforeBytes = (await this.sandbox.measureWorkspaceUsage().catch(() => ({ totalBytes: 0 }))).totalBytes;
-
-    const abort = new AbortController();
-    const onOuterAbort = () => abort.abort();
-    signal?.addEventListener("abort", onOuterAbort, { once: true });
-    let quotaExceeded = false;
-    let pollInFlight = false;
-    const watcher = setInterval(() => {
-      if (pollInFlight || quotaExceeded) return;
-      pollInFlight = true;
-      void this.sandbox
-        .measureWorkspaceUsage()
-        .then(({ totalBytes }) => {
-          if (totalBytes > this.sandbox.diskLimitBytes && totalBytes > beforeBytes) {
-            quotaExceeded = true;
-            abort.abort();
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          pollInFlight = false;
-        });
-    }, this.sandbox.quotaPollIntervalMs);
-
+    const resetsBefore = this.sandbox.resets;
+    let stopWatching = () => {};
     let res;
     try {
       const started = await this.sandbox.execDetached(
@@ -257,14 +238,14 @@ export class DockerJobExecutor implements JobExecutor {
         const detail = (started.stderr || started.stdout).trim().slice(0, 500);
         throw new Error(`Failed to start sandbox command: ${detail || `docker exec exited ${started.exitCode}`}`);
       }
+      stopWatching = this.sandbox.watchDisk();
       res = await this.sandbox.execScript(SANDBOX_INITIAL_WAIT_SCRIPT, [runDir, String(waitSec), nonce], {
         timeoutMs: waitMs + 30_000,
-        signal: abort.signal,
+        signal,
         ensureRunning: false,
       });
     } finally {
-      clearInterval(watcher);
-      signal?.removeEventListener("abort", onOuterAbort);
+      stopWatching();
     }
 
     const sections = splitNonceSections(res.stdout, nonce);
@@ -273,40 +254,14 @@ export class DockerJobExecutor implements JobExecutor {
     const stdout = withTruncationNote(sections.get("STDOUT") ?? "", sizes[0] ?? 0);
     const stderrBody = withTruncationNote(sections.get("STDERR") ?? "", sizes[1] ?? 0);
 
-    if (quotaExceeded) {
-      let pg = Number.parseInt((status[0] === "running" ? status[1] : status[3]) ?? "", 10);
-      if (!Number.isFinite(pg) || pg <= 0) {
-        const pidRes = await this.sandbox.execArgv(["cat", `${runDir}/pid`], { timeoutMs: 10_000 }).catch(() => null);
-        pg = Number.parseInt(pidRes?.stdout.trim() ?? "", 10);
-      }
-      if (Number.isFinite(pg) && pg > 0) {
-        await this.stopPgid(runDir, pg).catch(() => "");
-      }
-      const after = await this.sandbox.measureWorkspaceUsage().catch(() => ({ totalBytes: 0 }));
-      if (after.totalBytes > this.sandbox.diskLimitBytes && after.totalBytes > beforeBytes) {
-        // A writer escaped the job's process group: recycle the container like a plain command would.
-        await this.sandbox.resetContainer().catch(() => {});
-      }
-      const usedMb = Math.round((after.totalBytes / (1024 * 1024)) * 100) / 100;
-      const notice = `Workspace disk quota exceeded (${usedMb} MB / ${this.sandbox.diskLimitMb} MB). Delete files in /workspace to free space.`;
-      return {
-        state: "completed",
-        exitCode: 1,
-        stdout,
-        stderr: stderrBody ? `${stderrBody.trimEnd()}\n${notice}` : notice,
-        pid: null,
-        runDir,
-        leftoverProcesses: null,
-        notice,
-      };
-    }
-
     if (status[0] === "done") {
+      const isTold = stderrBody.includes(DISK_LIMIT_NOTICE);
+      const notice = isTold ? null : await this.sandbox.overDiskLimitNotice().catch(() => null);
       return {
         state: "completed",
         exitCode: Number.parseInt(status[1] ?? "", 10),
         stdout,
-        stderr: stderrBody,
+        stderr: [stderrBody.trimEnd(), notice].filter(Boolean).join("\n"),
         pid: Number.parseInt(status[3] ?? "", 10) || null,
         runDir,
         leftoverProcesses: Number.parseInt(status[2] ?? "0", 10) || 0,
@@ -336,8 +291,14 @@ export class DockerJobExecutor implements JobExecutor {
         notice,
       };
     }
+    const notice = (await this.sandbox.overDiskLimitNotice()) ?? "";
+    if (this.sandbox.resets > resetsBefore) {
+      throw new Error(`The sandbox had to be recreated, which stopped everything in it. ${notice}`);
+    }
     const detail = (res.stderr || res.stdout).trim().slice(0, 500);
-    throw new Error(`Failed to launch sandbox command${res.timedOut ? " (docker exec timed out)" : ""}: ${detail || `exit ${res.exitCode}`}`);
+    throw new Error(
+      `Failed to launch sandbox command${res.timedOut ? " (docker exec timed out)" : ""}: ${detail || `exit ${res.exitCode}`}${notice && `\n${notice}`}`,
+    );
   }
 
   async waitForExit(job: JobRecord, maxWaitMs: number, signal: AbortSignal): Promise<ManagedWaitResult> {
@@ -420,13 +381,8 @@ export class DockerJobExecutor implements JobExecutor {
     await this.sandbox.execArgv(["rm", "-rf", "--", job.runDir], { timeoutMs: 20_000 }).catch(() => {});
   }
 
-  async checkQuota(): Promise<{ over: boolean; usedMb: number; limitMb: number }> {
-    const { totalBytes } = await this.sandbox.measureWorkspaceUsage();
-    return {
-      over: totalBytes > this.sandbox.diskLimitBytes,
-      usedMb: Math.round((totalBytes / (1024 * 1024)) * 100) / 100,
-      limitMb: this.sandbox.diskLimitMb,
-    };
+  enforceDiskLimit(): Promise<void> {
+    return this.sandbox.enforceDiskLimit();
   }
 }
 

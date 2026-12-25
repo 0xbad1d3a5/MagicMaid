@@ -73,7 +73,7 @@ describe("DockerSandbox helpers & container hardening", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-docker-sandbox-"));
     try {
       const workspaceDir = path.join(tmpDir, "workspace");
-      const calls: Array<{ args: string[]; input?: string }> = [];
+      const calls: Array<{ args: string[]; input?: string | Buffer }> = [];
       let running = false;
 
       const fakeRunner: DockerCommandRunner = async (args, opts) => {
@@ -206,15 +206,61 @@ describe("DockerSandbox helpers & container hardening", () => {
         /Workspace disk quota exceeded/i,
       );
 
-      // exec that grows workspace past 1 MB flags quota_exceeded and recycles container
+      // exec that grows workspace past 1 MB flags quota_exceeded, and the container stays for everything else in it
       const execRes = await sandbox.exec("dd if=/dev/zero of=bloated.bin bs=1M count=2");
       assert.equal(execRes.quota_exceeded, true);
-      assert.equal(execRes.exit_code, 1);
+      assert.equal(execRes.exit_code, 0, "it did finish");
       assert.match(execRes.stderr, /Workspace disk quota exceeded/i);
-      assert.ok(removed >= 2);
+      assert.equal(removed, 1);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("stops the writer only when the workspace is over its limit and still filling up", async () => {
+    const mb = 1024 * 1024;
+    let size = 0;
+    let stops = 0;
+    const commands: string[] = [];
+    const sandbox = new DockerSandbox({
+      userId: "1",
+      workspaceDir: "unused",
+      workspaceMode: "volume",
+      diskLimitMb: 100,
+      dockerRunner: async (args) => {
+        const reply = { stdout: `${size} 0\n`, stderr: "", exitCode: size < 0 ? 1 : 0, timedOut: false };
+        commands.push(args[0]);
+        if (args[0] === "inspect") return inspected({ Binds: ["magic-maid-sandbox-ws-1:/workspace:rw"] });
+        if (!args.at(-1)?.includes("quota exceeded")) return reply;
+        stops += 1;
+        return reply;
+      },
+    });
+    const check = async (bytes: number) => {
+      size = bytes;
+      const before = stops;
+      await sandbox.enforceDiskLimit();
+      return stops > before;
+    };
+    assert.equal(await check(120 * mb), false, "it was already over the limit when Teto started");
+    assert.equal(await check(120.6 * mb), false, "a command's own small files");
+    assert.equal(await check(121.2 * mb), true, "but they add up");
+    assert.equal(await check(121.2 * mb), false, "nothing is written any more");
+    assert.equal(await check(110 * mb), false, "files are being deleted");
+    assert.equal(await check(50 * mb), false);
+    assert.equal(await check(90 * mb), false, "within the limit");
+    assert.equal(await check(105 * mb), true);
+
+    await assert.rejects(check(-1), /couldn't be measured/);
+    assert.equal(await check(105 * mb), false, "a failed check doesn't make everything look new");
+
+    assert.equal(await check(150 * mb), true);
+    assert.equal(await check(150 * mb), false);
+    assert.equal(commands.includes("rm"), false, "a single large file, already finished");
+    for (const total of [152, 154]) assert.equal(await check(total * mb), true);
+    assert.equal(commands.includes("rm"), false);
+    assert.equal(await check(156 * mb), true);
+    assert.equal(commands.includes("rm"), true, "stopping writers doesn't help");
   });
 
   it("reads usage without starting a container, and tells a missing one from a Docker failure", async () => {
@@ -363,6 +409,23 @@ describe("DockerSandbox helpers & container hardening", () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it("uses the container that another command creates at the same moment", async () => {
+    const commands: string[] = [];
+    const sandbox = new DockerSandbox({
+      userId: "1",
+      workspaceDir: "unused",
+      workspaceMode: "volume",
+      dockerRunner: async ([command]) => {
+        commands.push(command);
+        const failed = { stdout: "", exitCode: 1, timedOut: false };
+        if (command === "run") return { ...failed, stderr: 'Conflict. The container name "/x" is already in use by container "y".' };
+        return commands.length > 2 ? inspected({ Binds: ["magic-maid-sandbox-ws-1:/workspace:rw"] }) : { ...failed, stderr: "No such object" };
+      },
+    });
+    await sandbox.ensureRunning();
+    assert.deepEqual(commands, ["inspect", "run", "inspect"]);
   });
 
   it("supports Docker-managed volume workspace mode and custom DNS without touching host workspace dir", async () => {

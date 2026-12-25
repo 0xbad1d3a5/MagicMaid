@@ -178,7 +178,7 @@ export class JobManager {
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private disposed = false;
-  private lastQuotaCheck = 0;
+  private lastDiskCheck = 0;
   private lastPrune = 0;
 
   constructor(deps: JobManagerDeps) {
@@ -742,9 +742,9 @@ export class JobManager {
         this.deps.enqueueContinuation(req);
       }
     }
-    if (now - this.lastQuotaCheck >= 60_000) {
-      this.lastQuotaCheck = now;
-      void this.enforceSandboxQuotas();
+    if (now - this.lastDiskCheck >= 60_000) {
+      this.lastDiskCheck = now;
+      void this.enforceDiskLimits();
     }
     if (now - this.lastPrune >= 10 * 60_000) {
       this.lastPrune = now;
@@ -882,26 +882,14 @@ export class JobManager {
     }
   }
 
-  private async enforceSandboxQuotas(): Promise<void> {
+  /** While a command runs in the foreground, its executor checks more often. */
+  private async enforceDiskLimits(): Promise<void> {
     const owners = new Set<string>();
     for (const j of this.jobs.values()) {
       if (j.kind === "process" && j.executor === "docker" && j.state === "running") owners.add(j.ownerUserId);
     }
-    for (const owner of owners) {
-      const executor = this.executorFor(owner, true);
-      if (!executor?.checkQuota) continue;
-      try {
-        const q = await executor.checkQuota();
-        if (!q.over) continue;
-        for (const j of this.jobs.values()) {
-          if (j.ownerUserId !== owner || j.kind !== "process" || j.executor !== "docker" || j.state !== "running") continue;
-          await executor.stop(j).catch(() => "");
-          this.finishJob(j, "failed", null, `Stopped: workspace disk quota exceeded (${q.usedMb} MB / ${q.limitMb} MB).`);
-        }
-      } catch {
-        // Quota check failures are retried next minute
-      }
-    }
+    // Failures are tried again next minute.
+    for (const owner of owners) await this.executorFor(owner, true)?.enforceDiskLimit?.().catch(() => {});
   }
 
   private async prune(): Promise<void> {
