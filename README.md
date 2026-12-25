@@ -345,7 +345,7 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 
 `src/replies/status-board.ts` keeps one message at the bottom of each channel or thread where Teto is busy. No status message means nothing is running there, apart from scheduled prompts, which don't show one.
 
-- **What's in it.** A line per reply, `!ask`, or request that waits for background work: what's happening, for how long, and a link to the question. Channels also name the person. Smaller lines count background jobs and queued messages.
+- **What's in it.** A line per reply, `!ask`, or request that waits for background work: what's happening, for how long, and ↗️, which links to the question. Channels also name the person. Smaller lines count background jobs and queued messages.
 - **Where it is.** It's edited in place while nobody writes. A second after a new message from anyone, it's posted again below it and the old one is deleted.
 - **How it stays right.** Nothing has to report that it's finished. Every `COPILOT_BRIDGE_PROGRESS_INTERVAL_MS`, and right away when something changes, what's shown is compared with what's really running. Its message IDs are in `status-messages.json`, next to `owed-answers.json`, so a restart or crash doesn't leave one behind.
 - **Not included.** Voice status is in the voice chat, and `!nuke` reports fill in their own placeholder.

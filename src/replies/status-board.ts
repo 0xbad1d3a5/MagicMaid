@@ -186,7 +186,7 @@ export class StatusBoard {
     for (const { userId, emoji, text: what, question, details = [], channelId: where } of this.deps.activities()) {
       if (where !== channelId) continue;
       const link = question.guildId && validId(question.messageId)
-        ? ` · [question](<https://discord.com/channels/${question.guildId}/${channelId}/${question.messageId}>)`
+        ? ` [↗️](<https://discord.com/channels/${question.guildId}/${channelId}/${question.messageId}>)`
         : "";
       const lines = [
         `${emoji ?? (this.deps.emoji?.trim() || DEFAULT_EMOJI)} ${named ? `<@${userId}> · ` : ""}${what}${link}`,

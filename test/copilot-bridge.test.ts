@@ -664,8 +664,8 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
 
       assert.equal(calls.sent.length, 2);
-      const link = (id: string) => `[question](<https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}>)`;
-      assert.equal(calls.sent[0].content, `⏳ <@${ALLOWED_USER}> · Working… · ${link("600000000000000060")}`);
+      const link = (id: string) => `[↗️](<https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}>)`;
+      assert.equal(calls.sent[0].content, `⏳ <@${ALLOWED_USER}> · Working… ${link("600000000000000060")}`);
       assert.equal(calls.sent[0].silent, true);
       assert.equal(calls.sent[0].repliedUser, false);
       assert.equal(calls.deleted.length, 1);
@@ -716,7 +716,7 @@ describe("CopilotBridge behavior", () => {
       bridgeCustomEmoji.handleEvent(makeEvent({ id: "600000000000000070" }), BOT_ID);
       await bridgeCustomEmoji.waitForIdle();
 
-      const line = (emoji: string) => `${emoji} <@${ALLOWED_USER}> · ${introLine} · ${link("600000000000000070")}`;
+      const line = (emoji: string) => `${emoji} <@${ALLOWED_USER}> · ${introLine} ${link("600000000000000070")}`;
       assert.equal(calls3.sent[0].content, line(introEmoji));
       assert.equal(calls3.edited.length, 1);
       assert.equal(calls3.edited[0].content, line(customEmoji));
