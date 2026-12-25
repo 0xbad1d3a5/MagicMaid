@@ -191,11 +191,11 @@ function formatBytes(bytes: number): string {
   return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
-/** The lines under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
+/** The quoted block under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
 function describeSandbox({ data }: SandboxReading["usage"]): { lines: string[]; fullness: number } {
-  if (!data) return { lines: ["\u2003⚪ **Sandbox:** unknown"], fullness: 0 };
+  if (!data) return { lines: ["> 📦 **Sandbox** · ⚪ unknown"], fullness: 0 };
   const u = data.running;
-  if (!u) return { lines: ["\u2003⚪ **Sandbox:** not running (starts with the next command)"], fullness: 0 };
+  if (!u) return { lines: ["> 📦 **Sandbox** · ⚪ not running (starts with the next command)"], fullness: 0 };
   const disk = u.diskBytes / u.diskLimitBytes;
   const fullness = Math.max(
     disk,
@@ -207,9 +207,9 @@ function describeSandbox({ data }: SandboxReading["usage"]): { lines: string[]; 
   const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
   return {
     lines: [
-      `\u2003${dot} **Sandbox:** started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
-      `\u2003\u2003**Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
-      `\u2003\u2003**Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
+      `> 📦 **Sandbox** · ${dot} started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
+      `> **Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
+      `> **Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
     ],
     fullness,
   };

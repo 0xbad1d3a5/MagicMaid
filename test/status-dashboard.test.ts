@@ -643,16 +643,16 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         };
         assert.deepEqual(await card(async () => usage), {
           lines: [
-            "\u2003🟢 **Sandbox:** started <t:1768003200:R>",
-            "\u2003\u2003**Disk:** `█░░░░░░░░░` **13%** (`530 MB / 4.0 GB`)",
-            "\u2003\u2003**Memory:** `40 MB / 2.0 GB` · **Processes:** `54 / 256`",
+            "> 📦 **Sandbox** · 🟢 started <t:1768003200:R>",
+            "> **Disk:** `█░░░░░░░░░` **13%** (`530 MB / 4.0 GB`)",
+            "> **Memory:** `40 MB / 2.0 GB` · **Processes:** `54 / 256`",
           ],
           color: 0x3498db,
         });
         const stopped = await card(async () => null);
-        assert.deepEqual(stopped.lines, ["\u2003⚪ **Sandbox:** not running (starts with the next command)"]);
+        assert.deepEqual(stopped.lines, ["> 📦 **Sandbox** · ⚪ not running (starts with the next command)"]);
         const unknown = await card(async () => { throw new Error("Docker is down"); });
-        assert.deepEqual(unknown.lines, ["\u2003⚪ **Sandbox:** unknown"]);
+        assert.deepEqual(unknown.lines, ["> 📦 **Sandbox** · ⚪ unknown"]);
         const full = await card(async () => ({ ...usage, processes: 240 }));
         assert.equal(full.color, 0xe74c3c, "the fullest limit decides, not only disk");
         assert.match(full.lines[0], /🔴/);
