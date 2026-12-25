@@ -762,7 +762,8 @@ export class CopilotBridge {
     const isQueued = (id: string) =>
       this.chats.all().some((chat) => chat.pending().some((item) => "event" in item && item.event.id === id));
     // Without the manager's list, running replies would look like interrupted ones.
-    const isHandled = this.reattacher.synced ? (id: string) => isQueued(id) || Boolean(this.jobs?.isOngoing(id)) : null;
+    const { synced, resumedMessageIds } = this.reattacher;
+    const isHandled = synced ? (id: string) => isQueued(id) || resumedMessageIds.has(id) || Boolean(this.jobs?.isOngoing(id)) : null;
     return this.outbox.finishLeftovers(isHandled);
   }
 

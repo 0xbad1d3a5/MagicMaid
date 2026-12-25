@@ -37,7 +37,7 @@ import {
   type CopilotBridgeDiscordClient,
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
-import { createTestBridge } from "./support/fake-copilot.ts";
+import { createTestBridge, until } from "./support/fake-copilot.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -408,8 +408,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         newChannelId: VOICE_CHANNEL_ID,
         isBot: false,
       });
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(joinedCalls.length, 1);
+      await until(() => joinedCalls.length === 1, "the voice channel to be joined");
       assert.equal(joinedCalls[0].channelId, VOICE_CHANNEL_ID);
 
       // 2. Spoken utterance routes to Copilot, audits to VC text chat (not main text), and speaks back via TTS
