@@ -4,6 +4,7 @@ import { redactToken, type SandboxMode, type UserRole } from "../core/config.js"
 import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
+import { formatDuration } from "../jobs/job-types.js";
 import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 
 export interface ProgressState {
@@ -341,7 +342,7 @@ export function describeProgress(
 
   const sanitized = redactToken(body, token);
   const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
-  return elapsedSeconds > 0 ? `${clamped} (${elapsedSeconds}s)` : clamped;
+  return elapsedSeconds > 0 ? `${clamped} (${formatDuration(elapsedSeconds * 1000)})` : clamped;
 }
 
 /** Follows what a running reply is doing. */

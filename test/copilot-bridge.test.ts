@@ -725,11 +725,11 @@ describe("CopilotBridge behavior", () => {
       assert.equal(
         describeProgress(
           { latestMessageText: "Checking logs.", activeTool: null, lastCompletedTool: null, sawThought: true },
-          5,
+          1_200,
           undefined,
           introLine,
         ),
-        "Checking logs. (5s)",
+        "Checking logs. (20m)",
       );
       bridgeCustomEmoji.stop();
 
