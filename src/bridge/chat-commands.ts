@@ -24,6 +24,7 @@ import { actorOf, type Chats } from "./chats.js";
 import type { InstructionsController } from "./instructions.js";
 import type { NukeController } from "../nuke/nuke.js";
 import type { Rewinder } from "./rewind.js";
+import type { SandboxThreads } from "./sandbox-threads.js";
 import type { SideQuestions } from "./side-questions.js";
 import type { PersistedThreadSession } from "./store.js";
 import type { ThreadController } from "./threads.js";
@@ -36,6 +37,7 @@ export interface ChatCommandsDeps {
   readonly instructions: InstructionsController | null;
   readonly questions: SideQuestions;
   readonly rewinder: Rewinder;
+  readonly sandboxes: SandboxThreads;
   readonly voice: VoiceCoordinator;
   readonly nuke: NukeController;
   readonly outbox: Outbox;
@@ -189,6 +191,7 @@ export class ChatCommands {
         chat.send({ kind: "rewind", event });
       },
 
+      openSandbox: (call) => this.deps.sandboxes.open(call.event, call.person, call.threadEntry, call.args),
       resetSandbox: (call) => chats.main(call.person.userId).send({ kind: "reset_sandbox", event: call.event }),
 
       ask: (call) => this.deps.questions.ask(call.event, { person: call.person, thread: call.threadEntry }, call.args),

@@ -60,6 +60,7 @@ import { InstructionsController, InstructionStore } from "./instructions.js";
 import { Reattacher } from "./reattach.js";
 import { Rewinder } from "./rewind.js";
 import { MessageRouter } from "./router.js";
+import { SandboxThreads } from "./sandbox-threads.js";
 import { SideQuestions } from "./side-questions.js";
 import { BridgeStore, type PersistedThreadSession, type PersistedUserModelSettings } from "./store.js";
 import { ThreadOpening } from "./thread-opening.js";
@@ -207,6 +208,7 @@ export class CopilotBridge {
     this.chats = new Chats({
       threads: this.threads.sessions,
       store: this.store,
+      accessFor: (role, userId) => resolveRolePermissions(role, config, userId),
       idleTimeoutMs: Math.max(0, options.threadAcpIdleTimeoutMs ?? DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS),
       host: {
         run: (chat, item) => this.runItem(chat, item),
@@ -422,6 +424,7 @@ export class CopilotBridge {
         instructions: instructionStore && new InstructionsController({ store: instructionStore, fetchFn, log }),
         questions: this.questions,
         rewinder: this.rewinder,
+        sandboxes: new SandboxThreads({ client, chats: this.chats, threads: this.threads, banners, outbox: this.outbox, log }),
         voice: this.voice,
         nuke: this.nuke,
         outbox: this.outbox,
@@ -470,8 +473,12 @@ export class CopilotBridge {
             },
             waitingEmoji: config.progressEmoji,
             tokenProvider: this.tokenProvider,
-            getOwner: (userId) => this.chats.people.get(userId) ?? null,
-            laneBelongsTo: (key, userId) => this.chats.belongsTo(key, userId),
+            getOwner: (userId, sandboxed) => {
+              if (!this.chats.people.has(userId)) return null;
+              const permissions = sandboxed ? this.chats.sandboxAccess(userId) : this.chats.main(userId).access;
+              return { role: permissions.role, permissions };
+            },
+            roleInLane: (key, userId) => this.chats.copilotActor(key, userId)?.role ?? null,
             enqueueContinuation: (request) => this.continueRequest(request),
             onRequestClosed: (key) => this.chats.byKey(key)?.releaseWaiting(),
             isLaneBusy: (key) => Boolean(this.chats.byKey(key)?.activeTurn),
@@ -504,7 +511,6 @@ export class CopilotBridge {
         {
           userId,
           role,
-          permissions: resolveRolePermissions(role, config, userId),
           settings: {
             model: pick(saved?.model, config.model),
             reasoningEffort: pick(saved?.reasoning_effort, config.reasoningEffort),
@@ -616,9 +622,10 @@ export class CopilotBridge {
   }
 
   private async resetSandbox(chat: Chat, event: DiscordEventRecord): Promise<void> {
-    const { userId, permissions } = chat.person;
+    const { userId } = chat.person;
+    const permissions = this.chats.sandboxAccess(userId);
     if (permissions.sandboxMode !== "docker" || !permissions.sandbox) {
-      await this.outbox.send(event.channel_id, "Your role does not use a Docker sandbox container.", event.id);
+      await this.outbox.send(event.channel_id, "Sandboxes aren't set up on this Teto.", event.id);
       return;
     }
     const sandbox = new DockerSandbox({ ...permissions.sandbox, userId });
@@ -701,9 +708,14 @@ export class CopilotBridge {
   }
 
   getSandboxes(): DockerSandbox[] {
-    return [...this.chats.people].flatMap(([userId, { permissions }]) =>
-      permissions.sandbox ? [new DockerSandbox({ ...permissions.sandbox, userId })] : [],
+    const threads = this.threads.getThreadSessions();
+    const users = [...this.chats.people.values()].filter(
+      ({ userId, role }) => role === "user" || threads.some((t) => t.sandboxed && t.owner_user_id === userId),
     );
+    return users.flatMap(({ userId }) => {
+      const { sandbox } = this.chats.sandboxAccess(userId);
+      return sandbox ? [new DockerSandbox({ ...sandbox, userId })] : [];
+    });
   }
 
   /** Every Copilot session each person has used through Teto, including reset and deleted chats. */
@@ -995,6 +1007,13 @@ export class CopilotBridge {
     return this.chats.people.get(userId)?.role ?? null;
   }
 
+  /** What Copilot has access to when it works for this person in this channel or thread. */
+  roleIn(userId: string, channelId: string): UserRole | null {
+    const thread = this.threads.sessions.get(channelId) ?? null;
+    const person = this.chats.people.get(userId);
+    return person ? this.chats.accessOf({ person, thread }).role : null;
+  }
+
   /** Token the chat's `teto` and `sandbox` MCP servers identify themselves with. */
   chatTokenFor(laneKey: string, ownerUserId: string): string | null {
     return this.chatTokens?.issue(laneKey, ownerUserId) ?? null;
@@ -1003,9 +1022,8 @@ export class CopilotBridge {
   /** Which chat a token belongs to, or null if it's invalid, outdated or its owner was removed. */
   chatForToken(token: string | undefined): { actor: Actor; laneKey: string } | null {
     const identity = this.chatTokens?.verify(token);
-    if (!identity || !this.chats.belongsTo(identity.laneKey, identity.ownerUserId)) return null;
-    const actor = this.actorFor(identity.ownerUserId);
-    return actor && { actor, laneKey: identity.laneKey };
+    const actor = identity && this.chats.copilotActor(identity.laneKey, identity.ownerUserId);
+    return actor ? { actor, laneKey: identity.laneKey } : null;
   }
 
   /** The Discord channel or thread a chat is being answered in right now. */

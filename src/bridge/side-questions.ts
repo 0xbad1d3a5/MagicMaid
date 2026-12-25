@@ -91,7 +91,7 @@ export class SideQuestions {
 
   private async start(event: DiscordEventRecord, chat: ChatRef, question: string, target: AcpTurnMetadata): Promise<void> {
     const { config, baseEnv, outbox } = this.deps;
-    const { userId, permissions } = chat.person;
+    const { userId } = chat.person;
     const cacheKey = `${userId}:${event.channel_id}`;
     if (!question) {
       const previous = this.lastAnswers.get(cacheKey);
@@ -136,7 +136,7 @@ export class SideQuestions {
       process.platform,
       baseEnv,
     );
-    const cwd = this.deps.workers.workingDir(permissions);
+    const cwd = this.deps.workers.workingDir(this.deps.chats.accessOf(chat));
     const disableMcpServers = resolveSideQuestionDisabledMcpServers(config);
     const childEnv = buildSanitizedChildEnv(baseEnv, {
       copilotGithubToken: config.copilotGithubToken,

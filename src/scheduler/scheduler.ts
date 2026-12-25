@@ -1,4 +1,4 @@
-import { can, type Actor } from "../access/policy.js";
+import { can, type Action, type Actor } from "../access/policy.js";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { Cron } from "croner";
@@ -124,6 +124,8 @@ export interface SchedulerOptions {
   maxTasksPerAdmin?: number;
   now?: () => number;
   getUserRole: (userId: string) => UserRole | null;
+  /** The access Copilot has when it works for someone in a channel or thread. Defaults to their own role. */
+  roleIn?: (userId: string, channelId: string) => UserRole | null;
   isChannelAllowed: (channelId: string, parentChannelId?: string | null) => boolean;
   resolveChannelInfo?: (channelId: string) => Promise<ScheduleChannelResolution | null>;
   executeMessage: (task: ScheduledTask) => Promise<void>;
@@ -239,6 +241,7 @@ export class Scheduler {
   private readonly maxTasksPerAdmin: number;
   private readonly nowFn: () => number;
   private readonly getUserRole: (userId: string) => UserRole | null;
+  private readonly roleIn: (userId: string, channelId: string) => UserRole | null;
   private readonly isChannelAllowed: (channelId: string, parentChannelId?: string | null) => boolean;
   private readonly resolveChannelInfo?: (channelId: string) => Promise<ScheduleChannelResolution | null>;
   private readonly executeMessage: (task: ScheduledTask) => Promise<void>;
@@ -264,6 +267,7 @@ export class Scheduler {
     this.maxTasksPerAdmin = Math.max(1, options.maxTasksPerAdmin ?? DEFAULT_MAX_TASKS_PER_ADMIN);
     this.nowFn = options.now ?? (() => Date.now());
     this.getUserRole = options.getUserRole;
+    this.roleIn = options.roleIn ?? options.getUserRole;
     this.isChannelAllowed = options.isChannelAllowed;
     this.resolveChannelInfo = options.resolveChannelInfo;
     this.executeMessage = options.executeMessage;
@@ -585,13 +589,20 @@ export class Scheduler {
     return Array.from(ids);
   }
 
-  async createTask(input: CreateScheduleInput, actor: ScheduleActor): Promise<ScheduledTask> {
-    const actorRole = this.getUserRole(actor.userId);
-    if (!actorRole) {
-      throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
-    }
+  private verify({ userId, role }: ScheduleActor): Actor {
+    const ownRole = this.getUserRole(userId);
+    if (!ownRole) throw new SchedulerPermissionError(`User ${userId} is not allowlisted for MagicMaid.`);
+    // Copilot in a sandbox has less access than the person it works for.
+    return { userId, role: role === "admin" ? ownRole : "user" };
+  }
 
-    const verified: Actor = { userId: actor.userId, role: actorRole };
+  /** Nobody can use a schedule that runs with more access than they have themselves. */
+  private canUse(actor: Actor, action: Action, ownerId: string, channelId: string): boolean {
+    return can(actor, action, ownerId) && (actor.role === "admin" || this.roleIn(ownerId, channelId) === "user");
+  }
+
+  async createTask(input: CreateScheduleInput, actor: ScheduleActor): Promise<ScheduledTask> {
+    const verified = this.verify(actor);
     const requestedOwner = input.owner_user_id?.trim() || actor.userId;
     if (!SNOWFLAKE_RE.test(requestedOwner)) {
       throw new SchedulerValidationError("`owner_user_id` must be a valid Discord snowflake ID.");
@@ -658,6 +669,9 @@ export class Scheduler {
       throw new SchedulerPermissionError(
         `Channel ${channelId} is not in MagicMaid's allowed channel list.`,
       );
+    }
+    if (!this.canUse(verified, "schedule.create", requestedOwner, channelId)) {
+      throw new SchedulerPermissionError("From a sandbox, you can only create schedules in sandbox threads.");
     }
     if (isThread && channelInfo?.ownerUserId && channelInfo.ownerUserId !== requestedOwner) {
       if (!can(verified, "schedule.create", channelInfo.ownerUserId)) {
@@ -740,18 +754,18 @@ export class Scheduler {
     actor: ScheduleActor,
     filter: { owner_user_id?: string; channel_id?: string } = {},
   ): ScheduledTask[] {
-    const actorRole = this.getUserRole(actor.userId);
-    if (!actorRole) {
-      throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
-    }
+    const verified = this.verify(actor);
 
     const effectiveOwnerFilter =
-      can({ userId: actor.userId, role: actorRole }, "schedule.viewAll") ? filter.owner_user_id?.trim() || undefined : actor.userId;
+      can(verified, "schedule.viewAll") ? filter.owner_user_id?.trim() || undefined : actor.userId;
     const channelFilter = filter.channel_id?.trim() || undefined;
 
     const results: ScheduledTask[] = [];
     for (const task of this.tasks.values()) {
       if (effectiveOwnerFilter && task.owner_user_id !== effectiveOwnerFilter) {
+        continue;
+      }
+      if (!this.canUse(verified, "schedule.view", task.owner_user_id, task.channel_id)) {
         continue;
       }
       if (channelFilter && task.channel_id !== channelFilter && task.thread_id !== channelFilter) {
@@ -769,13 +783,10 @@ export class Scheduler {
   }
 
   deleteTask(id: string, actor: ScheduleActor): ScheduledTask {
-    const actorRole = this.getUserRole(actor.userId);
-    if (!actorRole) {
-      throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
-    }
+    const verified = this.verify(actor);
 
     const task = this.tasks.get(id.trim());
-    if (!task || !can({ userId: actor.userId, role: actorRole }, "schedule.delete", task.owner_user_id)) {
+    if (!task || !this.canUse(verified, "schedule.delete", task.owner_user_id, task.channel_id)) {
       throw new SchedulerNotFoundError(`Schedule "${id}" not found.`);
     }
 
@@ -793,13 +804,10 @@ export class Scheduler {
   }
 
   async runTaskNow(id: string, actor: ScheduleActor, optimize = false): Promise<ScheduledTask> {
-    const actorRole = this.getUserRole(actor.userId);
-    if (!actorRole) {
-      throw new SchedulerPermissionError(`User ${actor.userId} is not allowlisted for MagicMaid.`);
-    }
+    const verified = this.verify(actor);
 
     const task = this.tasks.get(id.trim());
-    if (!task || !can({ userId: actor.userId, role: actorRole }, "schedule.run", task.owner_user_id)) {
+    if (!task || !this.canUse(verified, "schedule.run", task.owner_user_id, task.channel_id)) {
       throw new SchedulerNotFoundError(`Schedule "${id}" not found.`);
     }
 

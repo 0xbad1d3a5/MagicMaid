@@ -157,7 +157,7 @@ export class NukeController {
     if (nukingThread) {
       return `⚠️ A \`!nuke\` is currently running in thread <#${nukingThread}> — wait for it to finish before nuking this channel.`;
     }
-    if (chats.all().some((chat) => chat.person !== person && chat.activeTurn?.channelId === event.channel_id)) {
+    if (chats.all().some((chat) => chat.person.userId !== person.userId && chat.activeTurn?.channelId === event.channel_id)) {
       return "⚠️ Another user's turn is currently running in this channel — wait for it to finish before running `!nuke`.";
     }
     for (const chat of chats.threads()) {

@@ -166,6 +166,7 @@ export async function startDiscordHttpServer(
     new Scheduler({
       storeFilePath: schedulesFilePath,
       getUserRole: (userId) => copilotBridge.getUserRole(userId),
+      roleIn: (userId, channelId) => copilotBridge.roleIn(userId, channelId),
       isChannelAllowed: (channelId, parentChannelId) =>
         copilotBridge.isChannelAllowed(channelId, parentChannelId),
       resolveChannelInfo: (channelId) => copilotBridge.resolveScheduleChannelInfo(channelId),

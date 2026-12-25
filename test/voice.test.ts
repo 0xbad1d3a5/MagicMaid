@@ -1477,6 +1477,25 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         "On it, Goshujin-sama! Routing that to your ElvenReader thread.",
         "Found it! ElvenReader aborted due to an overlapping stream.",
       ]);
+
+      // What a sandboxed Copilot said mustn't turn into a task somewhere with more access.
+      const speakAgain = async () => {
+        await bridge.handleVoiceTranscript({
+          guildId: GUILD_ID, voiceChannelId: VOICE_CHANNEL_ID, textChannelId: TEXT_CHANNEL_ID, userId: USER_ID,
+          text: "Yes, do that in my ElvenReader thread", language: "English", durationSeconds: 2,
+        });
+        await new Promise((r) => setTimeout(r, 140));
+      };
+      threadEntry!.sandboxed = true;
+      await speakAgain();
+      assert.equal(receivedPrompts.length, 2);
+      threadEntry!.name = "📦 Проверка";
+      assert.equal(resolveUserThreadByName(bridge.getThreadSessions(), "📦 проверка")?.thread_id, THREAD_ID);
+      await speakAgain();
+      assert.match(fastPrompts[1], /<last_reply-/);
+      assert.doesNotMatch(fastPrompts[2], /<last_reply-/, "the sandboxed reply isn't offered for a yes");
+      assert.equal(receivedPrompts.length, 2, "a thread that can't be found doesn't mean main");
+      assert.match(spokenReplies.at(-1)!, /couldn't find that thread/);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

@@ -11,8 +11,8 @@ import type { PersistedThreadSession } from "./store.js";
 /** Someone who may use Teto. */
 export interface Person {
   readonly userId: string;
+  /** What they may ask Teto to do. What Copilot can reach is decided per chat. */
   readonly role: UserRole;
-  readonly permissions: RolePermissionProfile;
   /** Model settings of their main chat, which new threads start with. */
   settings: AcpModelSettings;
   hasCustomSettings: boolean;
@@ -113,7 +113,9 @@ export class Chat implements ChatRef {
     readonly thread: PersistedThreadSession | null,
     private readonly host: ChatHost,
     /** Closes a thread's Copilot process after this long without use. 0 keeps it. */
-    private readonly idleTimeoutMs = 0,
+    private readonly idleTimeoutMs: number,
+    /** What Copilot can reach here. Less than its owner may do in a thread opened with `!sandbox`. */
+    readonly access: RolePermissionProfile,
     private mainSessionId: string | null = null,
   ) {
     this.key = thread ? laneKeyForThread(thread.thread_id) : laneKeyForMain(person.userId);

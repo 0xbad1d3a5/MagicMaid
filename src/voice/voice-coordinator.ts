@@ -226,14 +226,14 @@ export function resolveUserThreadByName(
 
   const qLower = stripThreadPinPrefix(raw).toLowerCase();
   const qNorm = normalizeThreadLookup(raw);
-  if (!qNorm) return null;
 
   // 1. Exact stripped name match (case-insensitive or space/hyphen normalized)
   const exact = threads.find((t) => {
     const clean = stripThreadPinPrefix(t.name).toLowerCase();
-    return clean === qLower || normalizeThreadLookup(clean) === qNorm;
+    return clean === qLower || (qNorm && normalizeThreadLookup(clean) === qNorm);
   });
   if (exact) return exact;
+  if (!qNorm) return null;
 
   // 2. Prefix match
   const prefixMatches = threads.filter((t) => normalizeThreadLookup(t.name).startsWith(qNorm));
@@ -451,11 +451,10 @@ export class VoiceCoordinator {
     const speaker = this.speaker(chat.person.userId);
     if (!this.voiceManager || !speaker) return;
     const targetLabel = voiceContext.targetLabel ?? "main";
-    speaker.lastMainReply = {
-      target: targetLabel,
-      text: sanitizedOut.slice(0, 600),
-      atMs: Date.now(),
-    };
+    // The voice model turns a "yes" to this into a task, which could then run with more access than the sandbox has.
+    speaker.lastMainReply = chat.thread?.sandboxed
+      ? null
+      : { target: targetLabel, text: sanitizedOut.slice(0, 600), atMs: Date.now() };
     const auditLine = `🔊 **Teto** *(${targetLabel})*: ${sanitizedOut}`;
     const vcSession = this.voiceManager.getSessionStatus(voiceContext.guildId);
     const showIndicator = Boolean(vcSession && vcSession.speak_replies !== false);
@@ -1410,11 +1409,15 @@ export class VoiceCoordinator {
       // Resolve target thread (explicit thread name, explicit "main", or implied last delegated target on interrupt/stop)
       const explicitTargetName = (delegateThread ?? stopTarget ?? "").trim();
       let matchedThread: PersistedThreadSession | null = null;
+      let maybeForSandbox = false;
       if (explicitTargetName && explicitTargetName.toLowerCase() !== "main") {
         matchedThread = resolveUserThreadByName(userThreads, explicitTargetName);
         if (!matchedThread) {
+          maybeForSandbox = userThreads.some((t) => t.sandboxed);
           this.deps.log(
-            `[user:${speaker.person.userId}/voice-fast] Requested thread "${explicitTargetName}" not found among user's active threads; falling back to main session`,
+            `[user:${speaker.person.userId}/voice-fast] Requested thread "${explicitTargetName}" not found among user's active threads; ${
+              maybeForSandbox ? "not passed on, because it may have been meant for a sandbox" : "falling back to main session"
+            }`,
           );
         }
       } else if (interrupt && !explicitTargetName) {
@@ -1436,15 +1439,17 @@ export class VoiceCoordinator {
       // Handing off to a chat whose model is gone just produces a paused-outage notice nobody hears.
       const blockedModel =
         requestedTask && !stopOnly ? unavailableModel(matchedThread ?? undefined) : null;
-      const delegateTask = blockedModel ? null : requestedTask;
+      const delegateTask = blockedModel || maybeForSandbox ? null : requestedTask;
       const finalSpoken = blockedModel
         ? unavailableModelLine(blockedModel, cleanMatchedName)
-        : spokenReply ||
-          (stopOnly
-            ? pickInCharacterStopLine(cleanMatchedName)
-            : delegateTask
-              ? pickInCharacterHandoffLine(cleanMatchedName)
-            : "");
+        : maybeForSandbox && requestedTask
+          ? "I couldn't find that thread, Goshujin-sama, so I haven't passed it on. Which one did you mean?"
+          : spokenReply ||
+            (stopOnly
+              ? pickInCharacterStopLine(cleanMatchedName)
+              : delegateTask
+                ? pickInCharacterHandoffLine(cleanMatchedName)
+                : "");
 
       if (stopOnly) {
         const hadActive = chats.ifOpen(speaker.person.userId, matchedThread)?.interrupt() ?? false;
@@ -1795,7 +1800,7 @@ export class VoiceCoordinator {
       process.platform,
       this.deps.baseEnv,
     );
-    const cwd = this.deps.ensureUserWorkingDir(speaker.person.permissions);
+    const cwd = this.deps.ensureUserWorkingDir(this.deps.chats.main(speaker.person.userId).access);
     const sanitizedEnv = buildSanitizedChildEnv(this.deps.baseEnv, {
       copilotGithubToken: this.deps.config.copilotGithubToken,
     });

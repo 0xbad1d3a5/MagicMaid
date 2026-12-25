@@ -37,6 +37,8 @@ export interface PersistedThreadSession {
   auto_archive_duration?: number;
   archived: boolean;
   pinned?: boolean;
+  /** Opened with `!sandbox`: its Copilot can only reach the owner's container. Never changes. */
+  sandboxed?: boolean;
   model?: string | null;
   reasoning_effort?: ReasoningEffort | null;
   context_tier?: ContextTier | null;
@@ -357,6 +359,8 @@ export class BridgeStore {
             : {}),
           archived: rec.archived === true,
           ...(rec.pinned === true ? { pinned: true } : {}),
+          // Anything unexpected means less access, not more.
+          ...(rec.sandboxed ? { sandboxed: true } : {}),
           ...(parsedModel !== undefined ? { model: parsedModel } : {}),
           ...(parsedEffort !== undefined ? { reasoning_effort: parsedEffort } : {}),
           ...(parsedContext !== undefined ? { context_tier: parsedContext } : {}),

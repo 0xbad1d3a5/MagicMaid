@@ -67,9 +67,10 @@ export interface JobManagerDeps {
   tokens: ChatTokens;
   client: JobDiscordClient;
   tokenProvider?: () => string | undefined;
-  getOwner(userId: string): JobOwnerContext | null;
-  /** True when the lane still exists and belongs to the owner. */
-  laneBelongsTo(laneKey: string, ownerUserId: string): boolean;
+  /** Null for people who may no longer use Teto. With `sandboxed`, only what they can reach in their sandbox. */
+  getOwner(userId: string, sandboxed: boolean): JobOwnerContext | null;
+  /** The access Copilot has in this chat. Null when it's gone or belongs to someone else. */
+  roleInLane(laneKey: string, ownerUserId: string): JobOwnerContext["role"] | null;
   /** Queue a non-interrupting continuation turn for the request. Returns false if the lane is gone. */
   enqueueContinuation(request: JobRequestRecord): boolean;
   onRequestClosed(laneKey: string): void;
@@ -590,7 +591,7 @@ export class JobManager {
         }
         let output = "";
         if (job.kind === "process" && budget > 0) {
-          const executor = this.executorFor(job.ownerUserId);
+          const executor = this.executorOf(job);
           try {
             const tail = executor ? await executor.readOutput(job, 3_000) : { stdout: "", stderr: "" };
             output = [tail.stdout.trim() && `stdout:\n${tailText(tail.stdout.trim(), 2_500)}`, tail.stderr.trim() && `stderr:\n${tailText(tail.stderr.trim(), 1_200)}`]
@@ -815,7 +816,7 @@ export class JobManager {
     // a grace period that covers !nuke's remap window. They never post anywhere else.
     for (const req of Array.from(this.requests.values())) {
       if (!(isOpenRequestState(req.state) || req.state === "paused") || req.state === "working") continue;
-      if (this.deps.laneBelongsTo(req.laneKey, req.ownerUserId)) {
+      if (this.deps.roleInLane(req.laneKey, req.ownerUserId)) {
         this.orphanSince.delete(req.id);
         continue;
       }
@@ -875,7 +876,7 @@ export class JobManager {
 
   private async runCheck(job: JobRecord): Promise<void> {
     if (this.checksInFlight.has(job.id) || !job.check) return;
-    const executor = this.executorFor(job.ownerUserId);
+    const executor = this.executorOf(job);
     if (!executor) {
       this.finishJob(job, "lost", null, "Its owner can no longer run checks.");
       return;
@@ -931,7 +932,7 @@ export class JobManager {
 
   private startProcessWaiter(job: JobRecord): void {
     if (this.waiters.has(job.id) || this.disposed) return;
-    const executor = this.executorFor(job.ownerUserId);
+    const executor = this.executorOf(job);
     if (!executor) {
       this.finishJob(job, "lost", null, "Its owner no longer has an executor.");
       return;
@@ -993,7 +994,7 @@ export class JobManager {
       if (j.kind === "process" && j.executor === "docker" && j.state === "running") owners.add(j.ownerUserId);
     }
     for (const owner of owners) {
-      const executor = this.executorFor(owner);
+      const executor = this.executorFor(owner, true);
       if (!executor?.checkQuota) continue;
       try {
         const q = await executor.checkQuota();
@@ -1017,7 +1018,7 @@ export class JobManager {
       const req = job.requestId ? this.requests.get(job.requestId) : undefined;
       const requestOpen = req && (isOpenRequestState(req.state) || req.state === "paused");
       if (job.kind === "process" && job.runDir && age >= (job.executor === "docker" ? SANDBOX_RUN_DIR_RETENTION_MS : FINISHED_RETENTION_MS) && !requestOpen) {
-        await this.executorFor(job.ownerUserId)?.removeRunDir(job).catch(() => {});
+        await this.executorOf(job)?.removeRunDir(job).catch(() => {});
         job.runDir = undefined;
       }
       if (age >= FINISHED_RETENTION_MS && !requestOpen) this.jobs.delete(job.id);
@@ -1032,10 +1033,16 @@ export class JobManager {
 
   // ---------------------------------------------------------------- executors
 
-  private executorFor(userId: string): JobExecutor | null {
-    const cached = this.executors.get(userId);
+  /** Where a job runs doesn't change, even if its chat is gone. */
+  private executorOf(job: JobRecord): JobExecutor | null {
+    return this.executorFor(job.ownerUserId, job.executor === "docker");
+  }
+
+  private executorFor(userId: string, sandboxed: boolean): JobExecutor | null {
+    const key = `${userId}${sandboxed ? ":sandbox" : ""}`;
+    const cached = this.executors.get(key);
     if (cached) return cached;
-    const owner = this.deps.getOwner(userId);
+    const owner = this.deps.getOwner(userId, sandboxed);
     if (!owner) return null;
     let executor: JobExecutor | null = null;
     if (this.deps.executorFactory) {
@@ -1049,7 +1056,7 @@ export class JobManager {
     } else if (owner.permissions.sandboxMode === "docker" && owner.permissions.sandbox) {
       executor = new DockerJobExecutor(new DockerSandbox({ ...owner.permissions.sandbox, userId }));
     }
-    if (executor) this.executors.set(userId, executor);
+    if (executor) this.executors.set(key, executor);
     return executor;
   }
 
@@ -1158,9 +1165,10 @@ export class JobManager {
   private authorize(token: string | undefined | null): { laneKey: string; ownerUserId: string; owner: JobOwnerContext } {
     const auth = this.deps.tokens.verify(token);
     if (!auth) throw new JobApiError("Invalid or missing background job token.", 401);
-    const owner = this.deps.getOwner(auth.ownerUserId);
+    const role = this.deps.roleInLane(auth.laneKey, auth.ownerUserId);
+    const owner = this.deps.getOwner(auth.ownerUserId, role !== "admin");
     if (!owner) throw new JobApiError("This user is no longer allowed to use Teto.", 403);
-    if (!this.deps.laneBelongsTo(auth.laneKey, auth.ownerUserId)) {
+    if (!role) {
       throw new JobApiError("This conversation no longer exists or belongs to someone else.", 403);
     }
     return { ...auth, owner };
@@ -1237,14 +1245,14 @@ export class JobManager {
     const command = typeof body.command === "string" ? body.command : "";
     if (!command.trim()) throw new JobApiError("command is required.");
     if (command.length > 64_000) throw new JobApiError("command is too long (max 64000 characters).");
-    const executor = this.executorFor(auth.ownerUserId);
+    const executor = this.executorFor(auth.ownerUserId, auth.owner.role === "user");
     if (!executor) throw new JobApiError("Managed commands are not available for this user.", 403);
     const requestedId = typeof body.job_id === "string" ? body.job_id.trim() : "";
     if (requestedId) {
       if (!JOB_ID_RE.test(requestedId)) throw new JobApiError("job_id must look like 'jab12cd'.");
       const existing = this.jobs.get(requestedId);
       if (existing) {
-        if (existing.ownerUserId !== auth.ownerUserId) throw new JobApiError("job_id already in use.", 409);
+        if (existing.ownerUserId !== auth.ownerUserId || existing.laneKey !== auth.laneKey) throw new JobApiError("job_id already in use.", 409);
         return { status: "already_started", note: "This job was already launched; it was NOT started again.", ...this.publicJob(existing) };
       }
     }
@@ -1391,7 +1399,7 @@ export class JobManager {
       throw new JobApiError("Provide job_ids, checks, or wake_after_seconds.");
     }
     if (checks.length > 8) throw new JobApiError("At most 8 checks per call.");
-    const executor = checks.length ? this.executorFor(auth.ownerUserId) : null;
+    const executor = checks.length ? this.executorFor(auth.ownerUserId, auth.owner.role === "user") : null;
     if (checks.length && !executor) throw new JobApiError("Checks are not available for this user.", 403);
 
     const attached: JobRecord[] = [];
@@ -1505,7 +1513,7 @@ export class JobManager {
     const result: Record<string, unknown> = this.publicJob(job);
     const token = this.deps.tokenProvider?.();
     if (job.kind === "process") {
-      const executor = this.executorFor(job.ownerUserId);
+      const executor = this.executorOf(job);
       try {
         const out = executor ? await executor.readOutput(job, tailBytes) : { stdout: "", stderr: "" };
         result.stdout_tail = redactToken(out.stdout, token);
@@ -1561,7 +1569,7 @@ export class JobManager {
       this.finishJob(job, "stopped", null, note);
       return "check cancelled";
     }
-    const executor = this.executorFor(job.ownerUserId);
+    const executor = this.executorOf(job);
     this.stopping.add(job.id);
     try {
       const outcome = executor ? await executor.stop(job) : "no executor";
@@ -1651,7 +1659,7 @@ export class JobManager {
     const token = this.deps.tokenProvider?.();
     let body: string;
     if (job.kind === "process") {
-      const executor = this.executorFor(job.ownerUserId);
+      const executor = this.executorOf(job);
       const out = executor ? await executor.readOutput(job, 1_500).catch(() => ({ stdout: "", stderr: "" })) : { stdout: "", stderr: "" };
       body = [out.stdout.trim() && `stdout:\n${tailText(out.stdout.trim(), 1_200)}`, out.stderr.trim() && `stderr:\n${tailText(out.stderr.trim(), 500)}`]
         .filter(Boolean)

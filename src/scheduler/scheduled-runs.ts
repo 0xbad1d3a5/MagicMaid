@@ -94,16 +94,9 @@ export class ScheduledRuns {
     if (!chats.people.has(task.owner_user_id)) {
       throw new Error(`Owner ${task.owner_user_id} is not configured in CopilotBridge.`);
     }
-    const entry = task.thread_id
-      ? (threads.sessions.get(task.thread_id) ??
-        threads.ensureThreadSession(
-          task.thread_id,
-          task.guild_id ?? "",
-          task.parent_channel_id ?? task.thread_id,
-          task.owner_user_id,
-          { name: task.name, type: 11, archived: false },
-        ))
-      : null;
+    const entry = threads.sessions.get(task.channel_id) ?? null;
+    // What Copilot may reach there is part of what's missing, so it can't be guessed.
+    if (!entry && task.thread_id) throw new Error("I no longer know this thread.");
     if (entry && entry.owner_user_id !== task.owner_user_id) throw new Error("Schedule owner or target changed before execution.");
     const chat = chats.for(task.owner_user_id, entry);
     if (!chat.hasRoom(maxQueueSize)) {
@@ -152,7 +145,7 @@ export class ScheduledRuns {
       throw new Error("Schedule owner or target changed before execution.");
     }
     const prepared = await prepareRun(task, run, {
-      permissions: chat.person.permissions,
+      permissions: chat.access,
       signal,
       catalog: async () => {
         const catalog = await this.deps.refreshCatalog(chat);
@@ -188,7 +181,7 @@ export class ScheduledRuns {
         text =
           run.review && task
             ? await validateReview(task, run, text, {
-                permissions: chat.person.permissions,
+                permissions: chat.access,
                 signal: chat.activeTurn?.abortController.signal ?? new AbortController().signal,
                 catalog: async () => chat.worker.getAvailableModels(),
               })

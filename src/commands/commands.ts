@@ -55,6 +55,7 @@ export interface CommandHost {
   stop(call: CommandCall): void;
   reset(call: CommandCall): void;
   rewind(call: CommandCall): void;
+  openSandbox(call: CommandCall): Promise<void>;
   resetSandbox(call: CommandCall): void;
   ask(call: CommandCall): void;
   queueMessage(call: CommandCall): void;
@@ -149,6 +150,7 @@ export function createCommands(host: CommandHost): Command[] {
     clear: route("instructions.change", (c) => host.instructions(c, "clear")),
   };
   const reset = route("chat.reset", (c) => host.reset(c));
+  const openSandbox = route("sandbox.open", (c) => host.openSandbox(c), { usesQuotedMessage: true, takesText: true });
   const resetSandbox = route("sandbox.reset", (c) => host.resetSandbox(c));
   const queue = {
     send: route("chat.queue", (c) => host.queueMessage(c), { usesQuotedMessage: true, takesText: true }),
@@ -274,8 +276,18 @@ export function createCommands(host: CommandHost): Command[] {
     {
       names: ["sandbox"],
       targetable: true,
-      help: { section: "chat", action: "sandbox.reset", text: "`!sandbox reset` — Recreate your sandbox (keeps your files)" },
-      ...subcommands({ reset: resetSandbox }, "Usage: `!sandbox reset`"),
+      help: {
+        section: "chat",
+        action: "sandbox.open",
+        text: "`!sandbox <request>` — Work on it in a new thread that can only reach your sandbox. `!sandbox reset` recreates it (keeps your files)",
+      },
+      routes: [openSandbox, resetSandbox],
+      pick: (args) =>
+        !args
+          ? { usage: "Usage: `!sandbox <request>` · `!sandbox reset`" }
+          : /^reset$/i.test(args)
+            ? { route: resetSandbox, args: "" }
+            : { route: openSandbox, args },
     },
     {
       names: ["jobs"],

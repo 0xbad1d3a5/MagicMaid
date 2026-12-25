@@ -32,6 +32,7 @@ export const POLICY = {
   "chat.reset": "own",
   "chat.rewind": "own",
   "chat.stop": "own+admin",
+  "sandbox.open": "own",
   "sandbox.reset": "own",
 
   "model.view": "own+admin",

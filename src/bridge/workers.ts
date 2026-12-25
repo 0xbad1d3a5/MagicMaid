@@ -17,8 +17,7 @@ import { DISCORD_MCP_SERVER_NAME } from "../mcp/server.js";
 import type { ModelController } from "../models/model-controller.js";
 import { readModelOptions, type ModelOptions } from "../models/model-options.js";
 import { buildSideQuestionWorkerSpec, resolveSideQuestionDisabledMcpServers } from "./ask.js";
-import type { Chat, Person } from "./chat.js";
-import { actorOf } from "./chats.js";
+import type { Chat } from "./chat.js";
 import type { OneOffRequest } from "./helpers.js";
 import { ensureGitBoundary, type InstructionStore } from "./instructions.js";
 
@@ -127,7 +126,7 @@ export class Workers {
   }
 
   private chatSpec(chat: Chat, logLabel: string): AcpWorkerSpec {
-    const { permissions } = chat.person;
+    const permissions = chat.access;
     const invocation = resolveCopilotCliInvocation(
       this.deps.config.cliPath,
       process.platform,
@@ -145,7 +144,7 @@ export class Workers {
       }
     }
     const settings = this.deps.models().settingsFor(chat);
-    const policy = this.chatPolicy(chat.person, chat.key);
+    const policy = this.chatPolicy(chat);
     return {
       command: invocation.command,
       prefixArgs: invocation.prefixArgs,
@@ -178,16 +177,12 @@ export class Workers {
    * conversation: it carries the owner's `!instructions` and, with background jobs enabled, the job
    * tools (authenticated by token). Sandbox commands then become tracked too.
    */
-  private chatPolicy(
-    person: Person,
-    laneKey: string,
-  ): {
+  private chatPolicy({ person, access: perms, key: laneKey }: Chat): {
     mcpServers: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec>;
     availableTools: string[] | undefined;
     allowTools: string[] | undefined;
     denyTools: string[] | undefined;
   } {
-    const perms = person.permissions;
     const ownServers = (perms.mcpServers ?? []).map((s) => ({ ...s, args: [...s.args], env: [...s.env] }));
     const mcpServers: Array<AcpMcpServerSpec | AcpHttpMcpServerSpec> = [...ownServers];
     let availableTools = perms.availableTools ? [...perms.availableTools] : undefined;
@@ -225,8 +220,8 @@ export class Workers {
         if (this.deps.jobsEnabled()) server.env.push({ name: "MAGIC_MAID_JOBS_ENABLED", value: "true" });
       }
     }
-    const isAdmin = person.role === "admin";
-    if (can(actorOf(person), "teto.api")) {
+    const isAdmin = perms.role === "admin";
+    if (can({ userId: person.userId, role: perms.role }, "teto.api")) {
       mcpServers.push({
         type: "http",
         name: DISCORD_MCP_SERVER_NAME,

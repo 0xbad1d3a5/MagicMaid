@@ -1,6 +1,8 @@
 import type { Actor } from "../access/policy.js";
+import type { RolePermissionProfile } from "../access/roles.js";
+import type { UserRole } from "../core/config.js";
 import { laneKeyForMain } from "../jobs/job-types.js";
-import { Chat, type ChatHost, type Person, type QueueGate, type QueueItem } from "./chat.js";
+import { Chat, type ChatHost, type ChatRef, type Person, type QueueGate, type QueueItem } from "./chat.js";
 import type { PersistedThreadSession } from "./store.js";
 
 /** What waits for Copilot in each chat. It's saved, so a restart or crash doesn't lose it. */
@@ -10,6 +12,8 @@ export interface ChatsDeps {
   /** Every known thread, open or not. */
   readonly threads: ReadonlyMap<string, PersistedThreadSession>;
   readonly idleTimeoutMs: number;
+  /** What Copilot can reach when it works for this person with this role. */
+  accessFor(role: UserRole, userId: string): RolePermissionProfile;
   readonly store: { readQueuedMessages(): QueuedMessages; saveQueuedMessages(chats: QueuedMessages): void };
   readonly host: Omit<ChatHost, "gate" | "closed" | "queueChanged">;
 }
@@ -51,13 +55,31 @@ export class Chats {
 
   add(person: Person, sessionId: string | null): void {
     this.people.set(person.userId, person);
-    this.mains.set(person.userId, new Chat(person, null, this.host, 0, sessionId));
+    this.mains.set(person.userId, new Chat(person, null, this.host, 0, this.accessOf({ person, thread: null }), sessionId));
   }
 
   main(userId: string): Chat {
     const chat = this.mains.get(userId);
     if (!chat) throw new Error(`User ${userId} isn't set up in Teto.`);
     return chat;
+  }
+
+  /** What Copilot can reach in someone's sandbox, whatever their role. */
+  sandboxAccess(userId: string): RolePermissionProfile {
+    return this.deps.accessFor("user", userId);
+  }
+
+  /** What Copilot can reach in a chat, whether or not it's open. */
+  accessOf({ person, thread }: ChatRef): RolePermissionProfile {
+    return thread?.sandboxed ? this.sandboxAccess(person.userId) : this.deps.accessFor(person.role, person.userId);
+  }
+
+  /** Whoever a chat's Copilot acts as: its owner, but never with more access than the chat has. Null if it's gone. */
+  copilotActor(key: string, ownerUserId: string): Actor | null {
+    if (!this.belongsTo(key, ownerUserId)) return null;
+    const { person } = this.main(ownerUserId);
+    const thread = key.startsWith("thread:") ? this.deps.threads.get(key.slice("thread:".length))! : null;
+    return { userId: ownerUserId, role: this.accessOf({ person, thread }).role };
   }
 
   /** Opens a thread's chat. It always runs as the thread's owner. */
@@ -68,7 +90,8 @@ export class Chats {
       if (open.idle) open.closeWhenUnused();
       return open;
     }
-    const chat = new Chat(this.main(entry.owner_user_id).person, entry, this.host, this.deps.idleTimeoutMs);
+    const { person } = this.main(entry.owner_user_id);
+    const chat = new Chat(person, entry, this.host, this.deps.idleTimeoutMs, this.accessOf({ person, thread: entry }));
     this.openThreads.set(entry.thread_id, chat);
     return chat;
   }

@@ -249,7 +249,8 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes your custom system instructions. They apply to all your chats, threads included, wherever you run the command. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
 - `@Bot !rewind` — Reply to one of Teto's answers with it. That chat goes back to right after that answer and forgets everything since. See [Rewinding](#rewinding).
-- `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
+- `@Bot !sandbox <request>` — Works on it in a new thread whose Copilot can only reach your sandbox container, even if you're an admin. See [Sandbox Threads](#sandbox-threads).
+- `@Bot !sandbox reset` — Recreates your sandbox container (preserves `/workspace` files).
 - `@Bot !schedule [list|here|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Lists yours by default; `here` shows only this channel's, and admins can use `all`. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
   - Scheduled prompts use the target chat's model. If it is missing or rejected, MagicMaid tries `auto` once for that run only. It does not replay a timed-out or cancelled prompt, or one that has already reported tool activity. Normal chat preferences are unchanged.
   - Scheduled prompts run in their original channel or thread without a trigger message, typing indicator, or progress updates. When a successful check returns `NO_REPLY`, Teto posts a short completion message with the run's start time in each viewer's local time zone. Mentions and notifications are disabled, and no result DM is sent. Empty output is a failure.
@@ -280,7 +281,20 @@ Every command, camera reaction, voice request, and local schedule/job API call i
 - **Local API.** Every route needs a signed token; see [Who can use the local API](#who-can-use-the-local-api).
 - **Adding a command.** Add an entry to `src/commands/commands.ts` and name its action. An action missing from `POLICY` doesn't compile, and `!help` is generated from the same entries.
 
-This governs what people can ask Teto to do. What a user's model can touch is limited separately, by its Docker sandbox and tool flags.
+This governs what people can ask Teto to do. What Copilot can touch is limited separately and per chat, by its Docker sandbox and tool flags: a `user`'s chats are always sandboxed, an admin's only in [sandbox threads](#sandbox-threads).
+
+### Sandbox Threads
+
+`!sandbox <request>` opens a thread where an admin's Copilot gets exactly what a `user`'s gets: a container of its own and nothing else. It has no host shell or files, Discord tools, or private host instructions.
+
+- **Fixed for good.** The thread is stored as `sandboxed` when it opens, and nothing changes that later. `!nuke` keeps it. Discord lists Teto as the thread's owner, so if Teto ever lost its record, it would refuse to answer there instead of using full access.
+- **One container per person.** All of someone's sandbox threads share it, including `/workspace`. `!sandbox reset` recreates it.
+- **No way up.** A chat can't see or change a schedule that runs with more access than the chat has. Background jobs only belong to the chat that started them.
+- **Voice.** You can send tasks to a sandbox thread by voice. Teto speaks its answer, but a "yes" to it isn't turned into a task. If the thread you name can't be found, nothing is passed on.
+- **Your commands stay yours.** What you type, such as `!restart`, goes by your own role. Only Copilot is limited.
+- **Network.** Containers have none by default. `COPILOT_BRIDGE_SANDBOX_USER_NETWORKS` picks a Docker network per person. For internet access, create one that blocks private address ranges, because a plain Docker network can also reach the LAN.
+
+**What it can't protect against:** if you ask an unsandboxed chat to use something the sandbox made, it's back on the host with full access.
 
 ### Discord Text in Prompts
 
@@ -438,6 +452,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_DOCKER_HOST` | No | `unix:///run/discord-sandbox-docker.sock` (wsl) | Optional Docker daemon host URI (`-H`). |
 | `COPILOT_BRIDGE_SANDBOX_IMAGE` | No | `magic-maid-sandbox:latest` | Docker image for per-user sandboxes (build with `docker build -t magic-maid-sandbox:latest -f docker/sandbox.Dockerfile .`). |
 | `COPILOT_BRIDGE_SANDBOX_NETWORK` | No | `none` | Docker network mode for user sandboxes (`none` = air-gapped from host, LAN, VPN, and internet). |
+| `COPILOT_BRIDGE_SANDBOX_USER_NETWORKS` | No | *(none)* | Docker network per user instead of the default one, as `userId:network` pairs separated by commas. |
 | `COPILOT_BRIDGE_SANDBOX_USER_MOUNTS` | No | *(none)* | Extra folders per user, as JSON: `{"userId":["/source:/target:ro"]}`. Adding or removing one recreates that user's container, which stops anything running in it. Apply changes with `!restart full`, because Copilot processes that are already running keep the old value. To remove everything, set it to `{}` instead of deleting the variable. |
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |

@@ -22,6 +22,7 @@ function setup(idleTimeoutMs = 0) {
     threads: new Map([[entry.thread_id, entry]]),
     store: { readQueuedMessages: () => [], saveQueuedMessages: () => {} },
     idleTimeoutMs,
+    accessFor: (role) => ({ role }) as never,
     host: {
       run: (_chat, item) => work((item as { requestId: string }).requestId),
       mustWait: () => false,
