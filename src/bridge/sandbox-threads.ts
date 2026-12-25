@@ -30,7 +30,7 @@ export class SandboxThreads {
 
   async open(event: DiscordEventRecord, person: Person, from: PersistedThreadSession | null, request: string): Promise<void> {
     const { client, chats, threads, banners, outbox } = this.deps;
-    const { userId, settings } = person;
+    const { userId } = person;
     if (!client.createThread) throw new Error("This Discord client can't open threads.");
     if (chats.sandboxAccess(userId).sandboxMode !== "docker") throw new Error("Sandboxes aren't set up on this Teto.");
 
@@ -38,26 +38,15 @@ export class SandboxThreads {
     const title = request.replace(/<[@#][^>]*>/g, "").replace(/\s+/g, " ").trim() || "Sandbox";
     const name = NAME_PREFIX + (title.length > MAX_NAME_LENGTH ? `${title.slice(0, MAX_NAME_LENGTH - 1).trimEnd()}…` : title);
     const created = await client.createThread(parentId, { name, type: 11, autoArchiveDuration: 1440 });
-    const now = new Date().toISOString();
-    const entry: PersistedThreadSession = {
-      thread_id: created.id,
-      guild_id: event.guild_id,
-      parent_channel_id: parentId,
-      owner_user_id: userId,
-      session_id: null,
+    const entry = threads.register({
+      threadId: created.id,
+      guildId: event.guild_id,
+      parentId,
+      ownerId: userId,
       name: created.name || name,
-      type: 11,
-      auto_archive_duration: 1440,
-      archived: false,
+      autoArchiveDuration: 1440,
       sandboxed: true,
-      model: settings.model,
-      reasoning_effort: settings.reasoningEffort,
-      context_tier: settings.contextTier,
-      created_at: now,
-      last_used_at: now,
-    };
-    threads.sessions.set(created.id, entry);
-    threads.persistSessions();
+    });
     this.deps.log(`[user:${userId}] Opened sandbox thread ${created.id}`);
 
     await client.addThreadMember?.(created.id, userId).catch(() => {});

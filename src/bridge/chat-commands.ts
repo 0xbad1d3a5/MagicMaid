@@ -23,6 +23,7 @@ import type { Chat, Person, QueueItem } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
 import type { InstructionsController } from "./instructions.js";
 import type { NukeController } from "../nuke/nuke.js";
+import { stoppedWaitingNote } from "./helpers.js";
 import type { Rewinder } from "./rewind.js";
 import type { SandboxThreads } from "./sandbox-threads.js";
 import type { SideQuestions } from "./side-questions.js";
@@ -172,11 +173,7 @@ export class ChatCommands {
         const { event, person, threadEntry } = call;
         const stillRunning = this.deps.jobs()?.cancelLane(laneKeyFor(call), "The conversation was reset with !reset.") ?? [];
         if (stillRunning.length > 0) {
-          void outbox.send(
-            event.channel_id,
-            `-# ${this.deps.config.progressEmoji?.trim() || "⏳"} Stopped waiting for ${stillRunning.length} background job${stillRunning.length === 1 ? "" : "s"} (${stillRunning.map((id) => `\`${id}\``).join(", ")}); they keep running. \`!jobs stop <id>\` ends one.`,
-            event.id,
-          );
+          void outbox.send(event.channel_id, stoppedWaitingNote(stillRunning, this.deps.config.progressEmoji?.trim() || undefined), event.id);
         }
         const chat = chats.for(person.userId, threadEntry);
         chat.interrupt();

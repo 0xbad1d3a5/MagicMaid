@@ -5,15 +5,14 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { JobManager } from "../jobs/job-manager.js";
 import type { Outbox } from "../replies/outbox.js";
 import type { Chat } from "./chat.js";
-import type { CopilotBridgeDiscordClient } from "./helpers.js";
+import { decodeSnowflakeTimestampMs, stoppedWaitingNote, type CopilotBridgeDiscordClient } from "./helpers.js";
 
 /** How far apart Discord's clock and this PC's can be. */
 const CLOCK_TOLERANCE_MS = 2_000;
 /** Parts of one answer follow each other faster than this. */
 const MAX_PART_GAP_MS = 60_000;
-const DISCORD_EPOCH_MS = 1_420_070_400_000n;
-
-const sentAt = (messageId: string) => Number((BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS);
+/** Only for IDs that came from Discord. */
+const sentAt = (messageId: string) => decodeSnowflakeTimestampMs(messageId)!;
 
 /** Its message is the reply. */
 class CannotRewind extends Error {}
@@ -55,9 +54,7 @@ export class Rewinder {
       const dropped = chat.dropMessages((queued) => Date.parse(queued.event.timestamp) < Date.parse(event.timestamp));
       const jobs = this.deps.jobs()?.cancelLane(chat.key, "The conversation was rewound with !rewind.", askedAt) ?? [];
       if (dropped > 0) notes.push(`-# Removed ${dropped} queued message${dropped === 1 ? "" : "s"}.`);
-      if (jobs.length > 0) {
-        notes.push(`-# Stopped waiting for ${jobs.map((id) => `\`${id}\``).join(", ")}, still running. \`!jobs stop <id>\` ends one.`);
-      }
+      if (jobs.length > 0) notes.push(stoppedWaitingNote(jobs));
 
       const sessionId = await chat.worker.switchSession(copy);
       this.deps.log(`${chat.label} Rewound from Copilot session ${chat.sessionId} to ${sessionId}`);

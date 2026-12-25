@@ -46,6 +46,30 @@ export function modelTitle(model: string | null | undefined): string {
     .join(" ");
 }
 
+/** Who makes a model, by how its ID starts. The order is the one in lists. */
+const COMPANIES = [
+  { name: "Gemini", icon: "co_gemini", ids: /^gemini|gemini-/ },
+  { name: "Claude", icon: "co_claude", ids: /^claude|claude-/ },
+  { name: "OpenAI", icon: "co_openai", ids: /^(?:gpt|o[134]|codex)/ },
+  { name: "Microsoft", icon: "co_mai", ids: /^mai/ },
+  { name: "xAI", icon: "co_grok", ids: /^grok/ },
+  { name: "Other", icon: "co_unknown", ids: /^/ },
+] as const;
+
+export type ModelCompany = (typeof COMPANIES)[number];
+
+export function companyOf(model: string | null | undefined): ModelCompany {
+  const id = (model ?? "").trim().toLowerCase();
+  return COMPANIES.find(({ ids }) => ids.test(id))!;
+}
+
+/** Companies with their models, in list order. Leaves out companies without any. */
+export function groupByCompany(models: readonly string[]): Array<{ company: ModelCompany; models: string[] }> {
+  return COMPANIES.map((company) => ({ company, models: models.filter((model) => companyOf(model) === company) })).filter(
+    (group) => group.models.length > 0,
+  );
+}
+
 export type ResolveModelResult =
   | { status: "matched"; model: string }
   | { status: "unvalidated"; model: string }

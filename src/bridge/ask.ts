@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AcpWorkerSpec } from "../acp/acp-daemon-protocol.js";
+import { resolveCopilotSessionStateDir } from "../acp/session-prune.js";
 import {
   DEFAULT_USER_DENY_TOOLS,
   DEFAULT_USER_DISABLED_MCPS,
@@ -43,7 +44,7 @@ export function extractRecentSessionContext(
 
   const maxTurns = Math.max(1, options.maxTurns ?? 15);
   const maxChars = Math.max(2_000, options.maxChars ?? 24_000);
-  const root = options.sessionStateRoot ?? path.join(os.homedir(), ".copilot", "session-state");
+  const root = options.sessionStateRoot ?? resolveCopilotSessionStateDir();
   const eventsPath = path.join(root, sid, "events.jsonl");
   if (!existsSync(eventsPath)) {
     return "";

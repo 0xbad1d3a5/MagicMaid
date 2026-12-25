@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { modelTitle } from "./model-names.js";
+import { companyOf, modelTitle } from "./model-names.js";
 import type { DiscordApplicationEmoji } from "../discord/rest-client.js";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
 import { resolveAssetsPath } from "../core/paths.js";
 
-export interface ModelEmojiDiscordClient {
+export interface AppEmojiClient {
   listApplicationEmojis?: (applicationId: string) => Promise<DiscordApplicationEmoji[]>;
   createApplicationEmoji?: (
     applicationId: string,
@@ -16,53 +16,11 @@ export interface ModelEmojiDiscordClient {
   deleteApplicationEmoji?: (applicationId: string, emojiId: string) => Promise<void>;
 }
 
-export const MODEL_EMOJI_KEYS = [
-  "co_gemini",
-  "co_claude",
-  "co_openai",
-  "co_grok",
-  "co_mai",
-  "co_unknown",
-  "eff_none",
-  "eff_minimal",
-  "eff_low",
-  "eff_medium",
-  "eff_high",
-  "eff_xhigh",
-  "eff_max",
-  "eff_unknown",
-  "ctx_default",
-  "ctx_long",
-  "ctx_ultra",
-  "ctx_unknown",
-] as const;
-
-export type ModelEmojiKey = (typeof MODEL_EMOJI_KEYS)[number];
-
-export function resolveModelEmojiDir(): string {
+export function resolveEmojiDir(): string {
   return resolveAssetsPath("emojis");
 }
 
-export function detectCompanyEmojiKey(model: string | null | undefined): ModelEmojiKey {
-  const m = (model ?? "").trim().toLowerCase();
-  if (!m) return "co_unknown";
-  if (m.startsWith("gemini") || m.includes("gemini-")) return "co_gemini";
-  if (m.startsWith("claude") || m.includes("claude-")) return "co_claude";
-  if (
-    m.startsWith("gpt") ||
-    m.startsWith("o1") ||
-    m.startsWith("o3") ||
-    m.startsWith("o4") ||
-    m.startsWith("codex")
-  ) {
-    return "co_openai";
-  }
-  if (m.startsWith("grok")) return "co_grok";
-  if (m.startsWith("mai")) return "co_mai";
-  return "co_unknown";
-}
-
-export function detectEffortEmojiKey(effort: string | null | undefined): ModelEmojiKey {
+function effortIcon(effort: string | null | undefined): string {
   const e = (effort ?? "").trim().toLowerCase();
   if (e === "none") return "eff_none";
   if (e === "minimal") return "eff_minimal";
@@ -74,7 +32,7 @@ export function detectEffortEmojiKey(effort: string | null | undefined): ModelEm
   return "eff_unknown";
 }
 
-export function detectContextEmojiKey(contextTier: string | null | undefined): ModelEmojiKey {
+function contextIcon(contextTier: string | null | undefined): string {
   const c = (contextTier ?? "").trim().toLowerCase();
   if (!c || c === "default") return "ctx_default";
   if (c === "long_context" || c === "long") return "ctx_long";
@@ -89,9 +47,9 @@ export function formatModelBadge(options: {
   emojiMap: ReadonlyMap<string, string>;
 }): string {
   const shortName = modelTitle(options.model);
-  const coKey = detectCompanyEmojiKey(options.model);
-  const effKey = detectEffortEmojiKey(options.reasoningEffort);
-  const ctxKey = detectContextEmojiKey(options.contextTier);
+  const coKey = companyOf(options.model).icon;
+  const effKey = effortIcon(options.reasoningEffort);
+  const ctxKey = contextIcon(options.contextTier);
 
   const co = options.emojiMap.get(coKey) ?? options.emojiMap.get("co_unknown");
   const eff = options.emojiMap.get(effKey) ?? options.emojiMap.get("eff_unknown");
@@ -108,8 +66,9 @@ export function formatModelBadge(options: {
   return `\`${parts.join(" · ")}\``;
 }
 
-export async function syncModelApplicationEmojis(options: {
-  client: ModelEmojiDiscordClient;
+/** Uploads the pictures in assets/emojis as Teto's own emojis, if they're new or changed. Returns all by name. */
+export async function syncAppEmojis(options: {
+  client: AppEmojiClient;
   applicationId: string;
   emojiDir?: string;
   hashFilePath?: string;
@@ -121,7 +80,7 @@ export async function syncModelApplicationEmojis(options: {
     return result;
   }
 
-  const emojiDir = options.emojiDir ?? resolveModelEmojiDir();
+  const emojiDir = options.emojiDir ?? resolveEmojiDir();
   if (!existsSync(emojiDir)) {
     return result;
   }

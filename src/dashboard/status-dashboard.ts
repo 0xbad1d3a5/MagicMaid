@@ -24,7 +24,7 @@ import {
 import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
-import { formatModelBadge, syncModelApplicationEmojis } from "../models/model-badges.js";
+import { formatModelBadge, syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
 import { RefreshWindow, type Reading } from "./refresh-window.js";
 
@@ -353,7 +353,7 @@ export class StatusDashboard {
 
   private bannerMessageIds: string[] = [];
   private statusMessageId: string | null = null;
-  private modelEmojiMap = new Map<string, string>();
+  private emojis = new Map<string, string>();
   private postingOwnMessages = false;
   private cachedQuota: GitHubCopilotQuota | null = null;
   private cachedQuotaAtMs = 0;
@@ -551,7 +551,7 @@ export class StatusDashboard {
     this.started = true;
     this.loopDelay.enable();
 
-    await this.syncModelEmojis();
+    await this.syncEmojis();
     await this.lockdownChannel();
     await this.sweepAndEnsureMessage();
     await this.refresh(true);
@@ -576,17 +576,17 @@ export class StatusDashboard {
   }
 
   get modelDisplay(): ModelDisplay {
-    return { icons: this.modelEmojiMap, categories: this.modelCategories };
+    return { icons: this.emojis, categories: this.modelCategories };
   }
 
-  async syncModelEmojis(): Promise<void> {
+  async syncEmojis(): Promise<void> {
     const appId = this.providers.getGatewayStatus().bot_user?.id ?? null;
     if (!appId) return;
     const hashFilePath = this.stateFilePath
       ? path.join(path.dirname(this.stateFilePath), "model-emoji-hashes.json")
       : undefined;
     try {
-      this.modelEmojiMap = await syncModelApplicationEmojis({
+      this.emojis = await syncAppEmojis({
         client: this.client,
         applicationId: appId,
         emojiDir: this.emojiDir,
@@ -595,7 +595,7 @@ export class StatusDashboard {
       });
     } catch (err) {
       this.log(
-        `Failed to sync model application emojis: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to sync application emojis: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -938,7 +938,7 @@ export class StatusDashboard {
     }
 
     const userThreadBlocks: string[] = [];
-    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, this.modelEmojiMap)]));
+    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, this.emojis)]));
     const listedModels = new Set((bridge.available_models ?? []).map((m) => m.toLowerCase()));
     const missingMark = (model: string | null | undefined) =>
       model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";
@@ -948,7 +948,7 @@ export class StatusDashboard {
         model: u.model,
         reasoningEffort: u.reasoning_effort,
         contextTier: u.context_tier,
-        emojiMap: this.modelEmojiMap,
+        emojiMap: this.emojis,
       });
       const userUsage = byUserMonth[u.user_id];
       const usageSuffix =
@@ -978,7 +978,7 @@ export class StatusDashboard {
               model: tModel,
               reasoningEffort: tEffort,
               contextTier: tContext,
-              emojiMap: this.modelEmojiMap,
+              emojiMap: this.emojis,
             })}${missingMark(tModel)}`
           : "";
         const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;

@@ -1005,9 +1005,7 @@ export class CopilotBridge {
 
   /** What Copilot has access to when it works for this person in this channel or thread. */
   roleIn(userId: string, channelId: string): UserRole | null {
-    const thread = this.threads.sessions.get(channelId) ?? null;
-    const person = this.chats.people.get(userId);
-    return person ? this.chats.accessOf({ person, thread }).role : null;
+    return this.chats.roleIn(userId, channelId);
   }
 
   /** Token the chat's `teto` and `sandbox` MCP servers identify themselves with. */

@@ -14,7 +14,7 @@ import { DiscordApiError, type DiscordEmbed } from "../dist/discord/rest-client.
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import {
   formatModelBadge,
-  syncModelApplicationEmojis,
+  syncAppEmojis,
 } from "../dist/models/model-badges.js";
 import {
   computeLockdownOverwrites,
@@ -1017,7 +1017,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
 
   it("formats compact (Company)(Effort)(Context) model badges with placeholders for unknown models and syncs application emojis", async () => {
     const uploaded: string[] = [];
-    const emojiMap = await syncModelApplicationEmojis({
+    const emojiMap = await syncAppEmojis({
       applicationId: BOT_ID,
       client: {
         listApplicationEmojis: async () => [{ id: "1001", name: "co_gemini" }],

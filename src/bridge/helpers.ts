@@ -57,6 +57,12 @@ export function decodeSnowflakeTimestampMs(id: string): number | null {
   }
 }
 
+/** For jobs that go on after the chat that waited for them moved on. */
+export function stoppedWaitingNote(jobIds: readonly string[], emoji = "⏳"): string {
+  const jobs = `${jobIds.length} background job${jobIds.length === 1 ? "" : "s"}`;
+  return `-# ${emoji} Stopped waiting for ${jobs} (${jobIds.map((id) => `\`${id}\``).join(", ")}). Still running, \`!jobs stop <id>\` ends one.`;
+}
+
 export const MAX_NUKE_CARRY_OVER_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB per attachment
 export const DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes
 export const DEFAULT_THREAD_BANNER_OPENING_WAIT_MS = 2_000;

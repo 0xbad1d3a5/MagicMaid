@@ -9,7 +9,7 @@ import {
   isModelUnavailableReplyText,
 } from "./model-health.js";
 import type { PersistedThreadSession } from "../bridge/store.js";
-import { resolveModelFromCatalog, shortModelNames } from "./model-names.js";
+import { groupByCompany, resolveModelFromCatalog, shortModelNames } from "./model-names.js";
 import { closestOption, type ModelOptions, type ModelOptionsStore } from "./model-options.js";
 import {
   parseContextTier,
@@ -64,15 +64,6 @@ function sortByCapability(models: readonly string[], categories: ReadonlyMap<str
   );
 }
 
-const PROVIDER_ICONS: Record<string, string> = {
-  Gemini: "co_gemini",
-  Claude: "co_claude",
-  OpenAI: "co_openai",
-  Microsoft: "co_mai",
-  xAI: "co_grok",
-  Other: "co_unknown",
-};
-
 /** What can follow the model name in `!model`. */
 export function formatModelOptions(
   efforts: readonly string[],
@@ -100,33 +91,11 @@ export function formatAvailableModelsList(
   if (shortNames.size === 0) return [];
 
   const activeLower = (activeModel ?? "").trim().toLowerCase();
-  const buckets = new Map<string, string[]>([
-    ["Gemini", []],
-    ["Claude", []],
-    ["OpenAI", []],
-    ["Microsoft", []],
-    ["xAI", []],
-    ["Other", []],
-  ]);
-
-  for (const m of sortByCapability([...shortNames.keys()], display.categories)) {
-    const ml = m.toLowerCase();
-    let group = "Other";
-    if (ml.startsWith("gemini")) group = "Gemini";
-    else if (ml.startsWith("claude")) group = "Claude";
-    else if (ml.startsWith("gpt") || ml.startsWith("o1") || ml.startsWith("o3") || ml.startsWith("o4") || ml.startsWith("codex")) {
-      group = "OpenAI";
-    } else if (ml.startsWith("mai")) group = "Microsoft";
-    else if (ml.startsWith("grok")) group = "xAI";
-    const formatted = ml === activeLower ? `**\`${shortNames.get(m)}\`**` : `\`${shortNames.get(m)}\``;
-    buckets.get(group)!.push(formatted);
-  }
-
   const lines: string[] = [`**Available Models (${shortNames.size})**`];
-  for (const [group, items] of buckets.entries()) {
-    if (items.length === 0) continue;
-    const icon = display.icons?.get(PROVIDER_ICONS[group]);
-    lines.push(`- ${icon ? `${icon} ` : ""}**${group}:** ${items.join(" · ")}`);
+  for (const { company, models } of groupByCompany(sortByCapability([...shortNames.keys()], display.categories))) {
+    const icon = display.icons?.get(company.icon);
+    const names = models.map((m) => (m.toLowerCase() === activeLower ? `**\`${shortNames.get(m)}\`**` : `\`${shortNames.get(m)}\``));
+    lines.push(`- ${icon ? `${icon} ` : ""}**${company.name}:** ${names.join(" · ")}`);
   }
   return lines;
 }

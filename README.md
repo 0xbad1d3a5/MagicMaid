@@ -293,7 +293,7 @@ This governs what people can ask Teto to do. What Copilot can touch is limited s
 - **No way up.** A chat can't see or change a schedule that runs with more access than the chat has. Background jobs only belong to the chat that started them.
 - **Voice.** You can send tasks to a sandbox thread by voice. Teto speaks its answer, but a "yes" to it isn't turned into a task. If the thread you name can't be found, nothing is passed on.
 - **Your commands stay yours.** What you type, such as `!restart`, goes by your own role. Only Copilot is limited.
-- **Network.** Containers have none by default. `COPILOT_BRIDGE_SANDBOX_USER_NETWORKS` picks a Docker network per person. For internet access, create one that blocks private address ranges, because a plain Docker network can also reach the LAN.
+- **Network.** Containers have none by default. `COPILOT_BRIDGE_SANDBOX_USER_NETWORKS` picks a Docker network per person. For internet access without the LAN, VPN or host, create one with `scripts/sandbox-network.sh`; a plain Docker network could reach them too. It has to run after every start of the Docker daemon, for example as an `ExecStartPost`, because firewall rules don't survive a reboot.
 
 **What it can't protect against:** if you ask an unsandboxed chat to use something the sandbox made, it's back on the host with full access.
 

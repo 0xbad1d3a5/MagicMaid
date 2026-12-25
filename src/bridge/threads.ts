@@ -31,6 +31,19 @@ export interface ThreadControllerDeps {
   log(message: string): void;
 }
 
+export interface NewThread {
+  threadId: string;
+  guildId: string;
+  parentId: string;
+  ownerId: string;
+  name?: string;
+  type?: number;
+  autoArchiveDuration?: number | null;
+  archived?: boolean;
+  /** Can't be changed later. */
+  sandboxed?: boolean;
+}
+
 /** Knows every thread and keeps it in step with Discord. The conversation in it is a `Chat`. */
 export class ThreadController {
   private readonly deps: ThreadControllerDeps;
@@ -298,30 +311,16 @@ export class ThreadController {
       return;
     }
 
-    const owner = this.deps.chats().people.get(thread.ownerId);
-    const nowIso = new Date().toISOString();
-    const entry: PersistedThreadSession = {
-      thread_id: thread.id,
-      guild_id: thread.guildId,
-      parent_channel_id: thread.parentId,
-      owner_user_id: thread.ownerId,
-      session_id: null,
-      name: thread.name || "(unnamed thread)",
-      type: thread.type === 12 ? 12 : 11,
-      ...(thread.autoArchiveDuration ? { auto_archive_duration: thread.autoArchiveDuration } : {}),
+    const entry = this.register({
+      threadId: thread.id,
+      guildId: thread.guildId,
+      parentId: thread.parentId,
+      ownerId: thread.ownerId,
+      name: thread.name,
+      type: thread.type,
+      autoArchiveDuration: thread.autoArchiveDuration,
       archived: thread.archived,
-      ...(owner
-        ? {
-            model: owner.settings.model,
-            reasoning_effort: owner.settings.reasoningEffort,
-            context_tier: owner.settings.contextTier,
-          }
-        : {}),
-      created_at: nowIso,
-      last_used_at: nowIso,
-    };
-    this.sessions.set(thread.id, entry);
-    this.persistSessions();
+    });
     this.deps.log(
       `[user:${thread.ownerId}] Registered Copilot thread session for "${entry.name}" (${thread.id}, parent=${thread.parentId})`,
     );
@@ -657,30 +656,32 @@ export class ThreadController {
       return existing;
     }
 
-    const owner = this.deps.chats().people.get(ownerUserId);
-    const nowIso = new Date().toISOString();
-    const created: PersistedThreadSession = {
-      thread_id: threadId,
-      guild_id: guildId,
-      parent_channel_id: parentChannelId,
-      owner_user_id: ownerUserId,
+    return this.register({ threadId, guildId, parentId: parentChannelId, ownerId: ownerUserId, ...meta });
+  }
+
+  /** Remembers a new thread. It starts with its owner's current model settings. */
+  register(thread: NewThread): PersistedThreadSession {
+    const settings = this.deps.chats().people.get(thread.ownerId)?.settings;
+    const now = new Date().toISOString();
+    const entry: PersistedThreadSession = {
+      thread_id: thread.threadId,
+      guild_id: thread.guildId,
+      parent_channel_id: thread.parentId,
+      owner_user_id: thread.ownerId,
       session_id: null,
-      name: meta.name?.trim() || "(unnamed thread)",
-      type: meta.type === 12 ? 12 : 11,
-      ...(meta.autoArchiveDuration ? { auto_archive_duration: meta.autoArchiveDuration } : {}),
-      archived: Boolean(meta.archived),
-      ...(owner
-        ? {
-            model: owner.settings.model,
-            reasoning_effort: owner.settings.reasoningEffort,
-            context_tier: owner.settings.contextTier,
-          }
+      name: thread.name?.trim() || "(unnamed thread)",
+      type: thread.type === 12 ? 12 : 11,
+      ...(thread.autoArchiveDuration ? { auto_archive_duration: thread.autoArchiveDuration } : {}),
+      archived: Boolean(thread.archived),
+      ...(thread.sandboxed ? { sandboxed: true } : {}),
+      ...(settings
+        ? { model: settings.model, reasoning_effort: settings.reasoningEffort, context_tier: settings.contextTier }
         : {}),
-      created_at: nowIso,
-      last_used_at: nowIso,
+      created_at: now,
+      last_used_at: now,
     };
-    this.sessions.set(threadId, created);
+    this.sessions.set(entry.thread_id, entry);
     this.persistSessions();
-    return created;
+    return entry;
   }
 }

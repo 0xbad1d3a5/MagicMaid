@@ -74,12 +74,18 @@ export class Chats {
     return thread?.sandboxed ? this.sandboxAccess(person.userId) : this.deps.accessFor(person.role, person.userId);
   }
 
+  /** The access Copilot has when it works for someone in a channel or thread. Null for people who can't use Teto. */
+  roleIn(userId: string, channelId: string | null): UserRole | null {
+    const person = this.people.get(userId);
+    const thread = (channelId && this.deps.threads.get(channelId)) || null;
+    return person ? this.accessOf({ person, thread }).role : null;
+  }
+
   /** Whoever a chat's Copilot acts as: its owner, but never with more access than the chat has. Null if it's gone. */
   copilotActor(key: string, ownerUserId: string): Actor | null {
     if (!this.belongsTo(key, ownerUserId)) return null;
-    const { person } = this.main(ownerUserId);
-    const thread = key.startsWith("thread:") ? this.deps.threads.get(key.slice("thread:".length))! : null;
-    return { userId: ownerUserId, role: this.accessOf({ person, thread }).role };
+    const role = this.roleIn(ownerUserId, key.startsWith("thread:") ? key.slice("thread:".length) : null);
+    return role && { userId: ownerUserId, role };
   }
 
   /** Opens a thread's chat. It always runs as the thread's owner. */
