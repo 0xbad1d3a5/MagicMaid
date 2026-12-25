@@ -169,6 +169,15 @@ export class Chats {
     });
   }
 
+  /** This message is being answered, or will be. */
+  has(messageId: string): boolean {
+    return this.all().some(
+      (chat) =>
+        chat.activeTurn?.question?.messageId === messageId ||
+        chat.pending().some((item) => "event" in item && item.event.id === messageId),
+    );
+  }
+
   private saveQueued(): void {
     const queued = this.all().map((chat) => ({ laneKey: chat.key, items: chat.pending() }));
     this.deps.store.saveQueuedMessages([...this.held, ...queued.filter(({ items }) => items.length > 0)]);

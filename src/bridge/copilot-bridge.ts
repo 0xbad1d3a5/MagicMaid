@@ -449,7 +449,6 @@ export class CopilotBridge {
       voice: this.voice,
       opening: this.opening,
       outbox: this.outbox,
-      status: this.status,
       redact,
       isAccepting,
       isStopped,
@@ -773,10 +772,8 @@ export class CopilotBridge {
   /** Posts what the previous process still owed, and says which replies were cut off. */
   async postUnfinishedAnswers(): Promise<void> {
     if (!this.config.enabled || this.stopped) return;
-    const isQueued = (id: string) =>
-      this.chats.all().some((chat) => chat.pending().some((item) => "event" in item && item.event.id === id));
     // Without the manager's list, running replies would look like interrupted ones.
-    const isHandled = this.reattacher.synced ? (id: string) => isQueued(id) || Boolean(this.jobs?.isOngoing(id)) : null;
+    const isHandled = this.reattacher.synced ? (id: string) => this.chats.has(id) || Boolean(this.jobs?.isOngoing(id)) : null;
     this.status.start();
     await this.outbox.owed.resume(isHandled);
   }

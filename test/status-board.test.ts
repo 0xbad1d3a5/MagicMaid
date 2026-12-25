@@ -273,6 +273,23 @@ describe("The status message in a channel", () => {
     }
   });
 
+  it("isn't restarted by a bare mention after a message that already had one", async () => {
+    const t = await open();
+    try {
+      t.say(YOU, "task A");
+      await until(() => t.asked.length === 1, "the reply to start");
+      const bare = t.say(YOU, "");
+      await until(() => t.messages.some((m) => m.replyTo === bare), "an answer");
+      assert.equal(t.messages.find((m) => m.replyTo === bare)!.content, "I already have your message above.");
+      t.waiting.get("task A")!("done A");
+      await t.bridge.waitForIdle();
+      assert.ok(t.inChannel().includes("done A"));
+      assert.equal(t.asked.length, 1);
+    } finally {
+      await t.close();
+    }
+  });
+
   it("doesn't get between your messages and a bare mention", async () => {
     const t = await open();
     try {
@@ -283,6 +300,16 @@ describe("The status message in a channel", () => {
       t.say(YOU, "");
       await until(() => t.asked.length === 2, "the bare mention");
       assert.deepEqual(t.asked, ["task A", "task B"]);
+
+      await until(() => t.isLast() && t.status().length === 1, "the status message to be at the bottom");
+      const status = t.status()[0];
+      t.state.confirmationLost = true;
+      t.say(YOU, "and task C", false);
+      await until(() => t.isLast() && t.status().at(-1) !== status, "it to move, without Discord having confirmed that");
+      t.say(YOU, "");
+      await until(() => t.asked.length === 3, "the bare mention");
+      t.state.confirmationLost = false;
+      assert.equal(t.asked[2], "task C");
     } finally {
       await t.close();
     }

@@ -4,7 +4,7 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import { isThreadChannelType, type MessageSummary } from "../discord/rest-client.js";
 import { collectPrecedingUserMessages, onlyMentions, quoteOf, stripBotMention } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
-import type { StatusBoard } from "../replies/status-board.js";
+import { isStatusText } from "../replies/status-board.js";
 import type { VoiceCoordinator } from "../voice/voice-coordinator.js";
 import type { Person } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
@@ -28,7 +28,6 @@ export interface MessageRouterDeps {
   readonly voice: VoiceCoordinator;
   readonly opening: ThreadOpening;
   readonly outbox: Outbox;
-  readonly status: Pick<StatusBoard, "isStatusMessage">;
   redact(text: string): string;
   isAccepting(): boolean;
   isStopped(): boolean;
@@ -271,7 +270,7 @@ export class MessageRouter {
       while (!this.deps.isStopped()) {
         const page = await this.deps.client.getMessages!(event.channel_id, { before, limit: 100 });
         // Teto's status message can be between them.
-        history.push(...page.messages.filter((m) => !this.deps.status.isStatusMessage(event.channel_id, m.id)));
+        history.push(...page.messages.filter((m) => !(m.author.bot && isStatusText(m.content, this.deps.config))));
         collected = collectPrecedingUserMessages(history, anchor, botUserId, botRoleIds);
         if (collected.complete || page.messages.length < 100) break;
         before = page.messages[page.messages.length - 1].id;
@@ -294,6 +293,9 @@ export class MessageRouter {
           ),
         };
         this.deps.log(`[user:${person.userId}] Bare mention picked up ${picked.length} preceding message(s)`);
+      } else if (history[0]?.author.id === person.userId && this.deps.chats.has(history[0].id)) {
+        await this.deps.outbox.send(event.channel_id, "I already have your message above.", event.id);
+        return;
       }
     } catch (err) {
       return this.reportMessageLookupFailure(event, err);

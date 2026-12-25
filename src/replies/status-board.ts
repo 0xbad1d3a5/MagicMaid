@@ -48,6 +48,10 @@ interface Channel {
   failing: boolean;
 }
 
+/** Recognized by its text, because Discord can show a status message before it confirms its ID. */
+export const isStatusText = (text: string, config: { progressEmoji?: string; progressIntroEmoji?: string }) =>
+  [DEFAULT_EMOJI, config.progressEmoji, config.progressIntroEmoji].some((emoji) => emoji && text.trimStart().startsWith(emoji));
+
 const isNewer = (id: string, than: string) => id.length - than.length || id.localeCompare(than);
 
 /**
@@ -129,10 +133,6 @@ export class StatusBoard {
       channel.moveTimer = null;
       this.update(channelId);
     }, this.deps.moveDelayMs ?? MOVE_DELAY_MS).unref();
-  }
-
-  isStatusMessage(channelId: string, messageId: string): boolean {
-    return this.known.get(channelId)?.messages.includes(messageId) ?? false;
   }
 
   /** Waits for changes that are being made. */

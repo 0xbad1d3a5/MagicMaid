@@ -4,6 +4,7 @@ import type { CopilotBridgeConfig } from "../core/config.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import { isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import { DiscordTextMarker } from "../replies/discord-text.js";
+import { isStatusText } from "../replies/status-board.js";
 
 export const NUKE_SUMMARY_HEADER = "-# ✦ Maid's Report";
 const NUKE_CARRY_OVER_HEADER = "-# 📌 Carried Over";
@@ -327,10 +328,7 @@ export class NukeReport {
         trimmed.startsWith("💥 Thread cleared") ||
         trimmed.startsWith("-# ✦ Thread carried over after `!nuke`") ||
         /^(?:(?:⚲|📍|📌)\s*)?🧵 Carried over after `!nuke`/u.test(trimmed) ||
-        trimmed.startsWith("⏳") ||
-        (this.deps.config.progressEmoji && trimmed.startsWith(this.deps.config.progressEmoji)) ||
-        (this.deps.config.progressIntroEmoji &&
-          trimmed.startsWith(this.deps.config.progressIntroEmoji)) ||
+        isStatusText(trimmed, this.deps.config) ||
         trimmed.startsWith(NUKE_KEEP_ACK_PREFIX) ||
         NUKE_ACK_LINES.includes(trimmed)
       ) {
