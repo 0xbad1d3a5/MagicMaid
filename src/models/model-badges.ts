@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { shortenModelName } from "./model-controller.js";
+import { modelTitle } from "./model-names.js";
 import type { DiscordApplicationEmoji } from "../discord/rest-client.js";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
 import { resolveAssetsPath } from "../core/paths.js";
@@ -88,7 +88,7 @@ export function formatModelBadge(options: {
   contextTier?: string | null;
   emojiMap: ReadonlyMap<string, string>;
 }): string {
-  const shortName = shortenModelName(options.model);
+  const shortName = modelTitle(options.model);
   const coKey = detectCompanyEmojiKey(options.model);
   const effKey = detectEffortEmojiKey(options.reasoningEffort);
   const ctxKey = detectContextEmojiKey(options.contextTier);

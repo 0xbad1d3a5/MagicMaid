@@ -9,6 +9,7 @@ import {
   isModelUnavailableReplyText,
 } from "./model-health.js";
 import type { PersistedThreadSession } from "../bridge/store.js";
+import { resolveModelFromCatalog, shortModelNames } from "./model-names.js";
 import { closestOption, type ModelOptions, type ModelOptionsStore } from "./model-options.js";
 import {
   parseContextTier,
@@ -21,114 +22,6 @@ import {
 } from "../core/config.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
-
-function titleCaseToken(token: string): string {
-  if (!token) return "";
-  if (/^\d/.test(token)) return token;
-  return token[0].toUpperCase() + token.slice(1);
-}
-
-/**
- * Condenses a full Copilot model ID into a short display name suitable next to the company icon.
- * Examples:
- * - "gemini-4-neon" -> "Neon"
- * - "gemini-3.8-flash" -> "3.8 Flash"
- * - "claude-opus-5.5" -> "Opus 5.5"
- * - "gpt-6.3-astra" -> "6.3 Astra"
- * - "grok-4.7" -> "4.7"
- * - "mai-code-2-flash" -> "Code 2 Flash"
- * - "deepseek-r2" -> "Deepseek R2"
- */
-export function shortenModelName(model: string | null | undefined): string {
-  const raw = (model ?? "").trim();
-  if (!raw) return "Default";
-  const lower = raw.toLowerCase();
-
-  let stripped = lower;
-  if (/^gemini-4-[a-z]/.test(lower)) {
-    // gemini-4-neon -> Neon, gemini-4-argon -> Argon
-    stripped = lower.slice("gemini-4-".length);
-  } else if (lower.startsWith("gemini-")) {
-    stripped = lower.slice("gemini-".length);
-  } else if (lower.startsWith("claude-")) {
-    stripped = lower.slice("claude-".length);
-  } else if (lower.startsWith("gpt-")) {
-    stripped = lower.slice("gpt-".length);
-  } else if (lower.startsWith("grok-")) {
-    stripped = lower.slice("grok-".length);
-  } else if (lower.startsWith("mai-")) {
-    stripped = lower.slice("mai-".length);
-  }
-
-  return stripped
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map(titleCaseToken)
-    .join(" ");
-}
-
-export type ResolveModelResult =
-  | { status: "matched"; model: string }
-  | { status: "unvalidated"; model: string }
-  | { status: "ambiguous"; candidates: string[] }
-  | { status: "not_found"; available: string[] };
-
-function normalizeModelToken(s: string): string {
-  return s.trim().toLowerCase().replace(/[\s_]+/g, "-");
-}
-
-/**
- * Validates a requested model name against ACP's live available model catalog,
- * supporting exact IDs as well as unambiguous short names (e.g. "neon" -> "gemini-4-neon",
- * "opus" -> "claude-opus-5.5"). Rejects unknown or ambiguous inputs.
- */
-export function resolveModelFromCatalog(
-  input: string,
-  catalog: readonly string[],
-): ResolveModelResult {
-  const raw = input.trim();
-  if (!raw) {
-    return catalog.length > 0
-      ? { status: "not_found", available: [...catalog] }
-      : { status: "unvalidated", model: raw };
-  }
-  if (catalog.length === 0) {
-    return { status: "unvalidated", model: raw };
-  }
-
-  const norm = normalizeModelToken(raw);
-
-  // 1. Exact case-insensitive match
-  const exact = catalog.find((m) => normalizeModelToken(m) === norm);
-  if (exact) {
-    return { status: "matched", model: exact };
-  }
-
-  // 2. Exact match against shortened display name (e.g. "neon" -> "gemini-4-neon", "opus-5.5" -> "claude-opus-5.5")
-  const shortMatches = catalog.filter((m) => normalizeModelToken(shortenModelName(m)) === norm);
-  if (shortMatches.length === 1) {
-    return { status: "matched", model: shortMatches[0] };
-  }
-  if (shortMatches.length > 1) {
-    return { status: "ambiguous", candidates: shortMatches };
-  }
-
-  // 3. Unambiguous suffix or whole-token match (e.g. "opus" -> "claude-opus-5.5", "6.3-astra" -> "gpt-6.3-astra")
-  const tokenMatches = catalog.filter((m) => {
-    const ml = normalizeModelToken(m);
-    if (ml.endsWith(`-${norm}`)) return true;
-    const parts = ml.split("-");
-    return parts.includes(norm);
-  });
-  if (tokenMatches.length === 1) {
-    return { status: "matched", model: tokenMatches[0] };
-  }
-  if (tokenMatches.length > 1) {
-    return { status: "ambiguous", candidates: tokenMatches };
-  }
-
-  return { status: "not_found", available: [...catalog] };
-}
 
 export interface ModelControllerDeps {
   readonly config: CopilotBridgeConfig;
@@ -189,7 +82,7 @@ export function formatModelOptions(
   const list = (values: readonly string[], iconName: (value: string) => string) =>
     values.map((v) => `${icons?.get(iconName(v)) ?? ""}\`${v}\``).join(" · ");
   return [
-    "**Options:** `!model <name> [reasoning] [context]`",
+    "**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)",
     ...(efforts.length > 0 ? [`- **Reasoning:** ${list(efforts, (v) => `eff_${v}`)}`] : []),
     ...(contextTiers.length > 0 ? [`- **Context:** ${list(contextTiers, (v) => `ctx_${v.replace("_context", "")}`)}`] : []),
   ];
@@ -203,19 +96,8 @@ export function formatAvailableModelsList(
   activeModel?: string | null,
   display: ModelDisplay = {},
 ): string[] {
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of catalog) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(trimmed);
-  }
-  if (unique.length === 0) {
-    return [];
-  }
+  const shortNames = shortModelNames(catalog);
+  if (shortNames.size === 0) return [];
 
   const activeLower = (activeModel ?? "").trim().toLowerCase();
   const buckets = new Map<string, string[]>([
@@ -227,7 +109,7 @@ export function formatAvailableModelsList(
     ["Other", []],
   ]);
 
-  for (const m of sortByCapability(unique, display.categories)) {
+  for (const m of sortByCapability([...shortNames.keys()], display.categories)) {
     const ml = m.toLowerCase();
     let group = "Other";
     if (ml.startsWith("gemini")) group = "Gemini";
@@ -236,11 +118,11 @@ export function formatAvailableModelsList(
       group = "OpenAI";
     } else if (ml.startsWith("mai")) group = "Microsoft";
     else if (ml.startsWith("grok")) group = "xAI";
-    const formatted = ml === activeLower ? `**\`${m}\`**` : `\`${m}\``;
+    const formatted = ml === activeLower ? `**\`${shortNames.get(m)}\`**` : `\`${shortNames.get(m)}\``;
     buckets.get(group)!.push(formatted);
   }
 
-  const lines: string[] = [`**Available Models (${unique.length})**`];
+  const lines: string[] = [`**Available Models (${shortNames.size})**`];
   for (const [group, items] of buckets.entries()) {
     if (items.length === 0) continue;
     const icon = display.icons?.get(PROVIDER_ICONS[group]);
@@ -411,6 +293,8 @@ export class ModelController {
       return;
     }
 
+    // "opus 5.6" and "5.6 opus" are one name.
+    if (args.length > 1 && (/^\d/.test(args[0]) || /^\d/.test(args[1]))) args.splice(0, 2, `${args[0]}-${args[1]}`);
     if (args.length > 3) {
       reply(
         `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\`.`,
@@ -420,18 +304,17 @@ export class ModelController {
 
     const rawModelInput = args[0].trim();
     const resolved = resolveModelFromCatalog(rawModelInput, catalog);
+    const shortNames = shortModelNames(catalog);
+    const listed = (models: readonly string[]) => models.map((m) => `\`${shortNames.get(m) ?? m}\``).join(", ");
     if (resolved.status === "ambiguous") {
       reply(
-        `❌ Model \`${rawModelInput}\` is ambiguous. Did you mean one of: ${resolved.candidates
-          .map((m) => `\`${m}\``)
-          .join(", ")}?`,
+        `❌ Model \`${rawModelInput}\` is ambiguous. Did you mean one of: ${listed(resolved.candidates)}?`,
       );
       return;
     }
     if (resolved.status === "not_found") {
-      const list = resolved.available.map((m) => `\`${m}\``).join(", ");
       reply(
-        `❌ Unknown model \`${rawModelInput}\` (not in Copilot's available model catalog).\nAvailable models: ${list}`,
+        `❌ Unknown model \`${rawModelInput}\` (not in Copilot's available model catalog).\nAvailable models: ${listed(resolved.available)}`,
       );
       return;
     }

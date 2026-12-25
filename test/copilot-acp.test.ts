@@ -748,7 +748,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         // 3. Live !model updates config options on the SAME warm ACP process
         bridge.handleEvent(
-          makeEvent("710000000000000003", `<@${BOT_ID}> !model claude-opus-5.5 xhigh long_context`),
+          makeEvent("710000000000000003", `<@${BOT_ID}> !model opus 5.5 xhigh long_context`),
           BOT_ID,
         );
         await bridge.waitForIdle();
@@ -767,10 +767,10 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         }));
         bridge.handleEvent(makeEvent("710000000000000007", `<@${BOT_ID}> !model`), BOT_ID);
         const picker = sent[sent.length - 1].content;
-        assert.match(picker, /- <:co_claude:1> \*\*Claude:\*\* \*\*`claude-opus-5\.5`\*\* · `claude-sonnet-5\.5`/);
+        assert.match(picker, /- <:co_claude:1> \*\*Claude:\*\* \*\*`opus-5\.5`\*\* · `sonnet-5\.5`/);
         assert.match(
           picker,
-          /\*\*Options:\*\* `!model <name> \[reasoning\] \[context\]`\n- \*\*Reasoning:\*\* <:eff_low:1>`low` · `medium` · `high` · `xhigh`\n- \*\*Context:\*\* `default` · <:ctx_long:1>`long_context`\n/,
+          /\*\*Options:\*\* `!model <name>\[-version\] \[reasoning\] \[context\]` \(newest without a version\)\n- \*\*Reasoning:\*\* <:eff_low:1>`low` · `medium` · `high` · `xhigh`\n- \*\*Context:\*\* `default` · <:ctx_long:1>`long_context`\n/,
         );
 
         // 4. Live !reset opens a brand-new session on the SAME warm PID & re-applies active model/effort/context

@@ -3,11 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import {
-  formatAvailableModelsList,
-  resolveModelFromCatalog,
-  shortenModelName,
-} from "../dist/models/model-controller.js";
+import { formatAvailableModelsList } from "../dist/models/model-controller.js";
 import {
   CopilotUsageWorker,
   computeMonthlyProjection,
@@ -446,7 +442,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(embeds[2].title, "Available Models (4)");
       assert.equal(
         embeds[2].description,
-        "**Model picker (2)**\n- **Claude:** `claude-opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name> [reasoning] [context]`\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+        "**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
       const quotaCard = embeds[3];
       assert.equal(quotaCard.title, "Usage & Quota");
@@ -1020,13 +1016,6 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
   });
 
   it("formats compact (Company)(Effort)(Context) model badges with placeholders for unknown models and syncs application emojis", async () => {
-    assert.equal(shortenModelName("gemini-4-neon"), "Neon");
-    assert.equal(shortenModelName("claude-opus-5.5"), "Opus 5.5");
-    assert.equal(shortenModelName("gpt-6.3-astra"), "6.3 Astra");
-    assert.equal(shortenModelName("grok-4.7"), "4.7");
-    assert.equal(shortenModelName("mai-code-2-flash"), "Code 2 Flash");
-    assert.equal(shortenModelName("deepseek-r2"), "Deepseek R2");
-
     const uploaded: string[] = [];
     const emojiMap = await syncModelApplicationEmojis({
       applicationId: BOT_ID,
@@ -1057,7 +1046,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     });
     assert.equal(
       neonBadge,
-      `${emojiMap.get("co_gemini")}${emojiMap.get("eff_high")}${emojiMap.get("ctx_long")} **Neon**`,
+      `${emojiMap.get("co_gemini")}${emojiMap.get("eff_high")}${emojiMap.get("ctx_long")} **Neon 4**`,
     );
 
     const unknownBadge = formatModelBadge({
@@ -1071,43 +1060,17 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       `${emojiMap.get("co_unknown")}${emojiMap.get("eff_unknown")}${emojiMap.get("ctx_unknown")} **Deepseek R2**`,
     );
 
-    const catalog = [
-      "gemini-4-neon",
-      "gemini-4-argon",
-      "claude-sonnet-5",
-      "claude-sonnet-5.5",
-      "claude-opus-5.5",
-      "gpt-6.3-astra",
-    ];
-    assert.deepEqual(resolveModelFromCatalog("neon", catalog), {
-      status: "matched",
-      model: "gemini-4-neon",
-    });
-    assert.deepEqual(resolveModelFromCatalog("opus", catalog), {
-      status: "matched",
-      model: "claude-opus-5.5",
-    });
-    assert.deepEqual(resolveModelFromCatalog("6.3-astra", catalog), {
-      status: "matched",
-      model: "gpt-6.3-astra",
-    });
-    assert.deepEqual(resolveModelFromCatalog("sonnet", catalog), {
-      status: "ambiguous",
-      candidates: ["claude-sonnet-5", "claude-sonnet-5.5"],
-    });
-    assert.equal(resolveModelFromCatalog("nonexistent-model", catalog).status, "not_found");
-
     const grouped = formatAvailableModelsList(
       ["auto", "auto", "gemini-4-neon", "claude-opus-5.5", "gpt-6.3-astra"],
       "gemini-4-neon",
     );
     assert.equal(grouped[0], "**Available Models (4)**");
-    assert.ok(grouped.some((l) => l.includes("**Gemini:**") && l.includes("**`gemini-4-neon`**")));
-    assert.ok(grouped.some((l) => l.includes("**Claude:**") && l.includes("`claude-opus-5.5`")));
-    assert.ok(grouped.some((l) => l.includes("**OpenAI:**") && l.includes("`gpt-6.3-astra`")));
+    assert.ok(grouped.some((l) => l.includes("**Gemini:**") && l.includes("**`neon-4`**")));
+    assert.ok(grouped.some((l) => l.includes("**Claude:**") && l.includes("`opus-5.5`")));
+    assert.ok(grouped.some((l) => l.includes("**OpenAI:**") && l.includes("`astra-6.3`")));
     const icons = new Map([["co_openai", "<:co_openai:1>"]]);
     assert.deepEqual(formatAvailableModelsList(["gpt-6.3-astra", "grok-4.7"], null, { icons }).slice(1), [
-      "- <:co_openai:1> **OpenAI:** `gpt-6.3-astra`",
+      "- <:co_openai:1> **OpenAI:** `astra-6.3`",
       "- **xAI:** `grok-4.7`",
     ]);
 
@@ -1115,7 +1078,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     const categories = new Map(ranked.slice(0, -1).map((m) => [m, m.endsWith("luna") ? "lightweight" : m.endsWith("terra") ? "versatile" : "powerful"]));
     assert.equal(
       formatAvailableModelsList(ranked, null, { categories })[1],
-      "- **OpenAI:** `gpt-6.10-astra` · `gpt-6.10-sol` · `gpt-6.9-sol` · `gpt-5.6-sol` · `gpt-5.6-sol-fast` · `gpt-6.1-terra` · `gpt-6-luna` · `gpt-7-new`",
+      "- **OpenAI:** `astra-6.10` · `sol-6.10` · `sol-6.9` · `sol-5.6` · `sol-fast-5.6` · `terra-6.1` · `luna-6` · `new-7`",
       "Copilot's rating first, then newest; unrated models last",
     );
   });
