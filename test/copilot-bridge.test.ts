@@ -664,7 +664,7 @@ describe("CopilotBridge behavior", () => {
       await bridge.waitForIdle();
 
       assert.equal(calls.sent.length, 2);
-      const link = (id: string) => `[↗️](<https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}>)`;
+      const link = (id: string) => `[💬](<https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}>)`;
       assert.equal(calls.sent[0].content, `⏳ <@${ALLOWED_USER}> · Working… ${link("600000000000000060")}`);
       assert.equal(calls.sent[0].silent, true);
       assert.equal(calls.sent[0].repliedUser, false);

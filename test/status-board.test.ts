@@ -251,7 +251,7 @@ describe("The status message in a channel", () => {
       const aside = t.say(YOU, "!ask task C");
       t.say(YOU, "!queue task D");
       await until(() => t.asked.length === 3 && t.status().length === 1 && t.isLast() && t.status()[0].content.includes("queued"), "one status message at the bottom");
-      const link = (id: string) => `[↗️](<https://discord.com/channels/${GUILD}/${CHANNEL}/${id}>)`;
+      const link = (id: string) => `[💬](<https://discord.com/channels/${GUILD}/${CHANNEL}/${id}>)`;
       assert.deepEqual(t.status()[0].content.split("\n"), [
         `⏳ <@${YOU}> · Working… ${link(yours)}`,
         "-# 1 message queued",
