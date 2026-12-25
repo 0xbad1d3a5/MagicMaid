@@ -340,7 +340,7 @@ export function describeProgress(
     body = "Working…";
   }
 
-  const sanitized = redactToken(body, token);
+  const sanitized = redactToken(body, token).replace(/\s+/g, " ");
   const clamped = sanitized.length > 260 ? `${sanitized.slice(0, 259).trimEnd()}…` : sanitized;
   return elapsedSeconds > 0 ? `${clamped} (${formatDuration(elapsedSeconds * 1000)})` : clamped;
 }

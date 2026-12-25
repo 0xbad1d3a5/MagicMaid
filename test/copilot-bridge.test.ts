@@ -724,12 +724,12 @@ describe("CopilotBridge behavior", () => {
       assert.equal(calls3.sent[1].content, "Custom emoji answer");
       assert.equal(
         describeProgress(
-          { latestMessageText: "Checking logs.", activeTool: null, lastCompletedTool: null, sawThought: true },
+          { latestMessageText: "Checking logs.", activeTool: "cd logs\nls", lastCompletedTool: null, sawThought: true },
           1_200,
           undefined,
           introLine,
         ),
-        "Checking logs. (20m)",
+        "Checking logs. — Running cd logs ls (20m)",
       );
       bridgeCustomEmoji.stop();
 
