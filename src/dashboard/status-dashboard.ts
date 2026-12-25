@@ -191,25 +191,30 @@ function formatBytes(bytes: number): string {
   return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
-/** The quoted block under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
+const usageLevel = (used: number) => (used >= 0.9 ? "high" : used >= 0.75 ? "raised" : "normal");
+const LEVEL_DOT = { normal: "🟢", raised: "🟡", high: "🔴" };
+/** ANSI colours. Discord only shows them in `ansi` code blocks, and some apps leave them out. */
+const LEVEL_TEXT = { normal: "\u001b[32m", raised: "\u001b[33m", high: "\u001b[31m" };
+
+/** The lines under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
 function describeSandbox({ data }: SandboxReading["usage"]): { lines: string[]; fullness: number } {
-  if (!data) return { lines: ["> 📦 **Sandbox** · ⚪ unknown"], fullness: 0 };
+  if (!data) return { lines: ["📦 **Sandbox** · ⚪ unknown"], fullness: 0 };
   const u = data.running;
-  if (!u) return { lines: ["> 📦 **Sandbox** · ⚪ not running (starts with the next command)"], fullness: 0 };
+  if (!u) return { lines: ["📦 **Sandbox** · ⚪ not running (starts with the next command)"], fullness: 0 };
   const disk = u.diskBytes / u.diskLimitBytes;
-  const fullness = Math.max(
-    disk,
-    u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
-    u.processLimit ? u.processes / u.processLimit : 0,
-  );
-  const dot = fullness >= 0.9 ? "🔴" : fullness >= 0.75 ? "🟡" : "🟢";
-  const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
-  const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
+  const memory = u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0;
+  const processes = u.processLimit ? u.processes / u.processLimit : 0;
+  const fullness = Math.max(disk, memory, processes);
+  const row = (label: string, used: number, text: string) => `${label.padEnd(11)}${LEVEL_TEXT[usageLevel(used)]}${text}\u001b[0m`;
+  const outOf = (limit: string | number | null) => (limit ? ` / ${limit}` : "");
   return {
     lines: [
-      `> 📦 **Sandbox** · ${dot} started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
-      `> **Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
-      `> **Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
+      `📦 **Sandbox** · ${LEVEL_DOT[usageLevel(fullness)]} started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
+      "```ansi",
+      row("Disk", disk, `${renderUsageBar(disk * 100, 10)} ${Math.round(disk * 100)}%  ${formatBytes(u.diskBytes)}${outOf(formatBytes(u.diskLimitBytes))}`),
+      row("Memory", memory, `${formatBytes(u.memoryBytes)}${outOf(u.memoryLimitBytes && formatBytes(u.memoryLimitBytes))}`),
+      row("Processes", processes, `${u.processes}${outOf(u.processLimit)}`),
+      "```",
     ],
     fullness,
   };

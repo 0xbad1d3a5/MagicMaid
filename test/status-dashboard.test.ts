@@ -643,19 +643,24 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         };
         assert.deepEqual(await card(async () => usage), {
           lines: [
-            "> 📦 **Sandbox** · 🟢 started <t:1768003200:R>",
-            "> **Disk:** `█░░░░░░░░░` **13%** (`530 MB / 4.0 GB`)",
-            "> **Memory:** `40 MB / 2.0 GB` · **Processes:** `54 / 256`",
+            "📦 **Sandbox** · 🟢 started <t:1768003200:R>",
+            "```ansi",
+            "Disk       \u001b[32m█░░░░░░░░░ 13%  530 MB / 4.0 GB\u001b[0m",
+            "Memory     \u001b[32m40 MB / 2.0 GB\u001b[0m",
+            "Processes  \u001b[32m54 / 256\u001b[0m",
+            "```",
           ],
           color: 0x3498db,
         });
         const stopped = await card(async () => null);
-        assert.deepEqual(stopped.lines, ["> 📦 **Sandbox** · ⚪ not running (starts with the next command)"]);
+        assert.deepEqual(stopped.lines, ["📦 **Sandbox** · ⚪ not running (starts with the next command)"]);
         const unknown = await card(async () => { throw new Error("Docker is down"); });
-        assert.deepEqual(unknown.lines, ["> 📦 **Sandbox** · ⚪ unknown"]);
+        assert.deepEqual(unknown.lines, ["📦 **Sandbox** · ⚪ unknown"]);
         const full = await card(async () => ({ ...usage, processes: 240 }));
         assert.equal(full.color, 0xe74c3c, "the fullest limit decides, not only disk");
         assert.match(full.lines[0], /🔴/);
+        assert.match(full.lines[2], /\u001b\[32m/, "disk is still fine");
+        assert.match(full.lines[4], /\u001b\[31m240 \/ 256/);
       });
 
       await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {
