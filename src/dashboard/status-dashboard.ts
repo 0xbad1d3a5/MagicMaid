@@ -191,30 +191,42 @@ function formatBytes(bytes: number): string {
   return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
-const usageLevel = (used: number) => (used >= 0.9 ? "high" : used >= 0.75 ? "raised" : "normal");
-const LEVEL_DOT = { normal: "🟢", raised: "🟡", high: "🔴" };
-/** ANSI colours. Discord only shows them in `ansi` code blocks, and some apps leave them out. */
-const LEVEL_TEXT = { normal: "\u001b[32m", raised: "\u001b[33m", high: "\u001b[31m" };
+/** Our own ❒ emojis, because text can't have a colour. The second one is shown until they're uploaded. */
+const SANDBOX_ICONS = {
+  normal: ["sandbox_normal", "🟢"],
+  raised: ["sandbox_raised", "🟡"],
+  high: ["sandbox_high", "🔴"],
+  unknown: ["sandbox_unknown", "⚪"],
+} as const;
 
-/** The lines under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
-function describeSandbox({ data }: SandboxReading["usage"]): { lines: string[]; fullness: number } {
-  if (!data) return { lines: ["📦 **Sandbox** · ⚪ unknown"], fullness: 0 };
+/** The quoted block under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
+function describeSandbox(
+  { data }: SandboxReading["usage"],
+  emojis: ReadonlyMap<string, string>,
+): { lines: string[]; fullness: number } {
+  const heading = (level: keyof typeof SANDBOX_ICONS, state: string) => {
+    const [emoji, fallback] = SANDBOX_ICONS[level];
+    return `> ${emojis.get(emoji) ?? fallback} **Sandbox** · ${state}`;
+  };
+  if (!data) return { lines: [heading("unknown", "unknown")], fullness: 0 };
   const u = data.running;
-  if (!u) return { lines: ["📦 **Sandbox** · ⚪ not running (starts with the next command)"], fullness: 0 };
+  if (!u) return { lines: [heading("unknown", "not running (starts with the next command)")], fullness: 0 };
   const disk = u.diskBytes / u.diskLimitBytes;
-  const memory = u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0;
-  const processes = u.processLimit ? u.processes / u.processLimit : 0;
-  const fullness = Math.max(disk, memory, processes);
-  const row = (label: string, used: number, text: string) => `${label.padEnd(11)}${LEVEL_TEXT[usageLevel(used)]}${text}\u001b[0m`;
-  const outOf = (limit: string | number | null) => (limit ? ` / ${limit}` : "");
+  const fullness = Math.max(
+    disk,
+    u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
+    u.processLimit ? u.processes / u.processLimit : 0,
+  );
+  const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
+  const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
   return {
     lines: [
-      `📦 **Sandbox** · ${LEVEL_DOT[usageLevel(fullness)]} started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
-      "```ansi",
-      row("Disk", disk, `${renderUsageBar(disk * 100, 10)} ${Math.round(disk * 100)}%  ${formatBytes(u.diskBytes)}${outOf(formatBytes(u.diskLimitBytes))}`),
-      row("Memory", memory, `${formatBytes(u.memoryBytes)}${outOf(u.memoryLimitBytes && formatBytes(u.memoryLimitBytes))}`),
-      row("Processes", processes, `${u.processes}${outOf(u.processLimit)}`),
-      "```",
+      heading(
+        fullness >= 0.9 ? "high" : fullness >= 0.75 ? "raised" : "normal",
+        `started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
+      ),
+      `> **Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
+      `> **Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
     ],
     fullness,
   };
@@ -926,7 +938,7 @@ export class StatusDashboard {
     }
 
     const userThreadBlocks: string[] = [];
-    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage)]));
+    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, this.modelEmojiMap)]));
     const listedModels = new Set((bridge.available_models ?? []).map((m) => m.toLowerCase()));
     const missingMark = (model: string | null | undefined) =>
       model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";

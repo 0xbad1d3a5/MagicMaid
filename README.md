@@ -17,7 +17,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 ```text
 MagicMaid/
 ├── assets/
-│   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context)
+│   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context/sandbox state)
 │   ├── wakeword/          # Your own hey_teto.onnx (git-ignored, optional)
 │   └── local/             # Git-ignored persona media: banner/, prompts/, gifs/
 ├── src/
