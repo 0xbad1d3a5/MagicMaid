@@ -30,6 +30,7 @@ export const POLICY = {
   "queue.view": "own+admin",
   "queue.clear": "own+admin",
   "chat.reset": "own",
+  "chat.rewind": "own",
   "chat.stop": "own+admin",
   "sandbox.reset": "own",
 

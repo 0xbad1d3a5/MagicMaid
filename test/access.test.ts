@@ -39,6 +39,7 @@ const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: bool
   "queue.view": [true, false, true],
   "queue.clear": [true, false, true],
   "chat.reset": [true, false, false],
+  "chat.rewind": [true, false, false],
   "chat.stop": [true, false, true],
   "sandbox.reset": [true, false, false],
   "model.view": [true, false, true],
@@ -69,7 +70,7 @@ function fakeHost(ran: string[]): CommandHost {
   const log = (name: string) => () => void ran.push(name);
   const later = (name: string) => async () => void ran.push(name);
   return {
-    help: log("help"), model: log("model"), stop: log("stop"), reset: log("reset"), resetSandbox: log("resetSandbox"),
+    help: log("help"), model: log("model"), stop: log("stop"), reset: log("reset"), rewind: log("rewind"), resetSandbox: log("resetSandbox"),
     ask: log("ask"), queueMessage: log("queueMessage"), createSchedule: log("createSchedule"),
     instructions: async (_c, action) => void ran.push(`instructions:${action}`),
     manageQueue: async (_c, clear) => void ran.push(clear ? "queue:clear" : "queue:list"),
@@ -183,6 +184,8 @@ describe("Commands", () => {
       ["!instructions set Be brief", "instructions:set", "instructions:set"],
       ["!stop", "stop", "stop"],
       ["!reset", "reset", "reset"],
+      ["!rewind", "rewind", "rewind"],
+      ["!rewind the tape", "message", "message"],
       ["!reset sandbox", "resetSandbox", "resetSandbox"],
       ["!sandbox reset", "resetSandbox", "resetSandbox"],
       ["!ask what is this?", "ask", "ask"],

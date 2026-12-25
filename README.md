@@ -248,6 +248,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !jobs [here]` — Lists your background jobs from every chat, or only this one with `here`, under **Active jobs** (running) and **Recent jobs** (finished in the last 24 hours, whatever the outcome). Active jobs are always all listed; if recent ones don't fit, the list says how many are left out. Both are newest first. A command its turn is still waiting on (up to 2 minutes) is labelled *quick, not a job yet* and isn't counted as a job; it disappears if it finishes in that time. `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it. Admins can also use `!jobs all`.
 - `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes your custom system instructions. They apply to all your chats, threads included, wherever you run the command. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
+- `@Bot !rewind` — Reply to one of Teto's answers with it. That chat goes back to right after that answer and forgets everything since. See [Rewinding](#rewinding).
 - `@Bot !sandbox reset` — Recreates a fresh Docker sandbox container (`user` role; preserves `/workspace` files).
 - `@Bot !schedule [list|here|delete <id>|run <id>|inspect <id>|optimize <id>]` — Manage scheduled tasks. Lists yours by default; `here` shows only this channel's, and admins can use `all`. Use `!schedule create <request>` to create one. Scheduled threads auto-pin until all their schedules finish or are deleted.
   - Scheduled prompts use the target chat's model. If it is missing or rejected, MagicMaid tries `auto` once for that run only. It does not replay a timed-out or cancelled prompt, or one that has already reported tool activity. Normal chat preferences are unchanged.
@@ -315,6 +316,15 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 
 **Host instructions stay private.** Copilot ignores `--no-custom-instructions` with `--acp`, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
+
+### Rewinding
+
+`!rewind` copies the saved Copilot session up to the answer and moves the chat to the copy (`src/bridge/rewind.ts`). The original session is never changed.
+
+- **Finding the place.** Copilot saves every prompt with its time, and Teto's prompts contain the Discord message ID. The answer's own time and the message it replies to give the place, for any part of a long answer. Answers to someone else, from before a `!reset`, or from command replies are refused, and nothing changes. Scheduled results aren't replies, so they only work in a thread.
+- **What goes with it.** The running reply is stopped, messages still in `!queue` are removed, and Teto stops waiting for background requests made since then. Their processes keep running. Schedules stay.
+- **What stays.** Files, commands that already ran and Discord messages. Copilot can still read those messages, or find the original session in its history, if it goes looking.
+- **How it's copied.** ACP can't do it, so Teto briefly starts `copilot --headless` and calls `sessions.fork`, which Copilot marks as experimental. No model runs, so it costs nothing.
 
 ### Delivering Answers
 

@@ -23,6 +23,7 @@ import type { Chat, Person, QueueItem } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
 import type { InstructionsController } from "./instructions.js";
 import type { NukeController } from "../nuke/nuke.js";
+import type { Rewinder } from "./rewind.js";
 import type { SideQuestions } from "./side-questions.js";
 import type { PersistedThreadSession } from "./store.js";
 import type { ThreadController } from "./threads.js";
@@ -34,6 +35,7 @@ export interface ChatCommandsDeps {
   readonly models: ModelController;
   readonly instructions: InstructionsController | null;
   readonly questions: SideQuestions;
+  readonly rewinder: Rewinder;
   readonly voice: VoiceCoordinator;
   readonly nuke: NukeController;
   readonly outbox: Outbox;
@@ -178,6 +180,13 @@ export class ChatCommands {
         chat.interrupt();
         chat.dropPrompts();
         chat.send({ kind: "reset", event });
+      },
+
+      rewind: ({ event, person, threadEntry }) => {
+        const chat = chats.for(person.userId, threadEntry);
+        // It says why when it can't go back, once it's this command's turn.
+        void this.deps.rewinder.interruptIfPossible(chat, event).catch(() => {});
+        chat.send({ kind: "rewind", event });
       },
 
       resetSandbox: (call) => chats.main(call.person.userId).send({ kind: "reset_sandbox", event: call.event }),

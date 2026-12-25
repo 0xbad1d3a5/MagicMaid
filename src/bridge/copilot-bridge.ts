@@ -1,5 +1,7 @@
 import path from "node:path";
 import { AcpDaemonClient } from "../acp/remote-acp-client.js";
+import { forkSession } from "../acp/session-fork.js";
+import { resolveCopilotSessionStateDir } from "../acp/session-prune.js";
 import { ChatTokens } from "../access/chat-tokens.js";
 import { can, type Actor } from "../access/policy.js";
 import {
@@ -56,6 +58,7 @@ import {
 } from "./helpers.js";
 import { InstructionsController, InstructionStore } from "./instructions.js";
 import { Reattacher } from "./reattach.js";
+import { Rewinder } from "./rewind.js";
 import { MessageRouter } from "./router.js";
 import { SideQuestions } from "./side-questions.js";
 import { BridgeStore, type PersistedThreadSession, type PersistedUserModelSettings } from "./store.js";
@@ -111,6 +114,7 @@ export class CopilotBridge {
   private readonly schedules: ScheduledRuns;
   private readonly turns: TurnRunner;
   private readonly questions: SideQuestions;
+  private readonly rewinder: Rewinder;
   private readonly opening: ThreadOpening;
   private readonly nuke: NukeController;
   private readonly router: MessageRouter;
@@ -318,6 +322,26 @@ export class CopilotBridge {
       log,
     });
 
+    this.rewinder = new Rewinder({
+      client,
+      outbox: this.outbox,
+      sessionStateDir: resolveCopilotSessionStateDir(baseEnv),
+      jobs: () => this.jobs,
+      fork:
+        options.forkSession ??
+        ((sessionId, toEventId) =>
+          forkSession(
+            {
+              ...resolveCopilotCliInvocation(config.cliPath, process.platform, baseEnv),
+              cwd: config.cwd,
+              env: buildSanitizedChildEnv(baseEnv, { copilotGithubToken: config.copilotGithubToken }),
+            },
+            sessionId,
+            toEventId,
+          )),
+      log,
+    });
+
     this.questions = new SideQuestions({
       config,
       client,
@@ -397,6 +421,7 @@ export class CopilotBridge {
         models: this.models,
         instructions: instructionStore && new InstructionsController({ store: instructionStore, fetchFn, log }),
         questions: this.questions,
+        rewinder: this.rewinder,
         voice: this.voice,
         nuke: this.nuke,
         outbox: this.outbox,
@@ -556,6 +581,8 @@ export class CopilotBridge {
           return await this.turns.continue(chat, item.requestId);
         case "reset":
           return await this.resetSession(chat, item.event);
+        case "rewind":
+          return await this.rewinder.run(chat, item.event);
         case "reset_sandbox":
           return await this.resetSandbox(chat, item.event);
         case "apply_settings":

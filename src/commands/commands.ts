@@ -54,6 +54,7 @@ export interface CommandHost {
   instructions(call: CommandCall, action: "show" | "set" | "clear"): Promise<void>;
   stop(call: CommandCall): void;
   reset(call: CommandCall): void;
+  rewind(call: CommandCall): void;
   resetSandbox(call: CommandCall): void;
   ask(call: CommandCall): void;
   queueMessage(call: CommandCall): void;
@@ -264,6 +265,11 @@ export function createCommands(host: CommandHost): Command[] {
       help: { section: "chat", action: "chat.reset", text: "`!reset` — Start a fresh Copilot session in this chat" },
       routes: [reset, resetSandbox],
       pick: (args) => ({ route: args.toLowerCase() === "sandbox" ? resetSandbox : reset, args }),
+    },
+    {
+      names: ["rewind"],
+      help: { section: "chat", action: "chat.rewind", text: "`!rewind` — Reply to one of my answers to go back to it and forget what came after" },
+      ...bare(route("chat.rewind", (c) => host.rewind(c))),
     },
     {
       names: ["sandbox"],

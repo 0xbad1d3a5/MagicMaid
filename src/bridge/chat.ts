@@ -46,6 +46,7 @@ export type QueueItem =
     }
   | { kind: "continuation"; requestId: string; threadId?: string }
   | { kind: "reset"; event: DiscordEventRecord; threadId?: string }
+  | { kind: "rewind"; event: DiscordEventRecord }
   | { kind: "reset_sandbox"; event: DiscordEventRecord }
   | { kind: "apply_settings" }
   | { kind: "refresh_models"; event: DiscordEventRecord };
@@ -184,7 +185,8 @@ export class Chat implements ChatRef {
       this.host.log(`[user:${item.event.author.id}] Interrupted turn in ${item.event.channel_id} with message ${item.event.id}`);
     }
     // Resets and model changes that are already waiting still go first.
-    const next = interrupts ? this.queue.findIndex((i) => i.kind === "prompt" || i.kind === "continuation") : -1;
+    const first = interrupts || item.kind === "rewind";
+    const next = first ? this.queue.findIndex((i) => i.kind === "prompt" || i.kind === "continuation") : -1;
     this.queue.splice(next === -1 ? this.queue.length : next, 0, item);
     this.host.queueChanged();
     this.start();
@@ -223,6 +225,13 @@ export class Chat implements ChatRef {
     const dropped = [...this.waiting, ...this.queue].filter((i) => i.kind === "prompt" || i.kind === "continuation");
     this.remove(new Set(dropped));
     this.host.dropped(dropped);
+  }
+
+  /** Forgets matching messages from people that haven't started. Returns how many. */
+  dropMessages(matches: (item: PromptItem) => boolean): number {
+    const dropped = [...this.waiting, ...this.queue].filter((i) => i.kind === "prompt" && !i.scheduledContext && matches(i));
+    this.remove(new Set(dropped));
+    return dropped.length;
   }
 
   /** Moves waiting messages whose requests are answered back into the queue, in order. */

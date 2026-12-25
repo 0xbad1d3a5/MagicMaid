@@ -20,6 +20,7 @@ import type { DiscordClient } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo } from "../discord/gateway.js";
 import type { JobManagerDeps } from "../jobs/job-manager.js";
+import type { RewindDeps } from "./rewind.js";
 
 export const DEFAULT_TYPING_INTERVAL_MS = 8_000;
 export const MAX_ACP_IMAGES_PER_PROMPT = 4;
@@ -191,6 +192,8 @@ export interface CopilotBridgeOptions {
   tokens?: ChatTokens;
   fetchFn?: typeof fetch;
   tablePngRenderer?: TablePngRenderer;
+  /** Tests: replaces copying a Copilot session with the real CLI. */
+  forkSession?: RewindDeps["fork"];
   voiceManager?: BridgeVoiceController | DiscordVoiceManager;
   voiceGateway?: BridgeVoiceGateway;
   threadGateway?: BridgeThreadGateway;

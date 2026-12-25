@@ -1076,16 +1076,17 @@ export class JobManager {
     return { runningJobIds: running };
   }
 
-  /** `!reset`, thread deletion: fence off stale wakes for the whole lane. */
-  cancelLane(laneKey: string, reason: string): string[] {
+  /** `!reset`, `!rewind`, thread deletion: fence off stale wakes for the whole lane, or only for requests since a time. */
+  cancelLane(laneKey: string, reason: string, sinceMs = 0): string[] {
     const running: string[] = [];
     for (const req of Array.from(this.requests.values())) {
-      if (req.laneKey !== laneKey) continue;
+      if (req.laneKey !== laneKey || Date.parse(req.createdAt) < sinceMs) continue;
       const res = this.cancelRequest(req.id, reason);
       if (res) running.push(...res.runningJobIds);
     }
     this.bindings.delete(laneKey);
     this.deleteIndicator(laneKey);
+    if (sinceMs > 0) this.refreshIndicator(laneKey);
     return running;
   }
 
