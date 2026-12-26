@@ -28,7 +28,7 @@ export type FakeAnswer = string | null;
 export type FakeCopilot = (request: FakePrompt) => Promise<FakeAnswer> | FakeAnswer;
 export type FakeWorkerFactory = (workerKey: string, spec: AcpWorkerSpec) => AcpClientLike | undefined;
 
-class FakeWorker implements AcpClientLike {
+export class FakeWorker implements AcpClientLike {
   connected = false;
   readonly pid = 4242;
   currentSessionId: string | null = null;
@@ -160,8 +160,13 @@ export async function createTestBridge(
   }
   daemon.copilot = copilot;
   daemon.worker = worker;
-  return new CopilotBridge({
+  const bridge = new CopilotBridge({
     ...bridgeOptions,
     config: { ...options.config, acpDaemonUrl: daemon.server.url, acpDaemonToken: "test-manager-token" },
   });
+  await bridge.listModels();
+  return bridge;
 }
+
+/** For `fetchModels`: what Copilot's API lists. */
+export const offering = (...ids: string[]) => async () => ids.map((id) => ({ id, type: "chat", picker: true }));

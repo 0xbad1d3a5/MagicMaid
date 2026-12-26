@@ -4,7 +4,9 @@ Render a clean, mobile-first 2x-supersampled Discord dark-mode PNG showing
 monthly Copilot usage and projected usage to the next quota reset.
 
 Input (UTF-8 JSON on stdin): MonthlyUsageProjection
-Output (UTF-8 JSON on stdout): { "png": "<base64>" }
+Output (UTF-8 JSON on stdout): { "png": "<base64>", "outdated": "<base64>" }
+
+The second one is the same chart with a warning that it's out of date, for when no newer one can be made.
 """
 from __future__ import annotations
 
@@ -129,7 +131,7 @@ def draw_dashed_line(
         pos += dash + gap
 
 
-def render_chart(data: dict) -> bytes:
+def render_chart(data: dict, outdated: bool = False) -> bytes:
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img, "RGBA")
 
@@ -181,8 +183,9 @@ def render_chart(data: dict) -> bytes:
     header_text(usd_suffix(proj_recent), TXT_MUTED, F_USD)
 
     rem_txt = f"{round(remaining_days)}d left" if remaining_days >= 2 else f"{remaining_days:.1f}d left"
-    rw, _ = measure(draw, rem_txt, F_SUB)
-    draw.text((W - pad_x - rw, header_y + 5 * SCALE), rem_txt, fill=TXT_MUTED, font=F_SUB)
+    corner_txt, corner_fill = ("Out of date", COL_PROJ_WARN) if outdated else (rem_txt, TXT_MUTED)
+    rw, _ = measure(draw, corner_txt, F_SUB)
+    draw.text((W - pad_x - rw, header_y + 5 * SCALE), corner_txt, fill=corner_fill, font=F_SUB)
 
     # --- Single Spacious Burn-Up Plot ---
     plot_l = 66 * SCALE
@@ -298,8 +301,8 @@ def render_chart(data: dict) -> bytes:
 def main() -> int:
     raw = sys.stdin.read()
     data = json.loads(raw)
-    png_bytes = render_chart(data)
-    sys.stdout.write(json.dumps({"png": base64.b64encode(png_bytes).decode("ascii")}))
+    charts = {"png": render_chart(data), "outdated": render_chart(data, outdated=True)}
+    sys.stdout.write(json.dumps({name: base64.b64encode(png).decode("ascii") for name, png in charts.items()}))
     return 0
 
 

@@ -18,7 +18,7 @@ import {
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { readPrompt } from "../dist/replies/discord-text.js";
 import { formatBridgePrompt } from "../dist/replies/format.js";
-import { createTestBridge, until, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
+import { createTestBridge, until, type FakeAnswer, type FakePrompt, offering } from "./support/fake-copilot.ts";
 
 const readRequest = (prompt: string) => readPrompt(prompt)?.request;
 const BOT_ID = "999999999999999999";
@@ -434,6 +434,7 @@ describe("CopilotBridge behavior", () => {
       });
 
       const bridge1 = await createTestBridge({
+        fetchModels: offering("gpt-5", "claude-opus-5.5", "claude-haiku-4.5", "gpt-6.3-astra", "gemini-4-neon"),
         config,
         client,
         copilot: async (req) => {
@@ -499,6 +500,7 @@ describe("CopilotBridge behavior", () => {
 
       // Re-instantiating loads persisted override over env defaults
       const bridge2 = await createTestBridge({
+        fetchModels: offering("gpt-5", "claude-opus-5.5", "claude-haiku-4.5", "gpt-6.3-astra", "gemini-4-neon"),
         config,
         client,
         copilot: async () => ("ok"),
@@ -784,7 +786,11 @@ describe("CopilotBridge behavior", () => {
         bridge.handleThreadDelete({ id: SECOND, guildId: GUILD_ID, parentId: id });
         return swap;
       };
-      const bridge = await createTestBridge({ config: makeConfig(tmpDir), client });
+      const bridge = await createTestBridge({
+        config: makeConfig(tmpDir),
+        client,
+        fetchModels: offering("gemini-4-neon", "claude-haiku-4.5", "changed-meanwhile"),
+      });
       bridge.handleThreadCreate({
         id: THREAD, guildId: GUILD_ID, parentId: CHANNEL_ID, ownerId: ALLOWED_USER, name: "work", type: 11,
         archived: false, locked: false, autoArchiveDuration: 1440,
@@ -971,7 +977,8 @@ describe("CopilotBridge behavior", () => {
         return `ok:${uid}:${sid}`;
       };
 
-      const bridge1 = await createTestBridge({ config, client, copilot: runner });
+      const bridge1 = await createTestBridge({
+        fetchModels: offering("gpt-5", "claude-opus-5.5", "claude-haiku-4.5", "gpt-6.3-astra", "gemini-4-neon"), config, client, copilot: runner });
 
       // Admin inherits legacy session; non-admin gets its own distinct session ID
       const st1 = bridge1.getStatus();
@@ -1064,7 +1071,8 @@ describe("CopilotBridge behavior", () => {
       bridge1.stop();
 
       // Restart preserves both per-user sessions AND per-user model overrides
-      const bridge2 = await createTestBridge({ config, client, copilot: runner });
+      const bridge2 = await createTestBridge({
+        fetchModels: offering("gpt-5", "claude-opus-5.5", "claude-haiku-4.5", "gpt-6.3-astra", "gemini-4-neon"), config, client, copilot: runner });
       const st2 = bridge2.getStatus();
       assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.session_id, legacySessionId);
       assert.equal(st2.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
@@ -4008,6 +4016,7 @@ describe("CopilotBridge behavior", () => {
       let lastChannel = CHANNEL_ID;
 
       const bridge = await createTestBridge({
+        fetchModels: offering("gpt-5", "claude-opus-5.5", "claude-haiku-4.5", "gpt-6.3-astra", "gemini-4-neon"),
         config: makeConfig(tmpDir, {
           model: "gemini-4-neon",
           reasoningEffort: "high",

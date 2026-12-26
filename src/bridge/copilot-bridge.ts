@@ -19,6 +19,7 @@ import { JobApiError, JobManager } from "../jobs/job-manager.js";
 import { laneKeyForThread, type JobRequestRecord } from "../jobs/job-types.js";
 import { NukeController } from "../nuke/nuke.js";
 import { formatFairNukeTranscript, NukeReport, type NukeSnapshotMessage } from "../nuke/report.js";
+import { ModelCatalog, type CopilotModel } from "../models/model-catalog.js";
 import { ModelController, type ModelDisplay } from "../models/model-controller.js";
 import { clearCopilotCliCaches, isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import { ModelOptionsStore } from "../models/model-options.js";
@@ -127,6 +128,7 @@ export class CopilotBridge {
 
   private scheduler: Scheduler | null = null;
   private lifecycle: TetoLifecycle | null = null;
+  private readonly catalog: ModelCatalog;
   private modelDisplay: (() => ModelDisplay) | null = null;
   private modelOptions: ModelOptionsStore | null = null;
 
@@ -235,8 +237,10 @@ export class CopilotBridge {
       },
     });
 
+    this.catalog = new ModelCatalog(options.fetchModels ?? null, log);
     this.models = new ModelController({
       config,
+      catalog: this.catalog,
       chats: this.chats,
       threadSessions: this.threads.sessions,
       outbox: this.outbox,
@@ -727,6 +731,7 @@ export class CopilotBridge {
 
   async warmUp(): Promise<void> {
     if (!this.config.enabled || this.stopped) return;
+    void this.catalog.load();
     const attempt = (what: string, work: Promise<unknown>) =>
       work.catch((err) => this.log(`${what} failed: ${errorText(err)}`));
 
@@ -852,6 +857,7 @@ export class CopilotBridge {
     this.voice.dispose();
     this.outbox.stop();
     const settled = this.status.stop();
+    this.catalog.stop();
     this.opening.stop();
     this.questions.stop();
     this.chats.stop();
@@ -947,7 +953,13 @@ export class CopilotBridge {
 
   async refreshModelOptions(): Promise<void> {
     if (!this.primaryUserId || !this.chats.people.has(this.primaryUserId)) return;
+    await this.catalog.load();
     await this.modelOptions?.refreshIfNeeded(this.models.catalogFor(this.chats.main(this.primaryUserId)));
+  }
+
+  /** Copilot's models, or null while they aren't known. */
+  listModels(): Promise<CopilotModel[] | null> {
+    return this.catalog.list();
   }
 
   attachModelDisplay(display: () => ModelDisplay): void {

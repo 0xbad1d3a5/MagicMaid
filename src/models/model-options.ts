@@ -40,6 +40,8 @@ export class ModelOptionsStore {
   private models: Record<string, ModelOptions> = {};
   private checkedAt = 0;
   private reading = false;
+  /** Models without options at the last read, so they aren't looked for every time. */
+  private notFound: readonly string[] = [];
 
   constructor(
     private readonly file: string,
@@ -62,12 +64,13 @@ export class ModelOptionsStore {
   /** Reads the options again in the background if a model is missing or a day has passed. */
   async refreshIfNeeded(catalog: readonly string[]): Promise<void> {
     if (this.reading || catalog.length === 0) return;
-    if (Date.now() - this.checkedAt < MAX_AGE_MS && catalog.every((m) => this.get(m))) return;
+    if (Date.now() - this.checkedAt < MAX_AGE_MS && catalog.every((m) => this.get(m) || this.notFound.includes(m))) return;
     this.reading = true;
     try {
       const models = await this.read();
       if (Object.keys(models).length === 0) return;
       this.models = models;
+      this.notFound = catalog.filter((m) => !this.get(m));
       this.checkedAt = Date.now();
       atomicWriteFileSync(this.file, `${JSON.stringify({ checkedAt: this.checkedAt, models }, null, 2)}\n`);
       this.log(`Read the options of ${Object.keys(models).length} models`);

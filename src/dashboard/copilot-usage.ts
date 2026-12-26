@@ -270,49 +270,6 @@ export function resolveQuotaScriptPath(): string {
   return resolvePythonHelperPath("fetch-copilot-quota.py");
 }
 
-export interface CopilotModel {
-  id: string;
-  /** Copilot capability type: chat, image, embeddings, completion, decisions, ... */
-  type: string;
-  /** Listed in Copilot's model picker (what `!model` can switch to). */
-  picker: boolean;
-  /** Copilot's own rating: powerful, versatile or lightweight. */
-  category?: string;
-  /** Reasoning efforts the model supports. */
-  efforts?: string[];
-}
-
-/** Every model Copilot's API offers this account; null when they couldn't be listed. */
-export async function fetchCopilotModels(options: { timeoutMs?: number } = {}): Promise<CopilotModel[] | null> {
-  const scriptPath = resolvePythonHelperPath("fetch-copilot-models.py");
-  if (!existsSync(scriptPath)) {
-    return null;
-  }
-  try {
-    const { stdout } = await execFileAsync(resolvePythonExecutable(), [scriptPath], {
-      timeout: options.timeoutMs ?? 8_000,
-      windowsHide: true,
-      maxBuffer: 256 * 1024,
-    });
-    const parsed = JSON.parse(stdout.trim()) as { ok?: unknown; models?: unknown };
-    if (parsed?.ok !== true || !Array.isArray(parsed.models)) {
-      return null;
-    }
-    const models = parsed.models.filter((m: unknown): m is CopilotModel => {
-      const r = m as Partial<CopilotModel> | null;
-      return (
-        typeof r?.id === "string" &&
-        r.id.trim() !== "" &&
-        typeof r.type === "string" &&
-        typeof r.picker === "boolean"
-      );
-    });
-    return models.length > 0 ? models : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function fetchGitHubCopilotQuota(options: {
   scriptPath?: string;
   pythonCommand?: string;
@@ -508,6 +465,12 @@ export function resolveUsageChartScriptPath(): string {
   return resolvePythonHelperPath("render-usage-chart.py");
 }
 
+export interface UsageChart {
+  png: Buffer;
+  /** The same chart with a warning that it's out of date. */
+  outdatedPng: Buffer;
+}
+
 export async function renderCopilotUsageChart(
   projection: MonthlyUsageProjection,
   options: {
@@ -515,7 +478,7 @@ export async function renderCopilotUsageChart(
     pythonCommand?: string;
     timeoutMs?: number;
   } = {},
-): Promise<Buffer | null> {
+): Promise<UsageChart | null> {
   const scriptPath = options.scriptPath ?? resolveUsageChartScriptPath();
   if (!existsSync(scriptPath)) {
     return null;
@@ -525,9 +488,9 @@ export async function renderCopilotUsageChart(
   const timeoutMs = options.timeoutMs ?? 12_000;
   const payload = JSON.stringify(projection);
 
-  return await new Promise<Buffer | null>((resolve) => {
+  return await new Promise<UsageChart | null>((resolve) => {
     let settled = false;
-    const done = (result: Buffer | null): void => {
+    const done = (result: UsageChart | null): void => {
       if (settled) return;
       settled = true;
       resolve(result);
@@ -563,9 +526,10 @@ export async function renderCopilotUsageChart(
       try {
         const parsed = JSON.parse(Buffer.concat(stdoutChunks).toString("utf8")) as {
           png?: unknown;
+          outdated?: unknown;
         };
-        if (typeof parsed?.png === "string" && parsed.png.length > 0) {
-          done(Buffer.from(parsed.png, "base64"));
+        if (typeof parsed?.png === "string" && parsed.png && typeof parsed.outdated === "string" && parsed.outdated) {
+          done({ png: Buffer.from(parsed.png, "base64"), outdatedPng: Buffer.from(parsed.outdated, "base64") });
           return;
         }
       } catch {

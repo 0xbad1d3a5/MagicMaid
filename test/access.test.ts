@@ -12,7 +12,7 @@ import { CommandRegistry, createCommands, type CommandCall, type CommandHost } f
 import { type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
-import { createTestBridge, type FakePrompt } from "./support/fake-copilot.ts";
+import { createTestBridge, type FakePrompt, offering } from "./support/fake-copilot.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN = "111111111111111111";
@@ -318,6 +318,7 @@ describe("Permissions in the bridge", () => {
     } as unknown as CopilotBridgeDiscordClient;
     const runs: Array<{ prompt: string; model: string | null; restricted: boolean; aborted: boolean }> = [];
     const bridge = await createTestBridge({
+    fetchModels: offering("default-model", "other-model"),
       client,
       copilot: async (req: FakePrompt) => {
         const run = { prompt: req.prompt, model: req.model, restricted: Boolean(req.spec.restricted), aborted: false };

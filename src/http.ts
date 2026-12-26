@@ -24,6 +24,7 @@ import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/serve
 import { crash, listenWhenFree, runMain, type MainServices } from "./service/lifecycle.js";
 import { LolTracker } from "./service/lol-tracker.js";
 import { StatusDashboard } from "./dashboard/status-dashboard.js";
+import { fetchCopilotModels } from "./models/model-catalog.js";
 import {
   Scheduler,
   SchedulerNotFoundError,
@@ -151,6 +152,7 @@ export async function startDiscordHttpServer(
       client,
       tokenProvider,
       tokens: services?.tokens,
+      fetchModels: services ? () => fetchCopilotModels({ githubToken: config.copilotBridge.copilotGithubToken }) : undefined,
       onLog: log,
     });
 
@@ -536,6 +538,7 @@ export async function startDiscordHttpServer(
       gpuLabel: config.copilotBridge.gpuLabel,
       bannerFilePaths,
       bannerTextFilePath: config.copilotBridge.nukeBannerTextFilePath ?? null,
+      modelsProvider: () => copilotBridge.listModels(),
       onLog: log,
     });
     const dashboard = statusDashboard;

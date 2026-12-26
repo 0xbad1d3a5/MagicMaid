@@ -9,6 +9,7 @@ import {
   isModelUnavailableReplyText,
 } from "./model-health.js";
 import type { PersistedThreadSession } from "../bridge/store.js";
+import type { ModelCatalog } from "./model-catalog.js";
 import { groupByCompany, resolveModelFromCatalog, shortModelNames } from "./model-names.js";
 import { closestOption, type ModelOptions, type ModelOptionsStore } from "./model-options.js";
 import {
@@ -28,6 +29,7 @@ export interface ModelControllerDeps {
   readonly chats: Chats;
   readonly threadSessions: ReadonlyMap<string, PersistedThreadSession>;
   readonly outbox: Outbox;
+  readonly catalog: Pick<ModelCatalog, "names" | "load">;
   /** Deletes Copilot CLI's disposable on-disk caches before a model-list refresh. */
   clearCopilotCaches(): void;
   saveSettings(): void;
@@ -39,6 +41,8 @@ export interface ModelControllerDeps {
   log(message: string): void;
 }
 
+const includesModel = (models: readonly string[], model: string) =>
+  models.some((m) => m.trim().toLowerCase() === model.trim().toLowerCase());
 const scopeOf = (chat: ChatRef) => (chat.thread ? "this thread" : "main chat");
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -166,16 +170,12 @@ export class ModelController {
     entry.context_tier = settings.contextTier;
   }
 
-  /** The models Copilot offers in this chat, or in any other one if its process hasn't said. */
+  /** The models Copilot offers. Until that list is loaded, what this chat's process or the main chat's said. */
   catalogFor({ person, thread }: ChatRef): string[] {
-    const { chats } = this.deps;
-    const main = chats.main(person.userId);
-    const others = [...chats.people.keys()].map((id) => chats.main(id));
-    for (const chat of [chats.ifOpen(person.userId, thread), main, ...others]) {
-      const models = chat?.worker.getAvailableModels() ?? [];
-      if (models.length > 0) return models;
-    }
-    return [];
+    const { chats, catalog } = this.deps;
+    if (catalog.names.length > 0) return catalog.names;
+    const own = chats.ifOpen(person.userId, thread)?.worker.getAvailableModels() ?? [];
+    return own.length > 0 ? own : chats.main(person.userId).worker.getAvailableModels();
   }
 
   /** The options Copilot offers for this chat's model, or all of them when its process hasn't said. */
@@ -268,6 +268,15 @@ export class ModelController {
       reply(
         `Invalid \`!model\` usage. Expected: \`!model <model> [reasoning_effort] [context_tier]\`, \`!model reset\`, or \`!model refresh\`.`,
       );
+      return;
+    }
+
+    if (catalog.length === 0) {
+      // Only names from the list are saved. Copilot wouldn't start with anything else.
+      void this.deps.catalog.load().then(() => {
+        if (this.catalogFor(ref).length > 0) this.handleModelCommand(event, ref, text, reply);
+        else reply("⚠️ I can't load the model list right now, so nothing changed. Try again in a minute.");
+      });
       return;
     }
 
@@ -396,14 +405,27 @@ export class ModelController {
     return chat.worker.currentConfigOptions.find((o) => o.id === "model" || o.category === "model")?.currentValue;
   }
 
+  /**
+   * Makes sure the chat has a running process with an open session. One that can't open a session keeps what it was
+   * started with, such as a wrong model or no sign-in, so it's restarted once.
+   */
+  private async connect({ worker, sessionId }: Chat): Promise<void> {
+    if (!worker.connected) await worker.ensureReady(sessionId).catch(() => worker.restart(sessionId));
+  }
+
   /** Confirms the chat's process offers and actually selected its model before a prompt runs. */
   async ensureSelected(chat: Chat, settings: AcpModelSettings): Promise<void> {
     const { worker } = chat;
     const model = settings.model;
+    await this.connect(chat);
     if (!model) return;
-    if (!worker.connected) await worker.ensureReady(chat.sessionId);
-    const catalog = worker.getAvailableModels();
-    if (catalog.length && !catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase())) {
+    const isMissing = () => {
+      const own = worker.getAvailableModels();
+      return own.length > 0 && !includesModel(own, model);
+    };
+    // The process may be older than the model.
+    if (isMissing() && includesModel(this.deps.catalog.names, model)) await worker.restart(chat.sessionId);
+    if (isMissing()) {
       throw new Error(`Model "${model}" is not available in this chat's Copilot catalog.`);
     }
 
@@ -445,7 +467,7 @@ export class ModelController {
             restore = true;
             await worker.applyModelSettings({ ...settings, model: null });
             if (worker.connected) await worker.restart(chat.sessionId);
-            else await worker.ensureReady(chat.sessionId);
+            else await this.connect(chat);
           }
           if (missing()) throw new Error(`Model "${preferred}" is not available.`);
           if (restore || selected() !== preferred) {
@@ -456,6 +478,7 @@ export class ModelController {
             }
           }
         }
+        await this.connect(chat);
         const result = await attempt();
         if (preferred === "auto" || result.timedOut || result.cancelled || !canRetry() ||
             !isModelUnavailableReplyText(result.text)) {
@@ -498,6 +521,7 @@ export class ModelController {
   async refreshCatalog(chat: Chat): Promise<{ availableModels: string[]; lastError: string | null }> {
     // Copilot CLI caches account info and enterprise settings on disk; drop them so nothing is stale.
     this.deps.clearCopilotCaches();
+    void this.deps.catalog.load();
     try {
       const { sessionId, availableModels } = await chat.worker.restart(chat.sessionId);
       chat.useSession(sessionId);
@@ -510,13 +534,18 @@ export class ModelController {
     }
   }
 
-  /** The chat's model when Copilot's current list for that chat doesn't include it. */
+  /** The chat's model, if Copilot doesn't offer it any more. */
   getUnavailableModel(ref: ChatRef): string | null {
     const { model } = this.settingsFor(ref);
-    if (!model) return null;
-    const catalog = this.catalogFor(ref);
-    const listed = catalog.some((m) => m.trim().toLowerCase() === model.toLowerCase());
-    return catalog.length > 0 && !listed ? model : null;
+    return model && !this.isOffered(ref, model) ? model : null;
+  }
+
+  /** Copilot can offer models that its API doesn't list for selection, so what the processes say counts too. */
+  private isOffered({ person, thread }: ChatRef, model: string): boolean {
+    const { chats, catalog } = this.deps;
+    const known = [chats.ifOpen(person.userId, thread), chats.main(person.userId)].flatMap((chat) => chat?.worker.getAvailableModels() ?? []);
+    const offered = [...catalog.names, ...known];
+    return offered.length === 0 || includesModel(offered, model);
   }
 
   /** Explains why the chat's model can't run and what's available. Nothing is retried or remembered. */
@@ -631,8 +660,7 @@ export class ModelController {
     }
     if (actionKind === "nuke" && this.deps.config.nukeSummaryEnabled) {
       const summaryModel = this.deps.config.nukeSummaryModel || "claude-haiku-4.5";
-      const catalog = this.catalogFor(chat);
-      if (catalog.length > 0 && !catalog.some((m) => m.toLowerCase() === summaryModel.toLowerCase())) {
+      if (!this.isOffered(chat, summaryModel)) {
         await report(summaryModel, "Summary model");
         return false;
       }

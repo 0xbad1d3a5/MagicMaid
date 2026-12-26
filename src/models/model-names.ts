@@ -72,7 +72,6 @@ export function groupByCompany(models: readonly string[]): Array<{ company: Mode
 
 export type ResolveModelResult =
   | { status: "matched"; model: string }
-  | { status: "unvalidated"; model: string }
   | { status: "ambiguous"; candidates: string[] }
   | { status: "not_found"; available: string[] };
 
@@ -82,7 +81,6 @@ export type ResolveModelResult =
  */
 export function resolveModelFromCatalog(input: string, catalog: readonly string[]): ResolveModelResult {
   const raw = input.trim();
-  if (catalog.length === 0) return { status: "unvalidated", model: raw };
   const shortNames = shortModelNames(catalog);
   const models = [...shortNames.keys()];
   const wanted = raw.toLowerCase();

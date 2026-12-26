@@ -1,3 +1,4 @@
+import type { CopilotModel } from "../models/model-catalog.js";
 import type { ChatTokens } from "../access/chat-tokens.js";
 import path from "node:path";
 import type { DiscordGatewayAdapterCreator } from "@discordjs/voice";
@@ -193,6 +194,8 @@ export interface CopilotBridgeOptions {
   statusMoveDelayMs?: number;
   /** Waits between tries to post an answer while Discord has problems. */
   answerRetryDelaysMs?: readonly number[];
+  /** Lists Copilot's models. Without it, chats only know what their Copilot process says. */
+  fetchModels?: () => Promise<CopilotModel[] | null>;
   /** Copilot CLI cache dir cleared by `!model refresh` (null disables clearing). */
   copilotCacheDir?: string | null;
   baseEnv?: NodeJS.ProcessEnv;

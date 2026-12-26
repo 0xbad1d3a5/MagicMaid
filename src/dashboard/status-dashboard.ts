@@ -3,6 +3,7 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { z } from "zod";
 import type { PersistedThreadSession } from "../bridge/store.js";
+import type { CopilotModel } from "../models/model-catalog.js";
 import { formatAvailableModelsList, formatModelOptions, type ModelDisplay } from "../models/model-controller.js";
 import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../core/config.js";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
@@ -11,15 +12,15 @@ import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {
   computeMonthlyProjection,
   fetchGitHubCopilotQuota,
-  fetchCopilotModels,
   formatCompactNumber,
   CopilotUsageWorker,
   renderCopilotUsageChart,
   renderUsageBar,
   type CopilotUsageSnapshot,
-  type CopilotModel,
   type GitHubCopilotQuota,
+  type LocalCopilotUsage,
   type MonthlyUsageProjection,
+  type UsageChart,
 } from "./copilot-usage.js";
 import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
@@ -28,10 +29,12 @@ import { formatModelBadge, syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
 import { RefreshWindow, type Reading } from "./refresh-window.js";
 
+const isThisMonth = (usage: LocalCopilotUsage | null) =>
+  usage?.dailyMonth[0]?.date.slice(0, 7) === new Date().toISOString().slice(0, 7);
+
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const HEARTBEAT_REFRESH_MS = 5 * 60 * 1000; // Refresh timestamp at least every 5m even if unchanged
 const QUOTA_CACHE_TTL_MS = 5 * 60 * 1000; // Poll GitHub account quota at most every 5m
-const MODELS_CACHE_TTL_MS = 5 * 60 * 1000; // Re-list Copilot's models at most every 5m
 const CHART_CDN_REFRESH_MS = 6 * 60 * 60 * 1000; // Re-upload chart PNG well before Discord's 24h CDN expiry
 const STATUS_CHANNEL_TOPIC =
   "Read-only live status page for MagicMaid. New messages posted here are automatically deleted.";
@@ -117,8 +120,9 @@ export interface StatusDashboardOptions {
   emojiDir?: string;
   usageProvider?: (userSessionIds: Record<string, readonly string[]>) => Promise<CopilotUsageSnapshot>;
   quotaProvider?: typeof fetchGitHubCopilotQuota;
-  modelsProvider?: typeof fetchCopilotModels;
-  usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<Buffer | null>;
+  /** Copilot's models, or null while they aren't known. */
+  modelsProvider: () => Promise<CopilotModel[] | null>;
+  usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<UsageChart | null>;
   fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
 }
@@ -345,9 +349,9 @@ export class StatusDashboard {
   private readonly usageProvider?: (
     userSessionIds: Record<string, readonly string[]>,
   ) => Promise<CopilotUsageSnapshot>;
-  private readonly usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<Buffer | null>;
+  private readonly usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<UsageChart | null>;
   private readonly quotaProvider: typeof fetchGitHubCopilotQuota;
-  private readonly modelsProvider: typeof fetchCopilotModels;
+  private readonly modelsProvider: StatusDashboardOptions["modelsProvider"];
   private readonly fetchFn: typeof fetch;
   private readonly onLog?: (message: string) => void;
 
@@ -357,12 +361,11 @@ export class StatusDashboard {
   private postingOwnMessages = false;
   private cachedQuota: GitHubCopilotQuota | null = null;
   private cachedQuotaAtMs = 0;
-  private cachedModels: CopilotModel[] | null = null;
-  private cachedModelsAtMs = 0;
+  private lastLocalUsage: LocalCopilotUsage | null = null;
   /** Kept when a later read fails, so the order in `!model` doesn't change. */
   private modelCategories = new Map<string, string>();
-  private cachedChartKey: string | null = null;
-  private cachedChartPng: Buffer | null = null;
+  /** The newest chart. While no current one can be made, its outdated version is shown. */
+  private chart: (UsageChart & { key: string }) | null = null;
   private uploadedChartKey: string | null = null;
   private uploadedChartUrl: string | null = null;
   private uploadedChartAtMs = 0;
@@ -395,7 +398,7 @@ export class StatusDashboard {
     this.emojiDir = options.emojiDir;
     this.usageProvider = options.usageProvider;
     this.quotaProvider = options.quotaProvider ?? fetchGitHubCopilotQuota;
-    this.modelsProvider = options.modelsProvider ?? fetchCopilotModels;
+    this.modelsProvider = options.modelsProvider;
     this.usageChartRenderer = options.usageChartRenderer;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onLog = options.onLog;
@@ -459,6 +462,26 @@ export class StatusDashboard {
       }
     } catch {
       // Ignore corrupt state file
+    }
+    try {
+      const outdatedPng = readFileSync(this.savedChartPath!);
+      this.chart = { key: "saved", png: outdatedPng, outdatedPng };
+    } catch {
+      // None yet.
+    }
+  }
+
+  /** So there's a chart after a restart, until a current one is made. */
+  private get savedChartPath(): string | null {
+    return this.stateFilePath ? path.join(path.dirname(this.stateFilePath), "usage-chart-outdated.png") : null;
+  }
+
+  private saveChart(outdatedPng: Buffer): void {
+    if (!this.savedChartPath) return;
+    try {
+      atomicWriteFileSync(this.savedChartPath, outdatedPng);
+    } catch (err) {
+      this.log(`Failed to save the usage chart: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -735,7 +758,7 @@ export class StatusDashboard {
 
   private async collectCopilotUsage(
     window: RefreshWindow,
-  ): Promise<CopilotUsageSnapshot> {
+  ): Promise<CopilotUsageSnapshot & { isOutdated?: boolean }> {
     const userSessionIds = this.providers.getSessionsByUser();
 
     if (this.usageProvider) {
@@ -748,7 +771,9 @@ export class StatusDashboard {
       window.read("SQLite", (signal) => this.usageWorker.read({ userSessionIds }, signal)),
       this.collectQuota(window),
     ]);
-    return { local: local.data, quota };
+    if (local.data) this.lastLocalUsage = local.data;
+    if (local.data || !isThisMonth(this.lastLocalUsage)) return { local: local.data, quota };
+    return { local: this.lastLocalUsage, quota, isOutdated: true };
   }
 
   private async collectQuota(window: RefreshWindow): Promise<GitHubCopilotQuota | null> {
@@ -762,21 +787,15 @@ export class StatusDashboard {
   }
 
   private async collectModels(window: RefreshWindow): Promise<CopilotModel[] | null> {
-    if (this.cachedModels && Date.now() - this.cachedModelsAtMs < MODELS_CACHE_TTL_MS) {
-      return this.cachedModels;
-    }
-    const result = await window.read("Copilot models", (_, timeoutMs) => this.modelsProvider({ timeoutMs }));
-    this.cachedModels = result.data;
-    if (result.data) {
-      this.cachedModelsAtMs = Date.now();
-      this.modelCategories = new Map(result.data.flatMap((m) => (m.category ? [[m.id.toLowerCase(), m.category]] : [])));
-    }
-    return result.data;
+    const { data } = await window.read("Copilot models", () => this.modelsProvider());
+    if (data) this.modelCategories = new Map(data.flatMap((m) => (m.category ? [[m.id.toLowerCase(), m.category]] : [])));
+    return data;
   }
 
-  private async collectChart(window: RefreshWindow, usage: CopilotUsageSnapshot) {
-    const projection = usage.local && usage.quota && computeMonthlyProjection(usage);
-    if (!projection) return null;
+  private async collectChart(window: RefreshWindow, usage: CopilotUsageSnapshot & { isOutdated?: boolean }) {
+    const outdated = this.chart && { key: `outdated:${this.chart.key}`, png: this.chart.outdatedPng };
+    const projection = usage.local && usage.quota && !usage.isOutdated && computeMonthlyProjection(usage);
+    if (!projection) return outdated;
     // Bucket to the chart's visible granularity (1k AIC / 6h) so unchanged charts never re-upload.
     const key = JSON.stringify({
       s: projection.cycleStartIso.slice(0, 10),
@@ -787,15 +806,14 @@ export class StatusDashboard {
       q: projection.entitlement ?? 0,
       d: projection.dailyBars.length,
     });
-    if (key === this.cachedChartKey && this.cachedChartPng) return { key, png: this.cachedChartPng };
+    if (key === this.chart?.key) return { key, png: this.chart.png };
     const result = await window.read("Usage chart", async (_, timeoutMs) => {
-      const png = await (this.usageChartRenderer ?? renderCopilotUsageChart)(projection, { timeoutMs });
-      return png?.length ? png : null;
+      return (this.usageChartRenderer ?? renderCopilotUsageChart)(projection, { timeoutMs });
     });
-    if (!result.data) return null;
-    this.cachedChartPng = result.data;
-    this.cachedChartKey = key;
-    return { key, png: result.data };
+    if (!result.data) return outdated;
+    this.chart = { key, ...result.data };
+    this.saveChart(result.data.outdatedPng);
+    return { key, png: result.data.png };
   }
 
   private async collectSources() {
@@ -1263,6 +1281,9 @@ export class StatusDashboard {
                 err instanceof Error ? err.message : String(err)
               }`,
             );
+            // Discord may have applied it anyway, so it's unknown which chart is shown.
+            this.uploadedChartKey = null;
+            this.lastFingerprint = null;
             return;
           }
           this.log(

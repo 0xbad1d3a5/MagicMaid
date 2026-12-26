@@ -8,7 +8,6 @@ import {
   CopilotUsageWorker,
   computeMonthlyProjection,
   renderCopilotUsageChart,
-  type CopilotModel,
 } from "../dist/dashboard/copilot-usage.js";
 import { DiscordApiError, type DiscordEmbed } from "../dist/discord/rest-client.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -270,7 +269,6 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         );
       }) as typeof fetch;
 
-      let modelCalls = 0;
       const options: StatusDashboardOptions = {
         channelId: STATUS_CH,
         stateFilePath: path.join(tmpDir, "status-dashboard.json"),
@@ -311,9 +309,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             },
           },
         }),
-        usageChartRenderer: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        usageChartRenderer: async () => ({ png: Buffer.from("current"), outdatedPng: Buffer.from("outdated") }),
         modelsProvider: async () => {
-          modelCalls++;
           return [
             { id: "claude-opus-5.5", type: "chat", picker: true, efforts: ["max", "low"] },
             { id: "grok-4.7", type: "chat", picker: true, efforts: ["none", "low"] },
@@ -460,7 +457,6 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       // 2. Unchanged refresh skips redundant PATCH
       await dash.refresh(false);
       assert.equal(edited.length, 0);
-      assert.equal(modelCalls, 1);
 
       // 3. State change triggers JSON-only in-place edit reusing CDN image URL (no PNG re-upload / no flash!)
       busy = true;
@@ -541,9 +537,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             return sample;
           },
           usageChartRenderer: async () => {
-            if (!slow) return Buffer.from("fresh");
+            const outdatedPng = Buffer.from("fresh, but outdated");
+            if (!slow) return { png: Buffer.from("fresh"), outdatedPng };
             chartStarted();
-            return new Promise<Buffer>((resolve) => { finishLate = resolve; });
+            return new Promise((resolve) => { finishLate = (png) => resolve({ png, outdatedPng }); });
           },
         });
         ctx.after(() => dashboard.stop());
@@ -562,8 +559,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(current[0].fields![0].value, /🟢 \*\*ACP Daemon/);
         assert.match(current[0].fields![2].value, /⚪ \*\*GPU server:\*\* unknown/);
         assert.doesNotMatch(current[0].description!, /Degraded|All Systems Operational/);
-        assert.match(current[3].description!, /^🔴 .*88\.0%.*Chart unknown/);
-        assert.equal(current[3].image, undefined);
+        assert.match(current[3].description!, /^🔴 .*88\.0%/);
+        assert.ok(current[3].image);
+        assert.deepEqual(update.files, ["copilot-usage.png"], "the last chart stays, with a warning in it");
         assert.equal(update.replaceAttachments, true);
         assert.ok(logs.some((msg) => /GPU server.*deadline/.test(msg)));
         assert.ok(logs.some((msg) => /Usage chart.*deadline/.test(msg)));
@@ -601,9 +599,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const sqlMiss = await sqlWait;
-        assert.match(sqlMiss.embeds[3].description!, /^⚪ .*65\.0%/);
-        assert.doesNotMatch(sqlMiss.embeds[1].description!, /82\.0k AIC/);
-        assert.equal(sqlMiss.chartPng, null);
+        assert.match(sqlMiss.embeds[3].description!, /^🟡 .*65\.0%/);
+        assert.match(sqlMiss.embeds[1].description!, /82\.0k AIC/, "the last numbers stay");
+        assert.equal(sqlMiss.chartPng?.toString(), "outdated");
+        assert.ok(sqlMiss.needChartUpload);
         assert.equal(sqlMiss.embed.color, initial.embed.color);
         assert.equal(calls, 1);
         slowRead = false;
@@ -614,8 +613,13 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const quotaMiss = await quotaWait;
         assert.match(quotaMiss.embeds[1].description!, /82\.0k AIC/);
         assert.equal(quotaMiss.embeds[3].description, "⚪ **Account Quota:** unknown");
-        assert.equal(quotaMiss.chartPng, null);
-        assert.match((await dashboard.buildEmbed()).embeds[3].description!, /^🟡 .*65\.0%/);
+        assert.equal(quotaMiss.chartPng?.toString(), "outdated");
+        const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
+        assert.equal((await restarted.buildEmbed()).chartPng?.toString(), "outdated", "also after a restart");
+        restarted.stop();
+        const recovered = await dashboard.buildEmbed();
+        assert.match(recovered.embeds[3].description!, /^🟡 .*65\.0%/);
+        assert.equal(recovered.chartPng?.toString(), "current");
         assert.equal(calls, 3);
       });
 
@@ -671,25 +675,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         dashboard.stop();
       });
 
-      await t.test("re-lists models every 5 minutes and shows unknown when Copilot can't be read", async (ctx) => {
-        ctx.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-        let models: CopilotModel[] | null = [{ id: "claude-opus-5.5", type: "chat", picker: true }];
-        let calls = 0;
-        const dashboard = new StatusDashboard({
-          ...options,
-          modelsProvider: async () => {
-            calls++;
-            return models;
-          },
-        });
-        assert.equal((await dashboard.buildEmbed()).embeds[2].title, "Available Models (1)");
-        models = null;
-        ctx.mock.timers.tick(299_000);
-        assert.equal((await dashboard.buildEmbed()).embeds[2].title, "Available Models (1)");
-        assert.equal(calls, 1);
-        ctx.mock.timers.tick(1_000);
+      await t.test("shows unknown when Copilot's models can't be read", async () => {
+        const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const { embeds } = await dashboard.buildEmbed();
-        assert.equal(calls, 2);
         assert.equal(embeds[2].title, "Available Models");
         assert.equal(embeds[2].description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
@@ -779,6 +767,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       refreshIntervalMs: 60_000,
       client,
       usageProvider: async () => ({ local: null, quota: null }),
+      modelsProvider: async () => null,
       providers: {
         getHttpUptimeSeconds: () => 10,
         getActiveMcpSessions: () => 0,
@@ -876,6 +865,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       refreshIntervalMs: 60_000,
       client,
       usageProvider: async () => ({ local: null, quota: null }),
+      modelsProvider: async () => null,
       providers: {
         getHttpUptimeSeconds: () => 20,
         getActiveMcpSessions: () => 0,
@@ -1009,10 +999,13 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     assert.ok(projection.projectedEndRecent > 500_000 && projection.projectedEndRecent < 560_000);
     assert.equal(projection.projectedExhaustionDay, null);
 
-    const png = await renderCopilotUsageChart(projection);
-    assert.ok(png && png.length > 5_000, "Expected non-trivial rendered PNG buffer");
-    // Check PNG magic bytes
-    assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const chart = await renderCopilotUsageChart(projection);
+    for (const png of [chart!.png, chart!.outdatedPng]) {
+      assert.ok(png.length > 5_000, "Expected non-trivial rendered PNG buffer");
+      // Check PNG magic bytes
+      assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    }
+    assert.notDeepEqual(chart!.png, chart!.outdatedPng);
   });
 
   it("formats compact (Company)(Effort)(Context) model badges with placeholders for unknown models and syncs application emojis", async () => {
