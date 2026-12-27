@@ -353,11 +353,11 @@ export class TurnRunner {
 
   private async buildPrompt(turn: Turn, event: DiscordEventRecord, item: PromptItem, note: string): Promise<string> {
     const { chat, scheduled, jobRequestId } = turn;
-    const { role, sandboxMode } = chat.access;
+    const { role, sandbox } = chat.access;
     const jobs = this.deps.jobs();
     const marker = new DiscordTextMarker();
     const parts = [
-      formatBridgePrompt(event, item.cleanedText, { role, sandboxMode, scheduled: Boolean(scheduled), note, labels: item.labels, marker }),
+      formatBridgePrompt(event, item.cleanedText, { role, sandbox, scheduled: Boolean(scheduled), note, labels: item.labels, marker }),
     ];
     if (jobs && !scheduled && jobs.outstandingContext(chat.key, jobRequestId, marker)) {
       // A new message is often a status question: refresh pending checks briefly first.

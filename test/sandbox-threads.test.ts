@@ -49,6 +49,7 @@ async function setup() {
         sessionIdFilePath: path.join(dir, "copilot-session-id"), settingsFilePath: path.join(dir, "settings.json"), cwd: dir,
         allowAll: true, allowAllTools: true, timeoutMs: 0, progressIntervalMs: 5_000, maxQueueSize: 10, jobsEnabled: true,
         adminInstructionsDir: path.join(dir, "private"), httpBaseUrl: "http://127.0.0.1:1", nukeSummaryEnabled: false,
+        sandboxMemory: "1536m", sandboxCpus: "1", sandboxPidsLimit: 300, sandboxDiskLimitMb: 500,
       } as unknown as CopilotBridgeConfig,
       copilot: (request) => (runs.push(request), `done ${runs.length}`),
       jobExecutorFactory: (_userId, owner) => {
@@ -114,7 +115,7 @@ describe("!sandbox", () => {
       assert.ok(t.sent.some((m) => m.channel === ADMIN_THREAD && m.content.includes(`<#${thread.id}>`)));
       assert.equal(t.runs[0].workerKey, `thread:${thread.id}`);
       assertSandboxed(t.runs[0]);
-      assert.match(t.runs[0].prompt, /isolated Linux Docker sandbox/);
+      assert.match(t.runs[0].prompt, /isolated Linux Docker sandbox.*Limits.*: 1\.5 GB memory, 1 CPU core, 300 processes.*, 500 MB disk in \/workspace, 256 MB in \/tmp/);
 
       bridge.stop();
       ({ bridge } = await t.start());
@@ -131,7 +132,8 @@ describe("!sandbox", () => {
 
       for (const channel of [CHANNEL, ADMIN_THREAD]) t.say(bridge, "normal work", channel);
       await until(() => t.runs.length === 5, "the normal requests");
-      for (const { spec } of t.runs.slice(3)) {
+      for (const { spec, prompt } of t.runs.slice(3)) {
+        assert.doesNotMatch(prompt, /Environment note/);
         assert.equal(spec.allowAll, true);
         assert.ok(spec.mcpServers!.some((server) => "url" in server), "it still has the Discord tools");
       }

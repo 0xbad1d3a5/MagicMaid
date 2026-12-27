@@ -290,6 +290,7 @@ This governs what people can ask Teto to do. What Copilot can touch is limited s
 `!sandbox <request>` opens a thread where an admin's Copilot gets exactly what a `user`'s gets: a container of its own and nothing else. It has no host shell or files, Discord tools, or private host instructions.
 
 - **Fixed for good.** The thread is stored as `sandboxed` when it opens, and nothing changes that later. `!nuke` keeps it. Discord lists Teto as the thread's owner, so if Teto ever lost its record, it would refuse to answer there instead of using full access.
+- **Known limits.** Every message to a sandboxed chat says what its container's limits are, from the settings, because `free` and `nproc` show the whole machine.
 - **One container per person.** All of someone's sandbox threads share it, including `/workspace`. `!sandbox reset` recreates it.
 - **No way up.** A chat can't see or change a schedule that runs with more access than the chat has. Background jobs only belong to the chat that started them.
 - **Voice.** You can send tasks to a sandbox thread by voice. Teto speaks its answer, but a "yes" to it isn't turned into a task. If the thread you name can't be found, nothing is passed on.

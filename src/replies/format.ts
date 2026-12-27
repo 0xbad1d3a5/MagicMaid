@@ -1,10 +1,11 @@
 import { can } from "../access/policy.js";
 import { DiscordTextMarker, oneLine, promptIntro } from "./discord-text.js";
-import { redactToken, type SandboxMode, type UserRole } from "../core/config.js";
+import { redactToken, type UserRole } from "../core/config.js";
 import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { formatDuration } from "../jobs/job-types.js";
+import { describeSandboxLimits, type SandboxLimits } from "../sandbox/docker-sandbox.js";
 import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 
 export interface ProgressState {
@@ -129,9 +130,9 @@ export const onlyMentions = (event: DiscordEventRecord, text: string) =>
 export function formatBridgePrompt(
   event: DiscordEventRecord,
   text: string,
-  options: { role?: UserRole; sandboxMode?: SandboxMode; scheduled?: boolean; note?: string; labels?: Record<string, string>; marker?: DiscordTextMarker } = {},
+  options: { role?: UserRole; sandbox?: SandboxLimits; scheduled?: boolean; note?: string; labels?: Record<string, string>; marker?: DiscordTextMarker } = {},
 ): string {
-  const { role, sandboxMode, scheduled = false, note, labels, marker = new DiscordTextMarker() } = options;
+  const { role, sandbox, scheduled = false, note, labels, marker = new DiscordTextMarker() } = options;
   const forwards = forwardsIn(event);
   // A forward is an empty message around the forwarded one.
   const quote = event.referenced_message?.forwarded ? null : event.referenced_message;
@@ -200,9 +201,9 @@ export function formatBridgePrompt(
       ...labels,
     }),
   );
-  if (role === "user" && sandboxMode === "docker") {
+  if (sandbox) {
     blocks.push(
-      "(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC.)",
+      `(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC. ${describeSandboxLimits(sandbox)})`,
     );
   }
   blocks.push(

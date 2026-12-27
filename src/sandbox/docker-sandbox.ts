@@ -186,6 +186,29 @@ export function measureDirectoryBytes(dirPath: string): number {
   return total;
 }
 
+export interface SandboxLimits {
+  /** As Docker takes it, such as `2g`. */
+  memory: string;
+  cpus: string;
+  pidsLimit: number;
+  diskLimitMb: number;
+}
+
+/** For Copilot, because tools like `free` and `nproc` don't show these. */
+export function describeSandboxLimits({ memory, cpus, pidsLimit, diskLimitMb }: SandboxLimits): string {
+  const size = (docker: string) => {
+    const [, amount, unit] = /^([\d.]+)([mg])b?$/i.exec(docker) ?? [];
+    if (!amount) return docker;
+    const mb = Number(amount) * (unit.toLowerCase() === "g" ? 1024 : 1);
+    return mb >= 1024 ? `${Math.round((mb / 1024) * 10) / 10} GB` : `${mb} MB`;
+  };
+  return (
+    `Limits, shared by all of this user's chats: ${size(memory)} memory, ${cpus} CPU core${cpus === "1" ? "" : "s"}, ${pidsLimit} processes (threads count too), ` +
+    `${size(`${diskLimitMb}m`)} disk in /workspace, ${size(DEFAULT_SANDBOX_TMP_SIZE)} in /tmp. \`free\` and \`nproc\` show the whole machine, so don't rely on them. ` +
+    "If you can use another machine over SSH, run heavy work there."
+  );
+}
+
 function bytesToMb(bytes: number): number {
   return Math.round((bytes / (1024 * 1024)) * 100) / 100;
 }
