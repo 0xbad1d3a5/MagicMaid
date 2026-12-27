@@ -372,7 +372,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         enabled: true,
         allowedUserIds: [USER_ID],
         userRoles: { [USER_ID]: "admin" },
-        channelIds: [TEXT_CHANNEL_ID],
+        channelIds: [TEXT_CHANNEL_ID, VOICE_CHANNEL_ID],
         mentionsOnly: true,
         sessionIdFilePath: path.join(tmpDir, "session-id"),
         settingsFilePath: path.join(tmpDir, "settings.json"),
@@ -455,6 +455,19 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       assert.equal(spokenReplies.length, 2);
       assert.equal(spokenReplies[1].text, "Testing one two");
       assert.equal(spokenReplies[1].force, true);
+
+      // Mentioning Teto in reply to it is the same, and a person or thread in it isn't a chat to write in.
+      const said = `!say <@${USER_ID}> look at <#${TEXT_CHANNEL_ID}>`;
+      bridge.handleEvent(
+        {
+          ...makeMessageEvent(`<@${BOT_ID}>`, "1581432000000000008", VOICE_CHANNEL_ID),
+          reply_to_message_id: "1581432000000000007",
+          referenced_message: { ...makeMessageEvent(said, "1581432000000000007", VOICE_CHANNEL_ID) },
+        },
+        BOT_ID,
+      );
+      await until(() => spokenReplies.length === 3, "the message to be read aloud");
+      assert.equal(spokenReplies[2].text, said.slice("!say ".length));
 
       // 4. !mute & !unmute work cleanly
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !mute`, "1581432000000000003"), BOT_ID);

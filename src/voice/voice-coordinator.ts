@@ -1685,7 +1685,7 @@ export class VoiceCoordinator {
       if (event.channel_id !== session.voice_channel_id) {
         await this.deps.outbox.send(
           event.channel_id,
-          `\`!say\` only works in the active voice channel's chat (<#${session.voice_channel_id}>).`,
+          `Reading aloud with \`!say\` only works in the active voice channel's chat (<#${session.voice_channel_id}>).`,
           event.id,
         );
         return;

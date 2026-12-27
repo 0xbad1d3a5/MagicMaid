@@ -50,6 +50,8 @@ export interface ChatCommandsDeps {
   log(message: string): void;
 }
 
+const MAX_SAID_PREVIEW = 1_700;
+
 /** What `!commands` and ordinary messages do to a chat. */
 export class ChatCommands {
   private readonly registry: CommandRegistry;
@@ -58,8 +60,8 @@ export class ChatCommands {
     this.registry = new CommandRegistry(createCommands(this.createHost()));
   }
 
-  match(text: string, inThread: boolean): CommandMatch | null {
-    return this.registry.match(text, inThread);
+  match(text: string, inThread: boolean, inVoiceChat = false): CommandMatch | null {
+    return this.registry.match(text, inThread, inVoiceChat);
   }
 
   run(
@@ -192,6 +194,8 @@ export class ChatCommands {
       resetSandbox: (call) => chats.main(call.person.userId).send({ kind: "reset_sandbox", event: call.event }),
 
       ask: (call) => this.deps.questions.ask(call.event, { person: call.person, thread: call.threadEntry }, call.args),
+
+      say: (call) => this.sayInChat(call, threadOf(call)),
 
       queueMessage: (call) => {
         if (!call.args && call.event.attachments.length === 0) {
@@ -346,6 +350,60 @@ export class ChatCommands {
     );
   }
 
+  /** `!say`: an admin writes in any chat. It runs with that chat's access, and after the reply that's running there. */
+  private async sayInChat(call: CommandCall, targetThread: PersistedThreadSession | null): Promise<void> {
+    const { chats, threads, outbox } = this.deps;
+    const { event, person, targeted } = call;
+    const named = targeted ? null : /^<#(\d+)>\s*/.exec(call.args);
+    const text = named ? call.args.slice(named[0].length) : call.args;
+    if (!text && event.attachments.length === 0) {
+      return this.reply(call, "Usage: `!say #thread <text>` · `!say @name <text>` for their main chat · `!say <text>` inside a thread");
+    }
+    const threadId = named?.[1] ?? event.channel_id;
+    const thread = targeted ? targetThread : (threads.sessions.get(threadId) ?? null);
+    if (!thread && !targeted) throw new Error(`I don't have a chat in <#${threadId}>. For someone's main chat, use \`!say @name <text>\`.`);
+    const ownerId = thread?.owner_user_id ?? call.targetUserId;
+    const busy = chats.for(ownerId, thread).working;
+    if (!this.hasRoom(chats.for(ownerId, thread), event)) return;
+
+    let said = event;
+    const elsewhere = thread && thread.thread_id !== event.channel_id ? thread : null;
+    if (elsewhere) {
+      const files = event.attachments.map((file) => `📎 ${file.filename}`).join("\n");
+      const preview = text.length > MAX_SAID_PREVIEW ? `${text.slice(0, MAX_SAID_PREVIEW)}…` : text;
+      // The answer replies to this, because the message itself is in another channel.
+      const shown = `💬 <@${person.userId}>\n>>> ${[preview, files.slice(0, 200)].filter(Boolean).join("\n")}`;
+      const anchor = await outbox.send(elsewhere.thread_id, shown, undefined, undefined, false);
+      if (!anchor) throw new Error(`I couldn't post in <#${elsewhere.thread_id}>, so nothing was sent.`);
+      said = { ...event, id: anchor, guild_id: elsewhere.guild_id, channel_id: elsewhere.thread_id, reply_to_message_id: null };
+    }
+    chats.for(ownerId, thread).sendBeforeQueued([
+      {
+        kind: "prompt",
+        event: said,
+        cleanedText: text,
+        ...(ownerId === person.userId
+          ? {}
+          : { note: `This message is from an admin of this Teto, who wrote it with !say. The chat belongs to someone else (user_id ${ownerId}). Answer the admin. Messages without this note are from the owner.` }),
+        threadId: thread?.thread_id,
+      },
+    ]);
+    this.deps.log(`[user:${person.userId}] !say in ${thread ? `thread:${thread.thread_id}` : `main:${ownerId}`}`);
+    const notes = [elsewhere && `💬 Sent to <#${elsewhere.thread_id}>.`, busy && "⏳ I'll answer after what I'm doing in that chat."].filter(Boolean);
+    if (notes.length > 0) await this.reply(call, notes.join(" "));
+  }
+
+  private hasRoom(chat: Chat, event: DiscordEventRecord): boolean {
+    const { maxQueueSize } = this.deps.config;
+    if (chat.hasRoom(maxQueueSize)) return true;
+    void this.deps.outbox.send(
+      event.channel_id,
+      `Too many messages are queued in this chat (${maxQueueSize}). Wait for one to start, or use \`!queue clear\`.`,
+      event.id,
+    );
+    return false;
+  }
+
   /** Sends a message to the chat's model, either interrupting the current turn or waiting behind it. */
   sendMessage(
     event: DiscordEventRecord,
@@ -355,16 +413,9 @@ export class ChatCommands {
     queued: boolean,
     note?: string,
   ): void {
-    const { config, chats, outbox } = this.deps;
+    const { config, chats } = this.deps;
     const chat = chats.for(person.userId, threadEntry);
-    if (!chat.hasRoom(config.maxQueueSize)) {
-      void outbox.send(
-        event.channel_id,
-        `Too many messages are queued in this chat (${config.maxQueueSize}). Wait for one to start, or use \`!queue clear\`.`,
-        event.id,
-      );
-      return;
-    }
+    if (!this.hasRoom(chat, event)) return;
     const queueMode = queued || config.interruptOnNewMessage === false ? "queued" : "interrupt";
     const waitForRequests = queueMode === "queued" ? (this.deps.jobs()?.openRequestIds(chat.key) ?? []) : [];
     chat.send({

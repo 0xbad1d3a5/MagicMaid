@@ -34,6 +34,7 @@ const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: bool
   "thread.handoff": [true, false, true],
   "channel.nuke": [false, false, true],
   "chat.send": [true, false, false],
+  "chat.say": [false, false, true],
   "chat.ask": [true, false, false],
   "chat.queue": [true, false, false],
   "queue.view": [true, false, true],
@@ -73,7 +74,7 @@ function fakeHost(ran: string[]): CommandHost {
   return {
     help: log("help"), model: log("model"), stop: log("stop"), reset: log("reset"), rewind: log("rewind"), resetSandbox: log("resetSandbox"),
     openSandbox: later("openSandbox"),
-    ask: log("ask"), queueMessage: log("queueMessage"), createSchedule: log("createSchedule"),
+    ask: log("ask"), say: later("say"), queueMessage: log("queueMessage"), createSchedule: log("createSchedule"),
     instructions: async (_c, action) => void ran.push(`instructions:${action}`),
     manageQueue: async (_c, clear) => void ran.push(clear ? "queue:clear" : "queue:list"),
     listJobs: async (_c, scope) => void ran.push(`jobs:${scope}`),
@@ -206,6 +207,8 @@ describe("Commands", () => {
       ["!restart full new voice settings", "denied", "restart:full:new voice settings"],
       ["!mute", "!mute", "!mute"],
       ["!say hello there", "!say hello there", "!say hello there"],
+      ["!say hello there", "denied", "say", true],
+      [`!say <#${THREAD_ID}> hello`, "denied", "say"],
       ["!camera", "!camera", "!camera"],
       ["!camera stop", "denied", "!camera stop"],
       ["!jobs", "jobs:own", "jobs:own"],
@@ -231,6 +234,7 @@ describe("Commands", () => {
       ["!jobs user <@ID>", "jobs:own"],
       ["!schedule user <@ID> list", "schedules:own"],
       ["!schedule user <@ID> create ping them", "createSchedule"],
+      ["!say user <@ID> hello", "say"],
       ["!reset user <@ID>", "denied"],
       ["!sandbox user <@ID> reset", "denied"],
     ];
@@ -264,6 +268,14 @@ describe("Commands", () => {
     assert.equal(attempt(user, `!schedule create remind <@${ADMIN}>`), "createSchedule");
     assert.equal(attempt(user, `!instructions set my boss is <@${ADMIN}>`), "instructions:set");
     for (const text of [`!stop pinging <@${ADMIN}>`, `!mute <@${ADMIN}>`, `!mute user <@${ADMIN}>`, `!pin user <@${ADMIN}>`]) assert.equal(attempt(user, text, true), "message", text);
+  });
+
+  it("reads everything after !say aloud in the voice channel's chat, mentions included", () => {
+    const registry = new CommandRegistry(createCommands(fakeHost([])));
+    for (const text of ["hello", `<@${ADMIN}> hello`, `<#${THREAD_ID}> hello`, `hello <@${ADMIN}>`]) {
+      const match = registry.match(`!say ${text}`, false, true)!;
+      assert.deepEqual([match.route?.action, match.args, match.targetUserId], ["voice.say", text, null]);
+    }
   });
 
   it("runs nothing when text is left over or the target is misplaced", () => {
@@ -400,6 +412,42 @@ describe("Permissions in the bridge", () => {
         assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*!queue @name/, text);
       }
       assert.deepEqual(t.runs, []);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("lets admins write in anyone's chat with !say, with that chat's access and without interrupting it", async () => {
+    const t = await setup();
+    const replyTo = (id: string) => t.sent.find((m) => m.reply === id && m.content.endsWith("done"));
+    try {
+      const inThread = t.say(ADMIN, "!say what's going on here?", { channel_id: THREAD_ID });
+      await t.until(() => Boolean(replyTo(inThread)));
+      assert.equal(replyTo(inThread)!.channel, THREAD_ID);
+      assert.equal(t.runs[0].restricted, true);
+      assert.match(t.runs[0].prompt, new RegExp(`from an admin[^\\n]*user_id ${USER}[\\s\\S]*user_id="${ADMIN}" role="user"[^\\n]*\\nwhat's going on here\\?`));
+
+      t.say(USER, "HOLD this", { channel_id: THREAD_ID });
+      await t.until(() => t.runs.length === 2);
+      assert.doesNotMatch(t.runs[1].prompt, /from an admin/);
+      const notice = await t.ask(ADMIN, `!say <#${THREAD_ID}> check the logs @everyone`);
+      assert.match(notice.content, new RegExp(`Sent to <#${THREAD_ID}>.*after`));
+      const anchor = t.sent.find((m) => m.channel === THREAD_ID && m.content.includes("check the logs"))!;
+      assert.deepEqual([anchor.pinged, anchor.content.startsWith(`💬 <@${ADMIN}>\n`)], [false, true]);
+      assert.deepEqual([t.runs.length, t.runs[1].aborted], [2, false], "the owner's reply keeps running");
+      t.say(ADMIN, `!stop <@${USER}>`);
+      await t.until(() => t.runs.length === 3);
+      assert.match(t.runs[2].prompt, /check the logs/);
+      assert.match(t.runs[2].prompt, new RegExp(`channel_id="${THREAD_ID}"`));
+
+      const main = t.say(ADMIN, `!say <@${USER}> hello`);
+      await t.until(() => Boolean(replyTo(main)));
+      assert.deepEqual([replyTo(main)!.channel, t.runs[3].restricted], [CHANNEL_ID, true]);
+
+      assert.match((await t.ask(ADMIN, `!say <#${GUILD_ID}> hello`)).content, /don't have a chat in/);
+      assert.match((await t.ask(ADMIN, `!say <#${THREAD_ID}>`)).content, /^Usage/);
+      assert.equal((await t.ask(USER, `!say <@${ADMIN}> hello`)).content, "⛔ Only admins can do that.");
+      assert.equal(t.runs.length, 4);
     } finally {
       t.cleanup();
     }

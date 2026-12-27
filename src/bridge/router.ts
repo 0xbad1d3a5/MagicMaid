@@ -1,4 +1,5 @@
 import { can } from "../access/policy.js";
+import type { CommandMatch } from "../commands/commands.js";
 import type { CopilotBridgeConfig } from "../core/config.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { isThreadChannelType, type MessageSummary } from "../discord/rest-client.js";
@@ -61,7 +62,7 @@ export class MessageRouter {
 
     // Some commands also work in the active voice channel's built-in text chat
     if (this.deps.voice.isActiveVoiceTextChannel(event.guild_id, event.channel_id)) {
-      const match = this.deps.commands.match(stripBotMention(event.content, botUserId, botRoleIds), false);
+      const match = this.matchCommand(event, stripBotMention(event.content, botUserId, botRoleIds), false);
       if (match?.command.inVoiceChat) {
         this.deps.commands.run(match, event, person, null, botUserId);
         return;
@@ -114,7 +115,7 @@ export class MessageRouter {
     this.receive(event, person, botUserId, botRoleIds, threadEntry);
   }
 
-  /** In someone else's thread, admins can use commands that name a person; everything else is refused. */
+  /** In someone else's thread, admins can use `!say` and commands that name a person; everything else is refused. */
   private handleForeignThread(
     event: DiscordEventRecord,
     person: Person,
@@ -124,14 +125,14 @@ export class MessageRouter {
   ): void {
     const canManage = can(actorOf(person), "thread.manage");
     const match = canManage ? this.deps.commands.match(stripBotMention(event.content, botUserId, botRoleIds), true) : null;
-    if (match?.targetUserId) {
+    if (match?.targetUserId || match?.route?.action === "chat.say") {
       this.deps.commands.run(match, event, person, null, botUserId);
       return;
     }
     void this.deps.outbox.send(
       event.channel_id,
       `⛔ Only the thread creator (<@${ownerId}>) can access this thread's Copilot session.${
-        canManage ? " Admin commands that mention someone do work here, e.g. `!queue @name`." : ""
+        canManage ? " To write in it, use `!say <text>`. Admin commands that mention someone work here too, e.g. `!queue @name`." : ""
       }`,
       event.id,
       undefined,
@@ -194,6 +195,10 @@ export class MessageRouter {
     this.receive(event, person, botUserId, botRoleIds, threadEntry);
   }
 
+  private matchCommand(event: DiscordEventRecord, text: string, inThread: boolean): CommandMatch | null {
+    return this.deps.commands.match(text, inThread, this.deps.voice.isActiveVoiceTextChannel(event.guild_id, event.channel_id));
+  }
+
   /** Handles a message whose chat is known. */
   receive(
     event: DiscordEventRecord,
@@ -203,7 +208,7 @@ export class MessageRouter {
     threadEntry: PersistedThreadSession | null,
   ): void {
     const initialCleanedText = stripBotMention(event.content, botUserId, botRoleIds);
-    const initialMatch = this.deps.commands.match(initialCleanedText, Boolean(threadEntry));
+    const initialMatch = this.matchCommand(event, initialCleanedText, Boolean(threadEntry));
     const usesQuotedMessage = !initialMatch || initialMatch.route?.usesQuotedMessage === true;
 
     // If replying to a message and Gateway didn't embed referenced_message, fetch it before dispatching
@@ -384,7 +389,7 @@ export class MessageRouter {
       }
     }
 
-    const match = this.deps.commands.match(cleanedText, Boolean(threadEntry));
+    const match = this.matchCommand(event, cleanedText, Boolean(threadEntry));
     if (match) {
       this.deps.commands.run(match, effectiveEvent, person, threadEntry, botUserId);
       return;

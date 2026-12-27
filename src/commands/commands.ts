@@ -36,7 +36,7 @@ export interface Command {
   /** Also works in the text chat of the voice channel Teto is in. */
   inVoiceChat?: boolean;
   routes: readonly CommandRoute[];
-  pick(args: string, inThread: boolean, targeted: boolean): Picked;
+  pick(args: string, inThread: boolean, targeted: boolean, inVoiceChat: boolean): Picked;
 }
 
 export interface CommandMatch {
@@ -58,6 +58,7 @@ export interface CommandHost {
   openSandbox(call: CommandCall): Promise<void>;
   resetSandbox(call: CommandCall): void;
   ask(call: CommandCall): void;
+  say(call: CommandCall): Promise<void>;
   queueMessage(call: CommandCall): void;
   manageQueue(call: CommandCall, clear: boolean): Promise<void>;
   listJobs(call: CommandCall, scope: "own" | "here" | "all"): Promise<void>;
@@ -189,8 +190,8 @@ export function createCommands(host: CommandHost): Command[] {
   /** `list all` and `all` mean the same thing. */
   const withListAll = (base: Pick<Command, "routes" | "pick">, all: CommandRoute) => ({
     routes: base.routes,
-    pick: (args: string, inThread: boolean, targeted: boolean): Picked =>
-      /^list\s+all$/i.test(args) ? { route: all, args: "" } : base.pick(args, inThread, targeted),
+    pick: (args: string, ...where: [inThread: boolean, targeted: boolean, inVoiceChat: boolean]): Picked =>
+      /^list\s+all$/i.test(args) ? { route: all, args: "" } : base.pick(args, ...where),
   });
 
   return [
@@ -377,10 +378,18 @@ export function createCommands(host: CommandHost): Command[] {
     {
       names: ["say"],
       inVoiceChat: true,
+      targetable: true,
       help: { section: "voice", action: "voice.say", text: "`!say <text>` *(VC chat only)* — Speak text word for word" },
       ...(() => {
-        const only = route("voice.say", (c) => host.voice(c, `!say ${c.args}`));
-        return { routes: [only], pick: (args: string): Picked => ({ route: only, args }) };
+        const aloud = route("voice.say", (c) => host.voice(c, `!say ${c.args}`));
+        const inChat = route("chat.say", (c) => host.say(c), { usesQuotedMessage: true, takesText: true });
+        return {
+          routes: [aloud, inChat],
+          pick: (args: string, inThread: boolean, targeted: boolean, inVoiceChat: boolean): Picked => ({
+            route: !inVoiceChat && (inThread || targeted || /^<#\d+>/.test(args)) ? inChat : aloud,
+            args,
+          }),
+        };
       })(),
     },
     {
@@ -407,19 +416,22 @@ export class CommandRegistry {
     }
   }
 
-  /** Null for anything that isn't a command, which is then an ordinary message. */
-  match(text: string, inThread: boolean): CommandMatch | null {
+  /**
+   * Null for anything that isn't a command, which is then an ordinary message. `inVoiceChat` is for the text chat of
+   * the voice channel Teto is in, where commands are never about someone else.
+   */
+  match(text: string, inThread: boolean, inVoiceChat = false): CommandMatch | null {
     const found = /^!([a-z]+)(?=\s|$)/i.exec(text);
     const command = found ? this.byName.get(found[1].toLowerCase()) : undefined;
     if (!found || !command) return null;
     const args = text.slice(found[0].length).trim();
     const interpret = (rest: string, targetUserId: string | null): CommandMatch | null => {
-      const picked = command.pick(rest, inThread, targetUserId !== null);
+      const picked = command.pick(rest, inThread, targetUserId !== null, inVoiceChat);
       if (picked === "message") return null;
       if ("usage" in picked) return { command, route: null, usage: picked.usage, args: rest, targetUserId };
       return { command, route: picked.route, usage: null, args: picked.args, targetUserId };
     };
-    if (command.targetable) {
+    if (command.targetable && !(inVoiceChat && command.inVoiceChat)) {
       const mention = /^(?:user\s+)?<@!?(\d{17,22})>(?=\s|$)/i.exec(args);
       if (mention) return interpret(args.slice(mention[0].length).trim(), mention[1]);
       const own = interpret(args, null);
@@ -450,7 +462,7 @@ export class CommandRegistry {
       "**Voice** *(joins and leaves with you)*",
       ...section("voice"),
       ...(actor.role === "admin"
-        ? ["", "**Admin** — Put `@name` right after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!jobs all` · `!schedule all` · `!restart [full] [reason]`"]
+        ? ["", "**Admin** — Put `@name` right after `!model`, `!stop`, `!queue`, `!instructions`, `!jobs` or `!schedule` to act on that person, also inside their threads. `!say #thread|@name <text>` writes in that chat. `!jobs all` · `!schedule all` · `!restart [full] [reason]`"]
         : []),
     ].join("\n");
   }

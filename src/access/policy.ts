@@ -25,6 +25,8 @@ export const POLICY = {
   "channel.nuke": "admin",
 
   "chat.send": "own",
+  /** `!say`: writing in any chat, as yourself. */
+  "chat.say": "admin",
   "chat.ask": "own",
   "chat.queue": "own",
   "queue.view": "own+admin",
