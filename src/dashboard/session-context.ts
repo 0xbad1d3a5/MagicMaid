@@ -129,5 +129,3 @@ export function describeContext(context: SessionContext | undefined): string {
   // Discord could drop ordinary spaces at the start or end.
   return [bar, cost].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
 }
-
-export const CONTEXT_LEGEND = "-# How close a chat is to being summarized, and how many times more its input cost than if all of it was cached (last 24 hours, ! is over 9)";

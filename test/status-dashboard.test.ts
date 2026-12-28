@@ -680,9 +680,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
         assert.match(plain(partly[0]), /`   ` `!×`$/);
         assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –` <#/, "it still lines up");
-        assert.match(lines.at(-1)!, /^-# How close a chat is/);
         const unknown = await card(async () => { throw new Error("locked"); });
-        assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out, without an explanation of nothing");
+        assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out");
       });
 
       await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {

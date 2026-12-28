@@ -28,7 +28,7 @@ import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { formatModelBadge, syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
 import { RefreshWindow, type Reading } from "./refresh-window.js";
-import { CONTEXT_LEGEND, describeContext, readSessionContexts } from "./session-context.js";
+import { describeContext, readSessionContexts } from "./session-context.js";
 
 const isThisMonth = (usage: LocalCopilotUsage | null) =>
   usage?.dailyMonth[0]?.date.slice(0, 7) === new Date().toISOString().slice(0, 7);
@@ -1018,7 +1018,7 @@ export class StatusDashboard {
       userThreadBlocks.push([headerLine, ...(sandboxByUser.get(u.user_id)?.lines ?? []), ...tLines].join("\n"));
     }
     const usersAndThreadsDescription =
-      userThreadBlocks.length > 0 ? [...userThreadBlocks, ...(contexts?.size ? [CONTEXT_LEGEND] : [])].join("\n\n") : "No users configured.";
+      userThreadBlocks.length > 0 ? userThreadBlocks.join("\n\n") : "No users configured.";
 
     // 3. Usage & Quota card
     const usageLines: string[] = [];
