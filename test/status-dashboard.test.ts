@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -660,7 +660,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
-      await t.test("shows how big main chats and threads are, and how much more they cost than if cached", async () => {
+      await t.test("shows how close main chats and threads are to a summary, and how much more they cost than if cached", async () => {
         const asked: string[][] = [];
         const card = async (contextProvider: StatusDashboardOptions["contextProvider"]) => {
           const dashboard = new StatusDashboard({ ...options, contextProvider });
@@ -670,17 +670,17 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         };
         const lines = await card(async (ids) => {
           asked.push([...ids]);
-          return new Map([[ids[0], { tokens: 1_020_000, costFactor: 1.4 }], [ids[1], { tokens: 45_400, costFactor: 9.4 }]]);
+          return new Map([[ids[0], { tokens: 790_000, summarizedAt: 761_600, costFactor: 1.4 }], [ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]);
         });
         assert.deepEqual(asked, [["aaaaaaaa-0000-4000-8000-000000000001", "cccccccc-0000-4000-8000-000000000003"]]);
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / AIC` · `███` `1×`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `▎  ` `9×` <#1581926000000000087>.* · `3d`$/);
-        const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, costFactor: 9.6 }]]));
+        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9×` <#1581926000000000087>.* · `3d`$/);
+        const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
         assert.match(plain(partly[0]), /`   ` `!×`$/);
         assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –` <#/, "it still lines up");
-        assert.match(lines.at(-1)!, /^-# Context size/);
+        assert.match(lines.at(-1)!, /^-# How close a chat is/);
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out, without an explanation of nothing");
       });
@@ -983,7 +983,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     }
   });
 
-  it("reads a conversation's size, and what its last day cost compared to cached input", async (t) => {
+  it("reads a conversation's size, when it's summarized, and what its last day cost compared to cached input", async (t) => {
     const sqlite = process.getBuiltinModule?.("node:sqlite");
     if (!sqlite) return t.skip("node:sqlite unavailable");
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dashboard-context-"));
@@ -1017,13 +1017,24 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       } finally {
         db.close();
       }
-      const contexts = await readSessionContexts(["a", "summarized", "cheap misses", "unused", "new"], dbPath);
-      const rounded = [...contexts].map(([id, { tokens, costFactor }]) => [id, { tokens, costFactor: costFactor && Number(costFactor.toFixed(6)) }]);
+      const record = (maxPromptTokens: number, interactionType = "conversation-agent") =>
+        JSON.stringify({ type: "session.usage_record", data: { usage: { interactionType, maxPromptTokens } } });
+      const logs: Record<string, string[]> = {
+        a: [record(952_000), record(200_000), record(100_000, "conversation-subagent"), JSON.stringify({ type: "user.message", data: { content: record(1) } })],
+        summarized: [record(922_000), JSON.stringify({ type: "tool.execution_complete", data: { result: "x".repeat(300 * 1024) } })],
+        "cheap misses": [JSON.stringify({ type: "session.start", data: {} })],
+      };
+      for (const [id, lines] of Object.entries(logs)) {
+        mkdirSync(path.join(tmpDir, id));
+        writeFileSync(path.join(tmpDir, id, "events.jsonl"), `${lines.join("\n")}\n`);
+      }
+      const contexts = await readSessionContexts(["a", "summarized", "cheap misses", "unused", "new"], dbPath, tmpDir);
+      const rounded = [...contexts].map(([id, context]) => [id, { ...context, costFactor: context.costFactor && Number(context.costFactor.toFixed(6)) }]);
       assert.deepEqual(Object.fromEntries(rounded), {
-        a: { tokens: 1_500, costFactor: 7 },
-        summarized: { tokens: null, costFactor: 1 },
-        "cheap misses": { tokens: 1_500, costFactor: 4 },
-        unused: { tokens: 1_500, costFactor: null },
+        a: { tokens: 1_500, summarizedAt: 160_000, costFactor: 7 },
+        summarized: { tokens: null, summarizedAt: 737_600, costFactor: 1 },
+        "cheap misses": { tokens: 1_500, summarizedAt: null, costFactor: 4 },
+        unused: { tokens: 1_500, summarizedAt: null, costFactor: null },
       });
       assert.equal((await readSessionContexts(["a"], path.join(tmpDir, "none.db"))).size, 0);
     } finally {
