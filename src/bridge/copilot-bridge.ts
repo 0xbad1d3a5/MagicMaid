@@ -447,7 +447,7 @@ export class CopilotBridge {
         instructions: instructionStore && new InstructionsController({ store: instructionStore, fetchFn, log }),
         questions: this.questions,
         rewinder: this.rewinder,
-        sandboxes: new SandboxThreads({ client, chats: this.chats, threads: this.threads, banners, outbox: this.outbox, log }),
+        sandboxes: new SandboxThreads({ client, chats: this.chats, threads: this.threads, banners, outbox: this.outbox }),
         voice: this.voice,
         nuke: this.nuke,
         outbox: this.outbox,

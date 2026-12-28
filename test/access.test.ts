@@ -27,6 +27,7 @@ const user: Actor = { userId: USER, role: "user" };
 const EXPECTED: Record<Action, [own: boolean, others: boolean, adminOthers: boolean]> = {
   "help.view": [true, true, true],
   "thread.use": [true, false, false],
+  "thread.open": [true, false, false],
   "thread.manage": [false, false, true],
   "thread.pin": [true, false, false],
   "thread.nuke": [true, false, false],
@@ -72,7 +73,7 @@ function fakeHost(ran: string[]): CommandHost {
   const later = (name: string) => async () => void ran.push(name);
   return {
     help: log("help"), model: log("model"), stop: log("stop"), reset: log("reset"), rewind: log("rewind"), resetSandbox: log("resetSandbox"),
-    openSandbox: later("openSandbox"),
+    openThread: later("openThread"), openSandbox: later("openSandbox"),
     ask: log("ask"), say: later("say"), queueMessage: log("queueMessage"), createSchedule: log("createSchedule"),
     instructions: async (_c, action) => void ran.push(`instructions:${action}`),
     manageQueue: async (_c, clear) => void ran.push(clear ? "queue:clear" : "queue:list"),
@@ -175,6 +176,8 @@ describe("Commands", () => {
       ["!rewind the tape", "message", "message"],
       ["!reset sandbox", "resetSandbox", "resetSandbox"],
       ["!sandbox reset", "resetSandbox", "resetSandbox"],
+      ["!thread plans with <@ID>", "openThread", "openThread"],
+      ["!thread", "usage", "usage"],
       ["!sandbox reset the counters", "openSandbox", "openSandbox"],
       ["!sandbox", "usage", "usage"],
       ["!ask what is this?", "ask", "ask"],
@@ -221,6 +224,7 @@ describe("Commands", () => {
       ["!say user <@ID> hello", "say"],
       ["!reset user <@ID>", "denied"],
       ["!sandbox user <@ID> reset", "denied"],
+      ["!thread <@ID> plans", "denied"],
     ];
     for (const [spelled, asAdmin] of aimed) {
       for (const text of [spelled, spelled.replace("user ", "")]) {

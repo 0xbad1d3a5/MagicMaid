@@ -98,6 +98,29 @@ function assertSandboxed({ spec }: FakePrompt): void {
   assert.equal(spec.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS, undefined);
 }
 
+describe("!thread", () => {
+  it("opens a normal thread for whoever asked, next to the one it's used in", async () => {
+    const t = await setup();
+    const { bridge } = t;
+    try {
+      t.say(bridge, "!thread  Trip to\nJapan", ADMIN_THREAD);
+      await until(() => t.sent.some((m) => m.channel === ADMIN_THREAD && m.content.includes(`<#${t.threads[0]?.id}>`)), "the link");
+      const [thread] = t.threads;
+      assert.deepEqual([thread.parent, thread.name], [CHANNEL, "Trip to Japan"]);
+      const entry = bridge.getThreadSessions().find((s) => s.thread_id === thread.id)!;
+      assert.deepEqual([entry.owner_user_id, entry.sandboxed, t.runs.length], [ADMIN, undefined, 0]);
+
+      t.say(bridge, "hello", thread.id);
+      await until(() => t.runs.length === 1, "the first request in it");
+      assert.equal(t.runs[0].workerKey, `thread:${thread.id}`);
+      assert.equal(t.runs[0].spec.allowAll, true);
+    } finally {
+      bridge.stop();
+      await removeTestDir(t.dir);
+    }
+  });
+});
+
 describe("!sandbox", () => {
   it("opens a thread that stays in the sandbox, also after a restart and !nuke, and leaves other chats alone", async () => {
     const t = await setup();

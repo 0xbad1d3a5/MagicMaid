@@ -55,6 +55,7 @@ export interface CommandHost {
   stop(call: CommandCall): void;
   reset(call: CommandCall): void;
   rewind(call: CommandCall): void;
+  openThread(call: CommandCall): Promise<void>;
   openSandbox(call: CommandCall): Promise<void>;
   resetSandbox(call: CommandCall): void;
   ask(call: CommandCall): void;
@@ -291,6 +292,19 @@ export function createCommands(host: CommandHost): Command[] {
             : { route: openSandbox, args },
     },
     {
+      names: ["thread"],
+      targetable: true,
+      help: {
+        section: "manage",
+        action: "thread.open",
+        text: "`!thread <title>` *(or create one in Discord)* — A separate session that only you can use",
+      },
+      ...(() => {
+        const only = route("thread.open", (c) => host.openThread(c), { takesText: true });
+        return { routes: [only], pick: (args: string): Picked => (args ? { route: only, args } : { usage: "Usage: `!thread <title>`" }) };
+      })(),
+    },
+    {
       names: ["jobs"],
       targetable: true,
       help: {
@@ -455,7 +469,6 @@ export class CommandRegistry {
       ...section("chat"),
       "",
       "**Threads & Tasks**",
-      "• Create a **Discord thread** for a separate session that only you can use",
       ...section("manage"),
       ...(can(actor, "channel.nuke") ? ["• `!nuke` in the main channel clears it for everyone *(admins only)*"] : []),
       "",

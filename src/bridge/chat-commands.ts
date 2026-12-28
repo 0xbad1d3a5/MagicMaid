@@ -29,7 +29,7 @@ import type { Rewinder } from "./rewind.js";
 import type { SandboxThreads } from "./sandbox-threads.js";
 import type { SideQuestions } from "./side-questions.js";
 import type { PersistedThreadSession } from "./store.js";
-import type { ThreadController } from "./threads.js";
+import { threadTitle, type ThreadController } from "./threads.js";
 
 export interface ChatCommandsDeps {
   readonly config: CopilotBridgeConfig;
@@ -190,6 +190,17 @@ export class ChatCommands {
         chat.send({ kind: "rewind", event });
       },
 
+      openThread: async ({ event, person, threadEntry, args }) => {
+        const entry = await threads.create({
+          guildId: event.guild_id,
+          parentId: threadEntry?.parent_channel_id ?? event.channel_id,
+          ownerId: person.userId,
+          name: threadTitle(args) || "New thread",
+          autoArchiveDuration: 4320,
+        });
+        threads.opened(entry);
+        await outbox.send(event.channel_id, `🧵 <#${entry.thread_id}>`, event.id);
+      },
       openSandbox: (call) => this.deps.sandboxes.open(call.event, call.person, call.threadEntry, call.args),
       resetSandbox: (call) => chats.main(call.person.userId).send({ kind: "reset_sandbox", event: call.event }),
 

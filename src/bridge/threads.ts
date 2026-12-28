@@ -44,6 +44,14 @@ export interface NewThread {
   sandboxed?: boolean;
 }
 
+const MAX_TITLE_LENGTH = 90;
+
+/** What someone wrote, as a thread name. Empty if only mentions are in it. */
+export function threadTitle(text: string): string {
+  const title = text.replace(/<[@#][^>]*>/g, "").replace(/\s+/g, " ").trim();
+  return title.length > MAX_TITLE_LENGTH ? `${title.slice(0, MAX_TITLE_LENGTH - 1).trimEnd()}…` : title;
+}
+
 /** Knows every thread and keeps it in step with Discord. The conversation in it is a `Chat`. */
 export class ThreadController {
   private readonly deps: ThreadControllerDeps;
@@ -326,8 +334,28 @@ export class ThreadController {
     );
 
     if (thread.newlyCreated === true) {
-      this.deps.onThreadOpened(entry);
+      this.opened(entry);
     }
+  }
+
+  /**
+   * Opens a thread in Discord for someone. Discord says Teto owns it, so only the entry makes it theirs:
+   * without it, nobody can use the thread.
+   */
+  async create(thread: Omit<NewThread, "threadId"> & { name: string; autoArchiveDuration: number }): Promise<PersistedThreadSession> {
+    const { client } = this.deps;
+    if (!client.createThread) throw new Error("This Discord client can't open threads.");
+    const { parentId, ownerId, name, autoArchiveDuration } = thread;
+    const created = await client.createThread(parentId, { name, type: 11, autoArchiveDuration });
+    const entry = this.register({ ...thread, threadId: created.id, name: created.name || name });
+    this.deps.log(`[user:${ownerId}] Opened ${thread.sandboxed ? "sandbox " : ""}thread ${created.id}`);
+    await client.addThreadMember?.(created.id, ownerId).catch(() => {});
+    return entry;
+  }
+
+  /** Puts the banner into a new, empty thread. */
+  opened(entry: PersistedThreadSession): void {
+    this.deps.onThreadOpened(entry);
   }
 
   handleThreadUpdate(thread: GatewayThreadInfo): void {

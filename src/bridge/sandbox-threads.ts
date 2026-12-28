@@ -6,11 +6,10 @@ import type { Chats } from "./chats.js";
 import type { CopilotBridgeDiscordClient } from "./helpers.js";
 import { postRequest } from "./relay.js";
 import type { PersistedThreadSession } from "./store.js";
-import type { ThreadController } from "./threads.js";
+import { threadTitle, type ThreadController } from "./threads.js";
 
 /** Not an emoji, so it takes the text colour in the channel list, like the pin. */
 const NAME_PREFIX = "❒ ";
-const MAX_NAME_LENGTH = 90;
 
 export interface SandboxThreadsDeps {
   readonly client: CopilotBridgeDiscordClient;
@@ -18,12 +17,11 @@ export interface SandboxThreadsDeps {
   readonly threads: ThreadController;
   readonly banners: Banners;
   readonly outbox: Outbox;
-  log(message: string): void;
 }
 
 /**
  * `!sandbox <request>`: a new thread whose Copilot can only reach the person's container. That's fixed for as long as
- * the thread exists. Discord says Teto owns it, so without its entry nobody can use it, instead of getting full access.
+ * the thread exists. Without its entry nobody can use it, instead of getting full access.
  */
 export class SandboxThreads {
   constructor(private readonly deps: SandboxThreadsDeps) {}
@@ -31,28 +29,20 @@ export class SandboxThreads {
   async open(event: DiscordEventRecord, person: Person, from: PersistedThreadSession | null, request: string): Promise<void> {
     const { client, chats, threads, banners, outbox } = this.deps;
     const { userId } = person;
-    if (!client.createThread) throw new Error("This Discord client can't open threads.");
     if (chats.sandboxAccess(userId).sandboxMode !== "docker") throw new Error("Sandboxes aren't set up on this Teto.");
 
     const parentId = from?.parent_channel_id ?? event.channel_id;
-    const title = request.replace(/<[@#][^>]*>/g, "").replace(/\s+/g, " ").trim() || "Sandbox";
-    const name = NAME_PREFIX + (title.length > MAX_NAME_LENGTH ? `${title.slice(0, MAX_NAME_LENGTH - 1).trimEnd()}…` : title);
-    const created = await client.createThread(parentId, { name, type: 11, autoArchiveDuration: 1440 });
-    const entry = threads.register({
-      threadId: created.id,
+    const entry = await threads.create({
       guildId: event.guild_id,
       parentId,
       ownerId: userId,
-      name: created.name || name,
+      name: NAME_PREFIX + (threadTitle(request) || "Sandbox"),
       autoArchiveDuration: 1440,
       sandboxed: true,
     });
-    this.deps.log(`[user:${userId}] Opened sandbox thread ${created.id}`);
-
-    await client.addThreadMember?.(created.id, userId).catch(() => {});
-    await outbox.send(event.channel_id, `📦 Working on it in <#${created.id}>. Everything there stays in your sandbox.`, event.id);
-    await banners.post(created.id, { mode: "thread-forward", parentChannelId: parentId });
+    await outbox.send(event.channel_id, `📦 Working on it in <#${entry.thread_id}>. Everything there stays in your sandbox.`, event.id);
+    await banners.post(entry.thread_id, { mode: "thread-forward", parentChannelId: parentId });
     const posted = await postRequest(client, entry, event, `📦 *Sandbox request from* <@${userId}>`, request);
-    chats.thread(entry).send({ kind: "prompt", event: posted, cleanedText: request, threadId: created.id });
+    chats.thread(entry).send({ kind: "prompt", event: posted, cleanedText: request, threadId: entry.thread_id });
   }
 }
