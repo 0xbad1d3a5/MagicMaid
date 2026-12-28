@@ -13,6 +13,7 @@ import { loadConfig, redactToken, type DiscordMcpConfig } from "./core/config.js
 import { getDependencyStatus } from "./service/dependencies.js";
 import { watchDowntime } from "./service/downtime.js";
 import { getProjectRoot } from "./core/paths.js";
+import { Desktop } from "./desktop/desktop.js";
 import { CopilotBridge } from "./bridge/copilot-bridge.js";
 import { DiscordClient } from "./discord/rest-client.js";
 import { EventRingBuffer } from "./discord/events.js";
@@ -180,7 +181,13 @@ export async function startDiscordHttpServer(
   copilotBridge.attachScheduler(scheduler);
   if (services) copilotBridge.attachLifecycle(services.lifecycle);
   if (services?.holding) copilotBridge.setHolding(true);
-  const lolTracker = services ? new LolTracker(services.tokens) : undefined;
+  const desktop = services ? new Desktop() : undefined;
+  const lolTracker =
+    services && desktop
+      ? new LolTracker(services.tokens, desktop, (channelId, text) => {
+          void client.sendMessage(channelId, text).catch((err) => log(`Couldn't report the LoL tracker's end: ${err instanceof Error ? err.message : String(err)}`));
+        })
+      : undefined;
 
   let statusDashboard: StatusDashboard | null = null;
   let visionRelay: VisionRelayManager | null = null;
@@ -603,6 +610,7 @@ export async function startDiscordHttpServer(
       scheduler,
       actor,
       lifecycle: services?.lifecycle,
+      desktop,
       lolTracker,
       currentChannelId: () => copilotBridge.currentChannelOf(laneKey),
     });
@@ -639,15 +647,6 @@ export async function startDiscordHttpServer(
     const refusal = refuseRoute(pathname, caller);
     if (refusal) {
       sendJson(res, refusal.status, { error: refusal.error });
-      return;
-    }
-
-    if (pathname === "/tracker/claim" && req.method === "POST") {
-      void readJsonBody(req).then((body) => {
-        const code = body.ok && body.value && typeof body.value === "object" ? (body.value as { code?: unknown }).code : null;
-        const claimed = lolTracker?.claim(code);
-        sendJson(res, claimed ? 200 : 401, claimed ?? { error: "That code is wrong, used or expired." });
-      }, () => sendJson(res, 400, { error: "Unreadable request." }));
       return;
     }
 
@@ -994,6 +993,7 @@ export async function startDiscordHttpServer(
     }
   };
   startWslKeepAlive();
+  void lolTracker?.resume();
 
   // Pre-warm Copilot ACP AFTER HTTP server is listening on /mcp so ACP can connect back to it
   if (services) copilotBridge.trackModelOptions();

@@ -13,6 +13,7 @@ import type { GatewayStatus } from "../discord/gateway.js";
 import type { Actor } from "../access/policy.js";
 import type { TetoLifecycle } from "../service/lifecycle.js";
 import type { LolTracker } from "../service/lol-tracker.js";
+import type { Desktop } from "../desktop/desktop.js";
 import type { Scheduler } from "../scheduler/scheduler.js";
 
 const MAX_MCP_UPLOAD_FILES = 10;
@@ -59,6 +60,7 @@ export interface DiscordMcpServerOptions {
   /** The admin whose chat is connected. Schedules, handoffs and restarts need one. */
   actor?: Actor;
   lifecycle?: TetoLifecycle | null;
+  desktop?: Desktop;
   lolTracker?: LolTracker;
   /** The channel or thread the connected chat is being answered in. */
   currentChannelId?: () => string | null;
@@ -626,6 +628,40 @@ export function createDiscordMcpServer(
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       },
       async ({ mode, reason }) => runTool(() => lifecycle.restart(mode, { reason })),
+    );
+  }
+
+  if (options.actor && options.desktop) {
+    const desktop = options.desktop;
+    server.registerTool(
+      "desktop_programs",
+      {
+        title: "Desktop Programs",
+        description:
+          "Start, list or stop programs on the owner's signed-in Windows desktop. Windows opened from your own shell are invisible, so use this for anything they should see or that needs the desktop. " +
+          "It only knows programs it started. Runs without admin rights. To open a web page or file in its usual app, start 'rundll32.exe' with ['url.dll,FileProtocolHandler', '<url or path>']; for a console window, 'cmd.exe' with ['/d', '/c', 'start', '', '/wait', '<program>', ...]. " +
+          "A program that ends right away with exit code 0 usually handed over to one that was already open.",
+        inputSchema: {
+          action: z.enum(["start", "list", "stop"]),
+          program: z.string().trim().min(1).optional().describe("For 'start': the .exe, as a full path or a name Windows finds in PATH."),
+          args: z.array(z.string()).optional().describe("For 'start': its arguments, one per item, without extra quotes."),
+          cwd: z.string().optional().describe("For 'start': the folder to start in. Defaults to the owner's home folder."),
+          hidden: z.boolean().optional().describe("For 'start': run a console program such as a PowerShell script on the desktop without a window."),
+          id: z.string().optional().describe("For 'stop': the program's ID from 'start' or 'list'."),
+          force: z.boolean().optional().describe("For 'stop': end it even if it doesn't close by itself. Unsaved work is lost."),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      },
+      async ({ action, program, args, cwd, hidden, id, force }) =>
+        runTool<unknown>(async () => {
+          if (action === "list") return desktop.list();
+          if (action === "stop") {
+            if (!id) throw new Error("id is required.");
+            return desktop.stop(id, force);
+          }
+          if (!program) throw new Error("program is required.");
+          return desktop.start({ program, args, cwd, hidden });
+        }),
     );
   }
 

@@ -20,8 +20,6 @@ type RouteRule =
  */
 export const LOCAL_ROUTES: Readonly<Record<string, RouteRule>> = {
   "/health": "public",
-  // Takes a one-time code instead of a token (see lol-tracker.ts).
-  "/tracker/claim": "public",
   "/mcp": "admin",
   "/jobs/": "chat",
   "/schedules": "chat",

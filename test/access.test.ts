@@ -7,7 +7,6 @@ import { describe, it } from "node:test";
 import { AccessDeniedError, can, execute, ItemNotFoundError, POLICY, type Action, type Actor } from "../dist/access/policy.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { LOCAL_ROUTES, refuseRoute, type ApiCaller } from "../dist/access/local-api.js";
-import { LolTracker } from "../dist/service/lol-tracker.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
 import { type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
@@ -146,7 +145,6 @@ describe("Permission policy", () => {
     const statuses = (route: string) => callers.map((c) => refuseRoute(route, c)?.status ?? 200);
     const expected: Record<string, number[]> = {
       "/health": [200, 200, 200, 200],
-      "/tracker/claim": [200, 200, 200, 200],
       "/mcp": [401, 403, 200, 403],
       "/jobs/": [401, 200, 200, 403],
       "/schedules": [401, 200, 200, 403],
@@ -161,20 +159,6 @@ describe("Permission policy", () => {
     for (const unknown of ["/", "/mcp/", "/admin/shutdown", "/bridge/handoff", "/constructor", "/voice/"]) {
       assert.deepEqual(statuses(unknown), [404, 404, 404, 404], unknown);
     }
-  });
-
-  it("gives the tracker a token once, for the code Teto started it with", async () => {
-    const tokens = new ChatTokens();
-    let code = "";
-    const tracker: LolTracker = new LolTracker(tokens, async (c) => {
-      code = c;
-      assert.equal(tracker.claim("wrong"), null);
-      assert.deepEqual(tracker.claim(c), { token: tokens.issueService("lol-tracker"), channel_id: CHANNEL_ID });
-      assert.equal(tracker.claim(c), null);
-    });
-    await tracker.start(CHANNEL_ID);
-    assert.equal(tracker.claim(code), null);
-    await assert.rejects(new LolTracker(tokens, async () => {}, 20).start(null), /didn't start/);
   });
 });
 

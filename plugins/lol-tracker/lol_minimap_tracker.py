@@ -31,7 +31,10 @@ DDRAGON_DIR = os.path.join(DATA_DIR, "lol-ddragon")
 TRACKER_DIR = os.path.join(DATA_DIR, "lol-tracker")
 MAGIC_MAID_URL = os.environ.get("MAGIC_MAID_URL", "http://127.0.0.1:3847").rstrip("/")
 
-# Given by Teto when it starts the tracker. Kept in memory only.
+# Teto knows this exit code (src/service/lol-tracker.ts).
+ALREADY_RUNNING = 17
+
+# Teto writes it to standard input when it starts the tracker. Kept in memory only.
 TETO_TOKEN = ""
 
 
@@ -48,17 +51,6 @@ def read_setting(key: str) -> str | None:
     except OSError:
         pass
     return None
-
-
-def claim_token(code: str) -> dict:
-    """The token, and the Discord chat the tracker was started from."""
-    req = urllib.request.Request(
-        f"{MAGIC_MAID_URL}/tracker/claim",
-        data=json.dumps({"code": code}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read())
 
 
 def teto_headers() -> dict[str, str]:
@@ -861,15 +853,16 @@ def main() -> None:
     p.add_argument("--roster", default=None, help="Optional pre-locked roster, e.g. 'SELF:Jinx;BLUE:Ahri,Thresh;RED:Lux,Caitlyn'.")
     p.add_argument("--guild-id", default=read_setting("LOL_TRACKER_GUILD_ID"), help="Discord guild ID for voice announcements.")
     p.add_argument("--channel-id", default=read_setting("LOL_TRACKER_CHANNEL_ID"), help="Discord channel ID for chat announcements.")
-    p.add_argument("--claim-code", default=None, help="One-time code from Teto. Announcements need it, so start the tracker from Discord.")
     args = p.parse_args()
     if args.announce_voice or args.announce_chat:
-        if not args.claim_code:
-            p.error("Announcements only work when Teto starts the tracker. Ask Teto in Discord to start it.")
         global TETO_TOKEN
-        claimed = claim_token(args.claim_code)
-        TETO_TOKEN = claimed["token"]
-        args.channel_id = claimed.get("channel_id") or args.channel_id
+        TETO_TOKEN = sys.stdin.readline().strip() if sys.stdin and not sys.stdin.isatty() else ""
+        if not TETO_TOKEN:
+            p.error("Announcements only work when Teto starts the tracker. Ask Teto in Discord to start it.")
+    # Windows releases it when the tracker ends, however that happens.
+    kernel32.CreateMutexW(None, False, "Local\\teto-lol-tracker")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(ALREADY_RUNNING)
     if args.data_dir:
         global DATA_DIR, DDRAGON_DIR, TRACKER_DIR
         DATA_DIR = os.path.abspath(args.data_dir)

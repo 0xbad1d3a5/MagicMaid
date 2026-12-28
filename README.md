@@ -25,10 +25,12 @@ MagicMaid/
 │   ├── http.ts            # Entrypoint: shared HTTP MCP + Discord Gateway (:3847)
 │   ├── acp-daemon.ts      # Entrypoint: Copilot manager, started by http.js (:3848)
 │   ├── launch.ts          # Entrypoint: starts http.js in the background and waits for it
+│   ├── desktop-helper.ts  # Entrypoint: starts programs on the Windows desktop for http.js
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
 │   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
 │   ├── core/              # Settings, project paths, file helpers
 │   ├── service/           # Startup checks, planned restarts, crash handling, LoL tracker process
+│   ├── desktop/           # Desktop helper and the connection to it
 │   ├── access/            # Roles, permission table, local API route rules, signed tokens
 │   ├── commands/          # Discord command registry: parsing, routing, generated !help
 │   ├── discord/           # Discord REST client, Gateway v10 WebSocket, event ring buffer
@@ -176,7 +178,24 @@ The server binds to `127.0.0.1:3847`, serves the Discord tools at `/mcp` to the 
 
 Only Teto's own processes. Main Teto creates a random key at startup and keeps it in memory; it is never written to disk or passed in arguments or environment variables. Each chat gets a token derived from it, limited to that chat and its owner. `LOCAL_ROUTES` in `src/access/local-api.ts` lists every route and who may call it, and a path that isn't listed can't be reached. The manager accepts only main Teto.
 
-The LoL tracker is started from an admin chat with the `lol_tracker` tool. Teto runs its Windows task with a one-time code, which the tracker swaps for a token that can only speak and send messages. It posts in the chat it was started from. The `MagicMaid-LoL-Tracker` task's arguments must end in `--claim-code $(Arg0)`.
+### Desktop helper
+
+Teto runs in the background, where Windows shows no windows. `dist/desktop-helper.js` runs on the desktop instead and starts programs there for Teto. It starts at sign-in, from the normal startup apps:
+
+```powershell
+.\scripts\install-desktop-helper.ps1           # also after changing the helper
+.\scripts\install-desktop-helper.ps1 -Remove
+```
+
+- **Admin chats** use it with the `desktop_programs` tool: start, list and stop. It only knows the programs it started. Stopping one closes its windows like the X button, unless it is forced. Sandboxed chats don't get the tool.
+- **Nobody signed in, or no helper:** the tool says so, and nothing runs.
+- **Normal rights.** It can't control programs that run as administrator.
+- **Connection.** The helper listens on a named pipe, which other accounts can't write to and which isn't a network port. The pipe's name and a random key are new every time it starts, and are kept in `%LOCALAPPDATA%\Teto`, which only that Windows user, administrators and the system can read. Both sides prove that they know the key before Teto sends anything. Main Teto's own key isn't involved, so Teto can restart without the helper noticing.
+- **Log:** `%LOCALAPPDATA%\Teto\desktop-helper.log`.
+
+### LoL tracker
+
+It is started from an admin chat with the `lol_tracker` tool. The desktop helper runs it, because it needs the game window. Teto passes it a token through standard input that can only speak and send messages. It posts in the chat it was started from, and Teto says so there if it stops unexpectedly.
 
 It learns the ten champions by itself. It works best with the stream popped out at 1080p, and waits while the window shows no minimap. After changing how it finds champions, run `python -m unittest` and `python bench_tracker.py` in `plugins/lol-tracker`. The benchmark plays simulated games and needs ffmpeg.
 
