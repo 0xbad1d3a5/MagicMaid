@@ -17,17 +17,28 @@ import {
 } from "../dist/models/model-badges.js";
 import {
   computeLockdownOverwrites,
-  formatAge,
   StatusDashboard,
   type StatusDashboardDiscordClient,
   type StatusDashboardOptions,
 } from "../dist/dashboard/status-dashboard.js";
+import { formatAge } from "../dist/dashboard/cards/users-cards.js";
 import { readSessionContexts } from "../dist/dashboard/session-context.js";
 
 const GUILD_ID = "300000000000000001";
 const STATUS_CH = "1582152000000000040";
 const BOT_ID = "1580397000000000002";
 const USER_ID = "200000000000000002";
+
+const titleOf = ({ description }: DiscordEmbed) => /^# (.*)/.exec(description ?? "")?.[1];
+
+function cardOf(embeds: readonly DiscordEmbed[] | undefined, title: string): DiscordEmbed {
+  const card = embeds?.find((embed) => titleOf(embed)?.startsWith(title));
+  assert.ok(card, `no card called ${title}`);
+  return card;
+}
+
+/** Everyone's own card, which has no title. */
+const peopleOf = (embeds: readonly DiscordEmbed[] | undefined) => (embeds ?? []).filter((embed) => !titleOf(embed));
 
 describe("Teto's share of the quota", () => {
   const now = new Date("2026-01-11T00:00:00.000Z");
@@ -418,32 +429,33 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(statusMsg.silent, true);
       const embeds = statusMsg.embeds ?? [];
       assert.equal(embeds.length, 5);
-      assert.match(embeds[0].description!, /^# ✦ MagicMaid Status\n\u200b\n/);
-      assert.match(embeds[0].description ?? "", /All Systems Operational/);
-      assert.match(embeds[0].fields?.[0]?.value ?? "", /up `1m 35s`/);
-      assert.doesNotMatch(embeds[0].fields?.[0]?.value ?? "", /PID /);
-      assert.equal(embeds[0].fields?.[1]?.name, "Voice Services");
-      assert.match(embeds[0].fields?.[1]?.value ?? "", /Voice Channel:/);
-      assert.match(embeds[0].fields?.[1]?.value ?? "", /Local ASR:/);
-      assert.match(embeds[0].fields?.[1]?.value ?? "", /Local TTS:/);
-      assert.doesNotMatch(embeds[0].fields?.[1]?.value ?? "", /GPU server:/);
-      assert.equal(embeds[0].fields?.[2]?.name, "GPU Services");
-      assert.match(embeds[0].fields?.[2]?.value ?? "", /GPU server:/);
-      assert.equal(embeds[2].description, "# Users & Threads");
-      assert.match(embeds[3].description ?? "", /82\.0k AIC/);
+      const status = cardOf(embeds, "✦ MagicMaid Status");
+      const [person] = peopleOf(embeds);
+      assert.match(status.description!, /^# ✦ MagicMaid Status\n\u200b\n/);
+      assert.match(status.description ?? "", /All Systems Operational/);
+      assert.match(status.fields?.[0]?.value ?? "", /up `1m 35s`/);
+      assert.doesNotMatch(status.fields?.[0]?.value ?? "", /PID /);
+      assert.equal(status.fields?.[1]?.name, "Voice Services");
+      assert.match(status.fields?.[1]?.value ?? "", /Voice Channel:/);
+      assert.match(status.fields?.[1]?.value ?? "", /Local ASR:/);
+      assert.match(status.fields?.[1]?.value ?? "", /Local TTS:/);
+      assert.doesNotMatch(status.fields?.[1]?.value ?? "", /GPU server:/);
+      assert.equal(status.fields?.[2]?.name, "GPU Services");
+      assert.match(status.fields?.[2]?.value ?? "", /GPU server:/);
+      assert.match(person.description ?? "", /82\.0k AIC/);
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
-      assert.match(embeds[3].description ?? "", / ⚠️ · `82\.0k AIC`/);
-      assert.doesNotMatch(embeds[3].description ?? "", /outage/);
-      assert.match(embeds[3].description ?? "", /🟢 <#1581926000000000087> · `3d`/);
-      assert.doesNotMatch(embeds[3].description ?? "", /aaaaaaaa/);
-      assert.doesNotMatch(embeds[3].description ?? "", /\(ElvenReader/);
-      assert.doesNotMatch(embeds[3].description ?? "", /cccccccc/);
+      assert.match(person.description ?? "", / ⚠️ · `82\.0k AIC`/);
+      assert.doesNotMatch(person.description ?? "", /outage/);
+      assert.match(person.description ?? "", /🟢 <#1581926000000000087> · `3d`/);
+      assert.doesNotMatch(person.description ?? "", /aaaaaaaa/);
+      assert.doesNotMatch(person.description ?? "", /\(ElvenReader/);
+      assert.doesNotMatch(person.description ?? "", /cccccccc/);
       assert.equal(
-        embeds[1].description,
+        cardOf(embeds, "Available Models").description,
         "# Available Models (4)\n\u200b\n**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
-      assert.match(embeds[4].description!, /^# Usage & Quota\n\u200b\n/);
-      const quotaCard = embeds[4];
+      const quotaCard = cardOf(embeds, "Usage & Quota");
+      assert.match(quotaCard.description!, /^# Usage & Quota\n\u200b\n/);
       assert.match(quotaCard.description ?? "", /Account Quota:/);
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
       assert.match(quotaCard.description ?? "", /15\.6%/);
@@ -465,10 +477,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(edited.length, 1);
       assert.equal(edited[0].id, statusMsg.id);
       assert.equal(edited[0].files, undefined);
-      assert.equal(edited[0].embeds?.[4]?.image?.url, "attachment://copilot-usage.png");
-      assert.match(edited[0].embeds?.[0]?.description ?? "", /🟢 Operational · ⚡ 1 active turn/);
-      assert.equal(edited[0].embeds?.[0]?.color, 0x2ecc71);
-      assert.equal(edited[0].embeds?.[3]?.color, 0x3498db);
+      assert.equal(cardOf(edited[0].embeds, "Usage & Quota").image?.url, "attachment://copilot-usage.png");
+      assert.match(cardOf(edited[0].embeds, "✦ MagicMaid Status").description ?? "", /🟢 Operational · ⚡ 1 active turn/);
+      assert.equal(cardOf(edited[0].embeds, "✦ MagicMaid Status").color, 0x2ecc71);
+      assert.equal(peopleOf(edited[0].embeds)[0].color, 0x3498db);
 
       // 4. Any new message in #status is intercepted and immediately deleted; status & banner messages are protected
       const statusSelfEvent: DiscordEventRecord = {
@@ -546,7 +558,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         });
         ctx.after(() => dashboard.stop());
         await dashboard.refresh(true);
-        assert.ok(edited.at(-1)?.embeds?.[4].image);
+        assert.ok(cardOf(edited.at(-1)?.embeds, "Usage & Quota").image);
         slow = true;
         sample.quota = { ...sample.quota!, percentRemaining: 12, creditsUsed: 880_000 };
         const pending = dashboard.refresh(true);
@@ -557,11 +569,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await pending;
         const update = edited.at(-1)!;
         const current = update.embeds!;
-        assert.match(current[0].fields![0].value, /🟢 \*\*ACP Daemon/);
-        assert.match(current[0].fields![2].value, /⚪ \*\*GPU server:\*\* unknown/);
-        assert.doesNotMatch(current[0].description!, /Degraded|All Systems Operational/);
-        assert.match(current[4].description!, /^🔴 .*88\.0%/m);
-        assert.ok(current[4].image);
+        assert.match(cardOf(current, "✦ MagicMaid Status").fields![0].value, /🟢 \*\*ACP Daemon/);
+        assert.match(cardOf(current, "✦ MagicMaid Status").fields![2].value, /⚪ \*\*GPU server:\*\* unknown/);
+        assert.doesNotMatch(cardOf(current, "✦ MagicMaid Status").description!, /Degraded|All Systems Operational/);
+        assert.match(cardOf(current, "Usage & Quota").description!, /^🔴 .*88\.0%/m);
+        assert.ok(cardOf(current, "Usage & Quota").image);
         assert.deepEqual(update.files, ["copilot-usage.png"], "the last chart stays, with a warning in it");
         assert.equal(update.replaceAttachments, true);
         assert.ok(logs.some((msg) => /GPU server.*deadline/.test(msg)));
@@ -571,7 +583,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const recovered = await dashboard.buildEmbed();
         assert.equal(recovered.chartPng?.toString(), "fresh");
         assert.ok(recovered.needChartUpload);
-        assert.match(recovered.embed.fields![2].value, /idle/);
+        assert.match(cardOf(recovered.embeds, "✦ MagicMaid Status").fields![2].value, /idle/);
       });
 
       await t.test("combines usage health without hiding independent data or changing the service headline", async (ctx) => {
@@ -594,17 +606,17 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         });
         ctx.after(() => dashboard.stop());
         const initial = await dashboard.buildEmbed();
-        assert.match(initial.embeds[4].description!, /^🟡 .*65\.0%/m);
+        assert.match(cardOf(initial.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
         slowRead = true;
         const sqlWait = dashboard.buildEmbed();
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const sqlMiss = await sqlWait;
-        assert.match(sqlMiss.embeds[4].description!, /^🟡 .*65\.0%/m);
-        assert.match(sqlMiss.embeds[3].description!, /82\.0k AIC/, "the last numbers stay");
+        assert.match(cardOf(sqlMiss.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
+        assert.match(peopleOf(sqlMiss.embeds)[0].description!, /82\.0k AIC/, "the last numbers stay");
         assert.equal(sqlMiss.chartPng?.toString(), "outdated");
         assert.ok(sqlMiss.needChartUpload);
-        assert.equal(sqlMiss.embed.color, initial.embed.color);
+        assert.equal(cardOf(sqlMiss.embeds, "✦ MagicMaid Status").color, cardOf(initial.embeds, "✦ MagicMaid Status").color);
         assert.equal(calls, 1);
         slowRead = false;
         ctx.mock.timers.tick(300_000);
@@ -612,14 +624,14 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
-        assert.match(quotaMiss.embeds[3].description!, /82\.0k AIC/);
-        assert.equal(quotaMiss.embeds[4].description, "# Usage & Quota\n\u200b\n⚪ **Account Quota:** unknown");
+        assert.match(peopleOf(quotaMiss.embeds)[0].description!, /82\.0k AIC/);
+        assert.equal(cardOf(quotaMiss.embeds, "Usage & Quota").description, "# Usage & Quota\n\u200b\n⚪ **Account Quota:** unknown");
         assert.equal(quotaMiss.chartPng?.toString(), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
         assert.equal((await restarted.buildEmbed()).chartPng?.toString(), "outdated", "also after a restart");
         restarted.stop();
         const recovered = await dashboard.buildEmbed();
-        assert.match(recovered.embeds[4].description!, /^🟡 .*65\.0%/m);
+        assert.match(cardOf(recovered.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
         assert.equal(recovered.chartPng?.toString(), "current");
         assert.equal(calls, 3);
       });
@@ -635,12 +647,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           const dashboard = new StatusDashboard({ ...options, providers: { ...options.providers, getSandboxes } });
           const { embeds } = await dashboard.buildEmbed();
           dashboard.stop();
-          assert.match(embeds[0].description!, /🟢 Operational/);
-          assert.equal(embeds[2].description, "# Users & Threads");
-          const [user, ...lines] = embeds[3].description!.split("\n");
+          assert.match(cardOf(embeds, "✦ MagicMaid Status").description!, /🟢 Operational/);
+          const [user, ...lines] = peopleOf(embeds)[0].description!.split("\n");
           assert.match(user, /<@200000000000000001>/);
           assert.match(lines.pop()!, /<#1581926000000000087>/, "threads come after the sandbox");
-          return { lines, color: embeds[3].color };
+          return { lines, color: peopleOf(embeds)[0].color };
         };
         assert.deepEqual(await card(async () => usage), {
           lines: [
@@ -673,10 +684,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         });
         const { embeds } = await dashboard.buildEmbed();
         dashboard.stop();
-        assert.deepEqual(embeds.map(({ description }) => /^# (.*)/.exec(description!)?.[1]), ["✦ MagicMaid Status", "Available Models (4)", "Users & Threads", undefined, undefined, "Usage & Quota"]);
-        assert.match(embeds[3].description!, /<@200000000000000001>/);
-        assert.match(embeds[4].description!, /<@200000000000000002>/);
-        assert.equal(embeds[4].description!.split("\n").at(-1), "\u2003…and 1 more.");
+        assert.deepEqual(embeds.map(titleOf), ["✦ MagicMaid Status", "Available Models (4)", "Users & Threads", undefined, undefined, "Usage & Quota"]);
+        const [first, second] = peopleOf(embeds);
+        assert.match(first.description!, /<@200000000000000001>/);
+        assert.match(second.description!, /<@200000000000000002>/);
+        assert.equal(second.description!.split("\n").at(-1), "\u2003…and 1 more.");
       });
 
       await t.test("shows how close main chats and threads are to a summary, and how much more they cost than if cached", async () => {
@@ -685,7 +697,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           const dashboard = new StatusDashboard({ ...options, contextProvider });
           const { embeds } = await dashboard.buildEmbed();
           dashboard.stop();
-          return embeds[3].description!.split("\n");
+          return peopleOf(embeds)[0].description!.split("\n");
         };
         const lines = await card(async (ids) => {
           asked.push([...ids]);
@@ -712,7 +724,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             return mockFetch(url, init);
           },
         });
-        const { embed } = await dashboard.buildEmbed();
+        const embed = cardOf((await dashboard.buildEmbed()).embeds, "✦ MagicMaid Status");
         assert.match(embed.description!, /🔴 Degraded/);
         assert.match(embed.fields![0].value, /🔴 \*\*ACP Daemon/);
         assert.match(embed.fields![1].value, /⚪ \*\*Local ASR:\*\* unknown/);
@@ -723,7 +735,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const { embeds } = await dashboard.buildEmbed();
-        assert.equal(embeds[1].description, "# Available Models\n\u200b\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
+        assert.equal(cardOf(embeds, "Available Models").description, "# Available Models\n\u200b\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });
     } finally {

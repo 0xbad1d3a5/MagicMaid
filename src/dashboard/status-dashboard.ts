@@ -1,21 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import { z } from "zod";
 import type { PersistedThreadSession } from "../bridge/store.js";
 import type { CopilotModel } from "../models/model-catalog.js";
-import { formatAvailableModelsList, formatModelOptions, type ModelDisplay } from "../models/model-controller.js";
-import { VALID_CONTEXT_TIERS, VALID_REASONING_EFFORTS } from "../core/config.js";
+import type { ModelDisplay } from "../models/model-controller.js";
 import { atomicWriteFileSync } from "../core/fs-utils.js";
 import type { VoiceManagerStatus } from "../voice/voice-manager.js";
 import type { CopilotBridgeStatus } from "../bridge/copilot-bridge.js";
 import {
   computeMonthlyProjection,
   fetchGitHubCopilotQuota,
-  formatCompactNumber,
   CopilotUsageWorker,
   renderCopilotUsageChart,
-  renderUsageBar,
   type CopilotUsageSnapshot,
   type GitHubCopilotQuota,
   type LocalCopilotUsage,
@@ -25,10 +21,15 @@ import {
 import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
-import { formatModelBadge, syncAppEmojis } from "../models/model-badges.js";
-import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
-import { RefreshWindow, type Reading } from "./refresh-window.js";
-import { describeContext, readSessionContexts } from "./session-context.js";
+import { syncAppEmojis } from "../models/model-badges.js";
+import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
+import { toEmbed } from "./cards/card.js";
+import { buildModelsCard } from "./cards/models-card.js";
+import { asrHealth, buildServicesCard, daemonHealth, gpuHealth, ttsHealth } from "./cards/services-card.js";
+import { buildUsageCard, CHART_FILENAME } from "./cards/usage-card.js";
+import { buildUsersCards, type SandboxReading } from "./cards/users-cards.js";
+import { RefreshWindow } from "./refresh-window.js";
+import { readSessionContexts } from "./session-context.js";
 
 const isThisMonth = (usage: LocalCopilotUsage | null) =>
   usage?.dailyMonth[0]?.date.slice(0, 7) === new Date().toISOString().slice(0, 7);
@@ -64,12 +65,6 @@ const BOT_ALLOW_MASK =
   PERM_MANAGE_MESSAGES |
   PERM_EMBED_LINKS |
   PERM_READ_MESSAGE_HISTORY;
-
-const COLOR_OK = 0x2ecc71; // Green — healthy / operational
-const COLOR_ACTIVE = 0x3498db; // Blue — healthy & actively working
-const COLOR_WARN = 0xf1c40f; // Yellow — warning / partial degradation
-const COLOR_DEGRADED = 0xe74c3c; // Red — outage / critical
-const COLOR_UNKNOWN = 0x95a5a6;
 
 export interface StatusDashboardDiscordClient {
   getChannel: DiscordClient["getChannel"];
@@ -127,136 +122,6 @@ export interface StatusDashboardOptions {
   usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<UsageChart | null>;
   fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
-}
-
-const daemonHealth = z.object({
-  status: z.literal("ok"),
-  uptime_seconds: z.number(),
-  connected_workers: z.number(),
-  worker_count: z.number(),
-  running_turns: z.number(),
-});
-const asrHealth = z.object({
-  status: z.literal("ok"),
-  model: z.string().optional(),
-  vram_allocated_mb: z.number().optional(),
-});
-const ttsHealth = z.object({ service: z.string().min(1), version: z.string().optional() });
-const gpuHealth = z.object({
-  upstream_running: z.array(z.object({ model: z.string().optional() })).nullable(),
-  scheduler: z.object({ queued: z.array(z.unknown()).nullable() }),
-});
-
-const MODEL_TYPE_LABELS: Record<string, string> = {
-  chat: "Chat",
-  image: "Image",
-  embeddings: "Embeddings",
-  completion: "Completion",
-  decisions: "Decisions",
-};
-
-function buildModelsCard(models: readonly CopilotModel[] | null, display: ModelDisplay): DiscordEmbed {
-  if (!models || models.length === 0) {
-    return {
-      title: "Available Models",
-      description: "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)",
-      color: COLOR_UNKNOWN,
-    };
-  }
-  const unique = [...new Map(models.map((m) => [m.id.toLowerCase(), m])).values()];
-  const pickerModels = unique.filter((m) => m.picker && m.type === "chat");
-  const [, ...pickerGroups] = formatAvailableModelsList(pickerModels.map((m) => m.id), null, display);
-  const efforts = VALID_REASONING_EFFORTS.filter((effort) => pickerModels.some((m) => m.efforts?.includes(effort)));
-  const apiOnly = new Map<string, string[]>();
-  for (const m of unique) {
-    if (m.picker && m.type === "chat") continue;
-    const label = MODEL_TYPE_LABELS[m.type] ?? m.type;
-    apiOnly.set(label, [...(apiOnly.get(label) ?? []), `\`${m.id}\``]);
-  }
-  const lines: string[] = [];
-  if (pickerGroups.length > 0) {
-    lines.push(`**Model picker (${pickerModels.length})**`, ...pickerGroups);
-    lines.push(...formatModelOptions(efforts, VALID_CONTEXT_TIERS, display.icons));
-  }
-  if (apiOnly.size > 0) {
-    const count = unique.length - pickerModels.length;
-    lines.push(`**API only (${count})**`, ...[...apiOnly].map(([label, ids]) => `- **${label}:** ${ids.join(" · ")}`));
-  }
-  return {
-    title: `Available Models (${unique.length})`,
-    description: lines.join("\n").slice(0, 4096),
-    color: COLOR_OK,
-  };
-}
-
-type SandboxReading = { userId: string; usage: Reading<{ running: SandboxUsage | null }> };
-
-function formatBytes(bytes: number): string {
-  const mb = bytes / 1024 ** 2;
-  // Steps of 10 MB, so small changes don't edit the status message.
-  return mb < 1_000 ? `${Math.round(mb / 10) * 10} MB` : `${(mb / 1024).toFixed(1)} GB`;
-}
-
-/** Our own ❒ emojis, because text can't have a colour. The second one is shown until they're uploaded. */
-const SANDBOX_ICONS = {
-  normal: ["sandbox_normal", "🟢"],
-  raised: ["sandbox_raised", "🟡"],
-  high: ["sandbox_high", "🔴"],
-  unknown: ["sandbox_unknown", "⚪"],
-} as const;
-
-/** The quoted block under a user's name, and how full the sandbox is (0 to 1, whichever limit is closest). */
-function describeSandbox(
-  { data }: SandboxReading["usage"],
-  emojis: ReadonlyMap<string, string>,
-): { lines: string[]; fullness: number } {
-  const heading = (level: keyof typeof SANDBOX_ICONS, state: string) => {
-    const [emoji, fallback] = SANDBOX_ICONS[level];
-    return `> ${emojis.get(emoji) ?? fallback} **Sandbox** · ${state}`;
-  };
-  if (!data) return { lines: [heading("unknown", "unknown")], fullness: 0 };
-  const u = data.running;
-  if (!u) return { lines: [heading("unknown", "not running (starts with the next command)")], fullness: 0 };
-  const disk = u.diskBytes / u.diskLimitBytes;
-  const fullness = Math.max(
-    disk,
-    u.memoryLimitBytes ? u.memoryBytes / u.memoryLimitBytes : 0,
-    u.processLimit ? u.processes / u.processLimit : 0,
-  );
-  const memoryLimit = u.memoryLimitBytes ? ` / ${formatBytes(u.memoryLimitBytes)}` : "";
-  const processLimit = u.processLimit ? ` / ${u.processLimit}` : "";
-  return {
-    lines: [
-      heading(
-        fullness >= 0.9 ? "high" : fullness >= 0.75 ? "raised" : "normal",
-        `started <t:${Math.floor(Date.parse(u.startedAt) / 1000)}:R>`,
-      ),
-      `> **Disk:** \`${renderUsageBar(disk * 100, 10)}\` **${Math.round(disk * 100)}%** (\`${formatBytes(u.diskBytes)} / ${formatBytes(u.diskLimitBytes)}\`)`,
-      `> **Memory:** \`${formatBytes(u.memoryBytes)}${memoryLimit}\` · **Processes:** \`${u.processes}${processLimit}\``,
-    ],
-    fullness,
-  };
-}
-
-/** How long ago something happened, in 2 to 4 characters where possible: "now", "12m", "10h", "3d". */
-export function formatAge(iso: string, nowMs = Date.now()): string {
-  const minutes = Math.floor((nowMs - Date.parse(iso)) / 60_000);
-  if (Number.isNaN(minutes)) return "?";
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  return minutes < 1_440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1_440)}d`;
-}
-
-function formatDuration(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (d > 0) return `${d}d ${h}h ${m}m`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${rem}s`;
-  return `${rem}s`;
 }
 
 function isUnknownMessageError(err: unknown): boolean {
@@ -854,214 +719,46 @@ export class StatusDashboard {
   }
 
   async buildEmbed(): Promise<{
-    embed: DiscordEmbed;
     embeds: DiscordEmbed[];
     fingerprint: string;
     chartPng: Buffer | null;
     chartKey: string | null;
     needChartUpload: boolean;
   }> {
-    const gw = this.providers.getGatewayStatus();
-    const bridge = this.providers.getBridgeStatus();
-    const voice = this.providers.getVoiceStatus();
-    const threads = this.providers.getThreadSessions();
-    const httpUptime = this.providers.getHttpUptimeSeconds();
-    const mcpSessions = this.providers.getActiveMcpSessions();
-
+    const { providers } = this;
+    const bridge = providers.getBridgeStatus();
+    const threads = providers.getThreadSessions();
     const sessionIds = [...bridge.users, ...threads].flatMap(({ session_id }) => (session_id ? [session_id] : []));
     const { daemon, asr, tts, gpu, models, contexts, sandboxes, usage, chart } = await this.collectSources(sessionIds);
-    const contextOf = ({ session_id }: { session_id?: string | null }) => contexts?.get(session_id ?? "");
-    const degraded = !gw.connected || daemon.state === "offline";
-    const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
-    const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
-    const activeTurnCount =
-      daemon.data?.running_turns ??
-      (bridge.busy ? bridge.users.filter((u) => u.busy).length : 0);
 
-    const activeSuffix =
-      activeTurnCount > 0
-        ? ` · ⚡ ${activeTurnCount} active turn${activeTurnCount === 1 ? "" : "s"}`
-        : "";
-    const headline = degraded
-      ? "🔴 Degraded"
-      : mediaDegraded
-        ? `🟡 Partial Degradation${activeSuffix}`
-        : unknown
-          ? `⚪ Some checks unknown${activeSuffix}`
-          : activeTurnCount > 0
-            ? `🟢 Operational${activeSuffix}`
-            : "🟢 All Systems Operational";
-
-    const color = degraded ? COLOR_DEGRADED : mediaDegraded ? COLOR_WARN : unknown ? COLOR_UNKNOWN : COLOR_OK;
-
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    // 1. Core Services field
-    const coreLines: string[] = [
-      `${gw.connected ? "🟢" : "🔴"} **HTTP / Gateway:** \`${gw.state}\` · up \`${formatDuration(httpUptime)}\` · MCP \`${mcpSessions}\` · reconnects \`${gw.reconnect_count}\``,
+    const services = buildServicesCard({
+      gateway: providers.getGatewayStatus(),
+      bridge,
+      voice: providers.getVoiceStatus(),
+      httpUptimeSeconds: providers.getHttpUptimeSeconds(),
+      mcpSessions: providers.getActiveMcpSessions(),
+      daemon,
+      asr,
+      tts,
+      gpu,
+      daemonUrl: this.acpDaemonUrl,
+      gpuLabel: this.gpuLabel,
+    });
+    const others = [
+      buildModelsCard(models, this.modelDisplay),
+      ...buildUsersCards({
+        users: bridge.users,
+        availableModels: bridge.available_models ?? [],
+        threads,
+        runtimeOf: (id) => providers.getThreadRuntimeStatus(id),
+        scheduleCount: (id) => providers.getThreadScheduleCount?.(id) ?? 0,
+        sandboxes,
+        contexts,
+        usageByUser: usage.local?.byUserMonth ?? {},
+        emojis: this.emojis,
+      }),
+      buildUsageCard(usage, Boolean(chart)),
     ];
-    if (this.acpDaemonUrl) {
-      if (daemon.data) {
-        const d = daemon.data;
-        coreLines.push(
-          `🟢 **ACP Daemon:** up \`${formatDuration(d.uptime_seconds)}\` · workers \`${d.connected_workers}/${d.worker_count}\` · active turns \`${d.running_turns}\``,
-        );
-      } else if (daemon.state === "unknown") {
-        coreLines.push("⚪ **ACP Daemon:** unknown");
-      } else {
-        coreLines.push(`🔴 **ACP Daemon:** unreachable (\`${this.acpDaemonUrl}\`)`);
-      }
-    }
-
-    // 2. Voice Services & 3. GPU Services
-    const vcLine =
-      voice.sessions.length > 0
-        ? `🔊 **Voice Channel:** <#${voice.sessions[0].voice_channel_id}> (\`${voice.sessions[0].speaking ? "speaking" : voice.sessions[0].state}\`, \`${voice.sessions[0].utterances_transcribed}\` heard)`
-        : `⚪ **Voice Channel:** idle (\`auto-join ready\`)`;
-    const asrLine = this.asrHealthUrl
-      ? asr.data
-        ? `🟢 **Local ASR:** \`${asr.data.model ?? voice.asr_model}\`${asr.data.vram_allocated_mb ? ` · \`${(asr.data.vram_allocated_mb / 1024).toFixed(1)} GB\` VRAM` : ""}`
-        : asr.state === "unknown" ? "⚪ **Local ASR:** unknown" : `🔴 **Local ASR:** offline (\`${voice.asr_model}\`)`
-      : null;
-    const ttsLine = this.elvenreaderPingUrl
-      ? tts.data
-        ? `🟢 **Local TTS:** ElvenReader VoxCPM2${tts.data.version ? ` \`v${tts.data.version}\`` : ""} · \`48 kHz streaming\``
-        : tts.state === "unknown" ? "⚪ **Local TTS:** unknown" : "🔴 **Local TTS:** ElvenReader offline"
-      : null;
-    const voiceLines = [vcLine, asrLine, ttsLine].filter((x): x is string => Boolean(x));
-
-    const runningModels = gpu.data?.upstream_running?.map((m) => m.model).filter(Boolean).join(", ");
-    const queued = gpu.data?.scheduler.queued?.length ?? 0;
-    const gpuLine = this.gpuQueueStatusUrl
-      ? gpu.data
-        ? runningModels
-          ? `🔵 **${this.gpuLabel}:** \`${runningModels}\` · queued \`${queued}\``
-          : `🟢 **${this.gpuLabel}:** idle · queued \`${queued}\``
-        : gpu.state === "unknown" ? `⚪ **${this.gpuLabel}:** unknown` : `🔴 **${this.gpuLabel}:** unreachable`
-      : null;
-    const gpuLines = [gpuLine].filter((x): x is string => Boolean(x));
-
-    // 3 & 4. Users & Active Threads (nested per user)
-    const byUserMonth = usage.local?.byUserMonth ?? {};
-    const activeThreads = threads
-      .filter((t) => !t.archived || t.pinned || (this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0) > 0)
-      .sort((a, b) => {
-        const aPinned = Boolean(a.pinned) || (this.providers.getThreadScheduleCount?.(a.thread_id) ?? 0) > 0;
-        const bPinned = Boolean(b.pinned) || (this.providers.getThreadScheduleCount?.(b.thread_id) ?? 0) > 0;
-        if (aPinned !== bPinned) return aPinned ? -1 : 1;
-        return b.last_used_at.localeCompare(a.last_used_at);
-      });
-
-    const threadsByOwner = new Map<string, PersistedThreadSession[]>();
-    for (const u of bridge.users) {
-      threadsByOwner.set(u.user_id, []);
-    }
-    for (const t of activeThreads) {
-      const list = threadsByOwner.get(t.owner_user_id) ?? [];
-      list.push(t);
-      threadsByOwner.set(t.owner_user_id, list);
-    }
-
-    const userThreadBlocks: string[] = [];
-    const sandboxByUser = new Map(sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, this.emojis)]));
-    const listedModels = new Set((bridge.available_models ?? []).map((m) => m.toLowerCase()));
-    const missingMark = (model: string | null | undefined) =>
-      model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";
-    for (const u of bridge.users) {
-      const stateIcon = u.model_outage ? "🔴" : u.busy ? "⚡" : u.acp_connected ? "🟢" : "⚪";
-      const modelBadge = formatModelBadge({
-        model: u.model,
-        reasoningEffort: u.reasoning_effort,
-        contextTier: u.context_tier,
-        emojiMap: this.emojis,
-      });
-      const userUsage = byUserMonth[u.user_id];
-      const usageSuffix =
-        userUsage && (userUsage.aiCredits > 0 || userUsage.apiCalls > 0)
-          ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
-          : "";
-      const userMissing = u.model_outage ? " ⚠️" : missingMark(u.model);
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}${contextOf(u) ? ` · ${describeContext(contextOf(u))}` : ""}`;
-
-      const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
-      const ownerDefaultModel = u.model ?? null;
-      const ownerDefaultEffort = u.reasoning_effort ?? null;
-      const ownerDefaultContext = u.context_tier ?? null;
-      const tLines = ownedThreads.slice(0, 8).map((t) => {
-        const rt = this.providers.getThreadRuntimeStatus(t.thread_id);
-        const icon = rt?.busy ? "⚡" : rt?.connected ? "🟢" : "⚪";
-        const stateLabel = rt?.busy ? "working" : formatAge(t.last_used_at);
-        const tModel = t.model !== undefined ? t.model : ownerDefaultModel;
-        const tEffort = t.reasoning_effort !== undefined ? t.reasoning_effort : ownerDefaultEffort;
-        const tContext = t.context_tier !== undefined ? t.context_tier : ownerDefaultContext;
-        const hasCustom =
-          tModel !== ownerDefaultModel ||
-          tEffort !== ownerDefaultEffort ||
-          tContext !== ownerDefaultContext;
-        const customModelTag = hasCustom
-          ? ` · ${formatModelBadge({
-              model: tModel,
-              reasoningEffort: tEffort,
-              contextTier: tContext,
-              emojiMap: this.emojis,
-            })}${missingMark(tModel)}`
-          : "";
-        const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;
-        const schedTag =
-          schedCount > 0 ? ` · ${schedCount} scheduled task${schedCount === 1 ? "" : "s"}` : "";
-        const context = contexts?.size ? `${describeContext(contextOf(t))} ` : "";
-        return `\u2003${icon} ${context}<#${t.thread_id}>${customModelTag}${schedTag} · \`${stateLabel}\``;
-      });
-      if (ownedThreads.length > 8) {
-        tLines.push(`\u2003…and ${ownedThreads.length - 8} more.`);
-      }
-      userThreadBlocks.push([headerLine, ...(sandboxByUser.get(u.user_id)?.lines ?? []), ...tLines].join("\n"));
-    }
-    if (userThreadBlocks.length === 0) userThreadBlocks.push("No users configured.");
-
-    // 3. Usage & Quota card
-    const usageLines: string[] = [];
-    const quotaPctUsed =
-      usage.quota && !usage.quota.unlimited
-        ? Math.min(100, Math.max(0, 100 - usage.quota.percentRemaining))
-        : 0;
-    const usageKnown = Boolean(usage.local && usage.quota);
-    const [dot, quotaColor]: [string, number] = !usageKnown
-      ? ["⚪", COLOR_UNKNOWN]
-      : quotaPctUsed >= 85
-        ? ["🔴", COLOR_DEGRADED]
-        : quotaPctUsed >= 60
-          ? ["🟡", COLOR_WARN]
-          : ["🟢", COLOR_OK];
-    if (usage.quota) {
-      const q = usage.quota;
-      const unit = q.tokenBasedBilling ? "AIC" : "reqs";
-      const resetUnix = q.resetDateUtc ? Math.floor(Date.parse(q.resetDateUtc) / 1000) : NaN;
-      const resetSuffix = Number.isFinite(resetUnix)
-        ? ` · resets <t:${resetUnix}:R>`
-        : q.resetDate
-          ? ` · resets \`${q.resetDate}\``
-          : "";
-      if (q.unlimited) {
-        usageLines.push(`${dot} **Account Quota:** \`unlimited\`${resetSuffix}`);
-      } else {
-        const bar = renderUsageBar(quotaPctUsed, 10);
-        const overageSuffix =
-          q.overageCount > 0 ? ` · overage \`+${formatCompactNumber(q.overageCount)}\`` : "";
-        usageLines.push(
-          `${dot} **Account Quota:** \`${bar}\` **${quotaPctUsed.toFixed(1)}%** (\`${formatCompactNumber(q.creditsUsed)} / ${formatCompactNumber(q.entitlement)} ${unit}\` · \`${formatCompactNumber(q.remaining)}\` left${overageSuffix})${resetSuffix}`,
-        );
-        const tetoUsed = computeMonthlyProjection(usage)?.tetoUsed ?? null;
-        if (tetoUsed !== null && q.creditsUsed > 0) {
-          usageLines.push(
-            `✦ **Teto:** **${((tetoUsed / q.creditsUsed) * 100).toFixed(1)}%** of total usage (\`${formatCompactNumber(tetoUsed)} / ${formatCompactNumber(q.creditsUsed)} ${unit}\`)`,
-          );
-        }
-      }
-    } else {
-      usageLines.push("⚪ **Account Quota:** unknown");
-    }
-    if (usageKnown && !chart) usageLines[0] += " · Chart unknown";
 
     const chartPng = chart?.png ?? null;
     const chartKey = chart?.key ?? null;
@@ -1073,82 +770,14 @@ export class StatusDashboard {
         this.uploadedChartKey === chartKey &&
         Date.now() - this.uploadedChartAtMs < CHART_CDN_REFRESH_MS,
     );
-    const needChartUpload = Boolean(chartPng && !canReuseUploadedChart);
-    const chartImageUrl = chartPng ? "attachment://copilot-usage.png" : null;
-
-    const threadsBusy = activeThreads.some((t) => this.providers.getThreadRuntimeStatus(t.thread_id)?.busy);
-    const anyModelMissing = bridge.users.some((u) => Boolean(u.model_outage));
-    const fullestSandbox = Math.max(0, ...[...sandboxByUser.values()].map(({ fullness }) => fullness));
-    const usersThreadsColor = anyModelMissing || fullestSandbox >= 0.9
-      ? COLOR_DEGRADED
-      : fullestSandbox >= 0.75
-        ? COLOR_WARN
-        : bridge.users.some((u) => u.busy) || threadsBusy
-          ? COLOR_ACTIVE
-          : COLOR_OK;
-
-    const statusFields = [
-      {
-        name: "Core Services",
-        value: coreLines.join("\n").slice(0, 1024),
-        inline: false,
-      },
-      {
-        name: "Voice Services",
-        value: voiceLines.join("\n").slice(0, 1024),
-        inline: false,
-      },
-      ...(gpuLines.length > 0
-        ? [
-            {
-              name: "GPU Services",
-              value: gpuLines.join("\n").slice(0, 1024),
-              inline: false,
-            },
-          ]
-        : []),
-    ];
-
-    // Discord stops drawing a card after about 330 emojis, links and pieces of formatted text, so people get their own.
-    // A message can have 10 cards, which leaves 6 for them.
-    const userCards = [...userThreadBlocks.slice(0, 5), userThreadBlocks.slice(5).join("\n\n")].filter(Boolean);
-    const sections: DiscordEmbed[] = [
-      {
-        title: "✦ MagicMaid Status",
-        description: `${headline} · Updated <t:${nowSec}:R>`,
-        color,
-        fields: statusFields,
-      },
-      buildModelsCard(models, this.modelDisplay),
-      { title: "Users & Threads", color: usersThreadsColor },
-      ...userCards.map((card) => ({ description: card.slice(0, 4096), color: usersThreadsColor })),
-      {
-        title: "Usage & Quota",
-        description: usageLines.join("\n").slice(0, 4096),
-        color: quotaColor,
-        ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
-      },
-    ];
-    // As a heading, because Discord shows real titles hardly bigger than text. It drops empty lines after headings, so
-    // the space below needs an invisible character.
-    const embeds = sections.map(({ title, ...card }): DiscordEmbed =>
-      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n\u200b\n").slice(0, 4096) } : card,
-    );
-
-    const fingerprint = JSON.stringify({
-      headline,
-      color,
-      sections: sections.map((e, idx) => ({
-        title: e.title,
-        description: idx === 0 ? headline : e.description,
-        color: e.color,
-        fields: e.fields,
-        hasImage: Boolean(e.image),
-      })),
-      chartKey: chartPng ? chartKey : null,
-    });
-
-    return { embed: sections[0], embeds, fingerprint, chartPng, chartKey, needChartUpload };
+    return {
+      embeds: [services.card, ...others].map(toEmbed),
+      // Without the time of the update, which always changes.
+      fingerprint: JSON.stringify([{ ...services.card, description: services.headline }, ...others, chartKey]),
+      chartPng,
+      chartKey,
+      needChartUpload: Boolean(chartPng && !canReuseUploadedChart),
+    };
   }
 
   /**
@@ -1255,10 +884,10 @@ export class StatusDashboard {
       // otherwise reuse the existing Discord CDN URL via JSON-only PATCH so clients never flash!
       const editChartFiles =
         needChartUpload && chartPng
-          ? [{ filename: "copilot-usage.png", data: chartPng, contentType: "image/png" }]
+          ? [{ filename: CHART_FILENAME, data: chartPng, contentType: "image/png" }]
           : undefined;
       const postChartFiles = chartPng
-        ? [{ filename: "copilot-usage.png", data: chartPng, contentType: "image/png" }]
+        ? [{ filename: CHART_FILENAME, data: chartPng, contentType: "image/png" }]
         : undefined;
 
       if (this.statusMessageId) {
@@ -1296,13 +925,10 @@ export class StatusDashboard {
           this.persistState();
           const canProceed = await this.reconcileBeforePost();
           if (!canProceed || this.disposed) return;
-          const repostEmbeds = embeds.map((e) =>
-            e.image ? { ...e, image: { url: "attachment://copilot-usage.png" } } : e,
-          );
           if (this.statusMessageId) {
             try {
               const updated = await this.client.editMessage(this.channelId, this.statusMessageId, "", {
-                embeds: repostEmbeds,
+                embeds,
                 files: postChartFiles,
                 replaceAttachments: true,
                 repliedUser: false,
@@ -1330,14 +956,11 @@ export class StatusDashboard {
         }
       }
 
-      const postEmbeds = embeds.map((e) =>
-        e.image ? { ...e, image: { url: "attachment://copilot-usage.png" } } : e,
-      );
       this.postingOwnMessages = true;
       try {
         const sent = await this.client.sendMessage(this.channelId, "", {
           silent: true,
-          embeds: postEmbeds,
+          embeds,
           files: postChartFiles,
           repliedUser: false,
         });

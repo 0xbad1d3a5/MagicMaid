@@ -244,8 +244,6 @@ export interface DiscordEmbed {
   color?: number;
   fields?: DiscordEmbedField[];
   image?: { url: string };
-  footer?: { text: string };
-  timestamp?: string;
 }
 
 export interface MessageSummary {
