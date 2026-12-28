@@ -3,7 +3,7 @@ import { readSessionStore, resolveSessionStoreDbPath } from "./copilot-usage.js"
 const RECENT_STEPS = 50;
 /** Copilot summarizes chats with 1M context at about this size. */
 const FULL_TOKENS = 840_000;
-const BAR_WIDTH = 4;
+const BAR_WIDTH = 3;
 /** A character filled from the left, by eighths. */
 const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
@@ -56,7 +56,7 @@ function contextBar(tokens: number): string {
   return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(BAR_WIDTH);
 }
 
-/** Always equally wide, so whatever follows lines up: a bar for the size, then the cache share, like `███▋` ` 98%`. */
+/** Always equally wide, so whatever follows lines up: a bar for the size, then the cache share, like `██▋` ` 98%`. */
 export function describeContext(context: SessionContext | undefined): string {
   const { tokens, cached = null } = context ?? {};
   const share = cached === null ? "–" : `${Math.round(cached * 100)}%`;
