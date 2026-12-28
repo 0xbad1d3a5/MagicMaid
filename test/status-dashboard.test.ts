@@ -429,18 +429,18 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(embeds[0].fields?.[1]?.value ?? "", /GPU server:/);
       assert.equal(embeds[0].fields?.[2]?.name, "GPU Services");
       assert.match(embeds[0].fields?.[2]?.value ?? "", /GPU server:/);
-      assert.equal(embeds[1].title, "Users & Threads");
-      assert.match(embeds[1].description ?? "", /82\.0k AIC/);
+      assert.equal(embeds[2].title, "Users & Threads");
+      assert.match(embeds[2].description ?? "", /82\.0k AIC/);
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
-      assert.match(embeds[1].description ?? "", / ⚠️ · `82\.0k AIC`/);
-      assert.doesNotMatch(embeds[1].description ?? "", /outage/);
-      assert.match(embeds[1].description ?? "", /🟢 <#1581926000000000087> · `3d`/);
-      assert.doesNotMatch(embeds[1].description ?? "", /aaaaaaaa/);
-      assert.doesNotMatch(embeds[1].description ?? "", /\(ElvenReader/);
-      assert.doesNotMatch(embeds[1].description ?? "", /cccccccc/);
-      assert.equal(embeds[2].title, "Available Models (4)");
+      assert.match(embeds[2].description ?? "", / ⚠️ · `82\.0k AIC`/);
+      assert.doesNotMatch(embeds[2].description ?? "", /outage/);
+      assert.match(embeds[2].description ?? "", /🟢 <#1581926000000000087> · `3d`/);
+      assert.doesNotMatch(embeds[2].description ?? "", /aaaaaaaa/);
+      assert.doesNotMatch(embeds[2].description ?? "", /\(ElvenReader/);
+      assert.doesNotMatch(embeds[2].description ?? "", /cccccccc/);
+      assert.equal(embeds[1].title, "Available Models (4)");
       assert.equal(
-        embeds[2].description,
+        embeds[1].description,
         "**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
       const quotaCard = embeds[3];
@@ -469,7 +469,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(edited[0].embeds?.[3]?.image?.url, "attachment://copilot-usage.png");
       assert.match(edited[0].embeds?.[0]?.description ?? "", /🟢 Operational · ⚡ 1 active turn/);
       assert.equal(edited[0].embeds?.[0]?.color, 0x2ecc71);
-      assert.equal(edited[0].embeds?.[1]?.color, 0x3498db);
+      assert.equal(edited[0].embeds?.[2]?.color, 0x3498db);
 
       // 4. Any new message in #status is intercepted and immediately deleted; status & banner messages are protected
       const statusSelfEvent: DiscordEventRecord = {
@@ -602,7 +602,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         ctx.mock.timers.tick(2_500);
         const sqlMiss = await sqlWait;
         assert.match(sqlMiss.embeds[3].description!, /^🟡 .*65\.0%/);
-        assert.match(sqlMiss.embeds[1].description!, /82\.0k AIC/, "the last numbers stay");
+        assert.match(sqlMiss.embeds[2].description!, /82\.0k AIC/, "the last numbers stay");
         assert.equal(sqlMiss.chartPng?.toString(), "outdated");
         assert.ok(sqlMiss.needChartUpload);
         assert.equal(sqlMiss.embed.color, initial.embed.color);
@@ -613,7 +613,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
-        assert.match(quotaMiss.embeds[1].description!, /82\.0k AIC/);
+        assert.match(quotaMiss.embeds[2].description!, /82\.0k AIC/);
         assert.equal(quotaMiss.embeds[3].description, "⚪ **Account Quota:** unknown");
         assert.equal(quotaMiss.chartPng?.toString(), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
@@ -637,11 +637,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           const { embeds } = await dashboard.buildEmbed();
           dashboard.stop();
           assert.match(embeds[0].description!, /🟢 Operational/);
-          assert.equal(embeds[1].title, "Users & Threads");
-          const [user, ...lines] = embeds[1].description!.split("\n");
+          assert.equal(embeds[2].title, "Users & Threads");
+          const [user, ...lines] = embeds[2].description!.split("\n");
           assert.match(user, /<@200000000000000001>/);
           assert.match(lines.pop()!, /<#1581926000000000087>/, "threads come after the sandbox");
-          return { lines, color: embeds[1].color };
+          return { lines, color: embeds[2].color };
         };
         assert.deepEqual(await card(async () => usage), {
           lines: [
@@ -666,7 +666,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           const dashboard = new StatusDashboard({ ...options, contextProvider });
           const { embeds } = await dashboard.buildEmbed();
           dashboard.stop();
-          return embeds[1].description!.split("\n");
+          return embeds[2].description!.split("\n");
         };
         const lines = await card(async (ids) => {
           asked.push([...ids]);
@@ -704,8 +704,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const { embeds } = await dashboard.buildEmbed();
-        assert.equal(embeds[2].title, "Available Models");
-        assert.equal(embeds[2].description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
+        assert.equal(embeds[1].title, "Available Models");
+        assert.equal(embeds[1].description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });
     } finally {

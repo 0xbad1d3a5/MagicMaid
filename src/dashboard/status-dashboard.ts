@@ -1117,21 +1117,19 @@ export class StatusDashboard {
         color,
         fields: statusFields,
       },
+      buildModelsCard(models, this.modelDisplay),
       {
         title: "Users & Threads",
         description: usersAndThreadsDescription.slice(0, 4096),
         color: usersThreadsColor,
       },
+      {
+        title: "Usage & Quota",
+        description: usageLines.join("\n").slice(0, 4096),
+        color: quotaColor,
+        ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
+      },
     ];
-
-    embeds.push(buildModelsCard(models, this.modelDisplay));
-
-    embeds.push({
-      title: "Usage & Quota",
-      description: usageLines.join("\n").slice(0, 4096),
-      color: quotaColor,
-      ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
-    });
 
     const fingerprint = JSON.stringify({
       headline,
