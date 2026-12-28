@@ -27,6 +27,7 @@ function setup(idleTimeoutMs = 0) {
       run: (_chat, item) => work((item as { requestId: string }).requestId),
       mustWait: () => false,
       statusChanged: () => {},
+      interrupted: () => {},
       dropped: () => {},
       createWorker: () => ({ stop: () => {} }) as never,
       saveSession: () => {},

@@ -250,6 +250,9 @@ export async function startDiscordHttpServer(
     };
   };
 
+  let connected = () => {};
+  const online = config.gatewayEnabled ? new Promise<void>((resolve) => (connected = resolve)) : Promise.resolve();
+
   const gateway =
     options.gateway ??
     new DiscordGateway({
@@ -298,13 +301,15 @@ export async function startDiscordHttpServer(
         copilotBridge.handleGuildVoiceStatesLoaded(guildId, voiceStates);
       },
       onReady: () => {
+        connected();
         void (async () => {
           try {
-            await copilotBridge.reattachPendingTurns();
+            await copilotBridge.carryOn();
           } catch (err) {
-            log(`ACP daemon turn reattach error: ${err instanceof Error ? err.message : String(err)}`);
+            log(`Couldn't carry on after the restart: ${err instanceof Error ? err.message : String(err)}`);
           }
-          copilotBridge.startJobs();
+          // Afterwards, so runs that were still queued aren't started again.
+          scheduler.start();
           try {
             await copilotBridge.postUnfinishedAnswers();
           } catch (err) {
@@ -314,7 +319,6 @@ export async function startDiscordHttpServer(
         void copilotBridge.recoverPendingNukes().catch((err) => {
           log(`Pending !nuke recovery error: ${err instanceof Error ? err.message : String(err)}`);
         });
-        scheduler.start();
         void copilotBridge.reconcileThreads().catch((err) => {
           log(`Thread reconciliation error: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -999,7 +1003,7 @@ export async function startDiscordHttpServer(
   // Pre-warm Copilot ACP AFTER HTTP server is listening on /mcp so ACP can connect back to it
   if (services) copilotBridge.trackModelOptions();
   void copilotBridge
-    .warmUp()
+    .warmUp(online)
     .then(() => copilotBridge.refreshModelOptions())
     .catch((err) => {
       log(`Copilot bridge warm-up error: ${err instanceof Error ? err.message : String(err)}`);

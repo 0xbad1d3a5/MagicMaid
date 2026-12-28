@@ -91,6 +91,10 @@ export interface JobRequestRecord {
   deadlineAt: string | null;
   wakeReason: string | null;
   wakeCount: number;
+  /** How often a restart cut off Copilot while it worked on this. */
+  cutOffs?: number;
+  /** Background work or a timed check-in has woken Copilot up for this. */
+  followedUp?: boolean;
   createdAt: string;
   updatedAt: string;
   lastProgressText: string | null;
@@ -103,6 +107,8 @@ export interface JobStoreData {
 }
 
 export const MAX_WAKES_PER_REQUEST = 20;
+/** The work itself may be what causes the restarts. */
+export const MAX_CUT_OFFS_PER_REQUEST = 3;
 export const DEFAULT_DEADLINE_HOURS = 12;
 export const MAX_DEADLINE_HOURS = 72;
 export const DEFAULT_PROMOTE_AFTER_SECONDS = 120;

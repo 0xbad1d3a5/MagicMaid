@@ -35,6 +35,7 @@ export class Chats {
   /** From the previous process. They start once its running turns are attached again. */
   private held: QueuedMessages;
   private saving = false;
+  private restoring = false;
 
   constructor(private readonly deps: ChatsDeps) {
     this.held = deps.store.readQueuedMessages();
@@ -49,7 +50,7 @@ export class Chats {
   }
 
   private gate(): QueueGate {
-    if (this.stopped || this.paused) return "closed";
+    if (this.stopped || this.paused || this.restoring) return "closed";
     return this.holding ? "direct-only" : "open";
   }
 
@@ -191,9 +192,26 @@ export class Chats {
     this.queueChanged();
   }
 
-  /** Puts back what was queued when the previous process ended. */
-  restoreQueued(restored: (items: QueueItem[]) => void): void {
-    if (this.stopped || this.held.length === 0) return;
+  /** Messages from the previous process that haven't been put back yet. */
+  heldMessageIds(): Set<string> {
+    return new Set(this.held.flatMap(({ items }) => items.flatMap((item) => ("event" in item ? [item.event.id] : []))));
+  }
+
+  /** Puts back what was queued when the previous process ended. Nothing starts before `addMore` added its own work. */
+  restoreQueued(restored: (items: QueueItem[]) => void, addMore: () => void): void {
+    if (this.stopped) return;
+    this.restoring = true;
+    try {
+      this.putBack(restored);
+      addMore();
+    } finally {
+      this.restoring = false;
+    }
+    for (const chat of this.all()) chat.start();
+  }
+
+  private putBack(restored: (items: QueueItem[]) => void): void {
+    if (this.held.length === 0) return;
     this.queueChanged();
     for (const { laneKey, items } of this.held.splice(0)) {
       const chat = this.byKey(laneKey, true);

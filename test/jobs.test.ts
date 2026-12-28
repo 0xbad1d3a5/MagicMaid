@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -206,6 +206,214 @@ describe("Background job protocol helpers", () => {
     assert.deepEqual(parseCheckOutput("TETO_PENDING 4/6\n", "", 0, false), { kind: "pending", progress: "4/6" });
     assert.equal(parseCheckOutput("", "ssh: connect to host gpu-host: Connection refused", 255, false).kind, "error");
     assert.equal(parseCheckOutput("partial", "", null, true).kind, "error");
+  });
+});
+
+describe("Requests that a restart cut off", () => {
+  interface Round {
+    readonly bridge: CopilotBridge;
+    /** What Copilot was asked, over all rounds. */
+    readonly prompts: string[];
+    answer(prompt: RegExp): void;
+  }
+
+  /** Every round starts Teto from what was on disk when the previous one "lost power". Copilot answers only when told to. */
+  async function play(...rounds: Array<(round: Round) => Promise<void>>) {
+    const dirs: string[] = [];
+    const bridges: CopilotBridge[] = [];
+    const discord = fakeDiscord();
+    const prompts: string[] = [];
+    let current = 0;
+    try {
+      for (const round of rounds) {
+        // Nothing the previous one still does counts any more.
+        const mine = ++current;
+        const whileOn = <T>(work: () => Promise<T>) => (mine === current ? work() : new Promise<T>(() => {}));
+        const dir = mkdtempSync(path.join(os.tmpdir(), "teto-cut-off-"));
+        for (const file of ["jobs.json", "owed-answers.json", "queued-messages.json"]) {
+          const saved = dirs.length > 0 ? path.join(dirs.at(-1)!, file) : "";
+          if (saved && existsSync(saved)) copyFileSync(saved, path.join(dir, file));
+        }
+        dirs.push(dir);
+        const running: Array<{ prompt: string; resolve: (answer: string) => void }> = [];
+        const bridge = await createTestBridge({
+          config: makeConfig(dir),
+          client: { ...discord.client, sendMessage: (...args) => whileOn(() => discord.client.sendMessage(...args)) },
+          jobTickIntervalMs: 20,
+          jobExecutorFactory: () => {
+            const executor = new FakeExecutor();
+            for (const n of [1, 2, 3, 4]) executor.done.set(`jboot00${n}`, 1);
+            return executor;
+          },
+          copilot: ({ prompt, signal }) =>
+            whileOn(() => {
+              prompts.push(prompt);
+              return new Promise<string>((resolve) => {
+                running.push({ prompt, resolve });
+                // Stopping takes a moment.
+                signal?.addEventListener("abort", () => setTimeout(() => resolve(""), 300), { once: true });
+              });
+            }),
+        });
+        bridges.push(bridge);
+        const before = prompts.length;
+        let connected = () => {};
+        const warm = bridge.warmUp(new Promise((resolve) => (connected = resolve)));
+        await sleep(30);
+        assert.equal(prompts.length, before, "nothing starts without a network");
+        connected();
+        await warm;
+        await round({
+          bridge,
+          prompts,
+          answer: (wanted) => {
+            const index = running.findIndex(({ prompt }) => wanted.test(prompt));
+            running.splice(index, 1)[0].resolve(`answer to ${wanted.source}`);
+          },
+        });
+      }
+    } finally {
+      for (const bridge of bridges) bridge.stop();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
+    return { ...discord, prompts, answers: discord.sent.filter((m) => /^answer|I was interrupted/.test(m.content)) };
+  }
+
+  const send = ({ bridge }: Round, n: number, text: string) => bridge.handleEvent(makeEvent(`60000000000000000${n}`, text), BOT_ID);
+  const asked = ({ prompts }: Round, count: number) => waitFor(() => prompts.length === count);
+
+  it("are carried on with, before `!queue` messages, and answered once", async () => {
+    const t = await play(
+      async (r) => {
+        send(r, 1, "ALPHA");
+        await asked(r, 1);
+        send(r, 2, "!queue BRAVO");
+        send(r, 3, "!queue CHARLIE");
+        r.answer(/ALPHA/);
+        await asked(r, 2);
+        await sleep(100);
+      },
+      async (r) => {
+        await asked(r, 3);
+        r.answer(/BRAVO/);
+        await asked(r, 4);
+        r.answer(/CHARLIE/);
+        await r.bridge.waitForIdle();
+      },
+    );
+    assert.match(t.prompts[2], /^\[Restart — resuming/);
+    assert.match(t.prompts[2], /<request-\w+ [^\n]*message_id="600000000000000002">\nBRAVO\n[\s\S]*cut off[\s\S]*don't repeat/);
+    assert.doesNotMatch(t.prompts[2], /Jobs:/);
+    assert.match(t.prompts[3], /CHARLIE/);
+    assert.deepEqual(t.answers.map((m) => m.replyToMessageId), ["1", "2", "3"].map((n) => `60000000000000000${n}`));
+  });
+
+  it("start over instead if they were still queued", async () => {
+    const t = await play(
+      async (r) => {
+        send(r, 1, "ALPHA");
+        await asked(r, 1);
+        // As if the power had failed before Copilot confirmed it.
+        const jobs = readFileSync(path.join(r.bridge["config"].jobsFilePath!), "utf8");
+        const event = makeEvent("600000000000000001", "ALPHA");
+        writeFileSync(path.join(r.bridge["config"].cwd, "queued-messages.json"), JSON.stringify({ chats: [{ laneKey: LANE, items: [{ kind: "prompt", event, cleanedText: "ALPHA" }] }] }));
+        assert.match(jobs, /ALPHA/, "it's saved from the start");
+      },
+      async (r) => {
+        await asked(r, 2);
+        r.answer(/ALPHA/);
+        await r.bridge.waitForIdle();
+        await sleep(100);
+      },
+    );
+    assert.equal(t.prompts.length, 2);
+    assert.doesNotMatch(t.prompts[1], /resuming/);
+    assert.equal(t.answers.length, 1);
+  });
+
+  it("don't come back once a new message replaced them", async () => {
+    const t = await play(
+      async (r) => {
+        send(r, 1, "ALPHA");
+        await asked(r, 1);
+      },
+      async (r) => {
+        await asked(r, 2);
+        assert.match(r.prompts[1], /resuming[\s\S]*ALPHA/);
+        send(r, 2, "BRAVO");
+        // The power fails while ALPHA is still stopping, or BRAVO has just started.
+        await sleep(0);
+      },
+      async (r) => {
+        await waitFor(() => /BRAVO/.test(r.prompts.at(-1)!));
+        await sleep(50);
+        r.answer(/BRAVO/);
+        await r.bridge.waitForIdle();
+        await sleep(100);
+      },
+    );
+    assert.equal(t.prompts.filter((prompt) => /ALPHA/.test(prompt)).length, 2);
+    assert.deepEqual(t.answers.map((m) => m.replyToMessageId), ["600000000000000002"]);
+  });
+
+  it("are paused when restarts keep cutting them off, also by their own commands", async () => {
+    for (const reboots of [false, true]) {
+      const crash = async (r: Round, count: number) => {
+        await asked(r, count);
+        if (reboots) await r.bridge.handleJobsApi(r.bridge.chatTokenFor(LANE, USER)!, "run", { command: "reboot", job_id: `jboot00${count}` });
+      };
+      const t = await play(
+        async (r) => {
+          send(r, 1, "ALPHA");
+          await crash(r, 1);
+        },
+        (r) => crash(r, 2),
+        (r) => crash(r, 3),
+        (r) => crash(r, 4),
+        async () => {
+          await sleep(100);
+        },
+      );
+      assert.equal(t.prompts.length, 4, "the first try and three more");
+      const paused = t.sent.filter((m) => m.content.includes("I paused this request"));
+      assert.deepEqual(paused.map((m) => m.replyToMessageId), ["600000000000000001"]);
+      assert.match(paused[0].content, /4 restarts/);
+      assert.deepEqual(t.answers, [], "that's the only notice");
+    }
+  });
+
+  it("let a direct message go first, and check-ins aren't lost when it interrupts them", async () => {
+    const t = await play(
+      async (r) => {
+        send(r, 1, "ALPHA");
+        await asked(r, 1);
+        await r.bridge.handleJobsApi(r.bridge.chatTokenFor(LANE, USER)!, "wait", { note: "check again", wake_after_seconds: 10 });
+        for (const request of r.bridge["jobs"]!["requests"].values()) request.wakeAt = new Date().toISOString();
+        r.answer(/ALPHA/);
+        await asked(r, 2);
+        await sleep(100);
+      },
+      async (r) => {
+        await asked(r, 3);
+        assert.match(r.prompts[2], /^\[Restart — resuming/);
+        send(r, 2, "BRAVO");
+        await waitFor(() => /BRAVO/.test(r.prompts.at(-1)!));
+        r.answer(/BRAVO/);
+        await asked(r, 5);
+        assert.match(r.prompts[4], /resuming[\s\S]*ALPHA/);
+        send(r, 3, "CHARLIE");
+        await sleep(0);
+      },
+      async (r) => {
+        await sleep(100);
+        assert.match(r.prompts[5], /CHARLIE/, "it was sent directly");
+        r.answer(/CHARLIE/);
+        await asked(r, 7);
+        r.answer(/ALPHA/);
+        await r.bridge.waitForIdle();
+      },
+    );
+    assert.deepEqual(t.answers.map((m) => m.replyToMessageId?.at(-1)), ["2", "3", "1"]);
   });
 });
 

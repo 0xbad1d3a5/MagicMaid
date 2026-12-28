@@ -1,4 +1,5 @@
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { AcpDaemonClient } from "../acp/remote-acp-client.js";
 import { forkSession } from "../acp/session-fork.js";
 import { resolveCopilotSessionStateDir } from "../acp/session-prune.js";
@@ -98,6 +99,7 @@ export {
 };
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const MANAGER_RETRY_MS = 2_000;
 
 /** Connects Discord and Copilot. The parts below do the work; this sets them up and is what the rest of Teto talks to. */
 export class CopilotBridge {
@@ -230,6 +232,10 @@ export class CopilotBridge {
         run: (chat, item) => this.runItem(chat, item),
         mustWait,
         statusChanged: () => this.status.refresh(),
+        interrupted: ({ question, jobRequestId }) => {
+          if (question) this.outbox.owed.forget(question.messageId);
+          this.jobs?.interrupted(jobRequestId);
+        },
         dropped: (items) => this.schedules.dropped(items),
         createWorker: (chat) => this.workers.forChat(chat),
         saveSession: (chat) => (chat.thread ? this.threads.persistSessions() : this.saveMainSessions()),
@@ -731,19 +737,19 @@ export class CopilotBridge {
 
   // ---- Starting, restarting and stopping
 
-  async warmUp(): Promise<void> {
+  /** Nothing new starts before `online`: right after the PC starts, there may be no network yet, and it would only fail. */
+  async warmUp(online: Promise<void> = Promise.resolve()): Promise<void> {
     if (!this.config.enabled || this.stopped) return;
     void this.catalog.load();
     const attempt = (what: string, work: Promise<unknown>) =>
       work.catch((err) => this.log(`${what} failed: ${errorText(err)}`));
 
     await attempt("Recovering an unfinished !nuke", this.recoverPendingNukes());
-    // First, so replies that are still running don't look like interrupted ones.
     await attempt("Picking up running replies", this.reattachPendingTurns());
+    await online;
+    await attempt("Carrying on after the restart", this.carryOn());
     await attempt("Posting unfinished answers", this.postUnfinishedAnswers());
-    this.restoreQueued();
-    // Running replies belong to their requests again, so background work can be supervised.
-    this.startJobs();
+    if (this.stopped) return;
 
     this.voice.warmUpPrimaryVoiceAgent();
     // Admins (or the only user) don't wait for a cold start. Everyone else's Copilot starts with their first message.
@@ -762,18 +768,22 @@ export class CopilotBridge {
     }
   }
 
-  /** Carries on with replies the previous process left running, then with what was queued. Returns how many replies. */
+  /** Carries on with replies the previous process left running. Returns how many. */
   async reattachPendingTurns(): Promise<number> {
-    if (!this.config.enabled || this.stopped) return 0;
-    try {
-      return await this.reattacher.run();
-    } finally {
-      this.restoreQueued();
-    }
+    return this.config.enabled && !this.stopped ? this.reattacher.run() : 0;
   }
 
-  private restoreQueued(): void {
-    this.chats.restoreQueued((items) => this.schedules.restored(items));
+  /** Starts what was cut off, waiting or queued, once it's known which replies are still running. Those would look cut off. */
+  async carryOn(): Promise<void> {
+    if (!this.config.enabled) return;
+    for (let i = 0; !this.stopped && !this.reattacher.synced; i++) {
+      if (i > 0) await sleep(MANAGER_RETRY_MS, undefined, { ref: false });
+      await this.reattachPendingTurns();
+    }
+    if (this.stopped) return;
+    this.jobs?.startOver(this.chats.heldMessageIds());
+    // Direct messages go first, then what was cut off or waiting, then `!queue` messages.
+    this.chats.restoreQueued((items) => this.schedules.restored(items), () => this.startJobs());
   }
 
   /** Posts what the previous process still owed, and says which replies were cut off. */

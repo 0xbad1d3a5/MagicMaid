@@ -76,6 +76,8 @@ export interface ChatHost {
   mustWait(item: QueueItem): boolean;
   /** What the chat is doing or waiting for may have changed. */
   statusChanged(): void;
+  /** A running reply was told to stop. */
+  interrupted(turn: ActiveTurn): void;
   /** What `pending` returns has changed. */
   queueChanged(): void;
   dropped(items: QueueItem[]): void;
@@ -252,6 +254,7 @@ export class Chat implements ChatRef {
     const turn = this.activeTurn;
     if (!turn || turn.interrupted) return false;
     turn.interrupted = true;
+    this.host.interrupted(turn);
     turn.abortController.abort();
     this.host.statusChanged();
     return true;
