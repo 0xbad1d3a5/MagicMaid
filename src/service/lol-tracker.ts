@@ -15,7 +15,8 @@ async function runTrackerTask(code: string): Promise<void> {
     "$ErrorActionPreference = 'Stop'",
     "$s = New-Object -ComObject Schedule.Service",
     "$s.Connect()",
-    `$t = $s.GetFolder('\\').GetTask('${TASK_NAME}')`,
+    `$found = Get-ScheduledTask -TaskName '${TASK_NAME}'`,
+    "$t = $s.GetFolder('\\').GetTask($found.TaskPath + $found.TaskName)",
     "if ($t.State -eq 4) { throw 'The tracker is already running.' }",
     `[void]$t.Run('${code}')`,
   ].join("; ");

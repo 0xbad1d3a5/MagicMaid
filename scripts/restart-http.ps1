@@ -13,7 +13,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+if ($task) { $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
 
 $old = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
     Where-Object { $_.CommandLine -match 'MagicMaid[\\/]dist[\\/](http|acp-daemon)\.js' })
@@ -24,7 +24,7 @@ foreach ($p in $old) {
 if ($old.Count -gt 0) { Start-Sleep -Seconds 2 }
 
 if ($task) {
-    Start-ScheduledTask -TaskName $TaskName
+    $task | Start-ScheduledTask
 } else {
     & (Join-Path $PSScriptRoot "run-service.ps1")
 }

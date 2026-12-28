@@ -61,6 +61,10 @@ if ($Trigger -eq "Startup" -and -not $isAdmin) {
     throw "Unattended '-Trigger Startup' requires an elevated (Run as Administrator) PowerShell. Re-run elevated, or use the default '-Trigger Logon' without elevation."
 }
 
+# Update the task where it is: it may have been moved to another Task Scheduler folder.
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Select-Object -First 1
+$taskPath = if ($existing) { $existing.TaskPath } else { "\" }
+
 $action = New-ScheduledTaskAction `
     -Execute $psPath `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerScript`"" `
@@ -85,6 +89,7 @@ if ($Trigger -eq "Startup") {
             -RunLevel Highest
         Register-ScheduledTask `
             -TaskName $TaskName `
+            -TaskPath $taskPath `
             -Action $action `
             -Trigger $taskTrigger `
             -Principal $principal `
@@ -100,6 +105,7 @@ if ($Trigger -eq "Startup") {
         $plainPassword = $Credential.GetNetworkCredential().Password
         Register-ScheduledTask `
             -TaskName $TaskName `
+            -TaskPath $taskPath `
             -Action $action `
             -Trigger $taskTrigger `
             -User $Credential.UserName `
@@ -117,6 +123,7 @@ if ($Trigger -eq "Startup") {
         -RunLevel Limited
     Register-ScheduledTask `
         -TaskName $TaskName `
+        -TaskPath $taskPath `
         -Action $action `
         -Trigger $taskTrigger `
         -Principal $principal `
@@ -130,7 +137,7 @@ Write-Host "  Runner:  $runnerScript" -ForegroundColor DarkGray
 Write-Host "  Secrets: Discord token read from $projectRoot\.env or Windows User env vars (never stored in task args)." -ForegroundColor DarkGray
 
 if ($StartNow) {
-    Start-ScheduledTask -TaskName $TaskName
+    Start-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
     $healthUrl = "http://127.0.0.1:3847/health"
     $ready = $false
     for ($i = 0; $i -lt 16; $i++) {

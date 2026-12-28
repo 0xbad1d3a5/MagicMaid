@@ -20,10 +20,10 @@ if ($null -eq $existing) {
 }
 
 try {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $existing | Stop-ScheduledTask -ErrorAction SilentlyContinue
 } catch {
     # Ignore if task is not currently running
 }
 
-Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+$existing | Unregister-ScheduledTask -Confirm:$false
 Write-Host "Removed scheduled task '$TaskName'." -ForegroundColor Green
