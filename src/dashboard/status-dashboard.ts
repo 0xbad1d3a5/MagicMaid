@@ -1017,8 +1017,7 @@ export class StatusDashboard {
       }
       userThreadBlocks.push([headerLine, ...(sandboxByUser.get(u.user_id)?.lines ?? []), ...tLines].join("\n"));
     }
-    const usersAndThreadsDescription =
-      userThreadBlocks.length > 0 ? userThreadBlocks.join("\n\n") : "No users configured.";
+    if (userThreadBlocks.length === 0) userThreadBlocks.push("No users configured.");
 
     // 3. Usage & Quota card
     const usageLines: string[] = [];
@@ -1118,11 +1117,12 @@ export class StatusDashboard {
         fields: statusFields,
       },
       buildModelsCard(models, this.modelDisplay),
-      {
-        title: "Users & Threads",
-        description: usersAndThreadsDescription.slice(0, 4096),
+      // A card each, because Discord stops drawing a card after about 330 emojis, links and pieces of formatted text.
+      ...userThreadBlocks.map((block, index) => ({
+        ...(index === 0 ? { title: "Users & Threads" } : {}),
+        description: block.slice(0, 4096),
         color: usersThreadsColor,
-      },
+      })),
       {
         title: "Usage & Quota",
         description: usageLines.join("\n").slice(0, 4096),

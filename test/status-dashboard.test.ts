@@ -660,6 +660,26 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
+      await t.test("gives everyone a card of their own, so Discord doesn't cut off the last threads", async () => {
+        const bridge = options.providers.getBridgeStatus();
+        const [thread] = options.providers.getThreadSessions();
+        const dashboard = new StatusDashboard({
+          ...options,
+          providers: {
+            ...options.providers,
+            getBridgeStatus: () => ({ ...bridge, users: [...bridge.users, { ...bridge.users[0], user_id: "200000000000000002" }] }),
+            getThreadSessions: () =>
+              Array.from({ length: 9 }, (_, i) => ({ ...thread, thread_id: `158192600000000010${i}`, owner_user_id: "200000000000000002" })),
+          },
+        });
+        const { embeds } = await dashboard.buildEmbed();
+        dashboard.stop();
+        assert.deepEqual(embeds.map(({ title }) => title), ["✦ MagicMaid Status", "Available Models (4)", "Users & Threads", undefined, "Usage & Quota"]);
+        assert.match(embeds[2].description!, /<@200000000000000001>/);
+        assert.match(embeds[3].description!, /<@200000000000000002>/);
+        assert.equal(embeds[3].description!.split("\n").at(-1), "\u2003…and 1 more.");
+      });
+
       await t.test("shows how close main chats and threads are to a summary, and how much more they cost than if cached", async () => {
         const asked: string[][] = [];
         const card = async (contextProvider: StatusDashboardOptions["contextProvider"]) => {
