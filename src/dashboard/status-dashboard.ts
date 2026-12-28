@@ -1109,7 +1109,10 @@ export class StatusDashboard {
         : []),
     ];
 
-    const embeds: DiscordEmbed[] = [
+    // Discord stops drawing a card after about 330 emojis, links and pieces of formatted text, so people get their own.
+    // A message can have 10 cards, which leaves 3 for them.
+    const userCards = [...userThreadBlocks.slice(0, 2), userThreadBlocks.slice(2).join("\n\n")].filter(Boolean);
+    const sections: DiscordEmbed[] = [
       {
         title: "✦ MagicMaid Status",
         description: `${headline} · Updated <t:${nowSec}:R>`,
@@ -1117,10 +1120,9 @@ export class StatusDashboard {
         fields: statusFields,
       },
       buildModelsCard(models, this.modelDisplay),
-      // A card each, because Discord stops drawing a card after about 330 emojis, links and pieces of formatted text.
-      ...userThreadBlocks.map((block, index) => ({
+      ...userCards.map((card, index) => ({
         ...(index === 0 ? { title: "Users & Threads" } : {}),
-        description: block.slice(0, 4096),
+        description: card.slice(0, 4096),
         color: usersThreadsColor,
       })),
       {
@@ -1130,11 +1132,12 @@ export class StatusDashboard {
         ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
       },
     ];
+    const embeds = sections.flatMap(({ title, ...card }): DiscordEmbed[] => (title ? [{ title, color: card.color }, card] : [card]));
 
     const fingerprint = JSON.stringify({
       headline,
       color,
-      embeds: embeds.map((e, idx) => ({
+      sections: sections.map((e, idx) => ({
         title: e.title,
         description: idx === 0 ? headline : e.description,
         color: e.color,
@@ -1144,7 +1147,7 @@ export class StatusDashboard {
       chartKey: chartPng ? chartKey : null,
     });
 
-    return { embed: embeds[0], embeds, fingerprint, chartPng, chartKey, needChartUpload };
+    return { embed: sections[0], embeds, fingerprint, chartPng, chartKey, needChartUpload };
   }
 
   /**
