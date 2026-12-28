@@ -45,12 +45,13 @@ export async function readSessionContexts(
   return contexts;
 }
 
-/** ` · `720k` · `98%``, or nothing while it isn't known. */
+/** Always equally wide, so whatever follows lines up: `720k  98%`, ` 45k   7%` or `   –    –`. */
 export function describeContext(context: SessionContext | undefined): string {
-  if (!context) return "";
-  const size = context.tokens === null ? [] : [context.tokens >= 999_500 ? `${(context.tokens / 1e6).toFixed(1)}M` : `${Math.round(context.tokens / 1_000)}k`];
-  const cached = context.cached === null ? [] : [`${Math.round(context.cached * 100)}%`];
-  return [...size, ...cached].map((text) => ` · \`${text}\``).join("");
+  const { tokens = null, cached = null } = context ?? {};
+  const size = tokens === null ? "–" : tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : `${Math.round(tokens / 1_000)}k`;
+  const share = cached === null ? "–" : `${Math.round(cached * 100)}%`;
+  // Discord could drop ordinary spaces at the start.
+  return `\`${`${size.padStart(4)} ${share.padStart(4)}`.replaceAll(" ", "\u00a0")}\``;
 }
 
-export const CONTEXT_LEGEND = `-# Context size · share read from cache (last ${RECENT_STEPS} steps) · last used`;
+export const CONTEXT_LEGEND = `-# Context size and how much of it was read from the cache (last ${RECENT_STEPS} steps)`;

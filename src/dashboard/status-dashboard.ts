@@ -870,7 +870,7 @@ export class StatusDashboard {
 
     const sessionIds = [...bridge.users, ...threads].flatMap(({ session_id }) => (session_id ? [session_id] : []));
     const { daemon, asr, tts, gpu, models, contexts, sandboxes, usage, chart } = await this.collectSources(sessionIds);
-    const contextOf = ({ session_id }: { session_id?: string | null }) => describeContext(contexts?.get(session_id ?? ""));
+    const contextOf = ({ session_id }: { session_id?: string | null }) => contexts?.get(session_id ?? "");
     const degraded = !gw.connected || daemon.state === "offline";
     const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
     const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
@@ -981,7 +981,7 @@ export class StatusDashboard {
           ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
           : "";
       const userMissing = u.model_outage ? " ⚠️" : missingMark(u.model);
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}${contextOf(u)}`;
+      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}${contextOf(u) ? ` · ${describeContext(contextOf(u))}` : ""}`;
 
       const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
       const ownerDefaultModel = u.model ?? null;
@@ -1009,7 +1009,8 @@ export class StatusDashboard {
         const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;
         const schedTag =
           schedCount > 0 ? ` · ${schedCount} scheduled task${schedCount === 1 ? "" : "s"}` : "";
-        return `\u2003${icon} <#${t.thread_id}>${customModelTag}${schedTag}${contextOf(t)} · \`${stateLabel}\``;
+        const context = contexts?.size ? `${describeContext(contextOf(t))} ` : "";
+        return `\u2003${icon} ${context}<#${t.thread_id}>${customModelTag}${schedTag} · \`${stateLabel}\``;
       });
       if (ownedThreads.length > 8) {
         tLines.push(`\u2003…and ${ownedThreads.length - 8} more.`);
