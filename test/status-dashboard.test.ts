@@ -675,11 +675,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.deepEqual(asked, [["aaaaaaaa-0000-4000-8000-000000000001", "cccccccc-0000-4000-8000-000000000003"]]);
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
-        assert.match(plain(lines[0]), / AIC` · `1\.0M  98%`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ ` 45k   7%` <#1581926000000000087>.* · `3d`$/);
+        assert.match(plain(lines[0]), / AIC` · `████` ` 98%`$/);
+        assert.match(threadLine(lines), /^\u2003\S+ `▎   ` `  7%` <#1581926000000000087>.* · `3d`$/);
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, cached: 1 }]]));
-        assert.match(plain(partly[0]), /`   – 100%`$/);
-        assert.match(threadLine(partly), /^\u2003\S+ `   –    –` <#/, "it still lines up");
+        assert.match(plain(partly[0]), /`    ` `100%`$/);
+        assert.match(threadLine(partly), /^\u2003\S+ `    ` `   –` <#/, "it still lines up");
         assert.match(lines.at(-1)!, /^-# Context size/);
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out, without an explanation of nothing");

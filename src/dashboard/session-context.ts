@@ -1,6 +1,11 @@
 import { readSessionStore, resolveSessionStoreDbPath } from "./copilot-usage.js";
 
 const RECENT_STEPS = 50;
+/** Copilot summarizes chats with 1M context at about this size. */
+const FULL_TOKENS = 840_000;
+const BAR_WIDTH = 4;
+/** A character filled from the left, by eighths. */
+const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
 /** How big a Copilot conversation is, which is sent again with every step. */
 export interface SessionContext {
@@ -45,13 +50,18 @@ export async function readSessionContexts(
   return contexts;
 }
 
-/** Always equally wide, so whatever follows lines up: `720k  98%`, ` 45k   7%` or `   –    –`. */
-export function describeContext(context: SessionContext | undefined): string {
-  const { tokens = null, cached = null } = context ?? {};
-  const size = tokens === null ? "–" : tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : `${Math.round(tokens / 1_000)}k`;
-  const share = cached === null ? "–" : `${Math.round(cached * 100)}%`;
-  // Discord could drop ordinary spaces at the start.
-  return `\`${`${size.padStart(4)} ${share.padStart(4)}`.replaceAll(" ", "\u00a0")}\``;
+/** Discord shows code in a grey box, which is the empty part of the bar. */
+function contextBar(tokens: number): string {
+  const filled = Math.min(BAR_WIDTH * 8, Math.ceil((tokens / FULL_TOKENS) * BAR_WIDTH * 8));
+  return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(BAR_WIDTH);
 }
 
-export const CONTEXT_LEGEND = `-# Context size and how much of it was read from the cache (last ${RECENT_STEPS} steps)`;
+/** Always equally wide, so whatever follows lines up: a bar for the size, then the cache share, like `███▋` ` 98%`. */
+export function describeContext(context: SessionContext | undefined): string {
+  const { tokens, cached = null } = context ?? {};
+  const share = cached === null ? "–" : `${Math.round(cached * 100)}%`;
+  // Discord could drop ordinary spaces at the start or end.
+  return [contextBar(tokens ?? 0), share.padStart(4)].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
+}
+
+export const CONTEXT_LEGEND = `-# Context size (a full bar is ${FULL_TOKENS / 1_000}k) and how much of it was read from the cache (last ${RECENT_STEPS} steps)`;
