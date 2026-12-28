@@ -418,7 +418,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(statusMsg.silent, true);
       const embeds = statusMsg.embeds ?? [];
       assert.equal(embeds.length, 5);
-      assert.match(embeds[0].description!, /^# ✦ MagicMaid Status\n/);
+      assert.match(embeds[0].description!, /^# ✦ MagicMaid Status\n\n/);
       assert.match(embeds[0].description ?? "", /All Systems Operational/);
       assert.match(embeds[0].fields?.[0]?.value ?? "", /up `1m 35s`/);
       assert.doesNotMatch(embeds[0].fields?.[0]?.value ?? "", /PID /);
@@ -440,9 +440,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(embeds[3].description ?? "", /cccccccc/);
       assert.equal(
         embeds[1].description,
-        "# Available Models (4)\n**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+        "# Available Models (4)\n\n**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
-      assert.match(embeds[4].description!, /^# Usage & Quota\n/);
+      assert.match(embeds[4].description!, /^# Usage & Quota\n\n/);
       const quotaCard = embeds[4];
       assert.match(quotaCard.description ?? "", /Account Quota:/);
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
@@ -613,7 +613,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
         assert.match(quotaMiss.embeds[3].description!, /82\.0k AIC/);
-        assert.equal(quotaMiss.embeds[4].description, "# Usage & Quota\n⚪ **Account Quota:** unknown");
+        assert.equal(quotaMiss.embeds[4].description, "# Usage & Quota\n\n⚪ **Account Quota:** unknown");
         assert.equal(quotaMiss.chartPng?.toString(), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
         assert.equal((await restarted.buildEmbed()).chartPng?.toString(), "outdated", "also after a restart");
@@ -723,7 +723,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const { embeds } = await dashboard.buildEmbed();
-        assert.equal(embeds[1].description, "# Available Models\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
+        assert.equal(embeds[1].description, "# Available Models\n\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });
     } finally {

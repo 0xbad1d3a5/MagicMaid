@@ -1131,7 +1131,7 @@ export class StatusDashboard {
     ];
     // As a heading, because Discord shows real titles hardly bigger than text.
     const embeds = sections.map(({ title, ...card }): DiscordEmbed =>
-      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n").slice(0, 4096) } : card,
+      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n\n").slice(0, 4096) } : card,
     );
 
     const fingerprint = JSON.stringify({
