@@ -144,6 +144,7 @@ export class ChatCommands {
     };
 
     return {
+      threadOwner: (id) => threads.sessions.get(id)?.owner_user_id ?? null,
       jobOwner: (id) => this.deps.jobs()?.getJob(id)?.ownerUserId ?? null,
       scheduleOwner: (id) => this.deps.scheduler()?.getTask(id)?.owner_user_id ?? null,
       cameraOwner: (guildId) => this.deps.voice.cameraOwner(guildId),
@@ -200,6 +201,23 @@ export class ChatCommands {
         });
         threads.opened(entry);
         await outbox.send(event.channel_id, `🧵 <#${entry.thread_id}>`, event.id);
+      },
+      deleteThread: async (call) => {
+        const { client, nuke } = this.deps;
+        const here = call.event.channel_id;
+        const entry = threads.sessions.get(call.args || here);
+        if (!entry) throw new ItemNotFoundError("thread");
+        const { thread_id: id, name } = entry;
+        if (entry.pinned) return this.reply(call, `📌 I kept <#${id}> because it's pinned. Use \`!unpin\` in it first.`);
+        if (threads.hasActiveSchedule(id)) {
+          return this.reply(call, `⏰ I kept <#${id}> because it has scheduled tasks. Delete them first: \`!schedule list here\` in it shows them.`);
+        }
+        if (nuke.isNuking(id) || nuke.isNuking(entry.parent_channel_id)) throw new Error("A `!nuke` is running there. Try again when it's done.");
+        if (!client.deleteChannel) throw new Error("This Discord client can't delete threads.");
+        // Discord's delete event stops its chat and forgets it, like when it's deleted by hand.
+        await client.deleteChannel(id);
+        this.deps.log(`[user:${call.person.userId}] Deleted thread ${id}`);
+        if (id !== here) await this.reply(call, `🗑️ Deleted **${name}**.`);
       },
       openSandbox: (call) => this.deps.sandboxes.open(call.event, call.person, call.threadEntry, call.args),
       resetSandbox: (call) => chats.main(call.person.userId).send({ kind: "reset_sandbox", event: call.event }),

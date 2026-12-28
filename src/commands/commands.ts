@@ -56,6 +56,8 @@ export interface CommandHost {
   reset(call: CommandCall): void;
   rewind(call: CommandCall): void;
   openThread(call: CommandCall): Promise<void>;
+  /** `args` is the thread's ID, or empty for the one the command is in. */
+  deleteThread(call: CommandCall): Promise<void>;
   openSandbox(call: CommandCall): Promise<void>;
   resetSandbox(call: CommandCall): void;
   ask(call: CommandCall): void;
@@ -75,6 +77,7 @@ export interface CommandHost {
   nuke(call: CommandCall): Promise<void>;
   restart(call: CommandCall, mode: "quick" | "full"): Promise<void>;
   voice(call: CommandCall, command: string): Promise<void>;
+  threadOwner(id: string): string | null;
   jobOwner(id: string): string | null;
   scheduleOwner(id: string): string | null;
   /** The connected camera's owner, or null when no camera is connected. */
@@ -297,11 +300,26 @@ export function createCommands(host: CommandHost): Command[] {
       help: {
         section: "manage",
         action: "thread.open",
-        text: "`!thread <title>` *(or create one in Discord)* — A separate session that only you can use",
+        text: "`!thread <title>` / `!thread delete` — A thread is a separate session that only you can use",
       },
       ...(() => {
-        const only = route("thread.open", (c) => host.openThread(c), { takesText: true });
-        return { routes: [only], pick: (args: string): Picked => (args ? { route: only, args } : { usage: "Usage: `!thread <title>`" }) };
+        const open = route("thread.open", (c) => host.openThread(c), { takesText: true });
+        const remove = route("thread.delete", (c) => host.deleteThread(c), {
+          owner: (c) => host.threadOwner(c.args || c.event.channel_id),
+        });
+        return {
+          routes: [open, remove],
+          pick: (args: string, inThread: boolean): Picked => {
+            const named = /^delete\s+<#(\d+)>$/i.exec(args);
+            if (named) return { route: remove, args: named[1] };
+            if (/^delete$/i.test(args) && inThread) return { route: remove, args: "" };
+            // "!thread delete old files" is a title, but these are a mistake.
+            if (!args || /^delete(?:\s*$|\s+<)/i.test(args)) {
+              return { usage: "Usage: `!thread <title>` · `!thread delete` inside the thread · `!thread delete #thread`" };
+            }
+            return { route: open, args };
+          },
+        };
       })(),
     },
     {

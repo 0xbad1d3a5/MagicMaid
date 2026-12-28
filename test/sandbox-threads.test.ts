@@ -22,6 +22,7 @@ async function setup() {
   const newId = () => `70000000000000${String(++seq).padStart(4, "0")}`;
   const sent: Array<{ id: string; channel: string; content: string; replyTo?: string }> = [];
   const threads: Array<{ id: string; parent: string; name: string }> = [];
+  const deleted: string[] = [];
   const client = {
     sendMessage: async (channel: string, content: string, options: { replyToMessageId?: string } = {}) => {
       const message = { id: newId(), channel, content, replyTo: options.replyToMessageId };
@@ -34,7 +35,7 @@ async function setup() {
       threads.push({ id: newId(), parent, name });
       return threads.at(-1)!;
     },
-    deleteChannel: async () => {},
+    deleteChannel: async (id: string) => void deleted.push(id),
     getMessages: async () => ({ messages: [] }),
     addReaction: async () => {},
     triggerTyping: async () => {},
@@ -87,7 +88,7 @@ async function setup() {
     id: ADMIN_THREAD, guildId: GUILD, parentId: CHANNEL, ownerId: ADMIN, name: "work", type: 11,
     archived: false, locked: false, autoArchiveDuration: 1440,
   });
-  return { ...first, dir, sent, threads, runs, jobAccess, start, say };
+  return { ...first, dir, sent, threads, deleted, runs, jobAccess, start, say };
 }
 
 function assertSandboxed({ spec }: FakePrompt): void {
@@ -115,6 +116,40 @@ describe("!thread", () => {
       assert.equal(t.runs[0].workerKey, `thread:${thread.id}`);
       assert.equal(t.runs[0].spec.allowAll, true);
     } finally {
+      bridge.stop();
+      await removeTestDir(t.dir);
+    }
+  });
+});
+
+describe("!thread delete", () => {
+  it("deletes the thread it's in or the one that's named, but keeps pinned and scheduled ones", async () => {
+    const t = await setup();
+    const { bridge, scheduler } = t;
+    const answer = async (command: string, channel?: string) => {
+      const before = t.sent.length;
+      t.say(bridge, command, channel);
+      await until(() => t.sent.length > before, `an answer to ${command}`);
+      return t.sent.at(-1)!.content;
+    };
+    try {
+      await answer("!pin", ADMIN_THREAD);
+      assert.match(await answer("!thread delete", ADMIN_THREAD), /pinned/);
+      await answer("!unpin", ADMIN_THREAD);
+      const owner = bridge.chatForToken(bridge.chatTokenFor(`thread:${ADMIN_THREAD}`, ADMIN)!)!.actor;
+      const task = await scheduler.createTask(
+        { name: "task", channel_id: ADMIN_THREAD, action_kind: "message", schedule_kind: "interval", every_ms: 86_400_000, payload: "hi" }, owner,
+      );
+      assert.match(await answer(`!thread delete <#${ADMIN_THREAD}>`), /scheduled tasks/);
+      assert.deepEqual(t.deleted, []);
+
+      scheduler.deleteTask(task.id, owner);
+      assert.match(await answer(`!thread delete <#${ADMIN_THREAD}>`), /Deleted \*\*work\*\*/);
+      t.say(bridge, "!thread delete", ADMIN_THREAD);
+      await until(() => t.deleted.length === 2, "the second delete");
+      assert.deepEqual(t.deleted, [ADMIN_THREAD, ADMIN_THREAD]);
+    } finally {
+      scheduler.stop();
       bridge.stop();
       await removeTestDir(t.dir);
     }

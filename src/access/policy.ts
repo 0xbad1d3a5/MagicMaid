@@ -18,6 +18,7 @@ export const POLICY = {
 
   "thread.use": "own",
   "thread.open": "own",
+  "thread.delete": "own",
   /** Commands about a mentioned person, inside someone else's thread. */
   "thread.manage": "admin",
   "thread.pin": "own",
