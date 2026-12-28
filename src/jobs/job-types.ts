@@ -115,7 +115,6 @@ export const CHECK_ERROR_WAKE_AFTER_MS = 15 * 60_000;
 export const CHECK_ERROR_WAKE_MIN_ATTEMPTS = 3;
 export const FINISHED_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const SANDBOX_RUN_DIR_RETENTION_MS = 24 * 60 * 60_000;
-export const MAX_OUTPUT_TAIL_BYTES = 64 * 1024;
 export const MAX_CHECK_OUTPUT_CHARS = 2_000;
 
 /** Elapsed → next interval table agreed for checks that genuinely need polling. */
@@ -182,10 +181,6 @@ export function parseCheckOutput(
     kind: "error",
     message: `Check exited ${processExitCode ?? "?"} without TETO_DONE/TETO_PENDING${tail ? `: ${tail}` : "."}`,
   };
-}
-
-export function isTerminalJobState(state: JobState): boolean {
-  return state !== "running";
 }
 
 export function isOpenRequestState(state: JobRequestState): boolean {

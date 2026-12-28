@@ -279,6 +279,11 @@ export class VoiceCoordinator {
     this.voiceGateway = voiceGateway;
   }
 
+  /** Someone's Discord names, or a stand-in until they've been seen since Teto started. */
+  userLabel(userId: string): { username: string; global_name: string | null } {
+    return this.voiceGateway?.getKnownUserLabel(userId) ?? { username: `user_${userId}`, global_name: null };
+  }
+
   attachVision(visionRelay: VisionRelayManager): void {
     this.visionRelay = visionRelay;
   }

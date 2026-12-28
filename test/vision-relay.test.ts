@@ -8,7 +8,6 @@ import {
   MAX_VISION_FRAME_BYTES,
   VisionRelayManager,
   buildUntrustedVisionPromptNotice,
-  formatCodeForSpeech,
   verifyImageMagicBytes,
 } from "../dist/vision/vision-relay.js";
 import { filterAnswerSdpCandidates } from "../dist/vision/vision-webrtc.js";
@@ -130,7 +129,6 @@ describe("VisionRelayManager & VC vision integration", () => {
       assert.doesNotMatch(html, /codeInput/);
       assert.doesNotMatch(html, /Stop Camera/);
       assert.doesNotMatch(html, /On-demand only/i);
-      assert.equal(formatCodeForSpeech("482915"), "4 8 2, 9 1 5");
 
       // Unknown path returns 404
       const unknown = await fetch(`${url}/mcp`);

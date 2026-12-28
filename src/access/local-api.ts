@@ -1,4 +1,3 @@
-import type { IncomingMessage } from "node:http";
 import { can, type Actor } from "./policy.js";
 
 /** Whoever is calling the local API, worked out from their token and nothing else. */
@@ -48,20 +47,4 @@ export function refuseRoute(pathname: string, caller: ApiCaller | null): { statu
   const allowed =
     rule === "chat" ? caller.kind === "chat" : isAdminCaller(caller) || (rule === "announce" && caller.kind === "lol-tracker");
   return allowed ? null : { status: 403, error: "This token can't be used here." };
-}
-
-const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
-
-function isLocalUrl(url: string): boolean {
-  try {
-    return LOCAL_HOSTNAMES.has(new URL(url).hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-/** Refuses requests a website sent, including ones that point their own domain at this PC. */
-export function isLocalRequest(req: IncomingMessage): boolean {
-  const { origin, host } = req.headers;
-  return Boolean(host) && isLocalUrl(`http://${host}`) && (!origin || isLocalUrl(origin));
 }

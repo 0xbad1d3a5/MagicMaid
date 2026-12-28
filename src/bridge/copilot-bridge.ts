@@ -62,6 +62,7 @@ import { InstructionsController, InstructionStore } from "./instructions.js";
 import { Reattacher } from "./reattach.js";
 import { Rewinder } from "./rewind.js";
 import { MessageRouter } from "./router.js";
+import { adminNote, postRequest } from "./relay.js";
 import { SandboxThreads } from "./sandbox-threads.js";
 import { SideQuestions } from "./side-questions.js";
 import { BridgeStore, type PersistedThreadSession, type PersistedUserModelSettings } from "./store.js";
@@ -433,6 +434,7 @@ export class CopilotBridge {
       threads: this.threads,
       commands: new ChatCommands({
         config,
+        client,
         chats: this.chats,
         threads: this.threads,
         models: this.models,
@@ -1086,22 +1088,11 @@ export class CopilotBridge {
     const previewSource = (params.summary ?? params.prompt).trim().replace(/\s+/g, " ");
     const preview =
       previewSource.length > 300 ? `${previewSource.slice(0, 299)}…` : previewSource;
-    const anchor = await this.client.sendMessage(
-      params.threadId,
-      `↗️ *Handed off from ${sourceLabel}* for <@${params.ownerUserId}>\n> ${preview}`,
-      { silent: true },
-    );
-
-    const syntheticEvent: DiscordEventRecord = {
-      id: anchor.id,
-      guild_id: entry.guild_id ?? "",
+    const request: DiscordEventRecord = {
+      id: "",
+      guild_id: entry.guild_id,
       channel_id: params.threadId,
-      author: {
-        id: params.ownerUserId,
-        username: `user_${params.ownerUserId}`,
-        global_name: null,
-        bot: false,
-      },
+      author: { id: params.ownerUserId, ...this.voice.userLabel(params.ownerUserId), bot: false },
       content: params.prompt,
       timestamp: new Date().toISOString(),
       reply_to_message_id: null,
@@ -1110,17 +1101,22 @@ export class CopilotBridge {
       embed_count: 0,
     };
 
+    const posted = await postRequest(
+      this.client, entry, request, `↗️ *Handed off from ${sourceLabel}* for <@${params.ownerUserId}>`, preview,
+    );
+
     chat.send({
       kind: "prompt",
-      event: syntheticEvent,
+      event: posted,
       cleanedText: params.prompt,
+      ...adminNote(params.ownerUserId, entry.owner_user_id),
       labels: { handed_off_from: sourceLabel },
       threadId: params.threadId,
     });
 
     return {
       thread_id: params.threadId,
-      anchor_message_id: anchor.id,
+      anchor_message_id: posted.id,
       queued: true,
     };
   }

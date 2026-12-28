@@ -8,7 +8,7 @@ import { AccessDeniedError, can, execute, ItemNotFoundError, POLICY, type Action
 import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { LOCAL_ROUTES, refuseRoute, type ApiCaller } from "../dist/access/local-api.js";
 import { CommandRegistry, createCommands, type CommandCall, type CommandHost } from "../dist/commands/commands.js";
-import { type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
+import type { BridgeVoiceGateway, CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
 import { createTestBridge, type FakePrompt, offering } from "./support/fake-copilot.ts";
@@ -316,6 +316,7 @@ describe("Permissions in the bridge", () => {
     const bridge = await createTestBridge({
     fetchModels: offering("default-model", "other-model"),
       client,
+      voiceGateway: { getKnownUserLabel: () => ({ username: "boss", global_name: "Boss" }) } as unknown as BridgeVoiceGateway,
       copilot: async (req: FakePrompt) => {
         const run = { prompt: req.prompt, model: req.model, restricted: Boolean(req.spec.restricted), aborted: false };
         runs.push(run);
@@ -490,6 +491,8 @@ describe("Permissions in the bridge", () => {
       await t.bridge.waitForIdle();
       await t.ask(ADMIN, "own chat");
       assert.deepEqual(t.runs.map((r) => r.restricted), [true, false]);
+      assert.match(t.runs[0].prompt, new RegExp(`from an admin[^\\n]*user_id ${USER}[\\s\\S]*from="Boss \\(@boss\\)" user_id="${ADMIN}"`));
+      assert.doesNotMatch(t.runs[1].prompt, /from an admin/);
     } finally {
       t.cleanup();
     }

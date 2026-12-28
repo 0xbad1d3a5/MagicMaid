@@ -13,7 +13,6 @@ export const DEFAULT_VISION_PORT = 3849;
 
 export const MAX_VISION_FRAME_BYTES = 512 * 1024; // 512 KiB strict cap
 export const DEFAULT_PAIR_TTL_MS = 120_000; // 2 minutes
-export const MAX_PAIR_FAILURES = 3;
 export const PAIR_RATE_WINDOW_MS = 60_000;
 export const PAIR_RATE_MAX_ATTEMPTS = 6;
 export const FRAME_MIN_INTERVAL_MS = 300;
@@ -27,18 +26,6 @@ const COOKIE_NAME_HTTP = "teto_vision";
 const VISION_UI_VERSION = "2026-12-17-resume-pair-v12";
 const APPROVE_EMOJIS = new Set(["✅", "👍", "☑️", "✔️", "✔"]);
 const DENY_EMOJIS = new Set(["❌", "✖️", "✖", "🚫"]);
-
-export interface VisionPairingCodeInfo {
-  code: string;
-  formattedCode: string;
-  spokenCode: string;
-  guildId: string;
-  userId: string;
-  voiceChannelId: string;
-  publicUrl: string;
-  expiresAtMs: number;
-  ttlSeconds: number;
-}
 
 export interface VisionFrameSnapshot {
   data: string; // base64
@@ -232,14 +219,6 @@ function sha256Buf(input: string): Buffer {
 
 function formatCodeDigits(code: string): string {
   return code.length === 6 ? `${code.slice(0, 3)}-${code.slice(3)}` : code;
-}
-
-export function formatCodeForSpeech(code: string): string {
-  const digits = code.replace(/\D/g, "");
-  if (digits.length === 6) {
-    return `${digits.slice(0, 3).split("").join(" ")}, ${digits.slice(3).split("").join(" ")}`;
-  }
-  return digits.split("").join(" ");
 }
 
 function normalizeMimeType(raw: string | undefined): "image/jpeg" | "image/webp" | null {

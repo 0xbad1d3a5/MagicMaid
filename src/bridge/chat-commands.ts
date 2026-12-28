@@ -23,7 +23,8 @@ import type { Chat, Person, QueueItem } from "./chat.js";
 import { actorOf, type Chats } from "./chats.js";
 import type { InstructionsController } from "./instructions.js";
 import type { NukeController } from "../nuke/nuke.js";
-import { stoppedWaitingNote } from "./helpers.js";
+import { stoppedWaitingNote, type CopilotBridgeDiscordClient } from "./helpers.js";
+import { adminNote, postRequest } from "./relay.js";
 import type { Rewinder } from "./rewind.js";
 import type { SandboxThreads } from "./sandbox-threads.js";
 import type { SideQuestions } from "./side-questions.js";
@@ -32,6 +33,7 @@ import type { ThreadController } from "./threads.js";
 
 export interface ChatCommandsDeps {
   readonly config: CopilotBridgeConfig;
+  readonly client: CopilotBridgeDiscordClient;
   readonly chats: Chats;
   readonly threads: ThreadController;
   readonly models: ModelController;
@@ -49,8 +51,6 @@ export interface ChatCommandsDeps {
   redact(text: string): string;
   log(message: string): void;
 }
-
-const MAX_SAID_PREVIEW = 1_700;
 
 /** What `!commands` and ordinary messages do to a chat. */
 export class ChatCommands {
@@ -352,7 +352,7 @@ export class ChatCommands {
 
   /** `!say`: an admin writes in any chat. It runs with that chat's access, and after the reply that's running there. */
   private async sayInChat(call: CommandCall, targetThread: PersistedThreadSession | null): Promise<void> {
-    const { chats, threads, outbox } = this.deps;
+    const { client, chats, threads } = this.deps;
     const { event, person, targeted } = call;
     const named = targeted ? null : /^<#(\d+)>\s*/.exec(call.args);
     const text = named ? call.args.slice(named[0].length) : call.args;
@@ -366,27 +366,10 @@ export class ChatCommands {
     const busy = chats.for(ownerId, thread).working;
     if (!this.hasRoom(chats.for(ownerId, thread), event)) return;
 
-    let said = event;
     const elsewhere = thread && thread.thread_id !== event.channel_id ? thread : null;
-    if (elsewhere) {
-      const files = event.attachments.map((file) => `📎 ${file.filename}`).join("\n");
-      const preview = text.length > MAX_SAID_PREVIEW ? `${text.slice(0, MAX_SAID_PREVIEW)}…` : text;
-      // The answer replies to this, because the message itself is in another channel.
-      const shown = `💬 <@${person.userId}>\n>>> ${[preview, files.slice(0, 200)].filter(Boolean).join("\n")}`;
-      const anchor = await outbox.send(elsewhere.thread_id, shown, undefined, undefined, false);
-      if (!anchor) throw new Error(`I couldn't post in <#${elsewhere.thread_id}>, so nothing was sent.`);
-      said = { ...event, id: anchor, guild_id: elsewhere.guild_id, channel_id: elsewhere.thread_id, reply_to_message_id: null };
-    }
+    const said = elsewhere ? await postRequest(client, elsewhere, event, `💬 <@${person.userId}>`, text) : event;
     chats.for(ownerId, thread).sendBeforeQueued([
-      {
-        kind: "prompt",
-        event: said,
-        cleanedText: text,
-        ...(ownerId === person.userId
-          ? {}
-          : { note: `This message is from an admin of this Teto, who wrote it with !say. The chat belongs to someone else (user_id ${ownerId}). Answer the admin. Messages without this note are from the owner.` }),
-        threadId: thread?.thread_id,
-      },
+      { kind: "prompt", event: said, cleanedText: text, ...adminNote(person.userId, ownerId), threadId: thread?.thread_id },
     ]);
     this.deps.log(`[user:${person.userId}] !say in ${thread ? `thread:${thread.thread_id}` : `main:${ownerId}`}`);
     const notes = [elsewhere && `💬 Sent to <#${elsewhere.thread_id}>.`, busy && "⏳ I'll answer after what I'm doing in that chat."].filter(Boolean);

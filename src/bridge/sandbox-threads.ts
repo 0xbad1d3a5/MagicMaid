@@ -4,13 +4,13 @@ import type { Banners } from "./banners.js";
 import type { Person } from "./chat.js";
 import type { Chats } from "./chats.js";
 import type { CopilotBridgeDiscordClient } from "./helpers.js";
+import { postRequest } from "./relay.js";
 import type { PersistedThreadSession } from "./store.js";
 import type { ThreadController } from "./threads.js";
 
 /** Not an emoji, so it takes the text colour in the channel list, like the pin. */
 const NAME_PREFIX = "❒ ";
 const MAX_NAME_LENGTH = 90;
-const MAX_REQUEST_PREVIEW = 1_700;
 
 export interface SandboxThreadsDeps {
   readonly client: CopilotBridgeDiscordClient;
@@ -52,14 +52,7 @@ export class SandboxThreads {
     await client.addThreadMember?.(created.id, userId).catch(() => {});
     await outbox.send(event.channel_id, `📦 Working on it in <#${created.id}>. Everything there stays in your sandbox.`, event.id);
     await banners.post(created.id, { mode: "thread-forward", parentChannelId: parentId });
-    const preview = request.length > MAX_REQUEST_PREVIEW ? `${request.slice(0, MAX_REQUEST_PREVIEW)}…` : request;
-    // The answer replies to this, because the request itself is in another channel.
-    const anchor = await client.sendMessage(created.id, `📦 *Sandbox request from* <@${userId}>\n>>> ${preview}`, { silent: true });
-    chats.thread(entry).send({
-      kind: "prompt",
-      event: { ...event, id: anchor.id, channel_id: created.id, reply_to_message_id: null },
-      cleanedText: request,
-      threadId: created.id,
-    });
+    const posted = await postRequest(client, entry, event, `📦 *Sandbox request from* <@${userId}>`, request);
+    chats.thread(entry).send({ kind: "prompt", event: posted, cleanedText: request, threadId: created.id });
   }
 }

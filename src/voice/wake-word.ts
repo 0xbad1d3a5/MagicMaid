@@ -275,5 +275,3 @@ export class OpenWakeWordStream {
     return { triggered, score: lastScore, maxScore };
   }
 }
-
-export const WAKEWORD_SAMPLE_RATE = SAMPLE_RATE;
