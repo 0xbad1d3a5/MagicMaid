@@ -22,6 +22,7 @@ import {
   type StatusDashboardDiscordClient,
   type StatusDashboardOptions,
 } from "../dist/dashboard/status-dashboard.js";
+import { readSessionContexts } from "../dist/dashboard/session-context.js";
 
 const GUILD_ID = "300000000000000001";
 const STATUS_CH = "1582152000000000040";
@@ -280,6 +281,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         gpuQueueStatusUrl: "http://192.0.2.4:7777/queue/api/status",
         bannerFilePaths: [bannerImg],
         bannerTextFilePath: bannerTxt,
+        contextProvider: async () => new Map(),
         usageProvider: async (sessions) => ({
           quota: {
             ok: true,
@@ -658,6 +660,26 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
+      await t.test("shows how big main chats and threads are, and how much comes from the cache", async () => {
+        const asked: string[][] = [];
+        const card = async (contextProvider: StatusDashboardOptions["contextProvider"]) => {
+          const dashboard = new StatusDashboard({ ...options, contextProvider });
+          const { embeds } = await dashboard.buildEmbed();
+          dashboard.stop();
+          return embeds[1].description!.split("\n");
+        };
+        const lines = await card(async (ids) => {
+          asked.push([...ids]);
+          return new Map([[ids[0], { tokens: 1_020_000, cached: 0.984 }], [ids[1], { tokens: 45_400, cached: 0.5 }]]);
+        });
+        assert.deepEqual(asked, [["aaaaaaaa-0000-4000-8000-000000000001", "cccccccc-0000-4000-8000-000000000003"]]);
+        assert.match(lines[0], / AIC` · `1\.0M` · `98%`$/);
+        assert.match(lines.find((line) => line.includes("<#1581926000000000087>"))!, / · `45k` · `50%` · `3d`$/);
+        assert.match(lines.at(-1)!, /^-# Context size/);
+        const unknown = await card(async () => { throw new Error("locked"); });
+        assert.match(unknown.at(-1)!, /<#1581926000000000087>.* · `3d`$/, "it's left out, without an explanation of nothing");
+      });
+
       await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {
         const dashboard = new StatusDashboard({
           ...options,
@@ -952,6 +974,37 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.deepEqual(following?.byUserMonth.user, { aiCredits: 1, apiCalls: 1 });
     } finally {
       reader.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a conversation's size and cache use from its own latest steps", async (t) => {
+    const sqlite = process.getBuiltinModule?.("node:sqlite");
+    if (!sqlite) return t.skip("node:sqlite unavailable");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dashboard-context-"));
+    const dbPath = path.join(tmpDir, "usage.db");
+    try {
+      const db = new sqlite.DatabaseSync(dbPath);
+      try {
+        db.exec(`
+          CREATE TABLE assistant_usage_events (
+            id INTEGER PRIMARY KEY, session_id TEXT, agent_id TEXT, initiator TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER
+          );
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+            INSERT INTO assistant_usage_events (session_id, initiator, input_tokens, output_tokens, cache_read_tokens) SELECT 'a', 'agent', 1000, 10, 0 FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+            INSERT INTO assistant_usage_events (session_id, initiator, input_tokens, output_tokens, cache_read_tokens) SELECT 'a', 'agent', 1000, 10, 1000 FROM n;
+          INSERT INTO assistant_usage_events (session_id, agent_id, initiator, input_tokens, output_tokens, cache_read_tokens) VALUES
+            ('a', NULL, 'user', 1000, 500, 0), ('a', 'helper', 'sub-agent', 90000, 1, 0),
+            ('b', NULL, 'agent', 800000, 5, 600000), ('b', NULL, 'compaction', 800000, 5, 0);
+        `);
+      } finally {
+        db.close();
+      }
+      const contexts = await readSessionContexts(["a", "b", "new"], dbPath);
+      assert.deepEqual([...contexts], [["a", { tokens: 1_500, cached: 0.98 }], ["b", { tokens: null, cached: 0.75 }]]);
+      assert.equal((await readSessionContexts(["a"], path.join(tmpDir, "none.db"))).size, 0);
+    } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

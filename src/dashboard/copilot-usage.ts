@@ -106,22 +106,29 @@ export function resolveSessionStoreDbPath(env: NodeJS.ProcessEnv = process.env):
   return path.join(os.homedir(), ".copilot", "session-store.db");
 }
 
-export async function readTurnCredits(
-  sessionId: string, started: number, ended: number, dbPath = resolveSessionStoreDbPath(),
-): Promise<number | null> {
+/** Runs a query on Copilot's records. Null if there are none. */
+export async function readSessionStore<T>(dbPath: string, read: (db: SqliteDatabaseLike) => T): Promise<T | null> {
   if (!existsSync(dbPath)) return null;
   const sqlite = await loadNodeSqlite();
   if (!sqlite) return null;
   const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
   try {
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
+export async function readTurnCredits(
+  sessionId: string, started: number, ended: number, dbPath = resolveSessionStoreDbPath(),
+): Promise<number | null> {
+  return readSessionStore(dbPath, (db) => {
     const row = db.prepare(
       `SELECT CASE WHEN count(*) = count(total_nano_aiu) THEN sum(total_nano_aiu) / 1e9 END AS credits
        FROM assistant_usage_events WHERE session_id = ? AND created_at BETWEEN ? AND ?`,
     ).get(sessionId, new Date(started).toISOString(), new Date(ended).toISOString());
     return typeof row?.credits === "number" ? row.credits : null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export async function readLocalCopilotUsage(options: {
@@ -129,22 +136,10 @@ export async function readLocalCopilotUsage(options: {
   userSessionIds?: Record<string, readonly string[]>;
   now?: Date;
 } = {}): Promise<LocalCopilotUsage | null> {
-  const dbPath = options.dbPath ?? resolveSessionStoreDbPath();
-  if (!existsSync(dbPath)) {
-    return null;
-  }
-  const sqlite = await loadNodeSqlite();
-  if (!sqlite) {
-    return null;
-  }
-
   const now = options.now ?? new Date();
   const monthPrefix = now.toISOString().slice(0, 7); // YYYY-MM UTC (matches GitHub reset cycle)
 
-  let db: SqliteDatabaseLike | null = null;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-
+  return readSessionStore(options.dbPath ?? resolveSessionStoreDbPath(), (db) => {
     const dailyRows = db
       .prepare(
         `SELECT
@@ -189,9 +184,7 @@ export async function readLocalCopilotUsage(options: {
     }
 
     return { dailyMonth, byUserMonth };
-  } finally {
-    db?.close();
-  }
+  });
 }
 
 /** One outstanding read per dashboard. A timed-out worker cannot answer a later request. */

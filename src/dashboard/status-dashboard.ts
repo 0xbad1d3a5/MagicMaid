@@ -28,6 +28,7 @@ import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { formatModelBadge, syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox, SandboxUsage } from "../sandbox/docker-sandbox.js";
 import { RefreshWindow, type Reading } from "./refresh-window.js";
+import { CONTEXT_LEGEND, describeContext, readSessionContexts } from "./session-context.js";
 
 const isThisMonth = (usage: LocalCopilotUsage | null) =>
   usage?.dailyMonth[0]?.date.slice(0, 7) === new Date().toISOString().slice(0, 7);
@@ -120,6 +121,7 @@ export interface StatusDashboardOptions {
   emojiDir?: string;
   usageProvider?: (userSessionIds: Record<string, readonly string[]>) => Promise<CopilotUsageSnapshot>;
   quotaProvider?: typeof fetchGitHubCopilotQuota;
+  contextProvider?: typeof readSessionContexts;
   /** Copilot's models, or null while they aren't known. */
   modelsProvider: () => Promise<CopilotModel[] | null>;
   usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<UsageChart | null>;
@@ -346,6 +348,7 @@ export class StatusDashboard {
   private readonly bannerFilePaths: string[];
   private readonly bannerTextFilePath: string | null;
   private readonly emojiDir?: string;
+  private readonly contextProvider: typeof readSessionContexts;
   private readonly usageProvider?: (
     userSessionIds: Record<string, readonly string[]>,
   ) => Promise<CopilotUsageSnapshot>;
@@ -397,6 +400,7 @@ export class StatusDashboard {
     this.bannerTextFilePath = options.bannerTextFilePath?.trim() || null;
     this.emojiDir = options.emojiDir;
     this.usageProvider = options.usageProvider;
+    this.contextProvider = options.contextProvider ?? readSessionContexts;
     this.quotaProvider = options.quotaProvider ?? fetchGitHubCopilotQuota;
     this.modelsProvider = options.modelsProvider;
     this.usageChartRenderer = options.usageChartRenderer;
@@ -816,17 +820,18 @@ export class StatusDashboard {
     return { key, png: result.data.png };
   }
 
-  private async collectSources() {
+  private async collectSources(sessionIds: string[]) {
     const window = new RefreshWindow((message) => this.log(message));
     this.activeWindow = window;
     try {
-      const [daemon, asr, tts, gpu, models, sandboxes, { usage, chart }] = await Promise.all([
+      const [daemon, asr, tts, gpu, models, contexts, sandboxes, { usage, chart }] = await Promise.all([
         window.probe("ACP daemon", this.acpDaemonUrl && `${this.acpDaemonUrl}/health`, daemonHealth, (input, init) =>
           this.fetchFn(input, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${this.acpDaemonToken}` } })),
         window.probe("ASR", this.asrHealthUrl, asrHealth, this.fetchFn),
         window.probe("TTS", this.elvenreaderPingUrl, ttsHealth, this.fetchFn),
         window.probe(this.gpuLabel, this.gpuQueueStatusUrl, gpuHealth, this.fetchFn),
         this.collectModels(window),
+        window.read("Context sizes", () => this.contextProvider(sessionIds)),
         Promise.all((this.providers.getSandboxes?.() ?? []).map(async (sandbox): Promise<SandboxReading> => ({
           userId: sandbox.userId,
           usage: await window.read(`Sandbox ${sandbox.userId}`, async (signal) => ({
@@ -838,7 +843,7 @@ export class StatusDashboard {
           chart: await this.collectChart(window, usage),
         })),
       ]);
-      return { daemon, asr, tts, gpu, models, sandboxes, usage, chart };
+      return { daemon, asr, tts, gpu, models, contexts: contexts.data, sandboxes, usage, chart };
     } finally {
       window.close();
       this.activeWindow = null;
@@ -863,7 +868,9 @@ export class StatusDashboard {
     const httpUptime = this.providers.getHttpUptimeSeconds();
     const mcpSessions = this.providers.getActiveMcpSessions();
 
-    const { daemon, asr, tts, gpu, models, sandboxes, usage, chart } = await this.collectSources();
+    const sessionIds = [...bridge.users, ...threads].flatMap(({ session_id }) => (session_id ? [session_id] : []));
+    const { daemon, asr, tts, gpu, models, contexts, sandboxes, usage, chart } = await this.collectSources(sessionIds);
+    const contextOf = ({ session_id }: { session_id?: string | null }) => describeContext(contexts?.get(session_id ?? ""));
     const degraded = !gw.connected || daemon.state === "offline";
     const mediaDegraded = [asr, tts, gpu].some((probe) => probe.state === "offline");
     const unknown = [daemon, asr, tts, gpu].some((probe) => probe.state === "unknown");
@@ -974,7 +981,7 @@ export class StatusDashboard {
           ? ` · \`${formatCompactNumber(userUsage.aiCredits)} AIC\``
           : "";
       const userMissing = u.model_outage ? " ⚠️" : missingMark(u.model);
-      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}`;
+      const headerLine = `${stateIcon} <@${u.user_id}> (\`${u.role}\`) — ${modelBadge}${userMissing}${usageSuffix}${contextOf(u)}`;
 
       const ownedThreads = threadsByOwner.get(u.user_id) ?? [];
       const ownerDefaultModel = u.model ?? null;
@@ -1002,7 +1009,7 @@ export class StatusDashboard {
         const schedCount = this.providers.getThreadScheduleCount?.(t.thread_id) ?? 0;
         const schedTag =
           schedCount > 0 ? ` · ${schedCount} scheduled task${schedCount === 1 ? "" : "s"}` : "";
-        return `\u2003${icon} <#${t.thread_id}>${customModelTag}${schedTag} · \`${stateLabel}\``;
+        return `\u2003${icon} <#${t.thread_id}>${customModelTag}${schedTag}${contextOf(t)} · \`${stateLabel}\``;
       });
       if (ownedThreads.length > 8) {
         tLines.push(`\u2003…and ${ownedThreads.length - 8} more.`);
@@ -1010,7 +1017,7 @@ export class StatusDashboard {
       userThreadBlocks.push([headerLine, ...(sandboxByUser.get(u.user_id)?.lines ?? []), ...tLines].join("\n"));
     }
     const usersAndThreadsDescription =
-      userThreadBlocks.length > 0 ? userThreadBlocks.join("\n\n") : "No users configured.";
+      userThreadBlocks.length > 0 ? [...userThreadBlocks, ...(contexts?.size ? [CONTEXT_LEGEND] : [])].join("\n\n") : "No users configured.";
 
     // 3. Usage & Quota card
     const usageLines: string[] = [];
