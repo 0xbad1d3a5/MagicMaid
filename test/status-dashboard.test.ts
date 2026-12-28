@@ -418,7 +418,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(statusMsg.silent, true);
       const embeds = statusMsg.embeds ?? [];
       assert.equal(embeds.length, 8);
-      assert.equal(embeds[0].title, "✦ MagicMaid Status");
+      assert.equal(embeds[0].description, "# ✦ MagicMaid Status");
       assert.match(embeds[1].description ?? "", /All Systems Operational/);
       assert.match(embeds[1].fields?.[0]?.value ?? "", /up `1m 35s`/);
       assert.doesNotMatch(embeds[1].fields?.[0]?.value ?? "", /PID /);
@@ -429,7 +429,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(embeds[1].fields?.[1]?.value ?? "", /GPU server:/);
       assert.equal(embeds[1].fields?.[2]?.name, "GPU Services");
       assert.match(embeds[1].fields?.[2]?.value ?? "", /GPU server:/);
-      assert.equal(embeds[4].title, "Users & Threads");
+      assert.equal(embeds[4].description, "# Users & Threads");
       assert.match(embeds[5].description ?? "", /82\.0k AIC/);
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
       assert.match(embeds[5].description ?? "", / ⚠️ · `82\.0k AIC`/);
@@ -438,12 +438,12 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(embeds[5].description ?? "", /aaaaaaaa/);
       assert.doesNotMatch(embeds[5].description ?? "", /\(ElvenReader/);
       assert.doesNotMatch(embeds[5].description ?? "", /cccccccc/);
-      assert.equal(embeds[2].title, "Available Models (4)");
+      assert.equal(embeds[2].description, "# Available Models (4)");
       assert.equal(
         embeds[3].description,
         "**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
-      assert.equal(embeds[6].title, "Usage & Quota");
+      assert.equal(embeds[6].description, "# Usage & Quota");
       const quotaCard = embeds[7];
       assert.match(quotaCard.description ?? "", /Account Quota:/);
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
@@ -637,7 +637,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           const { embeds } = await dashboard.buildEmbed();
           dashboard.stop();
           assert.match(embeds[1].description!, /🟢 Operational/);
-          assert.equal(embeds[4].title, "Users & Threads");
+          assert.equal(embeds[4].description, "# Users & Threads");
           const [user, ...lines] = embeds[5].description!.split("\n");
           assert.match(user, /<@200000000000000001>/);
           assert.match(lines.pop()!, /<#1581926000000000087>/, "threads come after the sandbox");
@@ -674,7 +674,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         });
         const { embeds } = await dashboard.buildEmbed();
         dashboard.stop();
-        assert.deepEqual(embeds.map(({ title }) => title), ["✦ MagicMaid Status", undefined, "Available Models (4)", undefined, "Users & Threads", undefined, undefined, "Usage & Quota", undefined]);
+        assert.deepEqual(embeds.map(({ description }) => /^# (.*)/.exec(description!)?.[1]), ["✦ MagicMaid Status", undefined, "Available Models (4)", undefined, "Users & Threads", undefined, undefined, "Usage & Quota", undefined]);
         assert.match(embeds[5].description!, /<@200000000000000001>/);
         assert.match(embeds[6].description!, /<@200000000000000002>/);
         assert.equal(embeds[6].description!.split("\n").at(-1), "\u2003…and 1 more.");
@@ -724,7 +724,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const { embeds } = await dashboard.buildEmbed();
-        assert.equal(embeds[2].title, "Available Models");
+        assert.equal(embeds[2].description, "# Available Models");
         assert.equal(embeds[3].description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });

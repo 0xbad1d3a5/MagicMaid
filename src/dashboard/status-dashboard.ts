@@ -1132,7 +1132,8 @@ export class StatusDashboard {
         ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
       },
     ];
-    const embeds = sections.flatMap(({ title, ...card }): DiscordEmbed[] => (title ? [{ title, color: card.color }, card] : [card]));
+    // As a heading, because Discord shows real titles hardly bigger than text.
+    const embeds = sections.flatMap(({ title, ...card }): DiscordEmbed[] => (title ? [{ description: `# ${title}`, color: card.color }, card] : [card]));
 
     const fingerprint = JSON.stringify({
       headline,
