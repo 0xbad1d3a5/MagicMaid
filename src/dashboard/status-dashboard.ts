@@ -1110,8 +1110,8 @@ export class StatusDashboard {
     ];
 
     // Discord stops drawing a card after about 330 emojis, links and pieces of formatted text, so people get their own.
-    // A message can have 10 cards, which leaves 3 for them.
-    const userCards = [...userThreadBlocks.slice(0, 2), userThreadBlocks.slice(2).join("\n\n")].filter(Boolean);
+    // A message can have 10 cards, which leaves 6 for them.
+    const userCards = [...userThreadBlocks.slice(0, 5), userThreadBlocks.slice(5).join("\n\n")].filter(Boolean);
     const sections: DiscordEmbed[] = [
       {
         title: "✦ MagicMaid Status",
@@ -1120,11 +1120,8 @@ export class StatusDashboard {
         fields: statusFields,
       },
       buildModelsCard(models, this.modelDisplay),
-      ...userCards.map((card, index) => ({
-        ...(index === 0 ? { title: "Users & Threads" } : {}),
-        description: card.slice(0, 4096),
-        color: usersThreadsColor,
-      })),
+      { title: "Users & Threads", color: usersThreadsColor },
+      ...userCards.map((card) => ({ description: card.slice(0, 4096), color: usersThreadsColor })),
       {
         title: "Usage & Quota",
         description: usageLines.join("\n").slice(0, 4096),
@@ -1133,7 +1130,9 @@ export class StatusDashboard {
       },
     ];
     // As a heading, because Discord shows real titles hardly bigger than text.
-    const embeds = sections.flatMap(({ title, ...card }): DiscordEmbed[] => (title ? [{ description: `# ${title}`, color: card.color }, card] : [card]));
+    const embeds = sections.map(({ title, ...card }): DiscordEmbed =>
+      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n").slice(0, 4096) } : card,
+    );
 
     const fingerprint = JSON.stringify({
       headline,
