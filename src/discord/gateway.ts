@@ -120,6 +120,9 @@ export interface DiscordGatewayOptions {
   maxReconnectDelayMs?: number;
   invalidSessionDelayMs?: number;
   onMessageCreate?: (event: DiscordEventRecord) => void;
+  /** Also when Discord only adds a link preview. */
+  onMessageEdit?: (event: DiscordEventRecord) => void;
+  onMessageDelete?: (messageIds: ReadonlySet<string>) => void;
   onReactionAdd?: (event: GatewayReactionAddEvent) => void;
   onThreadCreate?: (thread: GatewayThreadInfo) => void;
   onThreadUpdate?: (thread: GatewayThreadInfo) => void;
@@ -213,7 +216,7 @@ interface RawReactionAdd {
   };
 }
 
-interface RawMessageCreate {
+interface RawMessage {
   id: string;
   guild_id?: string;
   channel_id: string;
@@ -226,7 +229,7 @@ interface RawMessageCreate {
   embeds?: unknown[];
   message_reference?: DiscordMessage["message_reference"];
   message_snapshots?: DiscordMessage["message_snapshots"];
-  referenced_message?: RawMessageCreate | null;
+  referenced_message?: RawMessage | null;
 }
 
 export function normalizeGatewayUrl(rawUrl: string): string {
@@ -271,6 +274,8 @@ export class DiscordGateway {
   private readonly maxReconnectDelayMs: number;
   private readonly invalidSessionDelayMs: number;
   private readonly onMessageCreate?: (event: DiscordEventRecord) => void;
+  private readonly onMessageEdit?: (event: DiscordEventRecord) => void;
+  private readonly onMessageDelete?: (messageIds: ReadonlySet<string>) => void;
   private readonly onReactionAdd?: (event: GatewayReactionAddEvent) => void;
   private readonly onThreadCreate?: (thread: GatewayThreadInfo) => void;
   private readonly onThreadUpdate?: (thread: GatewayThreadInfo) => void;
@@ -325,6 +330,8 @@ export class DiscordGateway {
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
     this.invalidSessionDelayMs = options.invalidSessionDelayMs ?? 1_500;
     this.onMessageCreate = options.onMessageCreate;
+    this.onMessageEdit = options.onMessageEdit;
+    this.onMessageDelete = options.onMessageDelete;
     this.onReactionAdd = options.onReactionAdd;
     this.onThreadCreate = options.onThreadCreate;
     this.onThreadUpdate = options.onThreadUpdate;
@@ -789,13 +796,7 @@ export class DiscordGateway {
       this.reconnectAttempt = 0;
       this.connectedAtMs = Date.now();
       this.log(`Gateway READY as ${this.botUser?.username ?? "bot"}`);
-      if (this.onReady) {
-        try {
-          this.onReady();
-        } catch (err) {
-          this.log(`onReady callback error: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
+      this.tell("onReady", this.onReady);
       return;
     }
 
@@ -849,7 +850,19 @@ export class DiscordGateway {
     }
 
     if (eventType === "MESSAGE_CREATE") {
-      this.handleMessageCreate(data as RawMessageCreate | null);
+      this.handleMessageCreate(data as RawMessage | null);
+      return;
+    }
+
+    if (eventType === "MESSAGE_UPDATE") {
+      const edited = this.readMessage(data as RawMessage | null);
+      if (edited) this.tell("onMessageEdit", this.onMessageEdit, edited);
+      return;
+    }
+
+    if (eventType === "MESSAGE_DELETE" || eventType === "MESSAGE_DELETE_BULK") {
+      const { id, ids = id ? [id] : [] } = (data ?? {}) as { id?: string; ids?: string[] };
+      this.tell("onMessageDelete", this.onMessageDelete, new Set(ids));
       return;
     }
 
@@ -869,23 +882,15 @@ export class DiscordGateway {
     const isBot =
       Boolean(raw.member?.user?.bot) ||
       Boolean(this.botUser?.id && raw.user_id === this.botUser.id);
-    if (this.onReactionAdd) {
-      try {
-        this.onReactionAdd({
-          guildId: raw.guild_id,
-          channelId: raw.channel_id,
-          messageId: raw.message_id,
-          userId: raw.user_id,
-          emojiName,
-          emojiId: raw.emoji.id ?? null,
-          isBot,
-        });
-      } catch (err) {
-        this.log(
-          `onReactionAdd callback error: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    this.tell("onReactionAdd", this.onReactionAdd, {
+      guildId: raw.guild_id,
+      channelId: raw.channel_id,
+      messageId: raw.message_id,
+      userId: raw.user_id,
+      emojiName,
+      emojiId: raw.emoji.id ?? null,
+      isBot,
+    });
   }
 
   private toThreadInfo(raw: RawThreadChannel, fallbackGuildId?: string): GatewayThreadInfo | null {
@@ -926,37 +931,19 @@ export class DiscordGateway {
     const info = this.toThreadInfo(raw);
     if (!info) return;
     this.threadsById.set(info.id, info);
-    const cb = isCreate ? this.onThreadCreate : this.onThreadUpdate;
-    if (cb) {
-      try {
-        cb(info);
-      } catch (err) {
-        this.log(
-          `${isCreate ? "onThreadCreate" : "onThreadUpdate"} callback error: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
+    if (isCreate) this.tell("onThreadCreate", this.onThreadCreate, info);
+    else this.tell("onThreadUpdate", this.onThreadUpdate, info);
   }
 
   private handleThreadDelete(raw: RawThreadChannel | null): void {
     if (!raw?.id || !raw.guild_id) return;
     const existing = this.threadsById.get(raw.id);
     this.threadsById.delete(raw.id);
-    if (this.onThreadDelete) {
-      try {
-        this.onThreadDelete({
-          id: raw.id,
-          guildId: raw.guild_id,
-          parentId: raw.parent_id ?? existing?.parentId ?? null,
-        });
-      } catch (err) {
-        this.log(
-          `onThreadDelete callback error: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    this.tell("onThreadDelete", this.onThreadDelete, {
+      id: raw.id,
+      guildId: raw.guild_id,
+      parentId: raw.parent_id ?? existing?.parentId ?? null,
+    });
   }
 
   private handleVoiceStateUpdate(raw: RawVoiceState | null): void {
@@ -999,20 +986,14 @@ export class DiscordGateway {
       return;
     }
 
-    if (oldChannelId !== newChannelId && this.onVoiceStateChange) {
-      try {
-        this.onVoiceStateChange({
-          guildId: raw.guild_id,
-          userId: raw.user_id,
-          isBot,
-          oldChannelId,
-          newChannelId,
-        });
-      } catch (err) {
-        this.log(
-          `onVoiceStateChange callback error: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    if (oldChannelId !== newChannelId) {
+      this.tell("onVoiceStateChange", this.onVoiceStateChange, {
+        guildId: raw.guild_id,
+        userId: raw.user_id,
+        isBot,
+        oldChannelId,
+        newChannelId,
+      });
     }
   }
 
@@ -1045,16 +1026,8 @@ export class DiscordGateway {
         }
       }
       this.voiceChannelByGuildUser.set(raw.id, guildVoiceMap);
-      if (initialStates.length > 0 && this.onGuildVoiceStatesLoaded) {
-        try {
-          this.onGuildVoiceStatesLoaded(raw.id, initialStates);
-        } catch (err) {
-          this.log(
-            `onGuildVoiceStatesLoaded callback error: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        }
+      if (initialStates.length > 0) {
+        this.tell("onGuildVoiceStatesLoaded", this.onGuildVoiceStatesLoaded, raw.id, initialStates);
       }
     }
 
@@ -1121,16 +1094,27 @@ export class DiscordGateway {
     }
   }
 
-  private handleMessageCreate(raw: RawMessageCreate | null): void {
-    // Strictly ignore non-guild / DM messages (server channels only)
-    if (!raw || !raw.guild_id || !raw.id || !raw.channel_id || !raw.author) {
-      return;
+  /** A listener's mistake must not break the connection. */
+  private tell<T extends unknown[]>(name: string, listener: ((...args: T) => void) | undefined, ...args: T): void {
+    try {
+      listener?.(...args);
+    } catch (err) {
+      this.log(`${name} listener error: ${err instanceof Error ? err.message : String(err)}`);
     }
-    this.knownUsers.set(raw.author.id, {
-      username: raw.author.username,
-      global_name: raw.author.global_name ?? null,
-      bot: Boolean(raw.author.bot),
-    });
+  }
+
+  private handleMessageCreate(raw: RawMessage | null): void {
+    const message = this.readMessage(raw);
+    if (!message) return;
+    const { id, ...known } = message.author;
+    this.knownUsers.set(id, known);
+    this.eventStore.push(message);
+    this.tell("onMessageCreate", this.onMessageCreate, message);
+  }
+
+  /** Null for direct messages, which Teto ignores, and for updates that don't include the message itself. */
+  private readMessage(raw: RawMessage | null): DiscordEventRecord | null {
+    if (!raw || !raw.guild_id || !raw.id || !raw.channel_id || !raw.author) return null;
 
     const content = typeof raw.content === "string" ? raw.content : "";
     const botId = this.botUser?.id;
@@ -1176,7 +1160,7 @@ export class DiscordGateway {
     const quotedForwards = rawRef ? readReference(rawRef).forwarded : undefined;
     if (referencedMessage && quotedForwards) referencedMessage.forwarded = quotedForwards;
 
-    const record: DiscordEventRecord = {
+    return {
       id: raw.id,
       guild_id: raw.guild_id,
       channel_id: raw.channel_id,
@@ -1201,18 +1185,6 @@ export class DiscordGateway {
       })),
       embed_count: raw.embeds?.length ?? 0,
     };
-
-    this.eventStore.push(record);
-
-    if (this.onMessageCreate) {
-      try {
-        this.onMessageCreate(record);
-      } catch (err) {
-        this.log(
-          `onMessageCreate listener error: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
   }
 
   private scheduleReconnect(explicitDelayMs?: number): void {

@@ -280,7 +280,11 @@ describe("Requests that a restart cut off", () => {
   }
 
   const send = ({ bridge }: Round, n: number, text: string) => bridge.handleEvent(makeEvent(`60000000000000000${n}`, text), BOT_ID);
-  const asked = ({ prompts }: Round, count: number) => waitFor(() => prompts.length === count);
+  /** Copilot has it, and it has left the queue. Before that, it would start over. */
+  const asked = async ({ bridge, prompts }: Round, count: number) => {
+    await waitFor(() => prompts.length === count && bridge["chats"].all().every((chat: { starting: unknown }) => !chat.starting));
+    await sleep(0);
+  };
 
   it("are carried on with, before `!queue` messages, and answered once", async () => {
     const t = await play(

@@ -227,11 +227,28 @@ export class Chat implements ChatRef {
     this.host.dropped(dropped);
   }
 
+  /** Messages from people that haven't started. */
+  private unstartedMessages(): PromptItem[] {
+    return [...this.waiting, ...this.queue].filter((item): item is PromptItem => item.kind === "prompt" && !item.scheduledContext);
+  }
+
   /** Forgets matching messages from people that haven't started. Returns how many. */
   dropMessages(matches: (item: PromptItem) => boolean): number {
-    const dropped = [...this.waiting, ...this.queue].filter((i) => i.kind === "prompt" && !i.scheduledContext && matches(i));
+    const dropped = this.unstartedMessages().filter(matches);
+    if (dropped.length === 0) return 0;
     this.remove(new Set(dropped));
+    this.host.statusChanged();
     return dropped.length;
+  }
+
+  /** Replaces what a message says, if it's here and hasn't started. */
+  editMessage(messageId: string, text: string, attachments: DiscordEventRecord["attachments"]): boolean {
+    const item = this.unstartedMessages().find(({ event }) => event.id === messageId);
+    if (!item) return false;
+    item.cleanedText = text;
+    item.event = { ...item.event, content: text, attachments };
+    this.host.queueChanged();
+    return true;
   }
 
   /** Moves waiting messages whose requests are answered back into the queue, in order. */

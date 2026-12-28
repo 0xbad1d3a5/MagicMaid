@@ -273,6 +273,39 @@ describe("The status message in a channel", () => {
     }
   });
 
+  it("uses the latest version of a queued message, and drops deleted ones, but leaves started ones alone", async () => {
+    const t = await open();
+    try {
+      const started = t.say(YOU, "task A");
+      const [edited, deleted, renamed] = ["task B", "task C", "task D"].map((task) => t.say(YOU, `!queue ${task}`));
+      await until(() => t.asked.length === 1 && Boolean(t.status()[0]?.content.includes("3 messages queued")), "the queue");
+      const change = (id: string, content: string) =>
+        t.bridge.handleMessageEdit(
+          {
+            id, content, guild_id: GUILD, channel_id: CHANNEL, author: { id: YOU, username: "x", global_name: null, bot: false },
+            timestamp: "", reply_to_message_id: null, mentions_bot: true, attachments: [], embed_count: 0,
+          },
+          BOT,
+        );
+      change(started, `<@${BOT}> task X`);
+      change(edited, `<@${BOT}> !queue task E`);
+      change(renamed, `<@${BOT}> !stop`);
+      change(renamed, `<@${BOT}>`);
+      t.bridge.handleMessageDelete(new Set([started, deleted]));
+      await until(() => Boolean(t.status()[0]?.content.includes("2 messages queued")), "the shorter queue");
+      assert.deepEqual(t.asked, ["task A"], "nothing was stopped or started");
+      for (const task of ["task A", "task E", "task D"]) {
+        await until(() => t.waiting.has(task), task);
+        t.waiting.get(task)!(`done ${task}`);
+      }
+      await t.bridge.waitForIdle();
+      assert.deepEqual(t.asked, ["task A", "task E", "task D"]);
+      assert.equal(t.messages.find((m) => m.content === "done task E")?.replyTo, edited);
+    } finally {
+      await t.close();
+    }
+  });
+
   it("isn't restarted by a bare mention after a message that already had one", async () => {
     const t = await open();
     try {

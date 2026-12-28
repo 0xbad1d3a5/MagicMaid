@@ -188,7 +188,10 @@ describe("DiscordGateway", () => {
   it("handles HELLO, IDENTIFY, READY, guild MESSAGE_CREATE, DM ignore, heartbeats, and RESUME", async () => {
     const sockets: FakeGatewaySocket[] = [];
     const eventStore = new EventRingBuffer({ capacity: 50, storePath: null });
+    const changes: unknown[] = [];
     const gateway = new DiscordGateway({
+      onMessageEdit: ({ id, content, mentions_bot }) => void changes.push([id, content, mentions_bot]),
+      onMessageDelete: (ids) => void changes.push([...ids]),
       client: {
         getGatewayBot: async () => ({ url: "wss://gateway.mock.test" }),
       },
@@ -299,6 +302,18 @@ describe("DiscordGateway", () => {
       const [quoting, direct] = eventStore.query({ after_message_id: "300000000000000001" });
       assert.deepEqual([direct.reply_to_message_id, direct.forwarded], [null, forwarded]);
       assert.deepEqual([quoting.reply_to_message_id, quoting.referenced_message?.forwarded], [forward.id, forwarded]);
+
+      const edited = { ...reply, content: `<@${BOT_ID}> why not?`, guild_id: GUILD_ID };
+      const events: Array<[string, unknown]> = [
+        ["MESSAGE_UPDATE", edited],
+        ["MESSAGE_UPDATE", { id: reply.id, channel_id: CHANNEL_A, guild_id: GUILD_ID, embeds: [{ title: "A link preview" }] }],
+        ["MESSAGE_DELETE", { id: reply.id, channel_id: CHANNEL_A, guild_id: GUILD_ID }],
+        ["MESSAGE_DELETE_BULK", { ids: [forward.id, reply.id], channel_id: CHANNEL_A, guild_id: GUILD_ID }],
+      ];
+      const before = eventStore.size;
+      for (const [t, d] of events) sockets[0].emitPayload({ op: GATEWAY_OP.DISPATCH, s: 3, t, d });
+      assert.deepEqual(changes, [[reply.id, edited.content, true], [reply.id], [forward.id, reply.id]]);
+      assert.equal(eventStore.size, before, "an edit isn't a new message");
 
       // Wait for first heartbeat and ACK it
       await new Promise((r) => setTimeout(r, 45));

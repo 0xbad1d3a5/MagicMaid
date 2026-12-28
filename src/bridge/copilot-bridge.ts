@@ -884,6 +884,14 @@ export class CopilotBridge {
     this.router.handleEvent(event, botUserId, botRoleIds);
   }
 
+  handleMessageEdit(event: DiscordEventRecord, botUserId?: string | null, botRoleIds?: readonly string[]): void {
+    this.router.handleEdit(event, botUserId, botRoleIds);
+  }
+
+  handleMessageDelete(messageIds: ReadonlySet<string>): void {
+    this.router.handleDelete(messageIds);
+  }
+
   attachThreads(threadGateway: BridgeThreadGateway): void {
     this.threads.attachGateway(threadGateway);
   }

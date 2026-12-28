@@ -278,6 +278,10 @@ export async function startDiscordHttpServer(
           gateway.getBotRoleIds(event.guild_id),
         );
       },
+      onMessageEdit: (event) => {
+        copilotBridge.handleMessageEdit(event, gateway.getStatus().bot_user?.id, gateway.getBotRoleIds(event.guild_id));
+      },
+      onMessageDelete: (messageIds) => copilotBridge.handleMessageDelete(messageIds),
       onReactionAdd: (reaction) => {
         const actor = copilotBridge.actorFor(reaction.userId);
         if (actor && can(actor, "camera.pair")) visionRelay?.handleReactionConfirm(reaction);

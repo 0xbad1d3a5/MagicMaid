@@ -115,6 +115,25 @@ export class MessageRouter {
     this.receive(event, person, botUserId, botRoleIds, threadEntry);
   }
 
+  /** Only counts while the message still waits. It never starts, stops or moves anything. */
+  handleEdit(event: DiscordEventRecord, botUserId?: string | null, botRoleIds?: readonly string[]): void {
+    if (event.author.bot) return;
+    const written = stripBotMention(event.content, botUserId, botRoleIds);
+    const match = this.matchCommand(event, written, false);
+    // It's a different command now, but the message was already accepted as it was.
+    if (match && match.route?.action !== "chat.queue") return;
+    const text = match ? match.args : written;
+    if (!text && event.attachments.length === 0) return;
+    if (this.deps.chats.all().some((chat) => chat.editMessage(event.id, text, event.attachments))) {
+      this.deps.log(`[user:${event.author.id}] Updated waiting message ${event.id} after an edit`);
+    }
+  }
+
+  handleDelete(messageIds: ReadonlySet<string>): void {
+    const dropped = this.deps.chats.all().reduce((sum, chat) => sum + chat.dropMessages(({ event }) => messageIds.has(event.id)), 0);
+    if (dropped > 0) this.deps.log(`Removed ${dropped} waiting message(s) that were deleted in Discord`);
+  }
+
   /** In someone else's thread, admins can use `!say` and commands that name a person; everything else is refused. */
   private handleForeignThread(
     event: DiscordEventRecord,
