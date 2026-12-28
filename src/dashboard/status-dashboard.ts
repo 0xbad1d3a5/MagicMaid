@@ -1077,12 +1077,6 @@ export class StatusDashboard {
     const needChartUpload = Boolean(chartPng && !canReuseUploadedChart);
     const chartImageUrl = chartPng ? "attachment://copilot-usage.png" : null;
 
-    const refreshSec = Math.round(this.refreshIntervalMs / 1000);
-    const footer = {
-      text: `Auto-refreshes every ${refreshSec}s · Locked channel (new messages are deleted)`,
-    };
-    const timestamp = new Date(nowSec * 1000).toISOString();
-
     const threadsBusy = activeThreads.some((t) => this.providers.getThreadRuntimeStatus(t.thread_id)?.busy);
     const anyModelMissing = bridge.users.some((u) => Boolean(u.model_outage));
     const fullestSandbox = Math.max(0, ...[...sandboxByUser.values()].map(({ fullness }) => fullness));
@@ -1138,11 +1132,6 @@ export class StatusDashboard {
       color: quotaColor,
       ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
     });
-
-    // Place footer & timestamp on the last card so the whole stack ends cleanly
-    const lastEmbed = embeds[embeds.length - 1];
-    lastEmbed.footer = footer;
-    lastEmbed.timestamp = timestamp;
 
     const fingerprint = JSON.stringify({
       headline,
