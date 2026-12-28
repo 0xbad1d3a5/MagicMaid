@@ -264,7 +264,8 @@ describe("Background jobs end to end", () => {
       assert.match(interim.content, /Short suites done/);
       assert.equal(interim.replyToMessageId, "600000000000000001");
       const isWaiting = (m: { content: string }) => m.content.startsWith(HOURGLASS) && m.content.includes("Waiting for 1 background job");
-      assert.ok([...discord.sent, ...discord.edited].some(isWaiting), "the status message says what it's waiting for");
+      const waitingText = [...discord.sent, ...discord.edited].find(isWaiting)?.content;
+      assert.match(waitingText ?? "", /\n-# `jbench01` Model X extended benchmark/, "the status message says what it's waiting for");
 
       // http.js restarts while the benchmark is still running.
       bridge.stop();
@@ -275,8 +276,8 @@ describe("Background jobs end to end", () => {
       await bridge.waitForIdle();
       assert.equal(prompts.some((p) => p.includes("OPTIMIZE")), false, "!queue waits for the whole request");
       assert.ok(
-        [...discord.sent, ...discord.edited].some((m) => m.content.includes("1 message queued")),
-        "the indicator shows the queued message",
+        [...discord.sent, ...discord.edited].some((m) => /1 message queued \[💬\]\(<\S+\/600000000000000002>\)/.test(m.content)),
+        "the indicator links to the queued message",
       );
 
       fake.done.set("jbench01", 0);

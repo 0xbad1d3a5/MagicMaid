@@ -492,7 +492,7 @@ export class CopilotBridge {
             enqueueContinuation: (request) => this.continueRequest(request),
             onRequestClosed: (key) => this.chats.byKey(key)?.releaseWaiting(),
             statusChanged: () => this.status.refresh(),
-            laneQueuedCount: (key) => this.chats.byKey(key)?.queuedCount ?? 0,
+            queuedMessages: (key) => this.chats.byKey(key)?.queuedMessages().map((item) => item.event) ?? [],
             powershellPath: config.jobsPowershellPath,
             executorFactory: options.jobExecutorFactory,
             tickIntervalMs: options.jobTickIntervalMs,

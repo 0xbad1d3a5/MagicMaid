@@ -212,11 +212,6 @@ export class Chat implements ChatRef {
     return [...this.waiting, ...this.queue].filter(isQueuedMessage);
   }
 
-  /** Counts everything held back, as well as `!queue` messages. */
-  get queuedCount(): number {
-    return this.waiting.length + this.queue.filter(isQueuedMessage).length;
-  }
-
   remove(items: ReadonlySet<QueueItem>): void {
     this.queue = this.queue.filter((item) => !items.has(item));
     this.waiting = this.waiting.filter((item) => !items.has(item));

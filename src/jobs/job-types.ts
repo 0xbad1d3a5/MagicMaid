@@ -208,9 +208,6 @@ export function formatDuration(ms: number): string {
   return min ? `${hours}h ${min}m` : `${hours}h`;
 }
 
-/** How many `!queue` messages wait behind something, if any. */
-export const queuedNote = (count: number) => (count > 0 ? [`${count} message${count === 1 ? "" : "s"} queued`] : []);
-
 export function clampText(text: string, max: number): string {
   if (text.length <= max) return text;
   return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;

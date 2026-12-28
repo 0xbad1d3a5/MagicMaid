@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { CopilotBridgeDiscordClient } from "../bridge/helpers.js";
+import type { DiscordEventRecord } from "../discord/events.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import { isTemporary, validId } from "./owed-answers.js";
 
 const DEFAULT_EMOJI = "⏳";
 const MOVE_DELAY_MS = 1_000;
 const STOP_TIMEOUT_MS = 5_000;
+const MAX_QUEUE_LINKS = 5;
 
 /** Something Teto is doing for someone right now. */
 export interface Activity {
@@ -51,6 +53,18 @@ interface Channel {
 /** Recognized by its text, because Discord can show a status message before it confirms its ID. */
 export const isStatusText = (text: string, config: { progressEmoji?: string; progressIntroEmoji?: string }) =>
   [DEFAULT_EMOJI, config.progressEmoji, config.progressIntroEmoji].some((emoji) => emoji && text.trimStart().startsWith(emoji));
+
+/** Empty for things that aren't a message, such as something said by voice. */
+const linkTo = (guildId: string | null, channelId: string, messageId: string) =>
+  guildId && validId(messageId) ? ` [💬](<https://discord.com/channels/${guildId}/${channelId}/${messageId}>)` : "";
+
+/** The `!queue` messages that wait behind something, if any. */
+export function queuedNote(messages: readonly DiscordEventRecord[]): string[] {
+  if (messages.length === 0) return [];
+  const links = messages.slice(0, MAX_QUEUE_LINKS).map((message) => linkTo(message.guild_id, message.channel_id, message.id));
+  const more = messages.length > MAX_QUEUE_LINKS ? " …" : "";
+  return [`${messages.length} message${messages.length === 1 ? "" : "s"} queued${links.join("")}${more}`];
+}
 
 const isNewer = (id: string, than: string) => id.length - than.length || id.localeCompare(than);
 
@@ -185,15 +199,13 @@ export class StatusBoard {
     let text = "";
     for (const { userId, emoji, text: what, question, details = [], channelId: where } of this.deps.activities()) {
       if (where !== channelId) continue;
-      const link = question.guildId && validId(question.messageId)
-        ? ` [💬](<https://discord.com/channels/${question.guildId}/${channelId}/${question.messageId}>)`
-        : "";
-      const lines = [
-        `${emoji ?? (this.deps.emoji?.trim() || DEFAULT_EMOJI)} ${named ? `<@${userId}> · ` : ""}${what}${link}`,
-        ...details.map((detail) => `-# ${detail}`),
-      ].join("\n");
-      if (text.length + 1 + lines.length > MAX_MESSAGE_LENGTH) break;
-      text += `${text && "\n"}${lines}`;
+      const link = linkTo(question.guildId, channelId, question.messageId);
+      const line = `${emoji ?? (this.deps.emoji?.trim() || DEFAULT_EMOJI)} ${named ? `<@${userId}> · ` : ""}${what}${link}`;
+      const full = [line, ...details.map((detail) => `-# ${detail}`)].join("\n");
+      // Who Teto is working for matters more than the details.
+      const fitting = [full, line].find((lines) => text.length + 1 + lines.length <= MAX_MESSAGE_LENGTH);
+      if (!fitting) break;
+      text += `${text && "\n"}${fitting}`;
     }
     return text;
   }

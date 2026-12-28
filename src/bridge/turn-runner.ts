@@ -9,10 +9,9 @@ import type { Delivery, ReplyTarget } from "../replies/delivery.js";
 import { DiscordTextMarker } from "../replies/discord-text.js";
 import { formatBridgePrompt, onlyMentions, quoteOf, TurnProgress } from "../replies/format.js";
 import type { Outbox } from "../replies/outbox.js";
-import type { Activity, StatusBoard } from "../replies/status-board.js";
+import { queuedNote, type Activity, type StatusBoard } from "../replies/status-board.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
-import { queuedNote } from "../jobs/job-types.js";
 import { downloadDiscordImagesForAcp } from "./helpers.js";
 import type { Workers } from "./workers.js";
 
@@ -340,13 +339,14 @@ export class TurnRunner {
     const turn = chat.activeTurn;
     if (!turn?.question || turn.interrupted) return null;
     const isNew = Date.now() - turn.progress.startedAtMs < introMs(config);
-    const pending = [...(this.deps.jobs()?.pendingWork(chat.key) ?? []), ...queuedNote(chat.queuedCount)];
+    const { jobs = [], notes = [] } = this.deps.jobs()?.pendingWork(chat.key) ?? {};
+    const more = [...notes, ...queuedNote(chat.queuedMessages().map((item) => item.event))];
     return {
       channelId: turn.channelId,
       userId: chat.person.userId,
       text: turn.progress.describe(),
       emoji: isNew ? config.progressIntroEmoji : undefined,
-      details: pending.length > 0 ? [pending.join(" · ")] : [],
+      details: [...jobs, ...(more.length > 0 ? [more.join(" · ")] : [])],
       question: turn.question,
     };
   }

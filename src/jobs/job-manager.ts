@@ -12,7 +12,8 @@ import {
   type JobExecutor,
 } from "./job-executors.js";
 import { JobStore } from "./job-store.js";
-import type { Activity } from "../replies/status-board.js";
+import type { DiscordEventRecord } from "../discord/events.js";
+import { queuedNote, type Activity } from "../replies/status-board.js";
 import {
   CHECK_ERROR_WAKE_AFTER_MS,
   CHECK_ERROR_WAKE_MIN_ATTEMPTS,
@@ -38,7 +39,6 @@ import {
   type JobRequestEventInfo,
   type JobRequestRecord,
   type JobStoreData,
-  queuedNote,
   type WakePolicy,
 } from "./job-types.js";
 
@@ -68,7 +68,7 @@ export interface JobManagerDeps {
   /** Queue a non-interrupting continuation turn for the request. Returns false if the lane is gone. */
   enqueueContinuation(request: JobRequestRecord): boolean;
   onRequestClosed(laneKey: string): void;
-  laneQueuedCount(laneKey: string): number;
+  queuedMessages(laneKey: string): readonly DiscordEventRecord[];
   powershellPath?: string;
   executorFactory?: (userId: string, owner: JobOwnerContext) => JobExecutor | null;
   /** What a chat is waiting for may have changed. */
@@ -89,6 +89,7 @@ export class JobApiError extends Error {
 }
 
 const DISCORD_MESSAGE_LIMIT = 2_000;
+const MAX_SHOWN_JOBS = 5;
 
 const isWaiting = (req: JobRequestRecord) => req.state === "waiting" || req.state === "wake_pending";
 
@@ -297,14 +298,24 @@ export class JobManager {
       .map((r) => r.id);
   }
 
-  private runningJobCount(laneKey: string): number {
-    let n = 0;
-    for (const j of this.jobs.values()) {
-      if (j.laneKey !== laneKey || j.state !== "running" || j.released || !j.requestId) continue;
-      const req = this.requests.get(j.requestId);
-      if (req && isOpenRequestState(req.state)) n++;
-    }
-    return n;
+  /** Jobs that someone still waits for, oldest first. Not commands that the running reply itself is waiting on. */
+  private runningJobs(laneKey: string): JobRecord[] {
+    return [...this.jobs.values()]
+      .filter((j) => {
+        if (j.laneKey !== laneKey || j.state !== "running" || j.released || !j.requestId || this.inInitialWait(j)) return false;
+        const req = this.requests.get(j.requestId);
+        return Boolean(req && isOpenRequestState(req.state));
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  private describeRunning(jobs: readonly JobRecord[]): string[] {
+    const oneLine = (text: string, max: number) => clampText(redactToken(text, this.deps.tokenProvider?.()).replace(/`/g, "'").replace(/\s+/g, " ").trim(), max);
+    const lines = jobs
+      .slice(0, MAX_SHOWN_JOBS)
+      .map((j) => [`\`${j.id}\` ${oneLine(j.label, 60)}`, ...(j.lastProgress ? [oneLine(j.lastProgress, 80)] : [])].join(" · "));
+    const more = jobs.length - lines.length;
+    return more > 0 ? [...lines, `…and ${more} more background job${more === 1 ? "" : "s"}`] : lines;
   }
 
   getStats(): { waiting_requests: number; running_jobs: number } {
@@ -473,16 +484,15 @@ export class JobManager {
 
   // ---------------------------------------------------------------- display
 
-  /** What else a chat is waiting for while it answers something. */
-  pendingWork(laneKey: string): string[] {
-    const running = this.runningJobCount(laneKey);
+  /** What else a chat is waiting for while it answers something: a line per background job, and short notes. */
+  pendingWork(laneKey: string): { jobs: string[]; notes: string[] } {
     const timers = Array.from(this.requests.values()).filter(
       (r) => r.laneKey === laneKey && isOpenRequestState(r.state) && r.wakeAt && this.waitedJobs(r.id).every((j) => j.state !== "running"),
     ).length;
-    return [
-      ...(running > 0 ? [`${running} background job${running === 1 ? "" : "s"} running`] : []),
-      ...(timers > 0 ? [`${timers} scheduled check-in${timers === 1 ? "" : "s"}`] : []),
-    ];
+    return {
+      jobs: this.describeRunning(this.runningJobs(laneKey)),
+      notes: timers > 0 ? [`${timers} scheduled check-in${timers === 1 ? "" : "s"}`] : [],
+    };
   }
 
   /** What each chat is waiting for, except where it's working anyway. */
@@ -500,26 +510,22 @@ export class JobManager {
 
   /** Newest first, and that one is described. */
   private describeWaiting([req, ...others]: JobRequestRecord[]): Activity {
-    const running = this.runningJobCount(req.laneKey);
+    const running = this.runningJobs(req.laneKey);
     const title = clampText((req.statusText || "Working on your request").replace(/\s+/g, " ").trim(), 120);
     let waitText = "Waiting";
-    if (running > 0) waitText = `Waiting for ${running} background job${running === 1 ? "" : "s"}`;
+    if (running.length > 0) waitText = `Waiting for ${running.length} background job${running.length === 1 ? "" : "s"}`;
     else if (req.state === "wake_pending") waitText = "Resuming";
     else if (req.wakeAt) waitText = `Next check-in <t:${Math.floor(Date.parse(req.wakeAt) / 1000)}:R>`;
 
-    const progress = this.waitedJobs(req.id).find((j) => j.state === "running" && j.lastProgress)?.lastProgress;
     const more = [
       ...(others.length > 0 ? [`${others.length} other request${others.length === 1 ? "" : "s"} waiting`] : []),
-      ...queuedNote(this.deps.laneQueuedCount(req.laneKey)),
+      ...queuedNote(this.deps.queuedMessages(req.laneKey)),
     ];
     return {
       channelId: req.channelId,
       userId: req.ownerUserId,
       text: `${title} · ${waitText} (${formatDuration(this.now() - Date.parse(req.createdAt))})`,
-      details: [
-        ...(progress ? [clampText(redactToken(progress, this.deps.tokenProvider?.()).replace(/\s+/g, " "), 180)] : []),
-        ...(more.length > 0 ? [more.join(" · ")] : []),
-      ],
+      details: [...this.describeRunning(running), ...(more.length > 0 ? [more.join(" · ")] : [])],
       question: { guildId: req.guildId || null, messageId: req.trigger.messageId },
     };
   }
