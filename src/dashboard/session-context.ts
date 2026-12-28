@@ -1,8 +1,7 @@
 import { readSessionStore, resolveSessionStoreDbPath } from "./copilot-usage.js";
 
-const RECENT_STEPS = 50;
-/** Copilot summarizes chats with 1M context at about this size. */
-const FULL_TOKENS = 840_000;
+/** Copilot usually summarizes chats with 1M context at about this size. */
+const FULL_TOKENS = 770_000;
 const BAR_WIDTH = 3;
 /** A character filled from the left, by eighths. */
 const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
@@ -11,18 +10,37 @@ const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 export interface SessionContext {
   /** Null right after Copilot summarized it, until its next step. */
   tokens: number | null;
-  /** How much of the last steps' input came from the cache, from 0 to 1. */
-  cached: number | null;
+  /**
+   * How many times more the last day's input cost than if all of it came from the cache. Null without any.
+   * New text is never cached, so a chat in use stays a little above 1.
+   */
+  costFactor: number | null;
 }
 
-interface Step {
-  initiator: string | null;
-  input: number;
-  output: number;
-  cached: number;
+interface TokenPrice {
+  tokenType: string;
+  tokenCount: number;
+  costPerBatch: number;
+  batchSize: number;
 }
 
-/** From Copilot's own records. Sessions without any are left out. Uses an index, so it only takes a few milliseconds. */
+/** Uses the price of every step, because models charge differently for what isn't cached. */
+function costFactor(steps: readonly { prices: string }[]): number | null {
+  let paid = 0;
+  let cached = 0;
+  for (const { prices } of steps) {
+    const input = (JSON.parse(prices) as TokenPrice[]).filter(({ tokenType }) => tokenType !== "output");
+    const cacheRead = input.find(({ tokenType }) => tokenType === "cache_read");
+    if (!cacheRead) continue;
+    for (const { tokenCount, costPerBatch, batchSize } of input) {
+      paid += (tokenCount * costPerBatch) / batchSize;
+      cached += (tokenCount * cacheRead.costPerBatch) / cacheRead.batchSize;
+    }
+  }
+  return cached > 0 ? paid / cached : null;
+}
+
+/** From Copilot's own records. Sessions without any are left out. Uses an index, so it's quick. */
 export async function readSessionContexts(
   sessionIds: readonly string[],
   dbPath = resolveSessionStoreDbPath(),
@@ -30,20 +48,20 @@ export async function readSessionContexts(
   const contexts = new Map<string, SessionContext>();
   await readSessionStore(dbPath, (db) => {
     // Helpers have conversations of their own.
+    const own = "FROM assistant_usage_events WHERE session_id = ? AND COALESCE(agent_id, '') = '' AND input_tokens > 0";
     const latest = db.prepare(
-      `SELECT initiator, input_tokens AS input, COALESCE(output_tokens, 0) AS output, COALESCE(cache_read_tokens, 0) AS cached
-       FROM assistant_usage_events
-       WHERE session_id = ? AND COALESCE(agent_id, '') = '' AND input_tokens > 0
-       ORDER BY id DESC LIMIT ${RECENT_STEPS}`,
+      `SELECT initiator, input_tokens + COALESCE(output_tokens, 0) AS tokens ${own} ORDER BY id DESC LIMIT 1`,
+    );
+    const lastDay = db.prepare(
+      `SELECT token_details_json AS prices ${own} AND COALESCE(initiator, '') <> 'compaction'
+         AND token_details_json IS NOT NULL AND julianday(created_at) >= julianday('now', '-1 day')`,
     );
     for (const id of new Set(sessionIds)) {
-      const rows = latest.all(id) as unknown as Step[];
-      if (rows.length === 0) continue;
-      const steps = rows.filter((row) => row.initiator !== "compaction");
-      const input = steps.reduce((sum, step) => sum + step.input, 0);
+      const last = latest.get(id) as { initiator: string | null; tokens: number } | undefined;
+      if (!last) continue;
       contexts.set(id, {
-        tokens: rows[0].initiator === "compaction" ? null : rows[0].input + rows[0].output,
-        cached: input > 0 ? steps.reduce((sum, step) => sum + step.cached, 0) / input : null,
+        tokens: last.initiator === "compaction" ? null : last.tokens,
+        costFactor: costFactor(lastDay.all(id) as unknown as { prices: string }[]),
       });
     }
   });
@@ -56,12 +74,13 @@ function contextBar(tokens: number): string {
   return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(BAR_WIDTH);
 }
 
-/** Always equally wide, so whatever follows lines up: a bar for the size, then the cache share, like `██▋` ` 98%`. */
+/** Always equally wide, so whatever follows lines up: a bar for the size, then the cost factor, like `██▋` `3×`. */
 export function describeContext(context: SessionContext | undefined): string {
-  const { tokens, cached = null } = context ?? {};
-  const share = cached === null ? "–" : `${Math.round(cached * 100)}%`;
+  const { tokens, costFactor = null } = context ?? {};
+  const factor = costFactor === null ? null : Math.round(costFactor);
+  const cost = factor === null ? " –" : `${factor > 9 ? "!" : factor}×`;
   // Discord could drop ordinary spaces at the start or end.
-  return [contextBar(tokens ?? 0), share.padStart(4)].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
+  return [contextBar(tokens ?? 0), cost].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
 }
 
-export const CONTEXT_LEGEND = `-# Context size (a full bar is ${FULL_TOKENS / 1_000}k) and how much of it was read from the cache (last ${RECENT_STEPS} steps)`;
+export const CONTEXT_LEGEND = `-# Context size (a full bar is ${FULL_TOKENS / 1_000}k) and how many times more its input cost than if all of it was cached (last 24 hours, ! is over 9)`;

@@ -660,7 +660,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
-      await t.test("shows how big main chats and threads are, and how much comes from the cache", async () => {
+      await t.test("shows how big main chats and threads are, and how much more they cost than if cached", async () => {
         const asked: string[][] = [];
         const card = async (contextProvider: StatusDashboardOptions["contextProvider"]) => {
           const dashboard = new StatusDashboard({ ...options, contextProvider });
@@ -670,16 +670,16 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         };
         const lines = await card(async (ids) => {
           asked.push([...ids]);
-          return new Map([[ids[0], { tokens: 1_020_000, cached: 0.984 }], [ids[1], { tokens: 45_400, cached: 0.07 }]]);
+          return new Map([[ids[0], { tokens: 1_020_000, costFactor: 1.4 }], [ids[1], { tokens: 45_400, costFactor: 9.4 }]]);
         });
         assert.deepEqual(asked, [["aaaaaaaa-0000-4000-8000-000000000001", "cccccccc-0000-4000-8000-000000000003"]]);
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
-        assert.match(plain(lines[0]), / AIC` · `███` ` 98%`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `▎  ` `  7%` <#1581926000000000087>.* · `3d`$/);
-        const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, cached: 1 }]]));
-        assert.match(plain(partly[0]), /`   ` `100%`$/);
-        assert.match(threadLine(partly), /^\u2003\S+ `   ` `   –` <#/, "it still lines up");
+        assert.match(plain(lines[0]), / AIC` · `███` `1×`$/);
+        assert.match(threadLine(lines), /^\u2003\S+ `▎  ` `9×` <#1581926000000000087>.* · `3d`$/);
+        const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, costFactor: 9.6 }]]));
+        assert.match(plain(partly[0]), /`   ` `!×`$/);
+        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –` <#/, "it still lines up");
         assert.match(lines.at(-1)!, /^-# Context size/);
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out, without an explanation of nothing");
@@ -983,7 +983,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     }
   });
 
-  it("reads a conversation's size and cache use from its own latest steps", async (t) => {
+  it("reads a conversation's size, and what its last day cost compared to cached input", async (t) => {
     const sqlite = process.getBuiltinModule?.("node:sqlite");
     if (!sqlite) return t.skip("node:sqlite unavailable");
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dashboard-context-"));
@@ -993,21 +993,38 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       try {
         db.exec(`
           CREATE TABLE assistant_usage_events (
-            id INTEGER PRIMARY KEY, session_id TEXT, agent_id TEXT, initiator TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER
+            id INTEGER PRIMARY KEY, session_id TEXT, agent_id TEXT, initiator TEXT, input_tokens INTEGER, output_tokens INTEGER, token_details_json TEXT, created_at TEXT
           );
-          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
-            INSERT INTO assistant_usage_events (session_id, initiator, input_tokens, output_tokens, cache_read_tokens) SELECT 'a', 'agent', 1000, 10, 0 FROM n;
-          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
-            INSERT INTO assistant_usage_events (session_id, initiator, input_tokens, output_tokens, cache_read_tokens) SELECT 'a', 'agent', 1000, 10, 1000 FROM n;
-          INSERT INTO assistant_usage_events (session_id, agent_id, initiator, input_tokens, output_tokens, cache_read_tokens) VALUES
-            ('a', NULL, 'user', 1000, 500, 0), ('a', 'helper', 'sub-agent', 90000, 1, 0),
-            ('b', NULL, 'agent', 800000, 5, 600000), ('b', NULL, 'compaction', 800000, 5, 0);
         `);
+        const add = db.prepare(
+          "INSERT INTO assistant_usage_events (session_id, agent_id, initiator, input_tokens, output_tokens, token_details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        );
+        const step = (session: string, cached: number, written: number, { hoursAgo = 1, agent = null, initiator = "agent", cachedPrice = 20 }: {
+          hoursAgo?: number; agent?: string | null; initiator?: string; cachedPrice?: number;
+        } = {}) => {
+          const price = (tokenType: string, tokenCount: number, costPerBatch: number) => ({ tokenType, tokenCount, costPerBatch, batchSize: 1_000_000 });
+          const prices = [price("cache_read", cached, cachedPrice), price("cache_write", written, 500), price("output", 500, 2_000)];
+          add.run(session, agent, initiator, cached + written, 500, JSON.stringify(prices), new Date(Date.now() - hoursAgo * 3_600_000).toISOString());
+        };
+        step("a", 0, 9_000, { hoursAgo: 25 });
+        step("a", 1_000, 0);
+        step("a", 500, 500);
+        step("a", 0, 90_000, { agent: "helper", initiator: "sub-agent" });
+        step("summarized", 1_000, 0);
+        step("summarized", 0, 800_000, { initiator: "compaction" });
+        step("cheap misses", 0, 1_000, { cachedPrice: 125 });
+        step("unused", 1_000, 0, { hoursAgo: 30 });
       } finally {
         db.close();
       }
-      const contexts = await readSessionContexts(["a", "b", "new"], dbPath);
-      assert.deepEqual([...contexts], [["a", { tokens: 1_500, cached: 0.98 }], ["b", { tokens: null, cached: 0.75 }]]);
+      const contexts = await readSessionContexts(["a", "summarized", "cheap misses", "unused", "new"], dbPath);
+      const rounded = [...contexts].map(([id, { tokens, costFactor }]) => [id, { tokens, costFactor: costFactor && Number(costFactor.toFixed(6)) }]);
+      assert.deepEqual(Object.fromEntries(rounded), {
+        a: { tokens: 1_500, costFactor: 7 },
+        summarized: { tokens: null, costFactor: 1 },
+        "cheap misses": { tokens: 1_500, costFactor: 4 },
+        unused: { tokens: 1_500, costFactor: null },
+      });
       assert.equal((await readSessionContexts(["a"], path.join(tmpDir, "none.db"))).size, 0);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
