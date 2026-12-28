@@ -1129,9 +1129,10 @@ export class StatusDashboard {
         ...(chartImageUrl ? { image: { url: chartImageUrl } } : {}),
       },
     ];
-    // As a heading, because Discord shows real titles hardly bigger than text.
+    // As a heading, because Discord shows real titles hardly bigger than text. It drops empty lines after headings, so
+    // the space below needs an invisible character.
     const embeds = sections.map(({ title, ...card }): DiscordEmbed =>
-      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n\n").slice(0, 4096) } : card,
+      title ? { ...card, description: [`# ${title}`, card.description].filter(Boolean).join("\n\u200b\n").slice(0, 4096) } : card,
     );
 
     const fingerprint = JSON.stringify({
