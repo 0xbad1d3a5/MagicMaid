@@ -18,12 +18,13 @@ import {
   type MonthlyUsageProjection,
   type UsageChart,
 } from "./copilot-usage.js";
-import { DiscordApiError, type DiscordClient, type DiscordEmbed } from "../discord/rest-client.js";
+import type { DiscordClient, DiscordEmbed, MessageSummary } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
-import { lengthOf, MAX_CARDS_LENGTH, toEmbed } from "./cards/card.js";
+import { CardMessages, compareIds, type CardMessage } from "./card-messages.js";
+import { toEmbed } from "./cards/card.js";
 import { buildModelsCard } from "./cards/models-card.js";
 import { asrHealth, buildServicesCard, daemonHealth, gpuHealth, ttsHealth } from "./cards/services-card.js";
 import { buildUsageCard, CHART_FILENAME } from "./cards/usage-card.js";
@@ -35,9 +36,7 @@ const isThisMonth = (usage: LocalCopilotUsage | null) =>
   usage?.dailyMonth[0]?.date.slice(0, 7) === new Date().toISOString().slice(0, 7);
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
-const HEARTBEAT_REFRESH_MS = 5 * 60 * 1000; // Refresh timestamp at least every 5m even if unchanged
 const QUOTA_CACHE_TTL_MS = 5 * 60 * 1000; // Poll GitHub account quota at most every 5m
-const CHART_CDN_REFRESH_MS = 6 * 60 * 60 * 1000; // Re-upload chart PNG well before Discord's 24h CDN expiry
 const STATUS_CHANNEL_TOPIC =
   "Read-only live status page for MagicMaid. New messages posted here are automatically deleted.";
 
@@ -122,18 +121,6 @@ export interface StatusDashboardOptions {
   usageChartRenderer?: (projection: MonthlyUsageProjection) => Promise<UsageChart | null>;
   fetchFn?: typeof fetch;
   onLog?: (message: string) => void;
-}
-
-function isUnknownMessageError(err: unknown): boolean {
-  if (err instanceof DiscordApiError) {
-    return err.code === 10008 || (err.status === 404 && err.code !== 10003);
-  }
-  if (err && typeof err === "object") {
-    const rec = err as { status?: unknown; code?: unknown };
-    if (rec.code === 10008) return true;
-    if (rec.status === 404 && rec.code !== 10003) return true;
-  }
-  return false;
 }
 
 export function computeLockdownOverwrites(
@@ -224,9 +211,9 @@ export class StatusDashboard {
   private readonly onLog?: (message: string) => void;
 
   private bannerMessageIds: string[] = [];
-  private statusMessageId: string | null = null;
+  private readonly cards: CardMessages;
   private emojis = new Map<string, string>();
-  private postingOwnMessages = false;
+  private postingBanner = false;
   private cachedQuota: GitHubCopilotQuota | null = null;
   private cachedQuotaAtMs = 0;
   private lastLocalUsage: LocalCopilotUsage | null = null;
@@ -234,17 +221,12 @@ export class StatusDashboard {
   private modelCategories = new Map<string, string>();
   /** The newest chart. While no current one can be made, its outdated version is shown. */
   private chart: (UsageChart & { key: string }) | null = null;
-  private uploadedChartKey: string | null = null;
-  private uploadedChartUrl: string | null = null;
-  private uploadedChartAtMs = 0;
   private readonly usageWorker = new CopilotUsageWorker((message) => this.log(message));
   private readonly loopDelay = monitorEventLoopDelay({ resolution: 20 });
   private activeWindow: RefreshWindow | null = null;
-  private lastFingerprint: string | null = null;
-  private lastPublishedAtMs = 0;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private refreshInFlight: Promise<void> | null = null;
-  private started = false;
+  private preparation: Promise<void> | null = null;
   private disposed = false;
 
   constructor(options: StatusDashboardOptions) {
@@ -271,12 +253,26 @@ export class StatusDashboard {
     this.usageChartRenderer = options.usageChartRenderer;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onLog = options.onLog;
+    this.cards = new CardMessages({
+      channelId: this.channelId,
+      client: this.client,
+      isCardMessage: (message) => this.isCardMessage(message),
+      isInPlace: (id) => this.bannerMessageIds.every((bannerId) => compareIds(bannerId, id) < 0),
+      isStopped: () => this.disposed,
+      log: (message) => this.log(message),
+    });
 
     this.loadPersistedState();
   }
 
-  get currentStatusMessageId(): string | null {
-    return this.statusMessageId;
+  private isCardMessage(message: MessageSummary): boolean {
+    const botUserId = this.providers.getGatewayStatus().bot_user?.id ?? null;
+    return (
+      (!botUserId || message.author.id === botUserId) &&
+      message.embed_count > 0 &&
+      !message.content.trim() &&
+      !this.bannerMessageIds.includes(message.id)
+    );
   }
 
   private log(message: string): void {
@@ -316,13 +312,9 @@ export class StatusDashboard {
       if (!existsSync(this.stateFilePath)) return;
       const raw = JSON.parse(readFileSync(this.stateFilePath, "utf8")) as {
         channel_id?: unknown;
-        message_id?: unknown;
         banner_message_ids?: unknown;
       };
       if (raw?.channel_id === this.channelId) {
-        if (typeof raw.message_id === "string" && raw.message_id.trim()) {
-          this.statusMessageId = raw.message_id.trim();
-        }
         if (Array.isArray(raw.banner_message_ids)) {
           this.bannerMessageIds = raw.banner_message_ids
             .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -363,7 +355,6 @@ export class StatusDashboard {
           {
             channel_id: this.channelId,
             banner_message_ids: this.bannerMessageIds,
-            message_id: this.statusMessageId,
             updated_at: new Date().toISOString(),
           },
           null,
@@ -386,23 +377,19 @@ export class StatusDashboard {
     if (this.disposed) {
       return true;
     }
-    if (
-      (this.statusMessageId && event.id === this.statusMessageId) ||
-      this.bannerMessageIds.includes(event.id)
-    ) {
+    if (this.cards.owns(event.id) || this.bannerMessageIds.includes(event.id)) {
       return true;
     }
     // Avoid racing our own in-flight sendMessage(): Discord pushes MESSAGE_CREATE on the
     // Gateway before the REST POST response returns `sent.id`.
     const botUserId = this.providers.getGatewayStatus().bot_user?.id ?? null;
-    if (this.postingOwnMessages && botUserId && event.author.id === botUserId) {
-      if (event.embed_count > 0 && !event.content.trim()) {
-        this.statusMessageId = event.id;
-      } else if (!this.bannerMessageIds.includes(event.id)) {
+    if (botUserId && event.author.id === botUserId) {
+      if (this.cards.isPosting) return true;
+      if (this.postingBanner) {
         this.bannerMessageIds.push(event.id);
+        this.persistState();
+        return true;
       }
-      this.persistState();
-      return true;
     }
     // Delete any new message posted into the locked #status channel
     void this.client.deleteMessage(this.channelId, event.id).catch((err) => {
@@ -436,24 +423,24 @@ export class StatusDashboard {
 
   async start(): Promise<void> {
     if (this.disposed) return;
-    if (this.started) {
-      await this.refresh(true);
-      return;
-    }
-    this.started = true;
-    this.loopDelay.enable();
-
-    await this.syncEmojis();
-    await this.lockdownChannel();
-    await this.sweepAndEnsureMessage();
+    // Discord can reconnect during this, and the cards have to wait for the banner above them.
+    this.preparation ??= this.prepare();
+    await this.preparation;
     await this.refresh(true);
 
-    if (!this.disposed) {
+    if (!this.disposed && !this.refreshTimer) {
       this.refreshTimer = setInterval(() => {
         void this.refresh(false);
       }, this.refreshIntervalMs);
       this.refreshTimer.unref();
     }
+  }
+
+  private async prepare(): Promise<void> {
+    this.loopDelay.enable();
+    await this.syncEmojis();
+    await this.lockdownChannel();
+    await this.sweepAndEnsureBanner();
   }
 
   stop(): void {
@@ -518,7 +505,8 @@ export class StatusDashboard {
     }
   }
 
-  async sweepAndEnsureMessage(): Promise<void> {
+  /** Deletes everything except an intact banner and the cards below it. */
+  async sweepAndEnsureBanner(): Promise<void> {
     const botUserId = this.providers.getGatewayStatus().bot_user?.id ?? null;
     const { filePaths, text } = this.readConfiguredBannerAssets();
     const expectedBannerCount = filePaths.length + (text.length > 0 ? 1 : 0);
@@ -536,50 +524,10 @@ export class StatusDashboard {
       const bannerIntact =
         expectedBannerCount === 0 || existingBannerIds.length === expectedBannerCount;
 
-      // Keep our persisted status message if it still exists and belongs to the bot
-      let keepStatusId: string | null = null;
-      if (this.statusMessageId) {
-        const match = byId.get(this.statusMessageId);
-        if (match && (!botUserId || match.author.id === botUserId)) {
-          keepStatusId = match.id;
-        }
-      }
-      if (!keepStatusId && botUserId && bannerIntact) {
-        const existingEmbedMsg = messages.find(
-          (m) =>
-            m.author.id === botUserId &&
-            m.embed_count > 0 &&
-            !m.content.trim() &&
-            !existingBannerIds.includes(m.id),
-        );
-        if (existingEmbedMsg) {
-          keepStatusId = existingEmbedMsg.id;
-        }
-      }
-
-      // Ensure banner sits ABOVE the status embed; if banner needs to be posted fresh,
-      // clear the old status message too so the banner always appears first at the top!
-      const bannerAboveStatus =
-        !keepStatusId ||
-        existingBannerIds.every((bid) => {
-          try {
-            return BigInt(bid) < BigInt(keepStatusId!);
-          } catch {
-            return bid < keepStatusId!;
-          }
-        });
-
-      const keepSet = new Set<string>();
-      if (bannerIntact && bannerAboveStatus) {
-        for (const id of existingBannerIds) keepSet.add(id);
-        if (keepStatusId) keepSet.add(keepStatusId);
-        this.bannerMessageIds = existingBannerIds;
-        this.statusMessageId = keepStatusId;
-      } else {
-        // Rebuilding banner at the top -> sweep everything cleanly first
-        this.bannerMessageIds = [];
-        this.statusMessageId = null;
-      }
+      // The banner has to be at the top, so posting it again means starting over.
+      this.bannerMessageIds = bannerIntact ? existingBannerIds : [];
+      const keepSet = new Set(this.bannerMessageIds);
+      if (bannerIntact) for (const m of messages) if (this.isCardMessage(m)) keepSet.add(m.id);
 
       // Delete every message not in keepSet
       for (const m of messages) {
@@ -594,7 +542,7 @@ export class StatusDashboard {
       // Post full banner stack silently at the top if needed
       if (expectedBannerCount > 0 && this.bannerMessageIds.length !== expectedBannerCount) {
         const postedIds: string[] = [];
-        this.postingOwnMessages = true;
+        this.postingBanner = true;
         try {
           for (const bannerFilePath of filePaths) {
             const filename = path.basename(bannerFilePath);
@@ -611,7 +559,7 @@ export class StatusDashboard {
             postedIds.push(sent.id);
           }
         } finally {
-          this.postingOwnMessages = false;
+          this.postingBanner = false;
         }
         this.bannerMessageIds = postedIds;
         this.log(`Posted full banner stack (${postedIds.length} msg(s)) at top of <#${this.channelId}>`);
@@ -718,13 +666,8 @@ export class StatusDashboard {
     }
   }
 
-  async buildEmbed(): Promise<{
-    embeds: DiscordEmbed[];
-    fingerprint: string;
-    chartPng: Buffer | null;
-    chartKey: string | null;
-    needChartUpload: boolean;
-  }> {
+  /** What each message shows, from top to bottom. */
+  async buildMessages(): Promise<CardMessage[]> {
     const { providers } = this;
     const bridge = providers.getBridgeStatus();
     const threads = providers.getThreadSessions();
@@ -744,103 +687,30 @@ export class StatusDashboard {
       daemonUrl: this.acpDaemonUrl,
       gpuLabel: this.gpuLabel,
     });
-    const modelsCard = buildModelsCard(models, this.modelDisplay);
-    const usageCard = buildUsageCard(usage, Boolean(chart));
-    const others = [
-      modelsCard,
-      ...buildUsersCards({
-        users: bridge.users,
-        availableModels: bridge.available_models ?? [],
-        threads,
-        runtimeOf: (id) => providers.getThreadRuntimeStatus(id),
-        scheduleCount: (id) => providers.getThreadScheduleCount?.(id) ?? 0,
-        sandboxes,
-        contexts,
-        usageByUser: usage.local?.byUserMonth ?? {},
-        emojis: this.emojis,
-        room: MAX_CARDS_LENGTH - lengthOf([services.card, modelsCard, usageCard].map(toEmbed)),
-      }),
-      usageCard,
-    ];
-
-    const chartPng = chart?.png ?? null;
-    const chartKey = chart?.key ?? null;
-    const canReuseUploadedChart = Boolean(
-      chartPng &&
-        chartKey &&
-        this.statusMessageId &&
-        this.uploadedChartUrl &&
-        this.uploadedChartKey === chartKey &&
-        Date.now() - this.uploadedChartAtMs < CHART_CDN_REFRESH_MS,
-    );
-    return {
-      embeds: [services.card, ...others].map(toEmbed),
+    const message = (cards: DiscordEmbed[], image?: CardMessage["image"]): CardMessage => ({
+      embeds: cards.map(toEmbed),
+      fingerprint: JSON.stringify([cards, image?.key]),
+      ...(image ? { image } : {}),
+    });
+    return [
       // Without the time of the update, which always changes.
-      fingerprint: JSON.stringify([{ ...services.card, description: services.headline }, ...others, chartKey]),
-      chartPng,
-      chartKey,
-      needChartUpload: Boolean(chartPng && !canReuseUploadedChart),
-    };
-  }
-
-  /**
-   * Before posting a brand-new status embed, inspect `#status` so we never create a duplicate
-   * (for example after a POST timeout where Discord actually accepted the previous message).
-   * Returns `false` if the channel could not be inspected (network still down), signalling caller not to post blind.
-   */
-  private async reconcileBeforePost(): Promise<boolean> {
-    const botUserId = this.providers.getGatewayStatus().bot_user?.id ?? null;
-    try {
-      const page = await this.client.getMessages(this.channelId, { limit: 25 });
-      const messages = page.messages ?? [];
-      const bannerSet = new Set(this.bannerMessageIds);
-      const statusEmbeds = messages.filter(
-        (m) =>
-          (!botUserId || m.author.id === botUserId) &&
-          m.embed_count > 0 &&
-          !m.content.trim() &&
-          !bannerSet.has(m.id),
-      );
-      if (statusEmbeds.length === 0) {
-        return true;
-      }
-
-      // Discord returns newest first; keep the newest one that sits below all banner messages
-      const isBelowBanner = (id: string): boolean =>
-        this.bannerMessageIds.every((bid) => {
-          try {
-            return BigInt(bid) < BigInt(id);
-          } catch {
-            return bid < id;
-          }
-        });
-
-      const keeper = statusEmbeds.find((m) => isBelowBanner(m.id)) ?? null;
-      for (const m of statusEmbeds) {
-        if (keeper && m.id === keeper.id) continue;
-        await this.client.deleteMessage(this.channelId, m.id).catch((err) => {
-          this.log(
-            `Failed to delete duplicate status message ${m.id}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        });
-      }
-
-      if (keeper) {
-        this.statusMessageId = keeper.id;
-        this.persistState();
-        this.log(`Adopted existing status message ${keeper.id} in <#${this.channelId}>`);
-      }
-      return true;
-    } catch (err) {
-      this.log(
-        `Skipping status repost because <#${this.channelId}> could not be inspected: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      return false;
-    }
+      { ...message([services.card]), fingerprint: JSON.stringify([services.headline, services.card.fields]) },
+      message([buildModelsCard(models, this.modelDisplay)]),
+      message(
+        buildUsersCards({
+          users: bridge.users,
+          availableModels: bridge.available_models ?? [],
+          threads,
+          runtimeOf: (id) => providers.getThreadRuntimeStatus(id),
+          scheduleCount: (id) => providers.getThreadScheduleCount?.(id) ?? 0,
+          sandboxes,
+          contexts,
+          usageByUser: usage.local?.byUserMonth ?? {},
+          emojis: this.emojis,
+        }),
+      ),
+      message([buildUsageCard(usage, Boolean(chart))], chart ? { key: chart.key, filename: CHART_FILENAME, data: chart.png } : undefined),
+    ];
   }
 
   async refresh(force = false): Promise<void> {
@@ -850,145 +720,8 @@ export class StatusDashboard {
     }
 
     const run = (async () => {
-      const { embeds, fingerprint, chartPng, chartKey, needChartUpload } = await this.buildEmbed();
-      if (this.disposed) return;
-
-      const elapsed = Date.now() - this.lastPublishedAtMs;
-      if (
-        !force &&
-        this.statusMessageId &&
-        this.lastFingerprint === fingerprint &&
-        elapsed < HEARTBEAT_REFRESH_MS
-      ) {
-        return;
-      }
-
-      if (!this.statusMessageId) {
-        const canProceed = await this.reconcileBeforePost();
-        if (!canProceed || this.disposed) return;
-      }
-
-      const captureUploadedChartUrl = (msg: { embed_image_urls?: string[] }): void => {
-        if (!chartKey) {
-          this.uploadedChartUrl = null;
-          this.uploadedChartKey = null;
-          return;
-        }
-        if (!needChartUpload) return;
-        const url = msg.embed_image_urls?.find((u) => /^https?:\/\//i.test(u)) ?? null;
-        if (url) {
-          this.uploadedChartUrl = url;
-          this.uploadedChartKey = chartKey;
-          this.uploadedChartAtMs = Date.now();
-        }
-      };
-
-      // Only upload PNG bytes when the chart actually changed (or CDN URL needs refresh);
-      // otherwise reuse the existing Discord CDN URL via JSON-only PATCH so clients never flash!
-      const editChartFiles =
-        needChartUpload && chartPng
-          ? [{ filename: CHART_FILENAME, data: chartPng, contentType: "image/png" }]
-          : undefined;
-      const postChartFiles = chartPng
-        ? [{ filename: CHART_FILENAME, data: chartPng, contentType: "image/png" }]
-        : undefined;
-
-      if (this.statusMessageId) {
-        try {
-          const updated = await this.client.editMessage(this.channelId, this.statusMessageId, "", {
-            embeds,
-            files: editChartFiles,
-            replaceAttachments: !chartPng || needChartUpload,
-            repliedUser: false,
-          });
-          captureUploadedChartUrl(updated);
-          this.lastFingerprint = fingerprint;
-          this.lastPublishedAtMs = Date.now();
-          return;
-        } catch (err) {
-          if (!isUnknownMessageError(err)) {
-            this.log(
-              `Transient failure editing status message ${this.statusMessageId} (keeping ID, will retry): ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-            );
-            // Discord may have applied it anyway, so it's unknown which chart is shown.
-            this.uploadedChartKey = null;
-            this.lastFingerprint = null;
-            return;
-          }
-          this.log(
-            `Status message ${this.statusMessageId} no longer exists (will repost): ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-          this.statusMessageId = null;
-          this.uploadedChartUrl = null;
-          this.uploadedChartKey = null;
-          this.persistState();
-          const canProceed = await this.reconcileBeforePost();
-          if (!canProceed || this.disposed) return;
-          if (this.statusMessageId) {
-            try {
-              const updated = await this.client.editMessage(this.channelId, this.statusMessageId, "", {
-                embeds,
-                files: postChartFiles,
-                replaceAttachments: true,
-                repliedUser: false,
-              });
-              if (chartKey) {
-                const url = updated.embed_image_urls?.find((u) => /^https?:\/\//i.test(u)) ?? null;
-                if (url) {
-                  this.uploadedChartUrl = url;
-                  this.uploadedChartKey = chartKey;
-                  this.uploadedChartAtMs = Date.now();
-                }
-              }
-              this.lastFingerprint = fingerprint;
-              this.lastPublishedAtMs = Date.now();
-              return;
-            } catch (retryErr) {
-              this.log(
-                `Failed editing adopted status message ${this.statusMessageId}: ${
-                  retryErr instanceof Error ? retryErr.message : String(retryErr)
-                }`,
-              );
-              return;
-            }
-          }
-        }
-      }
-
-      this.postingOwnMessages = true;
-      try {
-        const sent = await this.client.sendMessage(this.channelId, "", {
-          silent: true,
-          embeds,
-          files: postChartFiles,
-          repliedUser: false,
-        });
-        this.statusMessageId = sent.id;
-        if (chartKey) {
-          const url = sent.embed_image_urls?.find((u) => /^https?:\/\//i.test(u)) ?? null;
-          if (url) {
-            this.uploadedChartUrl = url;
-            this.uploadedChartKey = chartKey;
-            this.uploadedChartAtMs = Date.now();
-          }
-        }
-        this.lastFingerprint = fingerprint;
-        this.lastPublishedAtMs = Date.now();
-        this.persistState();
-        this.log(`Posted live status message ${sent.id} in <#${this.channelId}>`);
-      } catch (err) {
-        this.log(
-          `Failed to post status message in <#${this.channelId}>: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      } finally {
-        this.postingOwnMessages = false;
-      }
+      const messages = await this.buildMessages();
+      if (!this.disposed) await this.cards.publish(messages, force);
     })();
 
     this.refreshInFlight = run;

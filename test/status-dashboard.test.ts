@@ -9,7 +9,7 @@ import {
   computeMonthlyProjection,
   renderCopilotUsageChart,
 } from "../dist/dashboard/copilot-usage.js";
-import { DiscordApiError, type DiscordEmbed } from "../dist/discord/rest-client.js";
+import { DiscordApiError, type DiscordEmbed, type MessageSummary } from "../dist/discord/rest-client.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import {
   formatModelBadge,
@@ -21,6 +21,7 @@ import {
   type StatusDashboardDiscordClient,
   type StatusDashboardOptions,
 } from "../dist/dashboard/status-dashboard.js";
+import { CardMessages, compareIds, type CardMessage } from "../dist/dashboard/card-messages.js";
 import { formatAge } from "../dist/dashboard/cards/users-cards.js";
 import { readSessionContexts } from "../dist/dashboard/session-context.js";
 
@@ -36,6 +37,11 @@ function cardOf(embeds: readonly DiscordEmbed[] | undefined, title: string): Dis
   assert.ok(card, `no card called ${title}`);
   return card;
 }
+
+/** The cards of all messages, from top to bottom. */
+const allCards = async (dashboard: StatusDashboard) => (await dashboard.buildMessages()).flatMap(({ embeds }) => embeds);
+
+const chartOf = (messages: readonly CardMessage[]) => messages.at(-1)!.image?.data.toString();
 
 /** Everyone's own card, which has no title. */
 const peopleOf = (embeds: readonly DiscordEmbed[] | undefined) => (embeds ?? []).filter((embed) => !titleOf(embed));
@@ -420,15 +426,16 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       // 1. Locked down channel, swept both old messages, posted banner stack (image + lyrics) ABOVE the status embed
       assert.equal(updatedOverwritesCount, 3);
       assert.deepEqual(deletedMsgs, ["1582152000000000060", "1582152000000000000"]);
-      assert.equal(sent.length, 3);
+      assert.equal(sent.length, 6);
       assert.deepEqual(sent[0].files, ["banner.png"]);
       assert.equal(sent[0].silent, true);
       assert.equal(sent[1].content, "Magic Maid Lyrics");
       assert.equal(sent[1].silent, true);
-      const statusMsg = sent[2];
-      assert.equal(statusMsg.silent, true);
-      const embeds = statusMsg.embeds ?? [];
-      assert.equal(embeds.length, 5);
+      const [overview, modelsMsg, usersMsg, usageMsg] = sent.slice(2);
+      const titles = sent.slice(2).map((message) => (message.embeds ?? []).map(titleOf));
+      assert.deepEqual(titles, [["✦ MagicMaid Status"], ["Available Models (4)"], ["Users & Threads", undefined], ["Usage & Quota"]]);
+      assert.ok(sent.every((message) => message.silent));
+      const embeds = sent.slice(2).flatMap((message) => message.embeds ?? []);
       const status = cardOf(embeds, "✦ MagicMaid Status");
       const [person] = peopleOf(embeds);
       assert.match(status.description!, /^# ✦ MagicMaid Status\n\u200b\n/);
@@ -465,28 +472,25 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(quotaCard.description ?? "", /Local Today/);
       assert.doesNotMatch(quotaCard.description ?? "", /Local Month/);
       assert.equal(quotaCard.image?.url, "attachment://copilot-usage.png");
-      assert.deepEqual(statusMsg.files, ["copilot-usage.png"]);
+      assert.deepEqual([overview, modelsMsg, usersMsg, usageMsg].map(({ files }) => files), [undefined, undefined, undefined, ["copilot-usage.png"]]);
 
       // 2. Unchanged refresh skips redundant PATCH
       await dash.refresh(false);
       assert.equal(edited.length, 0);
 
-      // 3. State change triggers JSON-only in-place edit reusing CDN image URL (no PNG re-upload / no flash!)
+      // 3. Only messages that changed are edited, and the first one, because it says when that was
       busy = true;
       await dash.refresh(false);
-      assert.equal(edited.length, 1);
-      assert.equal(edited[0].id, statusMsg.id);
-      assert.equal(edited[0].files, undefined);
-      assert.equal(cardOf(edited[0].embeds, "Usage & Quota").image?.url, "attachment://copilot-usage.png");
+      assert.deepEqual(edited.map(({ id }) => id), [overview.id, usersMsg.id]);
       assert.match(cardOf(edited[0].embeds, "✦ MagicMaid Status").description ?? "", /🟢 Operational · ⚡ 1 active turn/);
       assert.equal(cardOf(edited[0].embeds, "✦ MagicMaid Status").color, 0x2ecc71);
-      assert.equal(peopleOf(edited[0].embeds)[0].color, 0x3498db);
+      assert.equal(peopleOf(edited[1].embeds)[0].color, 0x3498db);
 
       // 4. Any new message in #status is intercepted and immediately deleted; status & banner messages are protected
       const statusSelfEvent: DiscordEventRecord = {
         guild_id: GUILD_ID,
         channel_id: STATUS_CH,
-        id: statusMsg.id,
+        id: usersMsg.id,
         author: { id: BOT_ID, username: "Teto", global_name: null, bot: true },
         content: "",
         timestamp: new Date().toISOString(),
@@ -496,7 +500,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         embed_count: 1,
       };
       assert.equal(dash.handleMessageCreate(statusSelfEvent), true);
-      assert.equal(deletedMsgs.includes(statusMsg.id), false);
+      assert.equal(deletedMsgs.includes(usersMsg.id), false);
       assert.equal(deletedMsgs.includes(sent[0].id), false);
       assert.equal(deletedMsgs.includes(sent[1].id), false);
 
@@ -530,6 +534,29 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
 
       dash.stop();
 
+      await t.test("posts the cards below the banner, also if Discord reconnects during the start", async () => {
+        const order: string[] = [];
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const dashboard = new StatusDashboard({
+          ...options,
+          client: {
+            ...client,
+            sendMessage: async (channel, content, opts) => {
+              if (!opts?.embeds && order.length === 1) await held;
+              order.push(opts?.embeds ? "card" : "banner");
+              return client.sendMessage(channel, content, opts);
+            },
+          },
+        });
+        const starts = [dashboard.start(), dashboard.start()];
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        release();
+        await Promise.all(starts);
+        dashboard.stop();
+        assert.deepEqual(order, ["banner", "banner", "card", "card", "card", "card"]);
+      });
+
       await t.test("drops timed-out GPU and chart results but publishes current health and quota", async (ctx) => {
         ctx.mock.timers.enable({ apis: ["setTimeout"] });
         const logs: string[] = [];
@@ -557,8 +584,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           },
         });
         ctx.after(() => dashboard.stop());
+        const before = sent.length;
         await dashboard.refresh(true);
-        assert.ok(cardOf(edited.at(-1)?.embeds, "Usage & Quota").image);
+        const [, , , posted] = sent.slice(before);
+        assert.ok(cardOf(posted.embeds, "Usage & Quota").image);
+        const alreadyEdited = edited.length;
         slow = true;
         sample.quota = { ...sample.quota!, percentRemaining: 12, creditsUsed: 880_000 };
         const pending = dashboard.refresh(true);
@@ -567,8 +597,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await started;
         ctx.mock.timers.tick(500);
         await pending;
-        const update = edited.at(-1)!;
-        const current = update.embeds!;
+        const updates = edited.slice(alreadyEdited);
+        const current = updates.flatMap((update) => update.embeds ?? []);
+        const update = updates.find(({ id }) => id === posted.id)!;
         assert.match(cardOf(current, "✦ MagicMaid Status").fields![0].value, /🟢 \*\*ACP Daemon/);
         assert.match(cardOf(current, "✦ MagicMaid Status").fields![2].value, /⚪ \*\*GPU server:\*\* unknown/);
         assert.doesNotMatch(cardOf(current, "✦ MagicMaid Status").description!, /Degraded|All Systems Operational/);
@@ -580,10 +611,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.ok(logs.some((msg) => /Usage chart.*deadline/.test(msg)));
         finishLate(Buffer.from("late"));
         slow = false;
-        const recovered = await dashboard.buildEmbed();
-        assert.equal(recovered.chartPng?.toString(), "fresh");
-        assert.ok(recovered.needChartUpload);
-        assert.match(cardOf(recovered.embeds, "✦ MagicMaid Status").fields![2].value, /idle/);
+        const recovered = await dashboard.buildMessages();
+        assert.equal(chartOf(recovered), "fresh");
+        assert.match(cardOf(recovered[0].embeds, "✦ MagicMaid Status").fields![2].value, /idle/);
       });
 
       await t.test("combines usage health without hiding independent data or changing the service headline", async (ctx) => {
@@ -605,34 +635,33 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           },
         });
         ctx.after(() => dashboard.stop());
-        const initial = await dashboard.buildEmbed();
-        assert.match(cardOf(initial.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
+        const initial = await dashboard.buildMessages();
+        assert.match(cardOf(initial.flatMap(({ embeds }) => embeds), "Usage & Quota").description!, /^🟡 .*65\.0%/m);
         slowRead = true;
-        const sqlWait = dashboard.buildEmbed();
+        const sqlWait = dashboard.buildMessages();
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const sqlMiss = await sqlWait;
-        assert.match(cardOf(sqlMiss.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
-        assert.match(peopleOf(sqlMiss.embeds)[0].description!, /82\.0k AIC/, "the last numbers stay");
-        assert.equal(sqlMiss.chartPng?.toString(), "outdated");
-        assert.ok(sqlMiss.needChartUpload);
-        assert.equal(cardOf(sqlMiss.embeds, "✦ MagicMaid Status").color, cardOf(initial.embeds, "✦ MagicMaid Status").color);
+        assert.match(cardOf(sqlMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description!, /^🟡 .*65\.0%/m);
+        assert.match(peopleOf(sqlMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k AIC/, "the last numbers stay");
+        assert.equal(chartOf(sqlMiss), "outdated");
+        assert.equal(cardOf(sqlMiss.flatMap(({ embeds }) => embeds), "✦ MagicMaid Status").color, cardOf(initial.flatMap(({ embeds }) => embeds), "✦ MagicMaid Status").color);
         assert.equal(calls, 1);
         slowRead = false;
         ctx.mock.timers.tick(300_000);
-        const quotaWait = dashboard.buildEmbed();
+        const quotaWait = dashboard.buildMessages();
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
-        assert.match(peopleOf(quotaMiss.embeds)[0].description!, /82\.0k AIC/);
-        assert.equal(cardOf(quotaMiss.embeds, "Usage & Quota").description, "# Usage & Quota\n\u200b\n⚪ **Account Quota:** unknown");
-        assert.equal(quotaMiss.chartPng?.toString(), "outdated");
+        assert.match(peopleOf(quotaMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k AIC/);
+        assert.equal(cardOf(quotaMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description, "# Usage & Quota\n\u200b\n⚪ **Account Quota:** unknown");
+        assert.equal(chartOf(quotaMiss), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
-        assert.equal((await restarted.buildEmbed()).chartPng?.toString(), "outdated", "also after a restart");
+        assert.equal(chartOf(await restarted.buildMessages()), "outdated", "also after a restart");
         restarted.stop();
-        const recovered = await dashboard.buildEmbed();
-        assert.match(cardOf(recovered.embeds, "Usage & Quota").description!, /^🟡 .*65\.0%/m);
-        assert.equal(recovered.chartPng?.toString(), "current");
+        const recovered = await dashboard.buildMessages();
+        assert.match(cardOf(recovered.flatMap(({ embeds }) => embeds), "Usage & Quota").description!, /^🟡 .*65\.0%/m);
+        assert.equal(chartOf(recovered), "current");
         assert.equal(calls, 3);
       });
 
@@ -645,7 +674,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const card = async (readUsage: () => Promise<typeof usage | null>) => {
           const getSandboxes = () => [{ userId: "200000000000000001", readUsage }];
           const dashboard = new StatusDashboard({ ...options, providers: { ...options.providers, getSandboxes } });
-          const { embeds } = await dashboard.buildEmbed();
+          const embeds = await allCards(dashboard);
           dashboard.stop();
           assert.match(cardOf(embeds, "✦ MagicMaid Status").description!, /🟢 Operational/);
           const [user, ...lines] = peopleOf(embeds)[0].description!.split("\n");
@@ -670,10 +699,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
-      await t.test("gives everyone a card of their own, with as many threads as Discord allows", async () => {
+      await t.test("gives everyone a card of their own, and lists as many threads as Discord allows", async () => {
         const bridge = options.providers.getBridgeStatus();
         const [thread] = options.providers.getThreadSessions();
-        const cards = async (counts: number[], settings: Partial<typeof thread> = {}) => {
+        const cards = async (counts: number[], settings: Partial<typeof thread> = {}, icons?: Map<string, string>) => {
           const userId = (i: number) => `20000000000000000${i + 1}`;
           const dashboard = new StatusDashboard({
             ...options,
@@ -684,13 +713,19 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
                 Array.from({ length: count }, (_, n) => ({ ...thread, ...settings, thread_id: `158192600000000${i}${100 + n}`, owner_user_id: userId(i) }))),
             },
           });
-          const { embeds } = await dashboard.buildEmbed();
+          if (icons) Object.assign(dashboard, { emojis: icons });
+          const embeds = await allCards(dashboard);
           dashboard.stop();
-          const length = embeds.reduce((sum, e) => sum + e.description!.length + (e.fields ?? []).reduce((all, f) => all + f.name.length + f.value.length, 0), 0);
-          assert.ok(length <= 6_000, `${length} characters`);
-          const shown = peopleOf(embeds).map(({ description }) => description!.match(/<#/g)?.length ?? 0);
-          const more = peopleOf(embeds).map(({ description }) => Number(/\n\u2003…and (\d+) more\.$/.exec(description!)?.[1] ?? 0));
-          return { embeds, shown, more };
+          const users = embeds.slice(2, -1);
+          assert.ok(users.length <= 10 && users.reduce((sum, { description }) => sum + description!.length, 0) <= 6_000);
+          const texts = counts.map((_, i) => {
+            const from = users.findIndex(({ description }) => description!.includes(`<@${userId(i)}>`));
+            const next = users.findIndex(({ description }) => description!.includes(`<@${userId(i + 1)}>`));
+            return users.slice(from, next < 0 ? undefined : next).map(({ description }) => description!);
+          });
+          const shown = texts.map((own) => own.join("\n").match(/<#/g)?.length ?? 0);
+          const more = texts.map((own) => Number(/\n\u2003…and (\d+) more\.$/.exec(own.join("\n"))?.[1] ?? 0));
+          return { embeds, shown, more, cards: texts.map((own) => own.length) };
         };
         const all = await cards([0, 20]);
         assert.deepEqual([all.shown, all.more], [[0, 20], [0, 0]]);
@@ -699,6 +734,14 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const [first, second] = peopleOf(embeds);
         assert.match(first.description!, /<@200000000000000001>/);
         assert.match(second.description!, /<@200000000000000002>/);
+
+        const custom = await cards([8, 25], { model: "claude-opus-5.6", reasoning_effort: "max" });
+        assert.deepEqual([custom.shown, custom.more], [[8, 25], [0, 0]]);
+
+        const icons = new Map(["co_claude", "eff_max", "ctx_long", "co_unknown"].map((icon) => [icon, `<:${icon}:700000000000000001>`]));
+        const formatted = await cards([8, 15], { model: "claude-opus-5.6", reasoning_effort: "max" }, icons);
+        assert.deepEqual([formatted.shown, formatted.more], [[8, 15], [0, 0]], "that's how many there really are");
+        assert.ok(formatted.cards[1] <= 2, "more formatting than one card can show continues in the next");
 
         const crowded = await cards([5, 200]);
         assert.deepEqual([crowded.shown[0], crowded.more[0]], [5, 0], "a long list doesn't push out a short one");
@@ -714,7 +757,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const asked: string[][] = [];
         const card = async (contextProvider: StatusDashboardOptions["contextProvider"]) => {
           const dashboard = new StatusDashboard({ ...options, contextProvider });
-          const { embeds } = await dashboard.buildEmbed();
+          const embeds = await allCards(dashboard);
           dashboard.stop();
           return peopleOf(embeds)[0].description!.split("\n");
         };
@@ -743,7 +786,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             return mockFetch(url, init);
           },
         });
-        const embed = cardOf((await dashboard.buildEmbed()).embeds, "✦ MagicMaid Status");
+        const embed = cardOf(await allCards(dashboard), "✦ MagicMaid Status");
         assert.match(embed.description!, /🔴 Degraded/);
         assert.match(embed.fields![0].value, /🔴 \*\*ACP Daemon/);
         assert.match(embed.fields![1].value, /⚪ \*\*Local ASR:\*\* unknown/);
@@ -753,7 +796,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
 
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
-        const { embeds } = await dashboard.buildEmbed();
+        const embeds = await allCards(dashboard);
         assert.equal(cardOf(embeds, "Available Models").description, "# Available Models\n\u200b\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });
@@ -762,241 +805,105 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     }
   });
 
-  it("never creates duplicate status boxes on transient edit failures and only reposts on 404 Unknown Message", async () => {
-    let seq = 1;
-    let editError: Error | null = null;
-    const channelMessages: Array<{
-      id: string;
-      channel_id: string;
-      author: { id: string; username: string; global_name: string | null; bot: boolean };
-      content: string;
-      timestamp: string;
-      edited_timestamp: string | null;
-      reply_to_message_id: null;
-      attachments: never[];
-      embed_count: number;
-      reactions: never[];
-    }> = [];
-    const sentIds: string[] = [];
-    const editedIds: string[] = [];
-    const deletedIds: string[] = [];
-
-    const client: StatusDashboardDiscordClient = {
-      getChannel: async () => ({
-        id: STATUS_CH,
-        guild_id: GUILD_ID,
-        name: "status",
-        type: 0,
-        permission_overwrites: [],
-      }),
-      updateChannel: async () => ({ id: STATUS_CH, guild_id: GUILD_ID, name: "status", type: 0 }),
-      getMessages: async () => ({
-        channel_id: STATUS_CH,
-        count: channelMessages.length,
-        messages: [...channelMessages].reverse(),
-      }),
-      sendMessage: async (_ch, content, opts) => {
-        const id = `99000000000000000${seq++}`;
-        sentIds.push(id);
-        const msg = {
-          id,
-          channel_id: STATUS_CH,
-          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
-          content,
-          timestamp: new Date().toISOString(),
-          edited_timestamp: null,
-          reply_to_message_id: null,
-          attachments: [] as never[],
-          embed_count: opts?.embeds?.length ?? 0,
-          reactions: [] as never[],
-        };
-        channelMessages.push(msg);
-        return msg;
-      },
-      editMessage: async (_ch, messageId) => {
-        if (editError) throw editError;
-        editedIds.push(messageId);
-        return {
-          id: messageId,
-          channel_id: STATUS_CH,
-          author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
-          content: "",
-          timestamp: new Date().toISOString(),
-          edited_timestamp: new Date().toISOString(),
-          reply_to_message_id: null,
-          attachments: [],
-          embed_count: 1,
-          reactions: [],
-        };
-      },
-      deleteMessage: async (_ch, messageId) => {
-        deletedIds.push(messageId);
-        const idx = channelMessages.findIndex((m) => m.id === messageId);
-        if (idx >= 0) channelMessages.splice(idx, 1);
-        return { deleted: true as const, channel_id: STATUS_CH, message_id: messageId };
-      },
+  it("keeps its messages in order, without duplicates, whatever happens to them", async () => {
+    let seq = 100;
+    let failure: { on: "get" | "send" | "edit" | "delete"; error: Error; after?: number; isApplied?: boolean } | null = null;
+    let calls: string[] = [];
+    const channel: MessageSummary[] = [];
+    const shown = () => channel.map(({ content, id }) => content || texts.get(id));
+    const texts = new Map<string, string>();
+    /** Runs a request, which can fail before or after Discord applied it. */
+    const request = <T>(kind: NonNullable<typeof failure>["on"], apply: () => T): T => {
+      calls.push(kind);
+      const failing = failure?.on === kind && (failure.after ?? 0) <= 0 ? failure : null;
+      if (failure?.on === kind && failure.after) failure.after -= 1;
+      const result = failing && !failing.isApplied ? null : apply();
+      if (failing) throw failing.error;
+      return result!;
+    };
+    const post = (text: string, author = BOT_ID, embed_count = 1): MessageSummary => {
+      const message = { id: String(++seq), author: { id: author }, content: embed_count ? "" : text, embed_count } as MessageSummary;
+      channel.push(message);
+      texts.set(message.id, text);
+      return message;
+    };
+    const unknown = () => new DiscordApiError("Unknown Message", { status: 404, code: 10008 });
+    const indexOf = (id: string) => {
+      const index = channel.findIndex((m) => m.id === id);
+      if (index < 0) throw unknown();
+      return index;
+    };
+    const uploads: string[] = [];
+    const client = {
+      getMessages: async () => request("get", () => ({ messages: [...channel].reverse() })),
+      sendMessage: async (_ch: string, _text: string, { embeds, files }: { embeds: DiscordEmbed[]; files?: unknown[] }) =>
+        request("send", () => (files && uploads.push("send"), post(embeds[0].description!))),
+      editMessage: async (_ch: string, id: string, _text: string, { embeds, files }: { embeds: DiscordEmbed[]; files?: unknown[] }) =>
+        request("edit", () => (files && uploads.push("edit"), texts.set(channel[indexOf(id)].id, embeds[0].description!), channel[indexOf(id)])),
+      deleteMessage: async (_ch: string, id: string) => request("delete", () => channel.splice(indexOf(id), 1)),
+    };
+    const banner = post("banner", BOT_ID, 0);
+    const create = () => new CardMessages({
+      channelId: STATUS_CH,
+      client: client as never,
+      isCardMessage: ({ author, embed_count }) => author.id === BOT_ID && embed_count > 0,
+      isInPlace: (id) => compareIds(banner.id, id) < 0,
+      isStopped: () => false,
+      log: () => {},
+    });
+    const messages = (...contents: string[]): CardMessage[] => contents.map((description, i) => ({
+      embeds: [{ description }], fingerprint: description, ...(i === 2 ? { image: { key: "chart", filename: "c.png", data: Buffer.from("png") } } : {}),
+    }));
+    const offline = new DiscordApiError("timed out", { status: 0 });
+    let cards = create();
+    const publish = async (contents: string[], force = false) => {
+      calls = [];
+      await cards.publish(messages(...contents), force);
+      return shown();
     };
 
-    const dash = new StatusDashboard({
-      channelId: STATUS_CH,
-      refreshIntervalMs: 60_000,
-      client,
-      usageProvider: async () => ({ local: null, quota: null }),
-      modelsProvider: async () => null,
-      providers: {
-        getHttpUptimeSeconds: () => 10,
-        getActiveMcpSessions: () => 0,
-        getGatewayStatus: () => ({
-          state: "connected",
-          connected: true,
-          bot_user: { id: BOT_ID, username: "Teto", global_name: null },
-          uptime_seconds: 10,
-          buffered_events: 0,
-          buffered_mentions: 0,
-          last_event_at: null,
-          reconnect_count: 0,
-          last_error: null,
-        }),
-        getBridgeStatus: () => ({
-          enabled: true,
-          acp_daemon: { url: "http://127.0.0.1:9" },
-          acp_connected: true,
-          acp_pid: 1,
-          session_id: "sess-1",
-          model: "gemini-4-neon",
-          reasoning_effort: null,
-          context_tier: null,
-          allow_all: true,
-          busy: false,
-          queue_length: 0,
-          processed_count: 0,
-          last_run_at: null,
-          last_error: null,
-          mentions_only: true,
-          allowed_user_count: 0,
-          users: [],
-        }),
-        getThreadSessions: () => [],
-        getSessionsByUser: () => ({}),
-        getThreadRuntimeStatus: () => null,
-        getVoiceStatus: () => ({
-          enabled: false,
-          connected_guilds: 0,
-          asr_model: "",
-          tts_model: "",
-          tts_voice: "",
-          debug_dir: "",
-          recent_recordings: 0,
-          sessions: [],
-        }),
-      },
-    });
+    post("the single message from before");
+    assert.deepEqual(await publish(["a", "b", "c"]), ["banner", "a", "b", "c"]);
+    const ids = channel.map(({ id }) => id);
 
-    await dash.start();
-    assert.equal(sentIds.length, 1);
-    const firstId = sentIds[0];
+    assert.deepEqual(await publish(["a", "B", "c"]), ["banner", "a", "B", "c"]);
+    assert.deepEqual(calls, ["edit", "edit"], "only what changed, and the first one with the time");
+    await publish(["a", "B", "c"]);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(uploads, ["send"], "the picture stays");
 
-    // 1. Transient timeout (status 0) must keep statusMessageId and NOT repost
-    editError = new DiscordApiError("Discord API request timed out after 15000ms", { status: 0 });
-    await dash.refresh(true);
-    assert.equal(sentIds.length, 1);
-    assert.equal(dash.currentStatusMessageId, firstId);
+    for (const isApplied of [false, true]) {
+      failure = { on: "edit", error: offline, isApplied };
+      await publish(["a2", "b2", "c2"]);
+      failure = null;
+      assert.deepEqual(await publish(["a2", "b2", "c2"]), ["banner", "a2", "b2", "c2"]);
+    }
+    assert.deepEqual(channel.map(({ id }) => id), ids, "a failed edit never posts anything");
 
-    // 2. Transient 502 error also keeps statusMessageId and does NOT repost
-    editError = new DiscordApiError("Bad Gateway", { status: 502 });
-    await dash.refresh(true);
-    assert.equal(sentIds.length, 1);
-    assert.equal(dash.currentStatusMessageId, firstId);
+    cards = create();
+    assert.deepEqual(await publish(["a3", "b3", "c3"]), ["banner", "a3", "b3", "c3"]);
+    assert.deepEqual(channel.map(({ id }) => id), ids, "a restart finds them again");
 
-    // 3. Once network recovers, edits the exact same message in place
-    editError = null;
-    await dash.refresh(true);
-    assert.equal(sentIds.length, 1);
-    assert.deepEqual(editedIds, [firstId]);
+    channel.splice(2, 1);
+    failure = { on: "delete", error: offline };
+    await publish(["a", "b", "c"], true);
+    assert.ok(!calls.includes("send"), "nothing is posted while old ones are left");
+    failure = null;
+    assert.deepEqual(await publish(["a", "b", "c"]), ["banner", "a", "b", "c"]);
 
-    // 4. Actual 404 / 10008 Unknown Message (e.g. message deleted) clears ID and cleanly reposts once
-    channelMessages.length = 0;
-    editError = new DiscordApiError("Unknown Message", { status: 404, code: 10008 });
-    await dash.refresh(true);
-    assert.equal(sentIds.length, 2);
-    assert.equal(dash.currentStatusMessageId, sentIds[1]);
-
-    // 5. If two duplicate embeds somehow exist when starting fresh, reconcile adopts newest and deletes the older one
-    channelMessages.push({
-      id: "990000000000000099",
-      channel_id: STATUS_CH,
-      author: { id: BOT_ID, username: "Teto", global_name: "Teto", bot: true },
-      content: "",
-      timestamp: new Date().toISOString(),
-      edited_timestamp: null,
-      reply_to_message_id: null,
-      attachments: [],
-      embed_count: 1,
-      reactions: [],
-    });
-    editError = null;
-    const dash2 = new StatusDashboard({
-      channelId: STATUS_CH,
-      refreshIntervalMs: 60_000,
-      client,
-      usageProvider: async () => ({ local: null, quota: null }),
-      modelsProvider: async () => null,
-      providers: {
-        getHttpUptimeSeconds: () => 20,
-        getActiveMcpSessions: () => 0,
-        getGatewayStatus: () => ({
-          state: "connected",
-          connected: true,
-          bot_user: { id: BOT_ID, username: "Teto", global_name: null },
-          uptime_seconds: 20,
-          buffered_events: 0,
-          buffered_mentions: 0,
-          last_event_at: null,
-          reconnect_count: 0,
-          last_error: null,
-        }),
-        getBridgeStatus: () => ({
-          enabled: true,
-          acp_daemon: { url: "http://127.0.0.1:9" },
-          acp_connected: true,
-          acp_pid: 1,
-          session_id: "sess-1",
-          model: "gemini-4-neon",
-          reasoning_effort: null,
-          context_tier: null,
-          allow_all: true,
-          busy: false,
-          queue_length: 0,
-          processed_count: 0,
-          last_run_at: null,
-          last_error: null,
-          mentions_only: true,
-          allowed_user_count: 0,
-          users: [],
-        }),
-        getThreadSessions: () => [],
-        getSessionsByUser: () => ({}),
-        getThreadRuntimeStatus: () => null,
-        getVoiceStatus: () => ({
-          enabled: false,
-          connected_guilds: 0,
-          asr_model: "",
-          tts_model: "",
-          tts_voice: "",
-          debug_dir: "",
-          recent_recordings: 0,
-          sessions: [],
-        }),
-      },
-    });
-    await dash2.refresh(true);
-    assert.equal(sentIds.length, 2, "Should adopt existing embed instead of posting a 3rd");
-    assert.equal(dash2.currentStatusMessageId, "990000000000000099");
-    assert.ok(deletedIds.includes(sentIds[1]), "Should delete older duplicate status embed");
-    assert.equal(channelMessages.length, 1);
-
-    dash.stop();
-    dash2.stop();
+    for (const isApplied of [false, true]) {
+      channel.splice(1);
+      cards = create();
+      failure = { on: "send", error: offline, after: 1, isApplied };
+      await publish(["a", "b", "c"]);
+      failure = { on: "get", error: offline };
+      await publish(["a", "b", "c"]);
+      assert.ok(!calls.includes("send"), "it never posts without checking first");
+      failure = null;
+      assert.deepEqual(await publish(["a", "b", "c"]), ["banner", "a", "b", "c"]);
+      assert.equal(calls.includes("delete"), isApplied, "it continues where it stopped, if that's certain");
+    }
+    assert.ok(cards.owns(channel[3].id) && !cards.owns(banner.id));
   });
 
   it("recovers from a cancelled SQLite read without returning the previous request's usage", async (t) => {

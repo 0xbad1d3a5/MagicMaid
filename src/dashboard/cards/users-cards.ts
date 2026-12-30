@@ -6,11 +6,9 @@ import type { SandboxUsage } from "../../sandbox/docker-sandbox.js";
 import { formatCompactNumber, renderUsageBar, type LocalCopilotUsage } from "../copilot-usage.js";
 import type { Reading } from "../refresh-window.js";
 import { describeContext, type SessionContext } from "../session-context.js";
-import { COLORS, lengthOf, MAX_DESCRIPTION_LENGTH, toEmbed } from "./card.js";
+import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbed } from "./card.js";
 
-/** A message can have 10 cards, and 4 are taken. */
-const MAX_PEOPLE_CARDS = 6;
-/** Discord silently stops drawing a card somewhere above 330, so people get their own. */
+/** Discord silently stops drawing a card somewhere above 330, so people get their own, and long lists more than one. */
 const MAX_PIECES = 300;
 
 type User = CopilotBridgeStatus["users"][number];
@@ -32,8 +30,6 @@ export interface UsersCardsInput {
   contexts: ReadonlyMap<string, SessionContext> | null;
   usageByUser: NonNullable<LocalCopilotUsage["byUserMonth"]>;
   emojis: ReadonlyMap<string, string>;
-  /** How many characters all of these cards may have together. */
-  room: number;
 }
 
 interface Person {
@@ -48,33 +44,44 @@ function countPieces(text: string): number {
   return pieces.length + pieces.filter((piece) => piece.startsWith("**")).length;
 }
 
-function describePeople(people: readonly Person[]): string {
-  return people
-    .map(({ heading, threads, shown }) => {
-      const hidden = threads.length - shown;
-      return [heading, ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])].join("\n");
-    })
-    .join("\n\n");
+function describePerson({ heading, threads, shown }: Person): string[] {
+  const hidden = threads.length - shown;
+  return [...heading.split("\n"), ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])];
 }
 
-/** Shows as many threads as Discord allows, one more for each person in turn, so nobody's list takes all the room. */
-function fillCards(cards: readonly Person[][], room: number): string[] {
-  const fits = () => {
-    const texts = cards.map(describePeople);
-    return texts.every((text) => text.length <= MAX_DESCRIPTION_LENGTH && countPieces(text) <= MAX_PIECES)
-      && texts.reduce((sum, text) => sum + text.length, 0) <= room;
-  };
-  let growing = cards.flat();
+/** Starts another card whenever one is full. */
+function splitIntoCards(lines: readonly string[]): string[] {
+  const cards: string[] = [];
+  for (const line of lines) {
+    const longer = cards.length > 0 ? `${cards.at(-1)}\n${line}` : null;
+    if (longer !== null && longer.length <= MAX_DESCRIPTION_LENGTH && countPieces(longer) <= MAX_PIECES) cards[cards.length - 1] = longer;
+    else cards.push(line);
+  }
+  return cards;
+}
+
+/** Shows as many threads as fit in one message, one more for each person in turn, so nobody's list takes all the room. */
+function fillCards(people: readonly Person[], maxCards: number, maxLength: number): string[] {
+  // With more people than cards, the last ones share theirs.
+  const own = people.slice(0, maxCards - 1);
+  const shared = people.slice(maxCards - 1);
+  const build = () => [
+    ...own.flatMap((person) => splitIntoCards(describePerson(person))),
+    ...splitIntoCards(shared.flatMap((person, i) => [...(i > 0 ? [""] : []), ...describePerson(person)])),
+  ];
+  const fits = (cards: readonly string[]) =>
+    cards.length <= maxCards && cards.reduce((sum, card) => sum + card.length, 0) <= maxLength;
+  let growing = [...people];
   while (growing.length > 0) {
     growing = growing.filter((person) => {
       if (person.shown === person.threads.length) return false;
       person.shown += 1;
-      if (fits()) return true;
+      if (fits(build())) return true;
       person.shown -= 1;
       return false;
     });
   }
-  return cards.map(describePeople);
+  return build();
 }
 
 function formatBytes(bytes: number): string {
@@ -133,7 +140,7 @@ export function formatAge(iso: string, nowMs = Date.now()): string {
   return minutes < 1_440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1_440)}d`;
 }
 
-/** The "Users & Threads" title, then a card for each person. */
+/** One message: the "Users & Threads" title, then a card for each person. */
 export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   const { users, threads, contexts, emojis, usageByUser, runtimeOf, scheduleCount } = input;
 
@@ -198,9 +205,9 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
         ? COLORS.active
         : COLORS.ok;
 
-  const title = { title: "Users & Threads", color };
-  const last = MAX_PEOPLE_CARDS - 1;
-  const cards = [...people.slice(0, last).map((person) => [person]), people.slice(last)].filter((card) => card.length > 0);
-  const texts = cards.length > 0 ? fillCards(cards, input.room - lengthOf([toEmbed(title)])) : ["No users configured."];
-  return [title, ...texts.map((description) => ({ description, color }))];
+  const title = toEmbed({ title: "Users & Threads", color });
+  const cards = people.length > 0
+    ? fillCards(people, MAX_CARDS - 1, MAX_CARDS_LENGTH - title.description!.length)
+    : ["No users configured."];
+  return [title, ...cards.map((description) => ({ description, color }))];
 }
