@@ -22,6 +22,7 @@ import {
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
 import { createTestBridge, removeTestDir } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const BOT_ID = "999999999999999999";
 const ALLOWED_USER = "111111111111111111";
@@ -784,7 +785,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         // 5. Crash recovery: kill the warm ACP process -> next prompt respawns and calls session/load
         process.kill(firstPid);
-        await new Promise((r) => setTimeout(r, 150));
+        await within(150, () => assert.throws(() => process.kill(firstPid, 0)));
 
         bridge.handleEvent(makeEvent("710000000000000006", `<@${BOT_ID}> after crash`), BOT_ID);
         await bridge.waitForIdle();
@@ -1144,10 +1145,12 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           },
           BOT_ID,
         );
-        await new Promise((r) => setTimeout(r, 80));
-        assert.equal(sent.length, 1);
-        const firstProgressId = sent[0].id;
-        assert.match(sent[0].content, /^⏳ .*Working…/);
+        const { firstProgressId } = await within(80, () => {
+          assert.equal(sent.length, 1);
+          const firstProgressId = sent[0].id;
+          assert.match(sent[0].content, /^⏳ .*Working…/);
+          return { firstProgressId };
+        });
 
         bridge.handleEvent(makeEvent("600000000000000103", `<@${BOT_ID}> !queue queued follow-up`), BOT_ID);
 
@@ -1415,11 +1418,12 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.match(blocked[0]?.content ?? "", /\*\*Available Models \(2\)\*\*/);
         assert.equal(turnCount(), turnsBefore);
         bridge.handleEvent(makeEvent("600000000000000605", `<@${BOT_ID}> !nuke`), BOT_ID);
-        await new Promise((r) => setTimeout(r, 180));
-        assert.equal(nukeCalls, 0);
-        const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000605");
-        assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
-        assert.equal(bridge.getStatus().acp_pid, pidAfterRefresh);
+        await within(180, () => {
+          assert.equal(nukeCalls, 0);
+          const nukeReply = sent.find((m) => m.replyToMessageId === "600000000000000605");
+          assert.match(nukeReply?.content ?? "", /`!nuke` was \*\*not\*\* run/i);
+          assert.equal(bridge.getStatus().acp_pid, pidAfterRefresh);
+        });
 
         // A thread with its own working model is unaffected by main's model.
         const threadId = "910000000000000078";
@@ -2235,7 +2239,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
           makeEv("750000000000000005", `<@${BOT_ID}> DELAY_180MS main unaffected`),
           BOT_ID,
         );
-        await new Promise((r) => setTimeout(r, 40));
+        await within(40, () => assert.equal(bridge.getThreadRuntimeStatus(THREAD_A)?.busy, true));
         bridge.handleEvent(makeEv("750000000000000006", `<@${BOT_ID}> !stop`, THREAD_A), BOT_ID);
         await bridge.waitForIdle();
 
@@ -2259,11 +2263,12 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         );
 
         // 6. Idle reaping stops inactive thread ACPs while main stays warm; next message in Thread A lazily respawns & reloads threadASidReset
-        await new Promise((r) => setTimeout(r, 320));
-        assert.equal(bridge.getThreadRuntimeStatus(THREAD_A), null);
-        assert.equal(bridge.getThreadRuntimeStatus(THREAD_B), null);
-        assert.equal(bridge.getStatus().acp_connected, true);
-        assert.equal(bridge.getStatus().acp_pid, pidMain);
+        await within(320, () => {
+          assert.equal(bridge.getThreadRuntimeStatus(THREAD_A), null);
+          assert.equal(bridge.getThreadRuntimeStatus(THREAD_B), null);
+          assert.equal(bridge.getStatus().acp_connected, true);
+          assert.equal(bridge.getStatus().acp_pid, pidMain);
+        });
 
         bridge.handleEvent(
           makeEv("750000000000000008", `<@${BOT_ID}> wake thread alpha after idle reap`, THREAD_A),

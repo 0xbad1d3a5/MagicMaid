@@ -19,6 +19,7 @@ import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { readPrompt } from "../dist/replies/discord-text.js";
 import { formatBridgePrompt } from "../dist/replies/format.js";
 import { createTestBridge, until, type FakeAnswer, type FakePrompt, offering } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const readRequest = (prompt: string) => readPrompt(prompt)?.request;
 const BOT_ID = "999999999999999999";
@@ -402,18 +403,19 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000022", content: `<@${BOT_ID}> !help` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      const helpMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000022");
-      assert.ok(helpMsg, "Expected !help reply");
-      assert.ok(helpMsg.content.length <= 2000, "!help must fit in a single Discord message");
-      assert.match(helpMsg.content, /!model/);
-      assert.match(helpMsg.content, /!nuke/);
-      assert.match(helpMsg.content, /!pin/);
-      assert.match(helpMsg.content, /!mute/);
-      assert.match(helpMsg.content, /!unmute/);
-      assert.match(helpMsg.content, /!say/);
-      assert.doesNotMatch(helpMsg.content, /!status/);
-      assert.equal(cliRuns, 0);
+      await within(20, () => {
+        const helpMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000022");
+        assert.ok(helpMsg, "Expected !help reply");
+        assert.ok(helpMsg.content.length <= 2000, "!help must fit in a single Discord message");
+        assert.match(helpMsg.content, /!model/);
+        assert.match(helpMsg.content, /!nuke/);
+        assert.match(helpMsg.content, /!pin/);
+        assert.match(helpMsg.content, /!mute/);
+        assert.match(helpMsg.content, /!unmute/);
+        assert.match(helpMsg.content, /!say/);
+        assert.doesNotMatch(helpMsg.content, /!status/);
+        assert.equal(cliRuns, 0);
+      });
 
       bridge.stop();
     } finally {
@@ -454,9 +456,10 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000051", content: `<@${BOT_ID}> !model` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(calls.sent[0].content.includes("gpt-5"));
-      assert.ok(calls.sent[0].content.includes("medium"));
+      await within(20, () => {
+        assert.ok(calls.sent[0].content.includes("gpt-5"));
+        assert.ok(calls.sent[0].content.includes("medium"));
+      });
 
       // Invalid reasoning_effort is rejected without modifying settings
       bridge1.handleEvent(
@@ -466,9 +469,10 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.match(calls.sent[1].content, /Invalid `reasoning_effort`/i);
-      assert.equal(bridge1.getStatus().model, "gpt-5");
+      await within(20, () => {
+        assert.match(calls.sent[1].content, /Invalid `reasoning_effort`/i);
+        assert.equal(bridge1.getStatus().model, "gpt-5");
+      });
 
       // Valid !model <model> <reasoning_effort> <context_tier> updates & persists
       bridge1.handleEvent(
@@ -478,11 +482,12 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(bridge1.getStatus().model, "claude-opus-5.5");
-      assert.equal(bridge1.getStatus().reasoning_effort, "xhigh");
-      assert.equal(bridge1.getStatus().context_tier, "long_context");
-      assert.equal(existsSync(config.settingsFilePath), true);
+      await within(20, () => {
+        assert.equal(bridge1.getStatus().model, "claude-opus-5.5");
+        assert.equal(bridge1.getStatus().reasoning_effort, "xhigh");
+        assert.equal(bridge1.getStatus().context_tier, "long_context");
+        assert.equal(existsSync(config.settingsFilePath), true);
+      });
 
       // Subsequent CLI run uses updated flags
       bridge1.handleEvent(
@@ -514,11 +519,12 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000055", content: `<@${BOT_ID}> !model reset` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(existsSync(config.settingsFilePath), false);
-      assert.equal(bridge2.getStatus().model, "gpt-5");
-      assert.equal(bridge2.getStatus().reasoning_effort, "medium");
-      assert.equal(bridge2.getStatus().context_tier, "default");
+      await within(20, () => {
+        assert.equal(existsSync(config.settingsFilePath), false);
+        assert.equal(bridge2.getStatus().model, "gpt-5");
+        assert.equal(bridge2.getStatus().reasoning_effort, "medium");
+        assert.equal(bridge2.getStatus().context_tier, "default");
+      });
 
       bridge2.stop();
     } finally {
@@ -553,9 +559,10 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
         [BOT_ROLE_ID],
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(calls.sent.length, 1);
-      assert.ok(calls.sent[0].content.includes("MagicMaid Commands"));
+      await within(20, () => {
+        assert.equal(calls.sent.length, 1);
+        assert.ok(calls.sent[0].content.includes("MagicMaid Commands"));
+      });
 
       // Normal prompt via managed role mention (stripped cleanly)
       bridge.handleEvent(
@@ -710,7 +717,7 @@ describe("CopilotBridge behavior", () => {
         }),
         client: client3,
         copilot: async () => {
-          await new Promise((r) => setTimeout(r, 95));
+          await until(() => calls3.edited.length > 0, "the intro to end");
           return "Custom emoji answer";
         },
       });
@@ -1041,18 +1048,19 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 30));
-      const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
-      assert.match(modelUpdatedMsg?.content ?? "", /Updated \*\*main chat\*\*/i);
-      assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
-      const userModelMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
-      assert.ok(userModelMsg?.content.includes("gpt-5"));
-      assert.equal(userModelMsg?.content.includes(legacySessionId), false);
-      // Admin's model remains unaffected
-      const stAfterUserModel = bridge1.getStatus();
-      assert.equal(stAfterUserModel.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
-      assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.model, "gpt-5");
-      assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.reasoning_effort, "low");
+      await within(30, () => {
+        const modelUpdatedMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000072");
+        assert.match(modelUpdatedMsg?.content ?? "", /Updated \*\*main chat\*\*/i);
+        assert.match(modelUpdatedMsg?.content ?? "", /gpt-5/);
+        const userModelMsg = calls.sent.find((m) => m.replyToMessageId === "600000000000000073");
+        assert.ok(userModelMsg?.content.includes("gpt-5"));
+        assert.equal(userModelMsg?.content.includes(legacySessionId), false);
+        // Admin's model remains unaffected
+        const stAfterUserModel = bridge1.getStatus();
+        assert.equal(stAfterUserModel.users.find((u) => u.user_id === ALLOWED_USER)?.model, null);
+        assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.model, "gpt-5");
+        assert.equal(stAfterUserModel.users.find((u) => u.user_id === OTHER_USER)?.reasoning_effort, "low");
+      });
 
       // !reset by restricted user rotates ONLY their session, not admin's
       bridge1.handleEvent(
@@ -1142,10 +1150,13 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000080", content: `<@${BOT_ID}> LONG_TASK` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
-      assert.equal(calls.sent.length, 1);
-      const p1Id = calls.sent[0].id;
-      assert.match(calls.sent[0].content, /^⏳ .*Working…/);
+      const { p1Id } = await within(25, () => {
+        assert.equal(calls.sent.length, 1);
+        const p1Id = calls.sent[0].id;
+        assert.match(calls.sent[0].content, /^⏳ .*Working…/);
+        assert.deepEqual(started, ["long"]);
+        return { p1Id };
+      });
 
       bridge.handleEvent(
         makeEvent({ id: "600000000000000081", content: `<@${BOT_ID}> STEER_TASK` }),
@@ -1173,7 +1184,7 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000083", content: `<@${BOT_ID}> STOP_TARGET` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await within(25, () => assert.equal(calls.sent.length, 1));
       const stopTargetProgressId = calls.sent[0].id;
 
       bridge.handleEvent(
@@ -1490,14 +1501,15 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000302", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      const replies302 = calls.sent.filter((m) => m.replyToMessageId === "600000000000000302");
-      assert.equal(replies302.length, 2);
-      assert.match(replies302[0].content, /Goshujin-sama/i);
-      assert.equal(calls.deleted.some((d) => d.messageId === replies302[0].id), true);
-      const errMsg = replies302[1];
-      assert.match(errMsg.content, /Manage Channels/i);
-      assert.match(errMsg.content, /Manage Roles/i);
+      await within(20, () => {
+        const replies302 = calls.sent.filter((m) => m.replyToMessageId === "600000000000000302");
+        assert.equal(replies302.length, 2);
+        assert.match(replies302[0].content, /Goshujin-sama/i);
+        assert.equal(calls.deleted.some((d) => d.messageId === replies302[0].id), true);
+        const errMsg = replies302[1];
+        assert.match(errMsg.content, /Manage Channels/i);
+        assert.match(errMsg.content, /Manage Roles/i);
+      });
 
       // 2. !nuke posts silent auto-deleting notice in NEW_CHANNEL, and updates channelIds allowlist
       failForbidden = false;
@@ -1508,31 +1520,32 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 60));
-      const newChanMessages = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      assert.equal(newChanMessages.length, 4);
-      // First three messages are sequential permanent silent banner PNG + video + caption text
-      assert.equal(newChanMessages[0].content, "");
-      assert.equal(newChanMessages[0].silent, true);
-      assert.deepEqual(newChanMessages[0].files, [
-        { filename: "magic-maid-banner.png", size: 4, contentType: "image/png" },
-      ]);
-      assert.equal(newChanMessages[1].content, "");
-      assert.equal(newChanMessages[1].silent, true);
-      assert.deepEqual(newChanMessages[1].files, [
-        { filename: "magic-maid.mp4", size: 4, contentType: "video/mp4" },
-      ]);
-      assert.equal(newChanMessages[2].content, "今日は魔法にかかったメイド");
-      assert.equal(newChanMessages[2].silent, true);
-      assert.equal(newChanMessages[2].files, undefined);
-      assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[0].id), false);
-      assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[1].id), false);
-      assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[2].id), false);
-      // Fourth message is the auto-deleting nuke notice
-      const nukeNotice = newChanMessages[3];
-      assert.match(nukeNotice.content, /Channel nuked/);
-      assert.equal(nukeNotice.silent, true);
-      assert.equal(calls.deleted.some((d) => d.messageId === nukeNotice.id), true);
+      await within(60, () => {
+        const newChanMessages = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
+        assert.equal(newChanMessages.length, 4);
+        // First three messages are sequential permanent silent banner PNG + video + caption text
+        assert.equal(newChanMessages[0].content, "");
+        assert.equal(newChanMessages[0].silent, true);
+        assert.deepEqual(newChanMessages[0].files, [
+          { filename: "magic-maid-banner.png", size: 4, contentType: "image/png" },
+        ]);
+        assert.equal(newChanMessages[1].content, "");
+        assert.equal(newChanMessages[1].silent, true);
+        assert.deepEqual(newChanMessages[1].files, [
+          { filename: "magic-maid.mp4", size: 4, contentType: "video/mp4" },
+        ]);
+        assert.equal(newChanMessages[2].content, "今日は魔法にかかったメイド");
+        assert.equal(newChanMessages[2].silent, true);
+        assert.equal(newChanMessages[2].files, undefined);
+        assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[0].id), false);
+        assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[1].id), false);
+        assert.equal(calls.deleted.some((d) => d.messageId === newChanMessages[2].id), false);
+        // Fourth message is the auto-deleting nuke notice
+        const nukeNotice = newChanMessages[3];
+        assert.match(nukeNotice.content, /Channel nuked/);
+        assert.equal(nukeNotice.silent, true);
+        assert.equal(calls.deleted.some((d) => d.messageId === nukeNotice.id), true);
+      });
 
       // 3. Subsequent prompt in NEW_CHANNEL is accepted by updated channelIds allowlist
       bridge.handleEvent(
@@ -1565,7 +1578,7 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000305", content: `<@${BOT_ID}> long admin work` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await within(20, () => assert.ok(releaseAdminTurn));
       blockingBridge.handleEvent(
         makeEvent({
           id: "600000000000000306",
@@ -1574,10 +1587,11 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(nukeCount, prevNukeCount);
-      const blockedNotice = calls.sent.find((m) => m.replyToMessageId === "600000000000000306");
-      assert.match(blockedNotice?.content ?? "", /Another user's turn is currently running/i);
+      await within(20, () => {
+        assert.equal(nukeCount, prevNukeCount);
+        const blockedNotice = calls.sent.find((m) => m.replyToMessageId === "600000000000000306");
+        assert.match(blockedNotice?.content ?? "", /Another user's turn is currently running/i);
+      });
       releaseAdminTurn();
       await blockingBridge.waitForIdle();
       blockingBridge.stop();
@@ -1759,30 +1773,30 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000401", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 80));
+      await within(80, () => {
+        assert.equal(reportRequests.length, 1);
+        const { spec, model, prompt: promptArg } = reportRequests[0];
+        assert.equal(model, "claude-haiku-4.5");
+        assert.deepEqual([spec.restricted, spec.disableBuiltinMcps, spec.noCustomInstructions, spec.availableTools], [true, true, true, []]);
+        assert.match(promptArg, /Kasane Teto/);
+        assert.match(promptArg, /Can you fix the starfield alignment\?/);
+        assert.match(promptArg, /Fixed the starfield alignment!/);
+        assert.doesNotMatch(promptArg, /Old summary from last nuke/);
+        assert.doesNotMatch(promptArg, /今日は魔法にかかったメイド/);
+        assert.doesNotMatch(promptArg, /!nuke/);
 
-      assert.equal(reportRequests.length, 1);
-      const { spec, model, prompt: promptArg } = reportRequests[0];
-      assert.equal(model, "claude-haiku-4.5");
-      assert.deepEqual([spec.restricted, spec.disableBuiltinMcps, spec.noCustomInstructions, spec.availableTools], [true, true, true, []]);
-      assert.match(promptArg, /Kasane Teto/);
-      assert.match(promptArg, /Can you fix the starfield alignment\?/);
-      assert.match(promptArg, /Fixed the starfield alignment!/);
-      assert.doesNotMatch(promptArg, /Old summary from last nuke/);
-      assert.doesNotMatch(promptArg, /今日は魔法にかかったメイド/);
-      assert.doesNotMatch(promptArg, /!nuke/);
-
-      const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      // Order: [0] video, [1] lyrics, [2] maid report placeholder (staged before cutover, edited live after), [3] auto-deleting notice
-      assert.equal(newMsgs.length, 4);
-      assert.equal(newMsgs[1].content, "今日は魔法にかかったメイド");
-      assert.match(newMsgs[2].content, /Preparing my report/);
-      const editedReport = calls.edited.find((e) => e.messageId === newMsgs[2].id);
-      assert.ok(editedReport);
-      assert.match(editedReport.content, /-# ✦ Maid's Report/);
-      assert.match(editedReport.content, /Goshujin-sama/);
-      assert.equal(timeline[0], `create:${NEW_CHANNEL}:hidden=${BOT_ID}`);
-      assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
+        const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
+        // Order: [0] video, [1] lyrics, [2] maid report placeholder (staged before cutover, edited live after), [3] auto-deleting notice
+        assert.equal(newMsgs.length, 4);
+        assert.equal(newMsgs[1].content, "今日は魔法にかかったメイド");
+        assert.match(newMsgs[2].content, /Preparing my report/);
+        const editedReport = calls.edited.find((e) => e.messageId === newMsgs[2].id);
+        assert.ok(editedReport);
+        assert.match(editedReport.content, /-# ✦ Maid's Report/);
+        assert.match(editedReport.content, /Goshujin-sama/);
+        assert.equal(timeline[0], `create:${NEW_CHANNEL}:hidden=${BOT_ID}`);
+        assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
+      });
 
       // 2. Empty channel since last nuke: posts quiet in-character report without invoking CLI
       transcriptMode = "empty";
@@ -1794,15 +1808,15 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 60));
-
-      assert.equal(reportRequests.length, 1);
-      const emptyChannelMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL_EMPTY);
-      assert.ok(
-        emptyChannelMsgs.some(
-          (m) => m.content.includes("Maid's Report") && m.content.includes("Goshujin-sama"),
-        ),
-      );
+      await within(60, () => {
+        assert.equal(reportRequests.length, 1);
+        const emptyChannelMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL_EMPTY);
+        assert.ok(
+          emptyChannelMsgs.some(
+            (m) => m.content.includes("Maid's Report") && m.content.includes("Goshujin-sama"),
+          ),
+        );
+      });
 
       bridge.stop();
     } finally {
@@ -1931,30 +1945,31 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 120));
+      await within(120, () => {
+        // Verify selector prompt tagged the replied-to message and downloaded the attachment BEFORE deleting the old channel
+        assert.ok(seenPrompts[0].includes("[REPLIED_TO]"));
+        assert.ok(seenPrompts[0].includes("magic-maid-teto-clean-onepass.png"));
+        assert.equal(
+          timeline[0],
+          "download:https://cdn.discordapp.com/attachments/1/2/magic-maid-teto-clean-onepass.png",
+        );
+        assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
 
-      // Verify selector prompt tagged the replied-to message and downloaded the attachment BEFORE deleting the old channel
-      assert.ok(seenPrompts[0].includes("[REPLIED_TO]"));
-      assert.ok(seenPrompts[0].includes("magic-maid-teto-clean-onepass.png"));
-      assert.equal(
-        timeline[0],
-        "download:https://cdn.discordapp.com/attachments/1/2/magic-maid-teto-clean-onepass.png",
-      );
-      assert.equal(timeline[1], `delete:${CHANNEL_ID}`);
+        // Verify carried-over attachment + notes were posted cleanly in the new channel
+        const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
+        const carriedFileMsg = newMsgs.find(
+          (m) => m.files?.some((f) => f.filename === "magic-maid-teto-clean-onepass.png"),
+        );
+        assert.ok(carriedFileMsg);
+        assert.match(carriedFileMsg.content, /Carried Over/);
+        assert.match(carriedFileMsg.content, /Clean one-pass Teto PNG/);
+        const notesMsg = newMsgs.find((m) => m.content.includes("./deployment/deploy.ps1"));
+        assert.ok(notesMsg);
 
-      // Verify carried-over attachment + notes were posted cleanly in the new channel
-      const newMsgs = calls.sent.filter((m) => m.channelId === NEW_CHANNEL);
-      const carriedFileMsg = newMsgs.find(
-        (m) => m.files?.some((f) => f.filename === "magic-maid-teto-clean-onepass.png"),
-      );
-      assert.ok(carriedFileMsg);
-      assert.match(carriedFileMsg.content, /Carried Over/);
-      assert.match(carriedFileMsg.content, /Clean one-pass Teto PNG/);
-      const notesMsg = newMsgs.find((m) => m.content.includes("./deployment/deploy.ps1"));
-      assert.ok(notesMsg);
-      assert.equal(new Set(usedSessions).size, 2, "picking what to keep, and the report");
-      const counted = bridge.getSessionsByUser()[ALLOWED_USER];
-      assert.ok(usedSessions.every((id) => counted.includes(id)));
+        assert.equal(new Set(usedSessions).size, 2, "picking what to keep, and the report");
+        const counted = bridge.getSessionsByUser()[ALLOWED_USER];
+        assert.ok(usedSessions.every((id) => counted.includes(id)));
+      });
 
       bridge.stop();
     } finally {
@@ -2171,7 +2186,7 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 30));
+      await within(30, () => assert.equal(prompts.length, 2));
       await bridge.waitForIdle();
 
       assert.equal(prompts.length, 2);
@@ -2216,14 +2231,15 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(
-        calls.sent.some(
-          (m) =>
-            m.replyToMessageId === "600000000000000813" &&
-            m.content.includes("MagicMaid Commands"),
-        ),
-      );
+      await within(20, () => {
+        assert.ok(
+          calls.sent.some(
+            (m) =>
+              m.replyToMessageId === "600000000000000813" &&
+              m.content.includes("MagicMaid Commands"),
+          ),
+        );
+      });
 
       bridge.stop();
     } finally {
@@ -2747,8 +2763,9 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
-      assert.equal(usedSessionIds.length, turnsBefore);
+      await within(25, () => {
+        assert.equal(usedSessionIds.length, turnsBefore);
+      });
       const blockedReply = calls.sent.find((m) => m.replyToMessageId === "600000000000000903");
       assert.match(
         blockedReply?.content ?? "",
@@ -2782,25 +2799,25 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000000904", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 80));
+      await within(80, () => {
+        assert.equal(createdThreads.length, 1);
+        assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
+        assert.equal(createdThreads[0].name, "active-feature");
+        assert.deepEqual(addedMembers, [{ threadId: RECREATED_THREAD, userId: ALLOWED_USER }]);
 
-      assert.equal(createdThreads.length, 1);
-      assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
-      assert.equal(createdThreads[0].name, "active-feature");
-      assert.deepEqual(addedMembers, [{ threadId: RECREATED_THREAD, userId: ALLOWED_USER }]);
+        // Old thread IDs (both active and archived) are cleared; new thread ID maps to the preserved session_id!
+        assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ACTIVE_THREAD), false);
+        assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ARCHIVED_THREAD), false);
+        const carriedEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD);
+        assert.equal(carriedEntry?.session_id, threadEntry.session_id);
+        assert.equal(carriedEntry?.owner_user_id, ALLOWED_USER);
+        assert.equal(carriedEntry?.parent_channel_id, NEW_CHANNEL);
 
-      // Old thread IDs (both active and archived) are cleared; new thread ID maps to the preserved session_id!
-      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ACTIVE_THREAD), false);
-      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === ARCHIVED_THREAD), false);
-      const carriedEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD);
-      assert.equal(carriedEntry?.session_id, threadEntry.session_id);
-      assert.equal(carriedEntry?.owner_user_id, ALLOWED_USER);
-      assert.equal(carriedEntry?.parent_channel_id, NEW_CHANNEL);
-
-      // Archived thread content was included in Maid's Report summary prompt!
-      assert.equal(summaryPrompts.length, 1);
-      assert.match(summaryPrompts[0], /finished-bugfix/);
-      assert.match(summaryPrompts[0], /Fixed the shader compile crash in pipeline/);
+        // Archived thread content was included in Maid's Report summary prompt!
+        assert.equal(summaryPrompts.length, 1);
+        assert.match(summaryPrompts[0], /finished-bugfix/);
+        assert.match(summaryPrompts[0], /Fixed the shader compile crash in pipeline/);
+      });
 
       // 6. !nuke inside a thread recreates & clears that thread just like channel !nuke:
       //    preserves Copilot session_id, posts Maid's Report in the new thread, re-adds owner, and deletes old thread!
@@ -2812,28 +2829,29 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 80));
-      assert.deepEqual(deletedChannels, [RECREATED_THREAD]);
-      assert.equal(createdThreads.length, 2);
-      assert.equal(createdThreads[1].parentId, NEW_CHANNEL);
-      assert.equal(createdThreads[1].name, "active-feature");
-      assert.deepEqual(addedMembers.at(-1), { threadId: RECREATED_THREAD_2, userId: ALLOWED_USER });
-      assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === RECREATED_THREAD), false);
-      const nukedThreadEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD_2);
-      assert.equal(nukedThreadEntry?.session_id, threadEntry.session_id);
-      assert.equal(nukedThreadEntry?.owner_user_id, ALLOWED_USER);
-      assert.equal(nukedThreadEntry?.parent_channel_id, NEW_CHANNEL);
-      // Maid's Report summarized the cleared thread into the replacement thread
-      assert.equal(summaryPrompts.length, 2);
-      assert.match(summaryPrompts[1], /Drafted the thread clear plan and verified benchmarks/);
-      assert.ok(
-        calls.edited.some(
-          (e) =>
-            e.channelId === RECREATED_THREAD_2 &&
-            e.content.includes("Maid's Report") &&
-            e.content.includes("Summary bullet from Maid's Report"),
-        ),
-      );
+      await within(80, () => {
+        assert.deepEqual(deletedChannels, [RECREATED_THREAD]);
+        assert.equal(createdThreads.length, 2);
+        assert.equal(createdThreads[1].parentId, NEW_CHANNEL);
+        assert.equal(createdThreads[1].name, "active-feature");
+        assert.deepEqual(addedMembers.at(-1), { threadId: RECREATED_THREAD_2, userId: ALLOWED_USER });
+        assert.equal(restarted.getThreadSessions().some((t) => t.thread_id === RECREATED_THREAD), false);
+        const nukedThreadEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_THREAD_2);
+        assert.equal(nukedThreadEntry?.session_id, threadEntry.session_id);
+        assert.equal(nukedThreadEntry?.owner_user_id, ALLOWED_USER);
+        assert.equal(nukedThreadEntry?.parent_channel_id, NEW_CHANNEL);
+        // Maid's Report summarized the cleared thread into the replacement thread
+        assert.equal(summaryPrompts.length, 2);
+        assert.match(summaryPrompts[1], /Drafted the thread clear plan and verified benchmarks/);
+        assert.ok(
+          calls.edited.some(
+            (e) =>
+              e.channelId === RECREATED_THREAD_2 &&
+              e.content.includes("Maid's Report") &&
+              e.content.includes("Summary bullet from Maid's Report"),
+          ),
+        );
+      });
 
       restarted.stop();
     } finally {
@@ -3049,9 +3067,10 @@ describe("CopilotBridge behavior", () => {
 
       // 1. !pin in main channel returns helpful hint
       bridge.handleEvent(makeEvent({ id: "600000000000001001", content: `<@${BOT_ID}> !pin` }), BOT_ID);
-      await new Promise((r) => setTimeout(r, 20));
-      const mainPinReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001001");
-      assert.match(mainPinReply?.content ?? "", /inside a Discord thread/i);
+      await within(20, () => {
+        const mainPinReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001001");
+        assert.match(mainPinReply?.content ?? "", /inside a Discord thread/i);
+      });
 
       // 2. Register thread + !pin inside thread
       bridge.handleThreadCreate({
@@ -3087,8 +3106,9 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, undefined);
+      await within(20, () => {
+        assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.pinned, undefined);
+      });
 
       // Owner pins both threads
       bridge.handleEvent(
@@ -3099,20 +3119,21 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000001004", channel_id: DELETED_PINNED_THREAD, content: `<@${BOT_ID}> !pin` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 30));
-
-      const pinnedEntry = bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD);
-      assert.equal(pinnedEntry?.pinned, true);
-      assert.equal(pinnedEntry?.name, "⚲ long-project");
-      assert.ok(
-        updatedThreads.some(
-          (u) =>
-            u.threadId === PINNED_THREAD &&
-            u.archived === false &&
-            u.autoArchiveDuration === 10080 &&
-            u.name === "⚲ long-project",
-        ),
-      );
+      const { pinnedEntry } = await within(30, () => {
+        const pinnedEntry = bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD);
+        assert.equal(pinnedEntry?.pinned, true);
+        assert.equal(pinnedEntry?.name, "⚲ long-project");
+        assert.ok(
+          updatedThreads.some(
+            (u) =>
+              u.threadId === PINNED_THREAD &&
+              u.archived === false &&
+              u.autoArchiveDuration === 10080 &&
+              u.name === "⚲ long-project",
+          ),
+        );
+        return { pinnedEntry };
+      });
 
       // 3. Gateway THREAD_UPDATE archiving a pinned thread triggers silent auto-unarchive
       const updateCountBefore = updatedThreads.length;
@@ -3127,14 +3148,15 @@ describe("CopilotBridge behavior", () => {
         locked: false,
         autoArchiveDuration: 10080,
       });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(updatedThreads.length, updateCountBefore + 1);
-      assert.deepEqual(updatedThreads.at(-1), {
-        threadId: PINNED_THREAD,
-        archived: false,
-        autoArchiveDuration: 10080,
+      await within(30, () => {
+        assert.equal(updatedThreads.length, updateCountBefore + 1);
+        assert.deepEqual(updatedThreads.at(-1), {
+          threadId: PINNED_THREAD,
+          archived: false,
+          autoArchiveDuration: 10080,
+        });
+        assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.archived, false);
       });
-      assert.equal(bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.archived, false);
 
       // 3b. Manual rename of a pinned thread without ⚲ automatically re-applies ⚲ (and strips legacy 📌/📍)
       const countBeforeRename = updatedThreads.length;
@@ -3149,18 +3171,19 @@ describe("CopilotBridge behavior", () => {
         locked: false,
         autoArchiveDuration: 10080,
       });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(updatedThreads.length, countBeforeRename + 1);
-      assert.deepEqual(updatedThreads.at(-1), {
-        threadId: PINNED_THREAD,
-        archived: undefined,
-        autoArchiveDuration: undefined,
-        name: "⚲ renamed-project",
+      await within(30, () => {
+        assert.equal(updatedThreads.length, countBeforeRename + 1);
+        assert.deepEqual(updatedThreads.at(-1), {
+          threadId: PINNED_THREAD,
+          archived: undefined,
+          autoArchiveDuration: undefined,
+          name: "⚲ renamed-project",
+        });
+        assert.equal(
+          bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.name,
+          "⚲ renamed-project",
+        );
       });
-      assert.equal(
-        bridge.getThreadSessions().find((t) => t.thread_id === PINNED_THREAD)?.name,
-        "⚲ renamed-project",
-      );
 
       // 4. Restart persists pinned flag; reconcileThreads auto-unarchives archived pinned thread, ensures ⚲ prefix, & prunes 404
       bridge.stop();
@@ -3194,28 +3217,30 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000001006", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 60));
-      assert.equal(createdThreads.length, 1);
-      assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
-      assert.equal(createdThreads[0].name, "⚲ long-project");
-      assert.equal(createdThreads[0].autoArchiveDuration, 10080);
-      const carriedPinned = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
-      assert.equal(carriedPinned?.pinned, true);
-      assert.equal(carriedPinned?.name, "⚲ long-project");
-      assert.equal(carriedPinned?.session_id, originalSid);
+      await within(60, () => {
+        assert.equal(createdThreads.length, 1);
+        assert.equal(createdThreads[0].parentId, NEW_CHANNEL);
+        assert.equal(createdThreads[0].name, "⚲ long-project");
+        assert.equal(createdThreads[0].autoArchiveDuration, 10080);
+        const carriedPinned = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
+        assert.equal(carriedPinned?.pinned, true);
+        assert.equal(carriedPinned?.name, "⚲ long-project");
+        assert.equal(carriedPinned?.session_id, originalSid);
+      });
 
       // 6. !unpin strips 📍 prefix and disables auto-unarchive
       restarted.handleEvent(
         makeEvent({ id: "600000000000001007", channel_id: RECREATED_PINNED, content: `<@${BOT_ID}> !unpin` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
-      const afterUnpinEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
-      assert.equal(afterUnpinEntry?.pinned, undefined);
-      assert.equal(afterUnpinEntry?.name, "long-project");
-      assert.ok(
-        updatedThreads.some((u) => u.threadId === RECREATED_PINNED && u.name === "long-project"),
-      );
+      await within(25, () => {
+        const afterUnpinEntry = restarted.getThreadSessions().find((t) => t.thread_id === RECREATED_PINNED);
+        assert.equal(afterUnpinEntry?.pinned, undefined);
+        assert.equal(afterUnpinEntry?.name, "long-project");
+        assert.ok(
+          updatedThreads.some((u) => u.threadId === RECREATED_PINNED && u.name === "long-project"),
+        );
+      });
       const countAfterUnpin = updatedThreads.length;
       restarted.handleThreadUpdate({
         id: RECREATED_PINNED,
@@ -3228,8 +3253,9 @@ describe("CopilotBridge behavior", () => {
         locked: false,
         autoArchiveDuration: 1440,
       });
-      await new Promise((r) => setTimeout(r, 25));
-      assert.equal(updatedThreads.length, countAfterUnpin);
+      await within(25, () => {
+        assert.equal(updatedThreads.length, countAfterUnpin);
+      });
 
       restarted.stop();
     } finally {
@@ -3316,8 +3342,9 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000001102", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(nukeCount, 0);
+      await within(30, () => {
+        assert.equal(nukeCount, 0);
+      });
       const blockedReply = calls.sent.find((m) => m.replyToMessageId === "600000000000001102");
       assert.match(
         blockedReply?.content ?? "",
@@ -3331,8 +3358,9 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000001103", content: `<@${BOT_ID}> !nuke` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(nukeCount, 1);
+      await within(40, () => {
+        assert.equal(nukeCount, 1);
+      });
 
       bridge.stop();
     } finally {
@@ -3472,13 +3500,13 @@ describe("CopilotBridge behavior", () => {
         BOT_ID,
       );
       await bridge.waitForIdle();
-      await new Promise((r) => setTimeout(r, 40));
-
-      assert.equal(pageCalls, 1);
-      assert.equal(capturedPrompts.length, 1);
-      assert.match(capturedPrompts[0], /Recent topic 2 hours ago/);
-      assert.match(capturedPrompts[0], /Friend 20 hours ago/);
-      assert.doesNotMatch(capturedPrompts[0], /Ancient topic 30 hours ago/);
+      await within(40, () => {
+        assert.equal(pageCalls, 1);
+        assert.equal(capturedPrompts.length, 1);
+        assert.match(capturedPrompts[0], /Recent topic 2 hours ago/);
+        assert.match(capturedPrompts[0], /Friend 20 hours ago/);
+        assert.doesNotMatch(capturedPrompts[0], /Ancient topic 30 hours ago/);
+      });
 
       bridge.stop();
     } finally {
@@ -3931,20 +3959,20 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 80));
-
-      const nukedThreadEvents = timeline.filter((e) => e.includes(NUKED_THREAD_1));
-      assert.equal(nukedThreadEvents[0], `send(${NUKED_THREAD_1},upload:magic-maid-banner.png)`);
-      assert.equal(
-        nukedThreadEvents[1],
-        `forward(${NUKED_THREAD_1}<-${CHANNEL_ID}/${INITIAL_MAIN_VIDEO_MSG_ID})`,
-      );
-      assert.match(nukedThreadEvents[2], /^send\(.*,text:Today, I'm a maid/);
-      assert.match(nukedThreadEvents[3], /Maid's Report/);
-      const summaryPrompt = cliPrompts.at(-1) ?? "";
-      assert.match(summaryPrompt, /Real thread discussion to summarize/);
-      assert.doesNotMatch(summaryPrompt, /Today, I'm a maid under a spell/);
-      assert.doesNotMatch(summaryPrompt, /magic-maid-banner\.png/);
+      await within(80, () => {
+        const nukedThreadEvents = timeline.filter((e) => e.includes(NUKED_THREAD_1));
+        assert.equal(nukedThreadEvents[0], `send(${NUKED_THREAD_1},upload:magic-maid-banner.png)`);
+        assert.equal(
+          nukedThreadEvents[1],
+          `forward(${NUKED_THREAD_1}<-${CHANNEL_ID}/${INITIAL_MAIN_VIDEO_MSG_ID})`,
+        );
+        assert.match(nukedThreadEvents[2], /^send\(.*,text:Today, I'm a maid/);
+        assert.match(nukedThreadEvents[3], /Maid's Report/);
+        const summaryPrompt = cliPrompts.at(-1) ?? "";
+        assert.match(summaryPrompt, /Real thread discussion to summarize/);
+        assert.doesNotMatch(summaryPrompt, /Today, I'm a maid under a spell/);
+        assert.doesNotMatch(summaryPrompt, /magic-maid-banner\.png/);
+      });
 
       // 4. Main channel !nuke uploads PNG + video natively, remembers the NEW video message ID, and carried-over threads forward the NEW main video!
       bridge.handleEvent(
@@ -3956,19 +3984,19 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 80));
-
-      const newMainVideoMsg = calls.sent.find(
-        (m) =>
-          m.channelId === NEW_MAIN_CHANNEL &&
-          m.files?.some((f) => f.filename === "magic-maid.mp4"),
-      );
-      assert.ok(newMainVideoMsg);
-      const carriedForward = forwarded.find((f) => f.target === CARRIED_THREAD);
-      assert.deepEqual(carriedForward, {
-        target: CARRIED_THREAD,
-        sourceChannel: NEW_MAIN_CHANNEL,
-        sourceMessage: newMainVideoMsg.id,
+      await within(80, () => {
+        const newMainVideoMsg = calls.sent.find(
+          (m) =>
+            m.channelId === NEW_MAIN_CHANNEL &&
+            m.files?.some((f) => f.filename === "magic-maid.mp4"),
+        );
+        assert.ok(newMainVideoMsg);
+        const carriedForward = forwarded.find((f) => f.target === CARRIED_THREAD);
+        assert.deepEqual(carriedForward, {
+          target: CARRIED_THREAD,
+          sourceChannel: NEW_MAIN_CHANNEL,
+          sourceMessage: newMainVideoMsg.id,
+        });
       });
 
       // 5. Fallback: if forwarding fails, thread banner gracefully falls back to native video upload
@@ -4047,7 +4075,7 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "600000000000002001", content: `<@${BOT_ID}> !model claude-opus-5.5` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await within(25, () => assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000002001")));
 
       // 3. Register new Thread B -> inherits user's current main-chat default (claude-opus-5.5)
       bridge.handleThreadCreate({
@@ -4089,7 +4117,7 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await within(25, () => assert.ok(calls.sent.some((m) => m.replyToMessageId === "600000000000002004")));
 
       lastChannel = CHANNEL_ID;
       bridge.handleEvent(
@@ -4117,17 +4145,18 @@ describe("CopilotBridge behavior", () => {
         }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 25));
-      const threadBResetReply = calls.sent.find((m) => m.replyToMessageId === "600000000000002007");
-      assert.match(threadBResetReply?.content ?? "", /claude-opus-5\.5/);
-      assert.equal(
-        bridge.getThreadSessions().find((t) => t.thread_id === THREAD_A)?.model,
-        "gemini-4-neon",
-      );
-      assert.equal(
-        bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.model,
-        "claude-opus-5.5",
-      );
+      await within(25, () => {
+        const threadBResetReply = calls.sent.find((m) => m.replyToMessageId === "600000000000002007");
+        assert.match(threadBResetReply?.content ?? "", /claude-opus-5\.5/);
+        assert.equal(
+          bridge.getThreadSessions().find((t) => t.thread_id === THREAD_A)?.model,
+          "gemini-4-neon",
+        );
+        assert.equal(
+          bridge.getThreadSessions().find((t) => t.thread_id === THREAD_B)?.model,
+          "claude-opus-5.5",
+        );
+      });
 
       bridge.stop();
     } finally {
@@ -4229,33 +4258,34 @@ describe("CopilotBridge behavior", () => {
         makeEvent({ id: "700000000000000002", content: `<@${BOT_ID}> !btw what port is ElvenReader on?` }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 40));
-
-      // Main turn must NOT be aborted, and !btw already answered in parallel!
-      assert.equal(mainAborted, false);
-      assert.equal(side.length, 1);
-      assert.deepEqual([side[0].spec.restricted, side[0].spec.disableBuiltinMcps, side[0].spec.availableTools], [true, true, []]);
-      const sideSession = side[0].sessionId;
-      assert.notEqual(sideSession, bridge.getStatus().session_id);
-      assert.ok(bridge.getSessionsByUser()[ALLOWED_USER].includes(sideSession), "!ask counts for whoever asked");
-      assert.ok(
-        calls.sent.some(
-          (m) =>
-            m.replyToMessageId === "700000000000000002" &&
-            m.content.includes("Side question") &&
-            m.content.includes("Port 3950"),
-        ),
-      );
+      await within(40, () => {
+        // Main turn must NOT be aborted, and !btw already answered in parallel!
+        assert.equal(mainAborted, false);
+        assert.equal(side.length, 1);
+        assert.deepEqual([side[0].spec.restricted, side[0].spec.disableBuiltinMcps, side[0].spec.availableTools], [true, true, []]);
+        const sideSession = side[0].sessionId;
+        assert.notEqual(sideSession, bridge.getStatus().session_id);
+        assert.ok(bridge.getSessionsByUser()[ALLOWED_USER].includes(sideSession), "!ask counts for whoever asked");
+        assert.ok(
+          calls.sent.some(
+            (m) =>
+              m.replyToMessageId === "700000000000000002" &&
+              m.content.includes("Side question") &&
+              m.content.includes("Port 3950"),
+          ),
+        );
+      });
 
       // Bare !ask replays the last side-question answer without calling CLI again
       bridge.handleEvent(makeEvent({ id: "700000000000000003", content: `<@${BOT_ID}> !ask` }), BOT_ID);
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(side.length, 1);
-      assert.ok(
-        calls.sent.some(
-          (m) => m.replyToMessageId === "700000000000000003" && m.content.includes("Last side question"),
-        ),
-      );
+      await within(30, () => {
+        assert.equal(side.length, 1);
+        assert.ok(
+          calls.sent.some(
+            (m) => m.replyToMessageId === "700000000000000003" && m.content.includes("Last side question"),
+          ),
+        );
+      });
 
       releaseMain();
       await bridge.waitForIdle();

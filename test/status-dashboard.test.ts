@@ -24,6 +24,7 @@ import {
 import { CardMessages, compareIds, type CardMessage } from "../dist/dashboard/card-messages.js";
 import { formatAge } from "../dist/dashboard/cards/users-cards.js";
 import { readSessionContexts } from "../dist/dashboard/session-context.js";
+import { within } from "./support/timing.ts";
 
 const GUILD_ID = "300000000000000001";
 const STATUS_CH = "1582152000000000040";
@@ -510,26 +511,28 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         content: "stray message",
       };
       assert.equal(dash.handleMessageCreate(strayEvent), true);
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(deletedMsgs.includes("1582159000000000099"));
+      await within(20, () => {
+        assert.ok(deletedMsgs.includes("1582159000000000099"));
 
-      // 5. Stray thread created under #status is immediately deleted
-      assert.equal(
-        dash.handleThreadCreate({
-          id: "1582160000000000000",
-          guildId: GUILD_ID,
-          parentId: STATUS_CH,
-          ownerId: "200000000000000001",
-          name: "bad-thread",
-          type: 11,
-          archived: false,
-          locked: false,
-          autoArchiveDuration: 1440,
-        }),
-        true,
-      );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(deletedChannels, ["1582160000000000000"]);
+        // 5. Stray thread created under #status is immediately deleted
+        assert.equal(
+          dash.handleThreadCreate({
+            id: "1582160000000000000",
+            guildId: GUILD_ID,
+            parentId: STATUS_CH,
+            ownerId: "200000000000000001",
+            name: "bad-thread",
+            type: 11,
+            archived: false,
+            locked: false,
+            autoArchiveDuration: 1440,
+          }),
+          true,
+        );
+      });
+      await within(20, () => {
+        assert.deepEqual(deletedChannels, ["1582160000000000000"]);
+      });
 
       dash.stop();
 

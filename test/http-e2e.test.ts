@@ -12,6 +12,7 @@ import type { DiscordMcpConfig } from "../dist/core/config.js";
 import { GATEWAY_OP } from "../dist/discord/gateway.js";
 import { ChatTokens } from "../dist/access/chat-tokens.js";
 import { startDiscordHttpServer, type RunningDiscordHttpServer } from "../dist/http.js";
+import { until } from "./support/timing.ts";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MOCK_TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.HTTP.MOCKBOTTOKENVALUE99999";
@@ -89,15 +90,6 @@ function extractText(result: { content?: Array<{ type: string; text?: string }> 
   const first = result.content?.[0];
   assert.ok(first && first.type === "text" && typeof first.text === "string");
   return first.text;
-}
-
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error(`Condition not met within ${timeoutMs}ms`);
 }
 
 describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
@@ -292,7 +284,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
       onLog: () => {},
     });
 
-    await waitFor(() => runningHttp.gateway.getStatus().connected);
+    await until(() => runningHttp.gateway.getStatus().connected);
   });
 
   after(async () => {
@@ -452,7 +444,7 @@ describe("Shared Streamable HTTP MCP server + live Discord Gateway E2E", () => {
         },
       });
 
-      await waitFor(() => runningHttp.eventStore.size === 3);
+      await until(() => runningHttp.eventStore.size === 3);
 
       // 5. Query concurrently from both clients (Gateway tools + REST tools)
       const [statusA, mentionsB, allA, botInfoA, guildsB, sentA] = await Promise.all([

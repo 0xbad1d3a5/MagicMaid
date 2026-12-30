@@ -15,6 +15,7 @@ import {
   GATEWAY_OP,
   type GatewayWebSocketLike,
 } from "../dist/discord/gateway.js";
+import { within } from "./support/timing.ts";
 
 const BOT_ID = "999999999999999999";
 const GUILD_ID = "111111111111111111";
@@ -316,18 +317,19 @@ describe("DiscordGateway", () => {
       assert.equal(eventStore.size, before, "an edit isn't a new message");
 
       // Wait for first heartbeat and ACK it
-      await new Promise((r) => setTimeout(r, 45));
-      const heartbeats = sockets[0].sent.filter((p) => p.op === GATEWAY_OP.HEARTBEAT);
-      assert.ok(heartbeats.length >= 1);
-      assert.equal(heartbeats[0].d, 3);
+      await within(45, () => {
+        const heartbeats = sockets[0].sent.filter((p) => p.op === GATEWAY_OP.HEARTBEAT);
+        assert.ok(heartbeats.length >= 1);
+        assert.equal(heartbeats[0].d, 3);
+      });
       sockets[0].emitPayload({ op: GATEWAY_OP.HEARTBEAT_ACK, d: null });
 
       // Trigger RECONNECT (op 7) -> reconnects to resume_gateway_url and sends RESUME (op 6)
       sockets[0].emitPayload({ op: GATEWAY_OP.RECONNECT, d: null });
-      await new Promise((r) => setTimeout(r, 60));
-
-      assert.equal(sockets.length, 2);
-      assert.equal(sockets[1].url, "wss://resume.mock.test/?v=10&encoding=json");
+      await within(60, () => {
+        assert.equal(sockets.length, 2);
+        assert.equal(sockets[1].url, "wss://resume.mock.test/?v=10&encoding=json");
+      });
       sockets[1].emitOpen();
       sockets[1].emitPayload({ op: GATEWAY_OP.HELLO, d: { heartbeat_interval: 5000 } });
 
@@ -365,13 +367,13 @@ describe("DiscordGateway", () => {
     try {
       await gateway.start();
       sockets[0].emitClose(4014, "Disallowed intent(s)");
-      await new Promise((r) => setTimeout(r, 30));
-
-      assert.equal(sockets.length, 1);
-      const status = gateway.getStatus();
-      assert.equal(status.state, "error");
-      assert.equal(status.connected, false);
-      assert.match(status.last_error ?? "", /Message Content Intent/i);
+      await within(30, () => {
+        assert.equal(sockets.length, 1);
+        const status = gateway.getStatus();
+        assert.equal(status.state, "error");
+        assert.equal(status.connected, false);
+        assert.match(status.last_error ?? "", /Message Content Intent/i);
+      });
     } finally {
       gateway.stop();
     }

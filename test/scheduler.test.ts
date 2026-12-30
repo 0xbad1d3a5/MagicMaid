@@ -22,6 +22,7 @@ import {
   type ScheduledTask,
 } from "../dist/scheduler/scheduler.js";
 import { createTestBridge, type FakeAnswer, type FakePrompt } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN_ID = "111111111111111111";
@@ -253,17 +254,17 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
       assert.equal(scheduler.hasActiveScheduleForThread(THREAD_ID), true);
       assert.deepEqual(threadCountEvents, [{ threadId: THREAD_ID, count: 1 }]);
 
-      await new Promise((r) => setTimeout(r, 180));
-
-      assert.equal(firedMessages.length, 1);
-      assert.equal(firedMessages[0].payload, "Tea is ready!");
-      // One-shot auto-deleted and thread count dropped to 0 (auto-unpin trigger!)
-      assert.equal(scheduler.getTask(onceTask.id), null);
-      assert.equal(scheduler.hasActiveScheduleForThread(THREAD_ID), false);
-      assert.deepEqual(threadCountEvents, [
-        { threadId: THREAD_ID, count: 1 },
-        { threadId: THREAD_ID, count: 0 },
-      ]);
+      await within(180, () => {
+        assert.equal(firedMessages.length, 1);
+        assert.equal(firedMessages[0].payload, "Tea is ready!");
+        // One-shot auto-deleted and thread count dropped to 0 (auto-unpin trigger!)
+        assert.equal(scheduler.getTask(onceTask.id), null);
+        assert.equal(scheduler.hasActiveScheduleForThread(THREAD_ID), false);
+        assert.deepEqual(threadCountEvents, [
+          { threadId: THREAD_ID, count: 1 },
+          { threadId: THREAD_ID, count: 0 },
+        ]);
+      });
 
       // Create an interval task and verify persistence on disk
       const recurring = await scheduler.createTask(
@@ -282,8 +283,9 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
       assert.equal(disk.tasks.length, 1);
       assert.equal(disk.tasks[0].id, recurring.id);
 
-      await new Promise((r) => setTimeout(r, 130));
-      assert.ok(firedMessages.some((m) => m.id === recurring.id));
+      await within(130, () => {
+        assert.ok(firedMessages.some((m) => m.id === recurring.id));
+      });
     } finally {
       scheduler.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -386,13 +388,14 @@ describe("Scheduler core (one-shot, interval, cron, persistence, misfire, permis
 
     try {
       scheduler.start();
-      await new Promise((r) => setTimeout(r, 30));
-
-      assert.deepEqual(fired, ["sch_runonce1"]);
-      assert.equal(scheduler.getTask("sch_runonce1"), null);
-      assert.equal(scheduler.getTask("sch_stale001"), null);
-      const recurring = scheduler.getTask("sch_recur001");
-      assert.ok(recurring);
+      const { recurring } = await within(30, () => {
+        assert.deepEqual(fired, ["sch_runonce1"]);
+        assert.equal(scheduler.getTask("sch_runonce1"), null);
+        assert.equal(scheduler.getTask("sch_stale001"), null);
+        const recurring = scheduler.getTask("sch_recur001");
+        assert.ok(recurring);
+        return { recurring };
+      });
       assert.equal(recurring.next_run_at, new Date(nowMs + 600_000).toISOString());
     } finally {
       scheduler.stop();
@@ -702,56 +705,57 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
         },
         { userId: ADMIN_ID, role: "admin" },
       );
-      await new Promise((r) => setTimeout(r, 30));
-
-      assert.ok(
-        updatedThreads.some((u) => u.threadId === THREAD_ID && u.name === "⚲ Scheduled Work"),
-        "expected thread to be auto-pinned with ⚲ prefix",
-      );
-      const beforeNukeEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
-      assert.equal(beforeNukeEntry?.pinned, undefined, "auto-pin must NOT set manual pinned flag");
+      await within(30, () => {
+        assert.ok(
+          updatedThreads.some((u) => u.threadId === THREAD_ID && u.name === "⚲ Scheduled Work"),
+          "expected thread to be auto-pinned with ⚲ prefix",
+        );
+        const beforeNukeEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
+        assert.equal(beforeNukeEntry?.pinned, undefined, "auto-pin must NOT set manual pinned flag");
+      });
 
       // 2. Running !unpin while schedule is active must keep pin and explain why
       bridge.handleEvent(
         makeEvent("700000000000000001", `<@${BOT_ID}> !unpin`, { channel_id: THREAD_ID }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 40));
-      assert.ok(
-        sent.some((m) => m.channelId === THREAD_ID && m.content.includes("auto-pinned by active scheduled task")),
-      );
+      await within(40, () => {
+        assert.ok(
+          sent.some((m) => m.channelId === THREAD_ID && m.content.includes("auto-pinned by active scheduled task")),
+        );
+      });
 
       // 3. Running !nuke on main channel carries over the archived scheduled thread AND remaps both schedules!
       bridge.handleEvent(
         makeEvent("700000000000000002", `<@${BOT_ID}> !nuke`, { channel_id: CHANNEL_ID }),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 100));
+      await within(100, () => {
+        assert.equal(createdThreads.length, 1);
+        assert.equal(createdThreads[0].parentId, NEW_CHANNEL_ID);
+        assert.equal(createdThreads[0].name, "⚲ Scheduled Work");
 
-      assert.equal(createdThreads.length, 1);
-      assert.equal(createdThreads[0].parentId, NEW_CHANNEL_ID);
-      assert.equal(createdThreads[0].name, "⚲ Scheduled Work");
+        const remappedChanJob = scheduler.getTask(chanJob.id);
+        assert.equal(remappedChanJob?.channel_id, NEW_CHANNEL_ID);
 
-      const remappedChanJob = scheduler.getTask(chanJob.id);
-      assert.equal(remappedChanJob?.channel_id, NEW_CHANNEL_ID);
+        const remappedThreadJob = scheduler.getTask(threadJob.id);
+        assert.equal(remappedThreadJob?.channel_id, NEW_THREAD_ID);
+        assert.equal(remappedThreadJob?.thread_id, NEW_THREAD_ID);
+        assert.equal(remappedThreadJob?.parent_channel_id, NEW_CHANNEL_ID);
 
-      const remappedThreadJob = scheduler.getTask(threadJob.id);
-      assert.equal(remappedThreadJob?.channel_id, NEW_THREAD_ID);
-      assert.equal(remappedThreadJob?.thread_id, NEW_THREAD_ID);
-      assert.equal(remappedThreadJob?.parent_channel_id, NEW_CHANNEL_ID);
-
-      const afterNukeEntry = bridge.getThreadSessions().find((t) => t.thread_id === NEW_THREAD_ID);
-      assert.ok(afterNukeEntry);
-      assert.equal(afterNukeEntry.pinned, undefined, "carried-over scheduled-only thread stays non-manual");
+        const afterNukeEntry = bridge.getThreadSessions().find((t) => t.thread_id === NEW_THREAD_ID);
+        assert.ok(afterNukeEntry);
+        assert.equal(afterNukeEntry.pinned, undefined, "carried-over scheduled-only thread stays non-manual");
+      });
 
       // 4. Deleting the thread's schedule auto-unpins the carried-over thread (strips ⚲ prefix)
       scheduler.deleteTask(threadJob.id, { userId: ADMIN_ID, role: "admin" });
-      await new Promise((r) => setTimeout(r, 40));
-
-      assert.ok(
-        updatedThreads.some((u) => u.threadId === NEW_THREAD_ID && u.name === "Scheduled Work"),
-        "expected thread to auto-unpin (strip ⚲) when last schedule is removed",
-      );
+      await within(40, () => {
+        assert.ok(
+          updatedThreads.some((u) => u.threadId === NEW_THREAD_ID && u.name === "Scheduled Work"),
+          "expected thread to auto-unpin (strip ⚲) when last schedule is removed",
+        );
+      });
     } finally {
       scheduler.stop();
       bridge.stop();
@@ -964,11 +968,12 @@ describe("CopilotBridge + Scheduler integration (two-source pinning, !nuke survi
       bridge.handleEvent(makeEvent("720000000000000002", `<@${BOT_ID}> !schedule list`), BOT_ID);
       bridge.handleEvent(makeEvent("720000000000000003", `<@${BOT_ID}> !schedule create`), BOT_ID);
       bridge.handleEvent(makeEvent("720000000000000004", `<@${BOT_ID}> !schedule ping me in 1 minute`), BOT_ID);
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(seenPrompts.length, 0);
-      assert.ok(sent.some((m) => m.content.includes("Your Active Schedules")));
-      assert.ok(sent.some((m) => m.content.includes("Usage: `!schedule create <request>`")));
-      assert.ok(sent.some((m) => m.content.includes("Unknown `!schedule` subcommand `ping`")));
+      await within(40, () => {
+        assert.equal(seenPrompts.length, 0);
+        assert.ok(sent.some((m) => m.content.includes("Your Active Schedules")));
+        assert.ok(sent.some((m) => m.content.includes("Usage: `!schedule create <request>`")));
+        assert.ok(sent.some((m) => m.content.includes("Unknown `!schedule` subcommand `ping`")));
+      });
 
       // 2. !schedule create <natural language> forwards directly to Copilot
       bridge.handleEvent(

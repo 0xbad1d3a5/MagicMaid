@@ -8,6 +8,7 @@ import { AcpDaemonClient } from "../dist/acp/remote-acp-client.js";
 import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import { CopilotBridge, type CopilotBridgeDiscordClient } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
+import { until, within } from "./support/timing.ts";
 
 const GUILD_ID = "300000000000000001";
 const CHANNEL_ID = "1581922000000000065";
@@ -273,12 +274,6 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
           model: "gemini-4-neon", allowAll: true, allowAllTools: true, timeoutMs: 0, progressIntervalMs: 0, maxQueueSize: 10,
         },
       });
-    const until = async (what: string, done: () => boolean) => {
-      for (let i = 0; !done(); i++) {
-        if (i > 600) throw new Error(`Timed out: ${what}`);
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    };
     const asks = () => daemon.getHealth().workers.filter((w) => w.workerKey.startsWith("ask:"));
     const [before, during, across] = ["830000000000000001", "830000000000000002", "830000000000000003"];
     let bridge = makeBridge();
@@ -286,7 +281,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
     const answers = (id: string) => sent.filter((m) => m.replyToMessageId === id && !m.silent && /Side question[\s\S]*SURVIVED/.test(m.content)).length;
     try {
       ask(before, "quick one");
-      await until("an answer without a restart", () => answers(before) === 1 && asks().length === 0);
+      await until(() => answers(before) === 1 && asks().length === 0, "an answer without a restart");
 
       ask(during, "DELAY_100MS");
       ask(across, "DELAY_1500MS");
@@ -295,7 +290,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.equal(daemon.getHealth().running_turns, 2);
       assert.equal(bridge.canRestartFully(), false);
       bridge.stop();
-      await until("one answer while Teto is gone", () => daemon.getHealth().running_turns === 1);
+      await until(() => daemon.getHealth().running_turns === 1, "one answer while Teto is gone");
       assert.deepEqual([answers(during), answers(across)], [0, 0]);
 
       bridge = makeBridge();
@@ -303,7 +298,7 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.equal(bridge.canRestartFully(), false, "a full restart would still cut one off");
       await bridge.waitForIdle();
       assert.deepEqual([before, during, across].map(answers), [1, 1, 1]);
-      await until("the temporary workers to be removed", () => asks().length === 0);
+      await until(() => asks().length === 0, "the temporary workers to be removed");
       assert.equal(daemon.getHealth().pending_turns, 0);
       const sessions = sent.map((m) => /SURVIVED.*sid=(\S+)/.exec(m.content)?.[1]).filter(Boolean);
       assert.deepEqual(new Set(bridge.getSessionsByUser()[ALLOWED_USER].filter((s) => sessions.includes(s))).size, 3, "all count for whoever asked");
@@ -366,11 +361,12 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
         makeEvent("810000000000000001", `<@${BOT_ID}> DELAY_300MS survive restart`, THREAD_ID),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 120));
-
-      // Progress message should have been posted in the thread
-      const progressA = sent.find((m) => m.channelId === THREAD_ID && m.silent);
-      assert.ok(progressA, "Expected initial silent progress message in thread");
+      const { progressA } = await within(120, () => {
+        // Progress message should have been posted in the thread
+        const progressA = sent.find((m) => m.channelId === THREAD_ID && m.silent);
+        assert.ok(progressA, "Expected initial silent progress message in thread");
+        return { progressA };
+      });
 
       // Simulate http.js restarting mid-turn!
       await bridge1.pauseQueues();
@@ -402,29 +398,31 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const reattachedA = await bridge2.reattachPendingTurns();
       assert.equal(reattachedA, 1);
       await bridge2.postUnfinishedAnswers();
-      await new Promise((r) => setTimeout(r, 80));
-
-      // Verify bridge2 delivered the completed reply, cleaned up progressA, and kept the exact same PIDs!
-      const replyA = sent.find(
-        (m) => m.replyToMessageId === "810000000000000001" && !m.silent,
-      );
-      assert.ok(replyA, "Restarted bridge must deliver reply that finished during restart");
-      assert.ok(replyA.content.includes(`pid=${threadWorkerDuring!.pid}`));
-      assert.ok(deleted.some((d) => d.messageId === progressA.id));
-      assert.equal(bridge2.getStatus().acp_pid, originalMainPid);
-      assert.equal(bridge2.getStatus().session_id, originalMainSid);
-      assert.equal(daemon.getHealth().pending_turns, 0);
+      await within(80, () => {
+        // Verify bridge2 delivered the completed reply, cleaned up progressA, and kept the exact same PIDs!
+        const replyA = sent.find(
+          (m) => m.replyToMessageId === "810000000000000001" && !m.silent,
+        );
+        assert.ok(replyA, "Restarted bridge must deliver reply that finished during restart");
+        assert.ok(replyA.content.includes(`pid=${threadWorkerDuring!.pid}`));
+        assert.ok(deleted.some((d) => d.messageId === progressA.id));
+        assert.equal(bridge2.getStatus().acp_pid, originalMainPid);
+        assert.equal(bridge2.getStatus().session_id, originalMainSid);
+        assert.equal(daemon.getHealth().pending_turns, 0);
+      });
 
       // === Scenario B: Turn is STILL RUNNING when restarted bridge2 comes back ===
       bridge2.handleEvent(
         makeEvent("810000000000000002", `<@${BOT_ID}> DELAY_500MS still running`, CHANNEL_ID),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 110));
-      const progressB = sent.find(
-        (m) => m.channelId === CHANNEL_ID && m.content.includes("810000000000000002") && m.silent,
-      );
-      assert.ok(progressB);
+      const { progressB } = await within(110, () => {
+        const progressB = sent.find(
+          (m) => m.channelId === CHANNEL_ID && m.content.includes("810000000000000002") && m.silent,
+        );
+        assert.ok(progressB);
+        return { progressB };
+      });
 
       // Restart into bridge3 immediately while turn is still running
       await bridge2.pauseQueues();
@@ -439,25 +437,26 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.equal(deleted.some((d) => d.messageId === progressB.id), false);
 
       await bridge3.waitForIdle();
-      await new Promise((r) => setTimeout(r, 60));
-
-      const replyB = sent.find(
-        (m) => m.replyToMessageId === "810000000000000002" && !m.silent,
-      );
-      assert.ok(replyB, "Restarted bridge must stream and deliver still-running turn");
-      assert.ok(replyB.content.includes(`pid=${originalMainPid}`));
-      assert.ok(replyB.content.includes(`sid=${originalMainSid}`));
-      assert.ok(deleted.some((d) => d.messageId === progressB.id));
-      assert.equal(daemon.getHealth().pending_turns, 0);
+      await within(60, () => {
+        const replyB = sent.find(
+          (m) => m.replyToMessageId === "810000000000000002" && !m.silent,
+        );
+        assert.ok(replyB, "Restarted bridge must stream and deliver still-running turn");
+        assert.ok(replyB.content.includes(`pid=${originalMainPid}`));
+        assert.ok(replyB.content.includes(`sid=${originalMainSid}`));
+        assert.ok(deleted.some((d) => d.messageId === progressB.id));
+        assert.equal(daemon.getHealth().pending_turns, 0);
+      });
 
       // === Scenario C: Thread deletion explicitly destroys the daemon worker ===
       bridge3.handleThreadDelete({ id: THREAD_ID, guildId: GUILD_ID, parentId: CHANNEL_ID });
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(
-        daemon.getHealth().workers.some((w) => w.workerKey === `thread:${THREAD_ID}`),
-        false,
-        "Deleting a thread must terminate its worker in acp-daemon",
-      );
+      await within(80, () => {
+        assert.equal(
+          daemon.getHealth().workers.some((w) => w.workerKey === `thread:${THREAD_ID}`),
+          false,
+          "Deleting a thread must terminate its worker in acp-daemon",
+        );
+      });
 
       bridge3.stop();
     } finally {
@@ -502,12 +501,13 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
         makeEvent("820000000000000001", `<@${BOT_ID}> DELAY_450MS warmup race check`, CHANNEL_ID),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 120));
-
-      const activeProgress = sent.find(
-        (m) => m.channelId === CHANNEL_ID && m.content.includes("820000000000000001") && m.silent,
-      );
-      assert.ok(activeProgress, "Expected silent progress message for in-flight turn");
+      const { activeProgress } = await within(120, () => {
+        const activeProgress = sent.find(
+          (m) => m.channelId === CHANNEL_ID && m.content.includes("820000000000000001") && m.silent,
+        );
+        assert.ok(activeProgress, "Expected silent progress message for in-flight turn");
+        return { activeProgress };
+      });
 
       // Detach mid-turn (simulating restart-http.ps1)
       await bridge1.pauseQueues();
@@ -541,21 +541,21 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       assert.equal(dupReattached, 0);
 
       await bridge2.waitForIdle();
-      await new Promise((r) => setTimeout(r, 60));
-
-      const replies = sent.filter(
-        (m) => m.replyToMessageId === "820000000000000001" && !m.silent,
-      );
-      assert.equal(replies.length, 1, "Expected exactly one final reply after warmUp reattach");
-      assert.ok(
-        deleted.some((d) => d.messageId === activeProgress.id),
-        "Active progress message should be cleaned up when final reply is posted",
-      );
-      assert.equal(
-        edited.some((e) => e.messageId === activeProgress.id && e.content.includes("Interrupted")),
-        false,
-        "Active progress message must never be marked interrupted",
-      );
+      await within(60, () => {
+        const replies = sent.filter(
+          (m) => m.replyToMessageId === "820000000000000001" && !m.silent,
+        );
+        assert.equal(replies.length, 1, "Expected exactly one final reply after warmUp reattach");
+        assert.ok(
+          deleted.some((d) => d.messageId === activeProgress.id),
+          "Active progress message should be cleaned up when final reply is posted",
+        );
+        assert.equal(
+          edited.some((e) => e.messageId === activeProgress.id && e.content.includes("Interrupted")),
+          false,
+          "Active progress message must never be marked interrupted",
+        );
+      });
 
       bridge2.stop();
     } finally {

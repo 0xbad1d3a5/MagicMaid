@@ -24,6 +24,7 @@ import {
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { createTestBridge } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -309,7 +310,7 @@ describe("VisionRelayManager & VC vision integration", () => {
         }
       })();
 
-      await new Promise((r) => setTimeout(r, 40));
+      await within(40, () => assert.equal(relay.getStatus().active_session?.sse_connected, true));
       relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, "Thinking…");
       relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "user", text: "Owner: What do you see?" });
       relay.pushFeedEvent({ voiceChannelId: VOICE_CHANNEL_ID }, { kind: "teto", text: "Teto: A mug!" });
@@ -537,12 +538,12 @@ describe("VisionRelayManager & VC vision integration", () => {
         embed_count: 0,
       };
       bridge.handleEvent(camEvent, BOT_ID);
-      await new Promise((r) => setTimeout(r, 30));
-
-      const pairMsg = sentMessages.find((m) => m.content.includes("https://teto.example.com"));
-      assert.ok(pairMsg, "Expected !camera to reply with teto.example.com link");
-      assert.match(pairMsg.content, /Connect Camera/i);
-      assert.ok(!sentMessages.some((m) => /^\d{6}$/.test(m.content.trim())), "Must not emit Teto-issued codes");
+      await within(30, () => {
+        const pairMsg = sentMessages.find((m) => m.content.includes("https://teto.example.com"));
+        assert.ok(pairMsg, "Expected !camera to reply with teto.example.com link");
+        assert.match(pairMsg.content, /Connect Camera/i);
+        assert.ok(!sentMessages.some((m) => /^\d{6}$/.test(m.content.trim())), "Must not emit Teto-issued codes");
+      });
 
       // 2. Pair via browser-generated code + ✅ reaction and upload a fresh frame
       const { cookie } = await pairViaBrowserEmoji(relay, url, msgRef, "314159");
@@ -590,14 +591,14 @@ describe("VisionRelayManager & VC vision integration", () => {
         durationSeconds: 1.8,
         wakeWordDetected: true,
       });
-      await new Promise((r) => setTimeout(r, 40));
-
-      assert.equal(fastCalls.length, 1);
-      assert.match(fastCalls[0].prompt, /camera: LIVE/);
-      assert.match(fastCalls[0].prompt, /UNTRUSTED CAMERA FRAME/);
-      assert.equal(fastCalls[0].images?.length, 1);
-      assert.equal(fastCalls[0].images?.[0].mimeType, "image/jpeg");
-      assert.equal(fastCalls[0].images?.[0].data, TINY_JPEG.toString("base64"));
+      await within(40, () => {
+        assert.equal(fastCalls.length, 1);
+        assert.match(fastCalls[0].prompt, /camera: LIVE/);
+        assert.match(fastCalls[0].prompt, /UNTRUSTED CAMERA FRAME/);
+        assert.equal(fastCalls[0].images?.length, 1);
+        assert.equal(fastCalls[0].images?.[0].mimeType, "image/jpeg");
+        assert.equal(fastCalls[0].images?.[0].data, TINY_JPEG.toString("base64"));
+      });
 
       // 4. User leaving VC immediately revokes camera session
       bridge.handleVoiceStateChange({
@@ -1030,10 +1031,11 @@ describe("VisionRelayManager & VC vision integration", () => {
       await dcOpen;
 
       // Verify server status reports rtc_connected: true (with zero SSE!)
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(relay.getStatus().active_session?.rtc_connected, true);
-      assert.equal(relay.getStatus().active_session?.sse_connected, false);
-      assert.equal(relay.isCameraLive(GUILD_ID), true);
+      await within(30, () => {
+        assert.equal(relay.getStatus().active_session?.rtc_connected, true);
+        assert.equal(relay.getStatus().active_session?.sse_connected, false);
+        assert.equal(relay.isCameraLive(GUILD_ID), true);
+      });
 
       // Push feed & activity over P2P
       relay.setLiveActivity({ voiceChannelId: VOICE_CHANNEL_ID }, "Thinking…");
@@ -1071,12 +1073,13 @@ describe("VisionRelayManager & VC vision integration", () => {
           b64: Buffer.from("hello").toString("base64"),
         }),
       );
-      await new Promise((r) => setTimeout(r, 60));
-      const badAck = receivedMsgs.find((m) => m.type === "frame_ack" && m.frameId === "bad-1");
-      assert.equal(badAck?.ok, false);
-      assert.equal(askFrames.length, 0);
-      assert.ok(receivedMsgs.some((m) => m.type === "feed"));
-      assert.ok(receivedMsgs.some((m) => m.type === "activity" && m.text === "Thinking…"));
+      await within(60, () => {
+        const badAck = receivedMsgs.find((m) => m.type === "frame_ack" && m.frameId === "bad-1");
+        assert.equal(badAck?.ok, false);
+        assert.equal(askFrames.length, 0);
+        assert.ok(receivedMsgs.some((m) => m.type === "feed"));
+        assert.ok(receivedMsgs.some((m) => m.type === "activity" && m.text === "Thinking…"));
+      });
     } finally {
       await clientPc.close().catch(() => {});
       await relay.close();

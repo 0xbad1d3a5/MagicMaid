@@ -12,6 +12,7 @@ import type { BridgeVoiceGateway, CopilotBridgeDiscordClient } from "../dist/bri
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { Scheduler } from "../dist/scheduler/scheduler.js";
 import { createTestBridge, type FakePrompt, offering } from "./support/fake-copilot.ts";
+import { until } from "./support/timing.ts";
 
 const BOT_ID = "999999999999999999";
 const ADMIN = "111111111111111111";
@@ -378,12 +379,6 @@ describe("Permissions in the bridge", () => {
       }, BOT_ID);
       return id;
     };
-    const until = async (done: () => boolean) => {
-      for (let i = 0; !done(); i++) {
-        if (i > 500) throw new Error("timed out");
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    };
     const ask = async (userId: string, text: string, extra?: Partial<DiscordEventRecord>) => {
       const id = say(userId, text, extra);
       await until(() => sent.some((m) => m.reply === id));
@@ -394,7 +389,7 @@ describe("Permissions in the bridge", () => {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
     };
-    return { bridge, scheduler, sent, nuked, runs, say, ask, until, cleanup };
+    return { bridge, scheduler, sent, nuked, runs, say, ask, cleanup };
   }
 
   it("keeps the main channel safe from a user's !nuke and other people's threads closed", async () => {
@@ -403,7 +398,7 @@ describe("Permissions in the bridge", () => {
       assert.equal((await t.ask(USER, "!nuke")).content, "⛔ Only admins can do that.");
       assert.deepEqual(t.nuked, []);
       t.say(ADMIN, "!nuke");
-      await t.until(() => t.nuked.length === 1);
+      await until(() => t.nuked.length === 1);
       for (const text of ["!stop", "!queue do this", "hello"]) {
         assert.match((await t.ask(ADMIN, text, { channel_id: THREAD_ID })).content, /Only the thread creator.*!queue @name/, text);
       }
@@ -418,13 +413,13 @@ describe("Permissions in the bridge", () => {
     const replyTo = (id: string) => t.sent.find((m) => m.reply === id && m.content.endsWith("done"));
     try {
       const inThread = t.say(ADMIN, "!say what's going on here?", { channel_id: THREAD_ID });
-      await t.until(() => Boolean(replyTo(inThread)));
+      await until(() => Boolean(replyTo(inThread)));
       assert.equal(replyTo(inThread)!.channel, THREAD_ID);
       assert.equal(t.runs[0].restricted, true);
       assert.match(t.runs[0].prompt, new RegExp(`from an admin[^\\n]*user_id ${USER}[\\s\\S]*user_id="${ADMIN}" role="user"[^\\n]*\\nwhat's going on here\\?`));
 
       t.say(USER, "HOLD this", { channel_id: THREAD_ID });
-      await t.until(() => t.runs.length === 2);
+      await until(() => t.runs.length === 2);
       assert.doesNotMatch(t.runs[1].prompt, /from an admin/);
       const notice = await t.ask(ADMIN, `!say <#${THREAD_ID}> check the logs @everyone`);
       assert.match(notice.content, new RegExp(`Sent to <#${THREAD_ID}>.*after`));
@@ -432,12 +427,12 @@ describe("Permissions in the bridge", () => {
       assert.deepEqual([anchor.pinged, anchor.content.startsWith(`💬 <@${ADMIN}>\n`)], [false, true]);
       assert.deepEqual([t.runs.length, t.runs[1].aborted], [2, false], "the owner's reply keeps running");
       t.say(ADMIN, `!stop <@${USER}>`);
-      await t.until(() => t.runs.length === 3);
+      await until(() => t.runs.length === 3);
       assert.match(t.runs[2].prompt, /check the logs/);
       assert.match(t.runs[2].prompt, new RegExp(`channel_id="${THREAD_ID}"`));
 
       const main = t.say(ADMIN, `!say <@${USER}> hello`);
-      await t.until(() => Boolean(replyTo(main)));
+      await until(() => Boolean(replyTo(main)));
       assert.deepEqual([replyTo(main)!.channel, t.runs[3].restricted], [CHANNEL_ID, true]);
 
       assert.match((await t.ask(ADMIN, `!say <#${GUILD_ID}> hello`)).content, /don't have a chat in/);
@@ -477,18 +472,18 @@ describe("Permissions in the bridge", () => {
     const t = await setup();
     try {
       t.say(USER, "HOLD running");
-      await t.until(() => t.runs.length === 1);
+      await until(() => t.runs.length === 1);
       t.say(USER, "!queue later");
       t.bridge.setHolding(true);
       assert.equal(t.bridge.canRestartFully(), false);
       assert.match((await t.ask(USER, "direct")).content, /done/);
       assert.equal(t.runs[0].aborted, true, "a direct message interrupts as usual");
       assert.match((await t.ask(ADMIN, "another chat")).content, /done/);
-      await t.until(() => t.bridge.canRestartFully());
+      await until(() => t.bridge.canRestartFully());
       assert.equal(t.runs.length, 3, "the queued message waits");
 
       t.bridge.setHolding(false);
-      await t.until(() => t.runs.length === 4);
+      await until(() => t.runs.length === 4);
       assert.match(t.runs[3].prompt, /later/);
     } finally {
       t.cleanup();
@@ -541,13 +536,13 @@ describe("Permissions in the bridge", () => {
       t.say(USER, "HOLD main");
       t.say(USER, "HOLD thread", { channel_id: THREAD_ID });
       t.say(ADMIN, "HOLD admin");
-      await t.until(() => t.runs.length === 3);
+      await until(() => t.runs.length === 3);
       const runs = ["HOLD main", "HOLD thread", "HOLD admin"].map((text) => t.runs.find((r) => r.prompt.includes(text))!);
       assert.deepEqual(runs.map((r) => r.model), ["other-model", "default-model", "default-model"], "threads keep their own model");
 
       assert.match((await t.ask(USER, `!stop user <@${ADMIN}>`)).content, /^⛔/);
       assert.match((await t.ask(ADMIN, `!stop user <@${USER}>`)).content, /Stopped 2 replies/);
-      await t.until(() => t.runs.filter((r) => r.aborted).length === 2);
+      await until(() => t.runs.filter((r) => r.aborted).length === 2);
       assert.deepEqual(runs.map((r) => r.aborted), [true, true, false]);
       assert.match((await t.ask(ADMIN, "!stop user <@777777777777777777>")).content, /isn't set up in Teto/);
     } finally {
@@ -562,7 +557,7 @@ describe("Permissions in the bridge", () => {
       t.say(USER, "HOLD thread", inThread);
       t.say(USER, "HOLD main");
       t.say(ADMIN, "HOLD admin");
-      await t.until(() => t.runs.length === 3);
+      await until(() => t.runs.length === 3);
       t.say(USER, "!queue thread task", inThread);
       t.say(USER, "!queue main task");
       t.say(ADMIN, "!queue admin task");
@@ -582,7 +577,7 @@ describe("Permissions in the bridge", () => {
       assert.match((await t.ask(ADMIN, "!queue list")).content, /admin task/);
       const holds = (text: string) => t.runs.find((r) => r.prompt.includes(text))!;
       assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /^⏹ Stopped\./);
-      await t.until(() => holds("HOLD thread").aborted);
+      await until(() => holds("HOLD thread").aborted);
       assert.equal(holds("HOLD main").aborted, false);
       assert.match((await t.ask(ADMIN, `!stop <@${USER}>`, inThread)).content, /Nothing is currently running in this thread/);
       assert.match((await t.ask(ADMIN, `!stop <@${USER}>`)).content, /Stopped 1 reply/);

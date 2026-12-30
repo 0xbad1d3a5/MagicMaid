@@ -7,6 +7,8 @@ import type { AcpClientLike, AcpPromptOptions, AcpWorkerSpec } from "../../dist/
 import type { AcpModelSettings, AcpPromptResult } from "../../dist/acp/copilot-acp.js";
 import { CopilotBridge } from "../../dist/bridge/copilot-bridge.js";
 
+export { until } from "./timing.ts";
+
 type BridgeOptions = ConstructorParameters<typeof CopilotBridge>[0];
 
 /** What a fake Copilot was asked. */
@@ -110,14 +112,6 @@ interface TestDaemon {
 }
 
 const daemons = new Map<string, TestDaemon>();
-
-/** Waits for something that happens after a round trip to the daemon. */
-export async function until(done: () => boolean, what = "the expected state"): Promise<void> {
-  for (let i = 0; !done(); i++) {
-    if (i > 500) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
 
 after(async () => {
   for (const { server } of daemons.values()) await server.close();

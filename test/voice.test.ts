@@ -38,6 +38,7 @@ import {
 } from "../dist/bridge/copilot-bridge.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { createTestBridge, until } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const GUILD_ID = "300000000000000001";
 const TEXT_CHANNEL_ID = "1581159000000000070";
@@ -422,39 +423,42 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 2.1,
       });
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(promptCount, 1);
-      assert.equal(
-        sentMessages.filter((m) => m.channelId === TEXT_CHANNEL_ID).length,
-        beforeMainTextCount,
-      );
-      assert.ok(
-        sentMessages.some(
-          (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("Hey Teto, how are the GPUs?"),
-        ),
-      );
-      assert.ok(
-        sentMessages.some(
-          (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("All GPUs are cool and ready!"),
-        ),
-      );
-      assert.equal(spokenReplies.length, 1);
-      assert.equal(spokenReplies[0].text, "All GPUs are cool and ready!");
+      await within(80, () => {
+        assert.equal(promptCount, 1);
+        assert.equal(
+          sentMessages.filter((m) => m.channelId === TEXT_CHANNEL_ID).length,
+          beforeMainTextCount,
+        );
+        assert.ok(
+          sentMessages.some(
+            (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("Hey Teto, how are the GPUs?"),
+          ),
+        );
+        assert.ok(
+          sentMessages.some(
+            (m) => m.channelId === VOICE_CHANNEL_ID && m.content.includes("All GPUs are cool and ready!"),
+          ),
+        );
+        assert.equal(spokenReplies.length, 1);
+        assert.equal(spokenReplies[0].text, "All GPUs are cool and ready!");
+      });
 
       // 3. !say is rejected in main text chat, and speaks directly when posted inside VC's built-in chat
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !say Blocked outside VC`, "1581432000000000002"), BOT_ID);
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(spokenReplies.length, 1);
-      assert.match(sentMessages.at(-1)?.content ?? "", /only works in the active voice channel's chat/i);
+      await within(30, () => {
+        assert.equal(spokenReplies.length, 1);
+        assert.match(sentMessages.at(-1)?.content ?? "", /only works in the active voice channel's chat/i);
+      });
 
       bridge.handleEvent(
         makeMessageEvent(`<@${BOT_ID}> !say Testing one two`, "1581432000000000005", VOICE_CHANNEL_ID),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(spokenReplies.length, 2);
-      assert.equal(spokenReplies[1].text, "Testing one two");
-      assert.equal(spokenReplies[1].force, true);
+      await within(40, () => {
+        assert.equal(spokenReplies.length, 2);
+        assert.equal(spokenReplies[1].text, "Testing one two");
+        assert.equal(spokenReplies[1].force, true);
+      });
 
       // Mentioning Teto in reply to it is the same, and a person or thread in it isn't a chat to write in.
       const said = `!say <@${USER_ID}> look at <#${TEXT_CHANNEL_ID}>`;
@@ -471,15 +475,17 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
 
       // 4. !mute & !unmute work cleanly
       bridge.handleEvent(makeMessageEvent(`<@${BOT_ID}> !mute`, "1581432000000000003"), BOT_ID);
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, false);
+      await within(30, () => {
+        assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, false);
+      });
 
       bridge.handleEvent(
         makeMessageEvent(`<@${BOT_ID}> !unmute`, "1581432000000000006", VOICE_CHANNEL_ID),
         BOT_ID,
       );
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, true);
+      await within(30, () => {
+        assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.speak_replies, true);
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -614,8 +620,9 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         oldChannelId: null,
         newChannelId: VOICE_CHANNEL_ID,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(joinCount, 0);
+      await within(20, () => {
+        assert.equal(joinCount, 0);
+      });
 
       // 2. Allowlisted user joins -> auto-joins immediately
       membersByChannel.get(VOICE_CHANNEL_ID)!.add(USER_ID);
@@ -626,10 +633,11 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         oldChannelId: null,
         newChannelId: VOICE_CHANNEL_ID,
       });
-      await new Promise((r) => setTimeout(r, 45));
-      assert.equal(joinCount, 1);
-      assert.deepEqual(lifecycleOrder, ["warmup:start", "warmup:done", "join"]);
-      assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.voice_channel_id, VOICE_CHANNEL_ID);
+      await within(45, () => {
+        assert.equal(joinCount, 1);
+        assert.deepEqual(lifecycleOrder, ["warmup:start", "warmup:done", "join"]);
+        assert.equal(fakeVoiceManager.getSessionStatus(GUILD_ID)?.voice_channel_id, VOICE_CHANNEL_ID);
+      });
 
       // 3. Allowlisted user leaves while OTHER_USER is still in VC -> stays connected
       membersByChannel.get(VOICE_CHANNEL_ID)!.delete(USER_ID);
@@ -640,9 +648,10 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         oldChannelId: VOICE_CHANNEL_ID,
         newChannelId: null,
       });
-      await new Promise((r) => setTimeout(r, 60));
-      assert.equal(leaveCount, 0);
-      assert.notEqual(activeSession, null);
+      await within(60, () => {
+        assert.equal(leaveCount, 0);
+        assert.notEqual(activeSession, null);
+      });
 
       // 4. Last user leaves -> auto-leaves after grace delay
       membersByChannel.get(VOICE_CHANNEL_ID)!.delete(OTHER_USER);
@@ -653,9 +662,10 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         oldChannelId: VOICE_CHANNEL_ID,
         newChannelId: null,
       });
-      await new Promise((r) => setTimeout(r, 70));
-      assert.equal(leaveCount, 1);
-      assert.equal(activeSession, null);
+      await within(70, () => {
+        assert.equal(leaveCount, 1);
+        assert.equal(activeSession, null);
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -809,11 +819,12 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 1.5,
       });
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(fastPrompts.length, 1);
-      assert.equal(mainPrompts.length, 0);
-      assert.equal(sentToText.length, 0);
-      assert.deepEqual(spokenReplies, ["Loud and clear, Master!"]);
+      await within(40, () => {
+        assert.equal(fastPrompts.length, 1);
+        assert.equal(mainPrompts.length, 0);
+        assert.equal(sentToText.length, 0);
+        assert.deepEqual(spokenReplies, ["Loud and clear, Master!"]);
+      });
 
       // 2. Heavy task prints handoff message, shows "working" progress, and posts final result in receiving channel + speaks in VC
       await bridge.handleVoiceTranscript({
@@ -825,24 +836,25 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 3.0,
       });
-      await new Promise((r) => setTimeout(r, 120));
-      assert.equal(fastPrompts.length, 2);
-      assert.equal(mainPrompts.length, 1);
-      assert.match(mainPrompts[0], /Refactor the render pipeline and run tests/);
-      const handoff = sentToText.find((m) => /handed off from/i.test(m.content));
-      assert.ok(handoff, "Expected receiving session to print incoming delegated message");
-      assert.match(handoff.content, /Refactor the render pipeline and run tests/);
-      const working = sentToText.find((m) => m.content.includes(handoff.id) && /Working/i.test(m.content));
-      assert.ok(working, "Expected receiving session to display working progress message");
-      const finalReply = sentToText.find(
-        (m) => m.replyTo === handoff.id && /Render pipeline refactored/i.test(m.content),
-      );
-      assert.ok(finalReply, "Expected receiving session to post final result");
-      assert.deepEqual(spokenReplies, [
-        "Loud and clear, Master!",
-        "On it, Master! Passing that to my main session now.",
-        "Done! Render pipeline refactored and all tests pass.",
-      ]);
+      await within(120, () => {
+        assert.equal(fastPrompts.length, 2);
+        assert.equal(mainPrompts.length, 1);
+        assert.match(mainPrompts[0], /Refactor the render pipeline and run tests/);
+        const handoff = sentToText.find((m) => /handed off from/i.test(m.content));
+        assert.ok(handoff, "Expected receiving session to print incoming delegated message");
+        assert.match(handoff.content, /Refactor the render pipeline and run tests/);
+        const working = sentToText.find((m) => m.content.includes(handoff.id) && /Working/i.test(m.content));
+        assert.ok(working, "Expected receiving session to display working progress message");
+        const finalReply = sentToText.find(
+          (m) => m.replyTo === handoff.id && /Render pipeline refactored/i.test(m.content),
+        );
+        assert.ok(finalReply, "Expected receiving session to post final result");
+        assert.deepEqual(spokenReplies, [
+          "Loud and clear, Master!",
+          "On it, Master! Passing that to my main session now.",
+          "Done! Render pipeline refactored and all tests pass.",
+        ]);
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -957,12 +969,13 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 2.0,
       });
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(mainPrompts.length, 0, "must not hand off to a paused chat");
-      assert.equal(sentToText.filter((m) => /handed off/i.test(m)).length, 0);
-      assert.equal(spokenReplies.length, 1);
-      assert.match(spokenReplies[0], /gemini 4 neon, isn't available/);
-      assert.ok(vcAudits.some((m) => /Not routed: main uses `gemini-4-neon`/.test(m)));
+      await within(80, () => {
+        assert.equal(mainPrompts.length, 0, "must not hand off to a paused chat");
+        assert.equal(sentToText.filter((m) => /handed off/i.test(m)).length, 0);
+        assert.equal(spokenReplies.length, 1);
+        assert.match(spokenReplies[0], /gemini 4 neon, isn't available/);
+        assert.ok(vcAudits.some((m) => /Not routed: main uses `gemini-4-neon`/.test(m)));
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1158,11 +1171,12 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 1.4,
       });
-      await new Promise((r) => setTimeout(r, 70));
-      assert.equal(fastPrompts.length, 0);
-      assert.equal(mainTextMessages.length, 0);
-      assert.ok(vcAuditMessages.some((m) => m.includes("ignored — no wake word")));
-      assert.equal(bridge.isVoiceFollowupActive(USER_ID), false);
+      await within(70, () => {
+        assert.equal(fastPrompts.length, 0);
+        assert.equal(mainTextMessages.length, 0);
+        assert.ok(vcAuditMessages.some((m) => m.includes("ignored — no wake word")));
+        assert.equal(bridge.isVoiceFollowupActive(USER_ID), false);
+      });
 
       // B. Rapid split sentence ("Hey Teto..." + "...what is two plus two?") coalesces into ONE prompt
       await bridge.handleVoiceTranscript({
@@ -1184,11 +1198,12 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 1.2,
       });
-      await new Promise((r) => setTimeout(r, 75));
-      assert.equal(fastPrompts.length, 1);
-      assert.match(fastPrompts[0], /Hey Teto, what is two plus two\?/);
-      // Accepted speech opens the follow-up window so acoustic mode transcribes without "Hey Teto"
-      assert.equal(bridge.isVoiceFollowupActive(USER_ID), true);
+      await within(75, () => {
+        assert.equal(fastPrompts.length, 1);
+        assert.match(fastPrompts[0], /Hey Teto, what is two plus two\?/);
+        // Accepted speech opens the follow-up window so acoustic mode transcribes without "Hey Teto"
+        assert.equal(bridge.isVoiceFollowupActive(USER_ID), true);
+      });
 
       // C. New utterance arriving while turn #1 is busy queues cleanly (no abort storm!)
       await bridge.handleVoiceTranscript({
@@ -1205,9 +1220,10 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
 
       // Release turn #1 -> stale turn #1 TTS is skipped because turn #2 is waiting, then turn #2 starts
       releaseFirstTurn!();
-      await new Promise((r) => setTimeout(r, 75));
-      assert.equal(fastPrompts.length, 2);
-      assert.equal(spokenReplies.length, 0);
+      await within(75, () => {
+        assert.equal(fastPrompts.length, 2);
+        assert.equal(spokenReplies.length, 0);
+      });
 
       // D. Explicit "stop" cancels turn #2 immediately and stops TTS
       await bridge.handleVoiceTranscript({
@@ -1219,11 +1235,12 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 0.6,
       });
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(abortedTurns, 1);
-      assert.ok(stopSpeakingCalls >= 1);
-      assert.ok(vcAuditMessages.some((m) => m.includes("stopped")));
-      assert.equal(mainTextMessages.length, 0);
+      await within(40, () => {
+        assert.equal(abortedTurns, 1);
+        assert.ok(stopSpeakingCalls >= 1);
+        assert.ok(vcAuditMessages.some((m) => m.includes("stopped")));
+        assert.equal(mainTextMessages.length, 0);
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1256,13 +1273,14 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
     try {
       const r1 = vm.prewarmPhrases(["Gwen entered Mid Lane.", "Gwen entered Top River."]);
       assert.deepEqual(r1, { queued: 2, already_cached: 0 });
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(synthCalls, 2);
+      await within(80, () => {
+        assert.equal(synthCalls, 2);
 
-      // Second prewarm request sees both phrases already cached (zero extra TTS calls!)
-      const r2 = vm.prewarmPhrases(["Gwen entered Mid Lane.", "Gwen entered Top River."]);
-      assert.deepEqual(r2, { queued: 0, already_cached: 2 });
-      assert.equal(synthCalls, 2);
+        // Second prewarm request sees both phrases already cached (zero extra TTS calls!)
+        const r2 = vm.prewarmPhrases(["Gwen entered Mid Lane.", "Gwen entered Top River."]);
+        assert.deepEqual(r2, { queued: 0, already_cached: 2 });
+        assert.equal(synthCalls, 2);
+      });
     } finally {
       vm.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1458,57 +1476,61 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 3.2,
       });
-      await new Promise((r) => setTimeout(r, 140));
+      const { threadEntry } = await within(140, () => {
+        // Fast voice prompt included the user's active thread name
+        assert.match(fastPrompts[0] ?? "", /<threads-(\w+)>\nactive threads: "ElvenReader"/);
 
-      // Fast voice prompt included the user's active thread name
-      assert.match(fastPrompts[0] ?? "", /<threads-(\w+)>\nactive threads: "ElvenReader"/);
+        // Executed on the thread's own session ID (NOT main session, NOT main text channel!)
+        const threadEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
+        assert.equal(receivedPrompts.length, 1);
+        assert.equal(receivedPrompts[0].session, threadEntry?.session_id);
+        assert.equal(sentByChannel[TEXT_CHANNEL_ID]?.length ?? 0, 0, "Main text channel must stay untouched");
 
-      // Executed on the thread's own session ID (NOT main session, NOT main text channel!)
-      const threadEntry = bridge.getThreadSessions().find((t) => t.thread_id === THREAD_ID);
-      assert.equal(receivedPrompts.length, 1);
-      assert.equal(receivedPrompts[0].session, threadEntry?.session_id);
-      assert.equal(sentByChannel[TEXT_CHANNEL_ID]?.length ?? 0, 0, "Main text channel must stay untouched");
+        // Thread received handoff message, working indicator, and final reply
+        const threadMsgs = sentByChannel[THREAD_ID] ?? [];
+        const handoff = threadMsgs.find((m) => /handed off from/i.test(m.content));
+        assert.ok(handoff, "Expected handoff message posted inside target thread");
+        assert.ok(
+          threadMsgs.some((m) => m.content.includes(handoff.id) && /Working/i.test(m.content)),
+          "Expected working progress message inside target thread",
+        );
+        assert.ok(
+          threadMsgs.some((m) => m.replyTo === handoff.id && /overlapping stream/i.test(m.content)),
+          "Expected final result posted inside target thread",
+        );
 
-      // Thread received handoff message, working indicator, and final reply
-      const threadMsgs = sentByChannel[THREAD_ID] ?? [];
-      const handoff = threadMsgs.find((m) => /handed off from/i.test(m.content));
-      assert.ok(handoff, "Expected handoff message posted inside target thread");
-      assert.ok(
-        threadMsgs.some((m) => m.content.includes(handoff.id) && /Working/i.test(m.content)),
-        "Expected working progress message inside target thread",
-      );
-      assert.ok(
-        threadMsgs.some((m) => m.replyTo === handoff.id && /overlapping stream/i.test(m.content)),
-        "Expected final result posted inside target thread",
-      );
-
-      // VC chat audit shows thread name & reply was spoken aloud in VC
-      const vcMsgs = sentByChannel[VOICE_CHANNEL_ID] ?? [];
-      assert.ok(vcMsgs.some((m) => m.content.includes(`<#${THREAD_ID}>`)));
-      assert.ok(vcMsgs.some((m) => m.content.includes("*(ElvenReader)*")));
-      assert.deepEqual(spokenReplies, [
-        "On it, Goshujin-sama! Routing that to your ElvenReader thread.",
-        "Found it! ElvenReader aborted due to an overlapping stream.",
-      ]);
+        // VC chat audit shows thread name & reply was spoken aloud in VC
+        const vcMsgs = sentByChannel[VOICE_CHANNEL_ID] ?? [];
+        assert.ok(vcMsgs.some((m) => m.content.includes(`<#${THREAD_ID}>`)));
+        assert.ok(vcMsgs.some((m) => m.content.includes("*(ElvenReader)*")));
+        assert.deepEqual(spokenReplies, [
+          "On it, Goshujin-sama! Routing that to your ElvenReader thread.",
+          "Found it! ElvenReader aborted due to an overlapping stream.",
+        ]);
+        return { threadEntry };
+      });
 
       // What a sandboxed Copilot said mustn't turn into a task somewhere with more access.
-      const speakAgain = async () => {
+      const speakAgain = async (check: () => void) => {
         await bridge.handleVoiceTranscript({
           guildId: GUILD_ID, voiceChannelId: VOICE_CHANNEL_ID, textChannelId: TEXT_CHANNEL_ID, userId: USER_ID,
           text: "Yes, do that in my ElvenReader thread", language: "English", durationSeconds: 2,
         });
-        await new Promise((r) => setTimeout(r, 140));
+        await within(140, check);
       };
       threadEntry!.sandboxed = true;
-      await speakAgain();
-      assert.equal(receivedPrompts.length, 2);
+      await speakAgain(() => {
+        assert.equal(receivedPrompts.length, 2);
+        assert.equal(spokenReplies.filter((reply) => reply.startsWith("Found it!")).length, 2);
+      });
       threadEntry!.name = "📦 Проверка";
       assert.equal(resolveUserThreadByName(bridge.getThreadSessions(), "📦 проверка")?.thread_id, THREAD_ID);
-      await speakAgain();
-      assert.match(fastPrompts[1], /<last_reply-/);
-      assert.doesNotMatch(fastPrompts[2], /<last_reply-/, "the sandboxed reply isn't offered for a yes");
-      assert.equal(receivedPrompts.length, 2, "a thread that can't be found doesn't mean main");
-      assert.match(spokenReplies.at(-1)!, /couldn't find that thread/);
+      await speakAgain(() => {
+        assert.match(fastPrompts[1], /<last_reply-/);
+        assert.doesNotMatch(fastPrompts[2], /<last_reply-/, "the sandboxed reply isn't offered for a yes");
+        assert.equal(receivedPrompts.length, 2, "a thread that can't be found doesn't mean main");
+        assert.match(spokenReplies.at(-1)!, /couldn't find that thread/);
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1682,12 +1704,14 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         state: "start",
         durationSeconds: 1.5,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      const transcribeMsg = vcEvents.find(
-        (e) => e.op === "send" && /Transcribing…/i.test(e.content ?? ""),
-      );
-      assert.ok(transcribeMsg, "Expected VC Transcribing indicator while ASR runs");
-      assert.match(transcribeMsg.content ?? "", /Qwen3-ASR/);
+      const { transcribeMsg } = await within(20, () => {
+        const transcribeMsg = vcEvents.find(
+          (e) => e.op === "send" && /Transcribing…/i.test(e.content ?? ""),
+        );
+        assert.ok(transcribeMsg, "Expected VC Transcribing indicator while ASR runs");
+        assert.match(transcribeMsg.content ?? "", /Qwen3-ASR/);
+        return { transcribeMsg };
+      });
 
       bridge.handleVoiceTranscribeState({
         guildId: GUILD_ID,
@@ -1697,8 +1721,9 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         state: "end",
         durationSeconds: 1.5,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === transcribeMsg.id));
+      await within(20, () => {
+        assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === transcribeMsg.id));
+      });
 
       // 1. Spoken voice command: Thinking -> Generating voice -> clears indicator & posts final reply on speaking
       const turnPromise = bridge.handleVoiceTranscript({
@@ -1710,31 +1735,33 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         language: "English",
         durationSeconds: 1.5,
       });
-      await new Promise((r) => setTimeout(r, 20));
-
-      const thinkingMsg = vcEvents.find((e) => e.op === "send" && /Thinking…/i.test(e.content ?? ""));
-      assert.ok(thinkingMsg, "Expected VC Thinking indicator while fast model is running");
-      assert.match(thinkingMsg.content ?? "", /claude-haiku-5\.5/);
-      assert.doesNotMatch(thinkingMsg.content ?? "", /What is two plus two\?/);
+      const { thinkingMsg } = await within(20, () => {
+        const thinkingMsg = vcEvents.find((e) => e.op === "send" && /Thinking…/i.test(e.content ?? ""));
+        assert.ok(thinkingMsg, "Expected VC Thinking indicator while fast model is running");
+        assert.match(thinkingMsg.content ?? "", /claude-haiku-5\.5/);
+        assert.doesNotMatch(thinkingMsg.content ?? "", /What is two plus two\?/);
+        return { thinkingMsg };
+      });
 
       // Finish LLM thinking -> transitions same indicator message to Generating voice
       releasePrompt!();
       await turnPromise;
-      await new Promise((r) => setTimeout(r, 20));
-
-      const genEdit = vcEvents.find(
-        (e) => e.op === "edit" && e.id === thinkingMsg.id && /Generating voice…/i.test(e.content ?? ""),
-      );
-      assert.ok(genEdit, "Expected VC indicator to transition to Generating voice");
-      assert.match(genEdit.content ?? "", /VoxCPM2/);
+      await within(20, () => {
+        const genEdit = vcEvents.find(
+          (e) => e.op === "edit" && e.id === thinkingMsg.id && /Generating voice…/i.test(e.content ?? ""),
+        );
+        assert.ok(genEdit, "Expected VC indicator to transition to Generating voice");
+        assert.match(genEdit.content ?? "", /VoxCPM2/);
+      });
 
       // Start speaking -> deletes working indicator and posts final reply
       triggerSpeaking!();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === thinkingMsg.id));
-      assert.ok(
-        vcEvents.some((e) => e.op === "send" && /🔊 \*\*Teto:\*\* Four, Goshujin-sama!/.test(e.content ?? "")),
-      );
+      await within(20, () => {
+        assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === thinkingMsg.id));
+        assert.ok(
+          vcEvents.some((e) => e.op === "send" && /🔊 \*\*Teto:\*\* Four, Goshujin-sama!/.test(e.content ?? "")),
+        );
+      });
       releaseTts!();
       await new Promise((r) => setTimeout(r, 20));
 
@@ -1753,22 +1780,25 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         embed_count: 0,
       };
       bridge.handleEvent(sayEvent, BOT_ID);
-      await new Promise((r) => setTimeout(r, 20));
-
-      const sayGen = vcEvents.find((e) => e.op === "send" && /Generating voice…/i.test(e.content ?? ""));
-      assert.ok(sayGen, "Expected !say to show Generating voice indicator");
-      assert.match(sayGen.content ?? "", /Hello VC!/);
+      const { sayGen } = await within(20, () => {
+        const sayGen = vcEvents.find((e) => e.op === "send" && /Generating voice…/i.test(e.content ?? ""));
+        assert.ok(sayGen, "Expected !say to show Generating voice indicator");
+        assert.match(sayGen.content ?? "", /Hello VC!/);
+        return { sayGen };
+      });
 
       triggerSpeaking!();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(
-        vcEvents.some((e) => e.op === "edit" && e.id === sayGen.id && /Speaking…/i.test(e.content ?? "")),
-      );
+      await within(20, () => {
+        assert.ok(
+          vcEvents.some((e) => e.op === "edit" && e.id === sayGen.id && /Speaking…/i.test(e.content ?? "")),
+        );
+      });
 
       releaseTts!();
-      await new Promise((r) => setTimeout(r, 30));
-      assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === sayGen.id));
-      assert.ok(vcEvents.some((e) => e.op === "send" && /Spoke in <#/.test(e.content ?? "")));
+      await within(30, () => {
+        assert.ok(vcEvents.some((e) => e.op === "delete" && e.id === sayGen.id));
+        assert.ok(vcEvents.some((e) => e.op === "send" && /Spoke in <#/.test(e.content ?? "")));
+      });
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -2462,9 +2492,10 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
 
       // Start an ElvenReader TTS request that stays in-flight (simulating generation before first audio)
       const speakPromise = vm.speak(GUILD_ID, "Here is a long summary of all projects.", { force: true });
-      await new Promise((r) => setTimeout(r, 15));
-      assert.equal(abortableFetchStarted, true);
-      assert.equal(fakeSession.speakingNow, true);
+      await within(15, () => {
+        assert.equal(abortableFetchStarted, true);
+        assert.equal(fakeSession.speakingNow, true);
+      });
 
       // Loud 16kHz mono PCM above MIN_SPEECH_RMS
       const loudPcm = Buffer.alloc(16_000 * 2 * 0.6);

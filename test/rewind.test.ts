@@ -9,6 +9,7 @@ import { Rewinder } from "../dist/bridge/rewind.js";
 import type { CopilotBridgeConfig } from "../dist/core/config.js";
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { createTestBridge, removeTestDir, until } from "./support/fake-copilot.ts";
+import { within } from "./support/timing.ts";
 
 const BOT = "999999999999999999";
 const USER = "111111111111111111";
@@ -168,8 +169,9 @@ describe("!rewind", () => {
       await until(() => Boolean(find("**✦")), "the help text");
       const refused = [say("!rewind"), say("!rewind", question), say("!rewind", find("**✦")!.id), say("!rewind", forThem.id)];
       state.forkFails = true;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.deepEqual(state.aborted, []);
+      await within(100, () => {
+        assert.deepEqual(state.aborted, []);
+      });
       state.release();
       const replies = [];
       for (const id of refused) replies.push(await answerTo(id));

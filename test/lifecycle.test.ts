@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { startAcpDaemonServer } from "../dist/acp-daemon.js";
 import { watchDowntime } from "../dist/service/downtime.js";
 import { codeFingerprint } from "../dist/service/lifecycle.js";
+import { within } from "./support/timing.ts";
 
 const FIXTURE = fileURLToPath(new URL("./support/fake-main.mjs", import.meta.url));
 
@@ -223,16 +224,18 @@ describe("Teto lifecycle", () => {
       online = false;
       await new Promise((r) => setTimeout(r, 20));
       wentOffline(9);
-      await new Promise((r) => setTimeout(r, 50));
-      assert.deepEqual(reports, [], "nothing to say before Discord is reachable");
+      await within(50, () => {
+        assert.deepEqual(reports, [], "nothing to say before Discord is reachable");
+      });
       online = true;
       await until("a second try", () => reports.length > 1);
       canSend = true;
       await until("the report to be sent", isFresh);
       const sent = reports.length;
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(reports.length, sent);
-      assert.ok(reports.every((hours) => hours === 9));
+      await within(50, () => {
+        assert.equal(reports.length, sent);
+        assert.ok(reports.every((hours) => hours === 9));
+      });
     } finally {
       online = false;
       await new Promise((r) => setTimeout(r, 20));
