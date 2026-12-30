@@ -335,6 +335,7 @@ export function parseContextTier(raw: string | undefined): ContextTier | undefin
     return undefined;
   }
   const normalized = raw.trim().toLowerCase();
+  if (normalized === "long") return "long_context";
   return (VALID_CONTEXT_TIERS as readonly string[]).includes(normalized)
     ? (normalized as ContextTier)
     : undefined;

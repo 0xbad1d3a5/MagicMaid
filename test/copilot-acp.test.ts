@@ -749,7 +749,7 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
 
         // 3. Live !model updates config options on the SAME warm ACP process
         bridge.handleEvent(
-          makeEvent("710000000000000003", `<@${BOT_ID}> !model opus 5.5 xhigh long_context`),
+          makeEvent("710000000000000003", `<@${BOT_ID}> !model opus 5.5 xhigh long`),
           BOT_ID,
         );
         await bridge.waitForIdle();
