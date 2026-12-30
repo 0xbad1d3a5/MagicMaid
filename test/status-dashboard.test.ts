@@ -32,9 +32,10 @@ const USER_ID = "200000000000000002";
 
 const titleOf = ({ description }: DiscordEmbed) => /^# (.*)/.exec(description ?? "")?.[1];
 
+/** The card below a title. */
 function cardOf(embeds: readonly DiscordEmbed[] | undefined, title: string): DiscordEmbed {
-  const card = embeds?.find((embed) => titleOf(embed)?.startsWith(title));
-  assert.ok(card, `no card called ${title}`);
+  const card = embeds?.[embeds.findIndex((embed) => titleOf(embed)?.startsWith(title)) + 1];
+  assert.ok(card && titleOf(embeds![embeds!.indexOf(card) - 1] ?? {})?.startsWith(title), `no card called ${title}`);
   return card;
 }
 
@@ -43,8 +44,8 @@ const allCards = async (dashboard: StatusDashboard) => (await dashboard.buildMes
 
 const chartOf = (messages: readonly CardMessage[]) => messages.at(-1)!.image?.data.toString();
 
-/** Everyone's own card, which has no title. */
-const peopleOf = (embeds: readonly DiscordEmbed[] | undefined) => (embeds ?? []).filter((embed) => !titleOf(embed));
+/** Everyone's own card. */
+const peopleOf = (embeds: readonly DiscordEmbed[] | undefined) => (embeds ?? []).filter(({ description }) => /^\S+ <@\d+>/.test(description ?? ""));
 
 describe("Teto's share of the quota", () => {
   const now = new Date("2026-01-11T00:00:00.000Z");
@@ -433,12 +434,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.equal(sent[1].silent, true);
       const [overview, modelsMsg, usersMsg, usageMsg] = sent.slice(2);
       const titles = sent.slice(2).map((message) => (message.embeds ?? []).map(titleOf));
-      assert.deepEqual(titles, [["✦ MagicMaid Status"], ["Available Models (4)"], ["Users & Threads", undefined], ["Usage & Quota"]]);
+      assert.deepEqual(titles, [["✦ MagicMaid Status", undefined], ["Available Models (4)", undefined], ["Users & Threads", undefined], ["Usage & Quota", undefined]]);
       assert.ok(sent.every((message) => message.silent));
       const embeds = sent.slice(2).flatMap((message) => message.embeds ?? []);
       const status = cardOf(embeds, "✦ MagicMaid Status");
       const [person] = peopleOf(embeds);
-      assert.match(status.description!, /^# ✦ MagicMaid Status\n\u200b\n/);
       assert.match(status.description ?? "", /All Systems Operational/);
       assert.match(status.fields?.[0]?.value ?? "", /up `1m 35s`/);
       assert.doesNotMatch(status.fields?.[0]?.value ?? "", /PID /);
@@ -459,10 +459,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(person.description ?? "", /cccccccc/);
       assert.equal(
         cardOf(embeds, "Available Models").description,
-        "# Available Models (4)\n\u200b\n**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
+        "**Model picker (2)**\n- **Claude:** `opus-5.5`\n- **xAI:** `grok-4.7`\n**Options:** `!model <name>[-version] [reasoning] [context]` (newest without a version)\n- **Reasoning:** `none` · `low` · `max`\n- **Context:** `default` · `long_context`\n**API only (2)**\n- **Chat:** `gpt-4o`\n- **Image:** `gpt-image-2.5-flare`",
       );
       const quotaCard = cardOf(embeds, "Usage & Quota");
-      assert.match(quotaCard.description!, /^# Usage & Quota\n\u200b\n/);
       assert.match(quotaCard.description ?? "", /Account Quota:/);
       assert.doesNotMatch(quotaCard.description ?? "", /Enterprise/);
       assert.match(quotaCard.description ?? "", /15\.6%/);
@@ -654,7 +653,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
         assert.match(peopleOf(quotaMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k AIC/);
-        assert.equal(cardOf(quotaMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description, "# Usage & Quota\n\u200b\n⚪ **Account Quota:** unknown");
+        assert.equal(cardOf(quotaMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description, "⚪ **Account Quota:** unknown");
         assert.equal(chartOf(quotaMiss), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
         assert.equal(chartOf(await restarted.buildMessages()), "outdated", "also after a restart");
@@ -716,7 +715,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
           if (icons) Object.assign(dashboard, { emojis: icons });
           const embeds = await allCards(dashboard);
           dashboard.stop();
-          const users = embeds.slice(2, -1);
+          const titles = embeds.map(titleOf);
+          const users = embeds.slice(titles.indexOf("Users & Threads"), titles.indexOf("Usage & Quota"));
           assert.ok(users.length <= 10 && users.reduce((sum, { description }) => sum + description!.length, 0) <= 6_000);
           const texts = counts.map((_, i) => {
             const from = users.findIndex(({ description }) => description!.includes(`<@${userId(i)}>`));
@@ -730,7 +730,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const all = await cards([0, 20]);
         assert.deepEqual([all.shown, all.more], [[0, 20], [0, 0]]);
         const { embeds } = all;
-        assert.deepEqual(embeds.map(titleOf), ["✦ MagicMaid Status", "Available Models (4)", "Users & Threads", undefined, undefined, "Usage & Quota"]);
+        assert.deepEqual(embeds.map(titleOf), ["✦ MagicMaid Status", undefined, "Available Models (4)", undefined, "Users & Threads", undefined, undefined, "Usage & Quota", undefined]);
         const [first, second] = peopleOf(embeds);
         assert.match(first.description!, /<@200000000000000001>/);
         assert.match(second.description!, /<@200000000000000002>/);
@@ -797,7 +797,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       await t.test("shows unknown when Copilot's models can't be read", async () => {
         const dashboard = new StatusDashboard({ ...options, modelsProvider: async () => null });
         const embeds = await allCards(dashboard);
-        assert.equal(cardOf(embeds, "Available Models").description, "# Available Models\n\u200b\n⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
+        assert.equal(cardOf(embeds, "Available Models").description, "⚪ Unknown (Copilot's model list couldn't be read; retrying next refresh)");
         dashboard.stop();
       });
     } finally {

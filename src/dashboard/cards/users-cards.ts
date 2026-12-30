@@ -6,7 +6,7 @@ import type { SandboxUsage } from "../../sandbox/docker-sandbox.js";
 import { formatCompactNumber, renderUsageBar, type LocalCopilotUsage } from "../copilot-usage.js";
 import type { Reading } from "../refresh-window.js";
 import { describeContext, type SessionContext } from "../session-context.js";
-import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbed } from "./card.js";
+import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbeds } from "./card.js";
 
 /** Discord silently stops drawing a card somewhere above 330, so people get their own, and long lists more than one. */
 const MAX_PIECES = 300;
@@ -205,7 +205,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
         ? COLORS.active
         : COLORS.ok;
 
-  const title = toEmbed({ title: "Users & Threads", color });
+  const [title] = toEmbeds({ title: "Users & Threads", color });
   const cards = people.length > 0
     ? fillCards(people, MAX_CARDS - 1, MAX_CARDS_LENGTH - title.description!.length)
     : ["No users configured."];

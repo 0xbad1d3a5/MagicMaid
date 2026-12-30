@@ -24,7 +24,7 @@ import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
 import { CardMessages, compareIds, type CardMessage } from "./card-messages.js";
-import { toEmbed } from "./cards/card.js";
+import { toEmbeds } from "./cards/card.js";
 import { buildModelsCard } from "./cards/models-card.js";
 import { asrHealth, buildServicesCard, daemonHealth, gpuHealth, ttsHealth } from "./cards/services-card.js";
 import { buildUsageCard, CHART_FILENAME } from "./cards/usage-card.js";
@@ -688,7 +688,7 @@ export class StatusDashboard {
       gpuLabel: this.gpuLabel,
     });
     const message = (cards: DiscordEmbed[], image?: CardMessage["image"]): CardMessage => ({
-      embeds: cards.map(toEmbed),
+      embeds: cards.flatMap(toEmbeds),
       fingerprint: JSON.stringify([cards, image?.key]),
       ...(image ? { image } : {}),
     });
