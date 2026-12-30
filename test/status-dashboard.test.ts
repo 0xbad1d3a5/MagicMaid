@@ -670,25 +670,44 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(full.lines[0], /🔴/);
       });
 
-      await t.test("gives everyone a card of their own, so Discord doesn't cut off the last threads", async () => {
+      await t.test("gives everyone a card of their own, with as many threads as Discord allows", async () => {
         const bridge = options.providers.getBridgeStatus();
         const [thread] = options.providers.getThreadSessions();
-        const dashboard = new StatusDashboard({
-          ...options,
-          providers: {
-            ...options.providers,
-            getBridgeStatus: () => ({ ...bridge, users: [...bridge.users, { ...bridge.users[0], user_id: "200000000000000002" }] }),
-            getThreadSessions: () =>
-              Array.from({ length: 9 }, (_, i) => ({ ...thread, thread_id: `158192600000000010${i}`, owner_user_id: "200000000000000002" })),
-          },
-        });
-        const { embeds } = await dashboard.buildEmbed();
-        dashboard.stop();
+        const cards = async (counts: number[], settings: Partial<typeof thread> = {}) => {
+          const userId = (i: number) => `20000000000000000${i + 1}`;
+          const dashboard = new StatusDashboard({
+            ...options,
+            providers: {
+              ...options.providers,
+              getBridgeStatus: () => ({ ...bridge, users: counts.map((_, i) => ({ ...bridge.users[0], user_id: userId(i) })) }),
+              getThreadSessions: () => counts.flatMap((count, i) =>
+                Array.from({ length: count }, (_, n) => ({ ...thread, ...settings, thread_id: `158192600000000${i}${100 + n}`, owner_user_id: userId(i) }))),
+            },
+          });
+          const { embeds } = await dashboard.buildEmbed();
+          dashboard.stop();
+          const length = embeds.reduce((sum, e) => sum + e.description!.length + (e.fields ?? []).reduce((all, f) => all + f.name.length + f.value.length, 0), 0);
+          assert.ok(length <= 6_000, `${length} characters`);
+          const shown = peopleOf(embeds).map(({ description }) => description!.match(/<#/g)?.length ?? 0);
+          const more = peopleOf(embeds).map(({ description }) => Number(/\n\u2003…and (\d+) more\.$/.exec(description!)?.[1] ?? 0));
+          return { embeds, shown, more };
+        };
+        const all = await cards([0, 20]);
+        assert.deepEqual([all.shown, all.more], [[0, 20], [0, 0]]);
+        const { embeds } = all;
         assert.deepEqual(embeds.map(titleOf), ["✦ MagicMaid Status", "Available Models (4)", "Users & Threads", undefined, undefined, "Usage & Quota"]);
         const [first, second] = peopleOf(embeds);
         assert.match(first.description!, /<@200000000000000001>/);
         assert.match(second.description!, /<@200000000000000002>/);
-        assert.equal(second.description!.split("\n").at(-1), "\u2003…and 1 more.");
+
+        const crowded = await cards([5, 200]);
+        assert.deepEqual([crowded.shown[0], crowded.more[0]], [5, 0], "a long list doesn't push out a short one");
+        assert.ok(crowded.shown[1] > 20 && crowded.more[1] > 0);
+        assert.equal(crowded.shown[1] + crowded.more[1], 200);
+
+        const long = await cards([60, 60], { model: "a-model-with-a-rather-long-name-that-takes-room" });
+        assert.ok(Math.abs(long.shown[0] - long.shown[1]) <= 1, "what's left is shared evenly");
+        assert.ok(long.more.every((count) => count > 0));
       });
 
       await t.test("shows how close main chats and threads are to a summary, and how much more they cost than if cached", async () => {

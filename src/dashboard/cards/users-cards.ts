@@ -6,14 +6,12 @@ import type { SandboxUsage } from "../../sandbox/docker-sandbox.js";
 import { formatCompactNumber, renderUsageBar, type LocalCopilotUsage } from "../copilot-usage.js";
 import type { Reading } from "../refresh-window.js";
 import { describeContext, type SessionContext } from "../session-context.js";
-import { COLORS } from "./card.js";
+import { COLORS, lengthOf, MAX_DESCRIPTION_LENGTH, toEmbed } from "./card.js";
 
-/**
- * Discord stops drawing a card after about 330 emojis, links and pieces of formatted text, so people get their own.
- * A message can have 10 cards, and 4 are taken.
- */
+/** A message can have 10 cards, and 4 are taken. */
 const MAX_PEOPLE_CARDS = 6;
-const MAX_THREADS = 8;
+/** Discord silently stops drawing a card somewhere above 330, so people get their own. */
+const MAX_PIECES = 300;
 
 type User = CopilotBridgeStatus["users"][number];
 
@@ -34,6 +32,49 @@ export interface UsersCardsInput {
   contexts: ReadonlyMap<string, SessionContext> | null;
   usageByUser: NonNullable<LocalCopilotUsage["byUserMonth"]>;
   emojis: ReadonlyMap<string, string>;
+  /** How many characters all of these cards may have together. */
+  room: number;
+}
+
+interface Person {
+  heading: string;
+  threads: string[];
+  shown: number;
+}
+
+/** Emojis, mentions, times, code and bold text, and the plain text between them. */
+function countPieces(text: string): number {
+  const pieces = text.split(/(<[^>]+>|`[^`]+`|\*\*[^*]+\*\*|\p{Extended_Pictographic})/u).filter(Boolean);
+  return pieces.length + pieces.filter((piece) => piece.startsWith("**")).length;
+}
+
+function describePeople(people: readonly Person[]): string {
+  return people
+    .map(({ heading, threads, shown }) => {
+      const hidden = threads.length - shown;
+      return [heading, ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])].join("\n");
+    })
+    .join("\n\n");
+}
+
+/** Shows as many threads as Discord allows, one more for each person in turn, so nobody's list takes all the room. */
+function fillCards(cards: readonly Person[][], room: number): string[] {
+  const fits = () => {
+    const texts = cards.map(describePeople);
+    return texts.every((text) => text.length <= MAX_DESCRIPTION_LENGTH && countPieces(text) <= MAX_PIECES)
+      && texts.reduce((sum, text) => sum + text.length, 0) <= room;
+  };
+  let growing = cards.flat();
+  while (growing.length > 0) {
+    growing = growing.filter((person) => {
+      if (person.shown === person.threads.length) return false;
+      person.shown += 1;
+      if (fits()) return true;
+      person.shown -= 1;
+      return false;
+    });
+  }
+  return cards.map(describePeople);
 }
 
 function formatBytes(bytes: number): string {
@@ -141,15 +182,11 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   };
 
   const sandboxes = new Map(input.sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, emojis)]));
-  const people = users.map((user) => {
-    const own = openThreads.filter((t) => t.owner_user_id === user.user_id);
-    return [
-      describeUser(user),
-      ...(sandboxes.get(user.user_id)?.lines ?? []),
-      ...own.slice(0, MAX_THREADS).map((thread) => describeThread(thread, user)),
-      ...(own.length > MAX_THREADS ? [`\u2003…and ${own.length - MAX_THREADS} more.`] : []),
-    ].join("\n");
-  });
+  const people = users.map((user): Person => ({
+    heading: [describeUser(user), ...(sandboxes.get(user.user_id)?.lines ?? [])].join("\n"),
+    threads: openThreads.filter((t) => t.owner_user_id === user.user_id).map((thread) => describeThread(thread, user)),
+    shown: 0,
+  }));
 
   const fullestSandbox = Math.max(0, ...[...sandboxes.values()].map(({ fullness }) => fullness));
   const isWorking = users.some((u) => u.busy) || openThreads.some((t) => runtimeOf(t.thread_id)?.busy);
@@ -161,7 +198,9 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
         ? COLORS.active
         : COLORS.ok;
 
+  const title = { title: "Users & Threads", color };
   const last = MAX_PEOPLE_CARDS - 1;
-  const cards = people.length > 0 ? [...people.slice(0, last), people.slice(last).join("\n\n")].filter(Boolean) : ["No users configured."];
-  return [{ title: "Users & Threads", color }, ...cards.map((description) => ({ description, color }))];
+  const cards = [...people.slice(0, last).map((person) => [person]), people.slice(last)].filter((card) => card.length > 0);
+  const texts = cards.length > 0 ? fillCards(cards, input.room - lengthOf([toEmbed(title)])) : ["No users configured."];
+  return [title, ...texts.map((description) => ({ description, color }))];
 }

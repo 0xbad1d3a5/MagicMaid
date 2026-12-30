@@ -23,7 +23,7 @@ import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayStatus, GatewayThreadInfo } from "../discord/gateway.js";
 import { syncAppEmojis } from "../models/model-badges.js";
 import type { DockerSandbox } from "../sandbox/docker-sandbox.js";
-import { toEmbed } from "./cards/card.js";
+import { lengthOf, MAX_CARDS_LENGTH, toEmbed } from "./cards/card.js";
 import { buildModelsCard } from "./cards/models-card.js";
 import { asrHealth, buildServicesCard, daemonHealth, gpuHealth, ttsHealth } from "./cards/services-card.js";
 import { buildUsageCard, CHART_FILENAME } from "./cards/usage-card.js";
@@ -744,8 +744,10 @@ export class StatusDashboard {
       daemonUrl: this.acpDaemonUrl,
       gpuLabel: this.gpuLabel,
     });
+    const modelsCard = buildModelsCard(models, this.modelDisplay);
+    const usageCard = buildUsageCard(usage, Boolean(chart));
     const others = [
-      buildModelsCard(models, this.modelDisplay),
+      modelsCard,
       ...buildUsersCards({
         users: bridge.users,
         availableModels: bridge.available_models ?? [],
@@ -756,8 +758,9 @@ export class StatusDashboard {
         contexts,
         usageByUser: usage.local?.byUserMonth ?? {},
         emojis: this.emojis,
+        room: MAX_CARDS_LENGTH - lengthOf([services.card, modelsCard, usageCard].map(toEmbed)),
       }),
-      buildUsageCard(usage, Boolean(chart)),
+      usageCard,
     ];
 
     const chartPng = chart?.png ?? null;

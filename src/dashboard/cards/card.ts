@@ -9,7 +9,14 @@ export const COLORS = {
   unknown: 0x95a5a6,
 } as const;
 
-const MAX_DESCRIPTION_LENGTH = 4096;
+export const MAX_DESCRIPTION_LENGTH = 4096;
+/** For all cards of a message together. Discord refuses the message above that. */
+export const MAX_CARDS_LENGTH = 6000;
+
+export function lengthOf(cards: readonly DiscordEmbed[]): number {
+  return cards.reduce((sum, { title = "", description = "", fields = [] }) =>
+    sum + title.length + description.length + fields.reduce((all, { name, value }) => all + name.length + value.length, 0), 0);
+}
 
 /**
  * Titles become headings, because Discord shows real titles hardly bigger than text. It drops empty lines after
