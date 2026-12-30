@@ -540,4 +540,4 @@ npm run start:http # Run shared Streamable HTTP + Gateway server
 npm test           # Run unit tests + stdio & concurrent HTTP/Gateway E2E tests
 ```
 
-Speed is part of most tests, in three steps (`test/support/timing.ts`). `within(80, check)` passes if the check is true after 80 ms. If it takes longer, the test passes with a `⚠ SLOW` warning, because the PC may just be busy. After five more seconds it fails. `until(condition)` does the same before a test's next step. Don't wait a fixed time and then check.
+Speed is part of most tests, in three steps (`test/support/timing.ts`). `within(80, check)` passes if the check is true after 80 ms. If it takes longer, the test passes with a `⚠ SLOW` warning, because the PC may just be busy. One second later it fails, because Teto should feel fast. `until(condition)` does the same before a test's next step. Don't wait a fixed time and then check.

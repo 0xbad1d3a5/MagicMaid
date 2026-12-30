@@ -2,7 +2,7 @@
  * Speed is one part of a test. A check passes if it's true after the expected time. If it takes longer, the test still
  * passes with a warning, because the PC may just be busy. After the limit it fails.
  */
-const LIMIT_MS = 5_000;
+const LIMIT_MS = 1_000;
 const RETRY_MS = 5;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
