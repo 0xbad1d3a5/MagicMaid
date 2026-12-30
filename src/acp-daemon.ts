@@ -16,6 +16,7 @@ import type {
 import { bearerToken, sameSecret } from "./access/chat-tokens.js";
 import { isLocalRequest } from "./access/local-request.js";
 import { loadConfig, redactToken } from "./core/config.js";
+import { writeLog } from "./core/log.js";
 import { crash, installCrashLog, listenWhenFree, receiveFromParent } from "./service/lifecycle.js";
 import {
   CopilotAcpClient,
@@ -85,7 +86,7 @@ interface TurnRecord {
 }
 
 function defaultLog(message: string): void {
-  process.stderr.write(`[magic-maid-acp-daemon] ${redactToken(message)}\n`);
+  writeLog("magic-maid-acp-daemon", message);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {

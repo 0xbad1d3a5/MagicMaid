@@ -157,7 +157,7 @@ The server binds to `127.0.0.1:3847`, serves the Discord tools at `/mcp` to the 
 .\scripts\start-http.ps1
 # or: npm run start:http
 
-# Background (hidden process, logs in .data\http-stderr.log, waits for /health)
+# Background (hidden process, logs in .data\http-stderr.log with UTC times, waits for /health)
 .\scripts\start-http.ps1 -Background
 ```
 

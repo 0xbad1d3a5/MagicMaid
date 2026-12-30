@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { ChatTokens } from "../access/chat-tokens.js";
 import { loadConfig, redactToken } from "../core/config.js";
+import { writeLog } from "../core/log.js";
 import { getProjectRoot, resolveDistEntrypoint } from "../core/paths.js";
 
 /**
@@ -139,7 +140,7 @@ async function currentEnvironment(): Promise<NodeJS.ProcessEnv> {
       if (value) env[existing ?? name] = value;
     }
   } catch (err) {
-    process.stderr.write(`Couldn't refresh Windows settings: ${errorText(err)}\n`);
+    writeLog("teto", `Couldn't refresh Windows settings: ${errorText(err)}`);
   }
   return env;
 }
@@ -330,7 +331,7 @@ export async function runMain(start: (services: MainServices) => Promise<MainSer
     throw new Error(`Teto is already running on port ${config.httpPort}.`);
   }
 
-  const log = (message: string) => process.stderr.write(`[teto] ${redactToken(message)}\n`);
+  const log = (message: string) => writeLog("teto", message);
   const key = handover?.key ? Buffer.from(handover.key, "base64") : randomBytes(32);
   const tokens = new ChatTokens(key);
 

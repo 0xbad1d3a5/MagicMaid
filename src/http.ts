@@ -10,6 +10,7 @@ import { DiscordVoiceManager } from "./voice/voice-manager.js";
 import { VisionRelayManager, type VisionFeedItem } from "./vision/vision-relay.js";
 import { VisionSshTunnel } from "./vision/vision-tunnel.js";
 import { loadConfig, redactToken, type DiscordMcpConfig } from "./core/config.js";
+import { writeLog } from "./core/log.js";
 import { getDependencyStatus } from "./service/dependencies.js";
 import { watchDowntime } from "./service/downtime.js";
 import { getProjectRoot } from "./core/paths.js";
@@ -66,7 +67,7 @@ export interface RunningDiscordHttpServer {
 }
 
 function defaultLog(message: string): void {
-  process.stderr.write(`[magic-maid-http] ${redactToken(message)}\n`);
+  writeLog("magic-maid-http", message);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
