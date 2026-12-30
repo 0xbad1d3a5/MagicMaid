@@ -719,10 +719,13 @@ export class StatusDashboard {
       return this.refreshInFlight;
     }
 
+    // It runs on a timer, where an error would end all of Teto.
     const run = (async () => {
       const messages = await this.buildMessages();
       if (!this.disposed) await this.cards.publish(messages, force);
-    })();
+    })().catch((err: unknown) => {
+      this.log(`Failed to refresh, trying again later: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+    });
 
     this.refreshInFlight = run;
     try {

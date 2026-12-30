@@ -7,9 +7,6 @@ import { readSessionStore, resolveSessionStoreDbPath } from "./copilot-usage.js"
 const SUMMARY_SHARE = 0.8;
 /** Logs can be hundreds of MB, but every step writes the limit. The second size is for big tool results after it. */
 const LOG_TAIL_BYTES = [256 * 1024, 4 * 1024 * 1024];
-const BAR_WIDTH = 3;
-/** A character filled from the left, by eighths. */
-const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
 /** How big a Copilot conversation is, which is sent again with every step. */
 export interface SessionContext {
@@ -112,20 +109,4 @@ export async function readSessionContexts(
     if (limit) context.summarizedAt = limit * SUMMARY_SHARE;
   }));
   return contexts;
-}
-
-/** Discord shows code in a grey box, which is the empty part of the bar. */
-function progressBar(share: number): string {
-  const filled = Math.min(BAR_WIDTH * 8, Math.ceil(share * BAR_WIDTH * 8));
-  return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(BAR_WIDTH);
-}
-
-/** Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor, like `██▋` `3×`. */
-export function describeContext(context: SessionContext | undefined): string {
-  const { tokens, summarizedAt, costFactor = null } = context ?? {};
-  const bar = progressBar(tokens && summarizedAt ? tokens / summarizedAt : 0);
-  const factor = costFactor === null ? null : Math.round(costFactor);
-  const cost = factor === null ? " –" : `${factor > 9 ? "!" : factor}×`;
-  // Discord could drop ordinary spaces at the start or end.
-  return [bar, cost].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
 }

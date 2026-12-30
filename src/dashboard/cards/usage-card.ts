@@ -2,10 +2,10 @@ import type { DiscordEmbed } from "../../discord/rest-client.js";
 import {
   computeMonthlyProjection,
   formatCompactNumber,
-  renderUsageBar,
   type CopilotUsageSnapshot,
   type GitHubCopilotQuota,
 } from "../copilot-usage.js";
+import { renderUsageBar } from "./bars.js";
 import { COLORS } from "./card.js";
 
 export const CHART_FILENAME = "copilot-usage.png";

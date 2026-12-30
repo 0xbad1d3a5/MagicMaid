@@ -25,6 +25,8 @@ export interface ThreadControllerDeps {
   onThreadDeleted?: (threadId: string) => void;
   isDisposed(): boolean;
   isCarryingOverParent(parentChannelId: string): boolean;
+  /** `!nuke` is replacing this channel or thread. */
+  isNuking(channelId: string): boolean;
   /** A new thread was made in Discord. */
   onThreadOpened(entry: PersistedThreadSession): void;
   chats(): Chats;
@@ -351,6 +353,24 @@ export class ThreadController {
     this.deps.log(`[user:${ownerId}] Opened ${thread.sandboxed ? "sandbox " : ""}thread ${created.id}`);
     await client.addThreadMember?.(created.id, ownerId).catch(() => {});
     return entry;
+  }
+
+  /**
+   * Deletes a thread for good, unless something still needs it. Then it returns why. Discord's delete event stops the
+   * chat and forgets it, like when it's deleted by hand.
+   */
+  async delete(entry: PersistedThreadSession): Promise<string | null> {
+    const { client, isNuking } = this.deps;
+    const { thread_id: id } = entry;
+    if (entry.pinned) return `📌 I kept <#${id}> because it's pinned. Use \`!unpin\` in it first.`;
+    if (this.hasActiveSchedule(id)) {
+      return `⏰ I kept <#${id}> because it has scheduled tasks. Delete them first: \`!schedule list here\` in it shows them.`;
+    }
+    if (isNuking(id) || isNuking(entry.parent_channel_id)) return "⏳ A `!nuke` is running there. Try again when it's done.";
+    if (!client.deleteChannel) throw new Error("This Discord client can't delete threads.");
+    await client.deleteChannel(id);
+    this.deps.log(`[user:${entry.owner_user_id}] Deleted thread ${id}`);
+    return null;
   }
 
   /** Puts the banner into a new, empty thread. */

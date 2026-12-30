@@ -777,6 +777,31 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out");
       });
 
+      await t.test("keeps going when a refresh fails", async () => {
+        const logs: string[] = [];
+        let isBroken = false;
+        const dashboard = new StatusDashboard({
+          ...options,
+          onLog: (message) => logs.push(message),
+          providers: {
+            ...options.providers,
+            getThreadSessions: () => {
+              if (isBroken) throw new Error("damaged threads");
+              return options.providers.getThreadSessions();
+            },
+          },
+        });
+        await dashboard.refresh(true);
+        isBroken = true;
+        await dashboard.refresh(true);
+        assert.ok(logs.some((message) => /Failed to refresh.*damaged threads/.test(message)));
+        isBroken = false;
+        const alreadyEdited = edited.length;
+        await dashboard.refresh(true);
+        assert.equal(edited.length, alreadyEdited + 4);
+        dashboard.stop();
+      });
+
       await t.test("distinguishes an unavailable daemon from an inconclusive response", async () => {
         const dashboard = new StatusDashboard({
           ...options,

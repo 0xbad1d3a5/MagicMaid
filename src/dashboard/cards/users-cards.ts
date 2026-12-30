@@ -3,9 +3,10 @@ import type { PersistedThreadSession } from "../../bridge/store.js";
 import type { DiscordEmbed } from "../../discord/rest-client.js";
 import { formatModelBadge } from "../../models/model-badges.js";
 import type { SandboxUsage } from "../../sandbox/docker-sandbox.js";
-import { formatCompactNumber, renderUsageBar, type LocalCopilotUsage } from "../copilot-usage.js";
+import { formatCompactNumber, type LocalCopilotUsage } from "../copilot-usage.js";
 import type { Reading } from "../refresh-window.js";
-import { describeContext, type SessionContext } from "../session-context.js";
+import type { SessionContext } from "../session-context.js";
+import { describeContext, renderUsageBar } from "./bars.js";
 import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbeds } from "./card.js";
 
 /** Discord silently stops drawing a card somewhere above 330, so people get their own, and long lists more than one. */

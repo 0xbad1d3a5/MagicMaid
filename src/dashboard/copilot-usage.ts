@@ -315,12 +315,6 @@ export function formatCompactNumber(n: number): string {
   return n.toFixed(2).replace(/\.00$/, "");
 }
 
-export function renderUsageBar(percentUsed: number, width = 10): string {
-  const clamped = Math.min(100, Math.max(0, percentUsed));
-  const filled = Math.round((clamped / 100) * width);
-  return `${"█".repeat(filled)}${"░".repeat(Math.max(0, width - filled))}`;
-}
-
 const MS_PER_DAY = 86_400_000;
 
 export function computeMonthlyProjection(

@@ -219,6 +219,7 @@ export class CopilotBridge {
       },
       isDisposed: isStopped,
       isCarryingOverParent: (parentId) => this.nuke.isCarryingOverParent(parentId),
+      isNuking: (channelId) => this.nuke.isNuking(channelId),
       onThreadOpened: (entry) => this.opening.start(entry),
       log,
     });
