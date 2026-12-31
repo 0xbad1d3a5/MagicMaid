@@ -50,14 +50,12 @@ describe("subagents of sandboxed chats", () => {
     assert.match((await start("thread", "one more")) ?? "", /already has 10/);
   });
 
-  it("refuses other models, nested subagents and waking finished ones, without using up a place", async (t) => {
-    const { root, start } = setup(t);
-    const withArgs = (args: object) => ({ ...START, toolArgs: { ...START.toolArgs, ...args } });
-    assert.match((await start("main", "1", withArgs({ model: "gpt-6.3-astra" }))) ?? "", /this chat's model/);
-    assert.match((await start("main", "2", withArgs({ agent_type: "rubber-duck" }))) ?? "", /general-purpose/);
-    assert.match((await start("main", "3", { ...START, agentId: "a" })) ?? "", /can't start/);
-    assert.match((await start("main", "4", { toolName: "write_agent", toolArgs: {} })) ?? "", /can't be messaged/);
-    assert.deepEqual(readdirSync(root), []);
+  it("allows any type and model, but refuses nested subagents and waking finished ones without using up a place", async (t) => {
+    const { start, running } = setup(t);
+    assert.equal(await start("main", "1", { ...START, toolArgs: { agent_type: "rubber-duck", model: "gpt-6.3-astra" } }), null);
+    assert.match((await start("main", "2", { ...START, agentId: "a" })) ?? "", /can't start/);
+    assert.match((await start("main", "3", { toolName: "write_agent", toolArgs: {} })) ?? "", /can't be messaged/);
+    assert.equal(running(), 1);
   });
 
   it("frees the place of one that couldn't start", async (t) => {

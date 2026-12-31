@@ -326,7 +326,7 @@ This governs what people can ask Teto to do. What Copilot can touch is limited s
 Sandboxed chats can split up work with Copilot's `task` tool. A subagent gets the same tools as its chat, so it works in the same container and reaches nothing else.
 
 - **At most 10 at once per person,** counting all their chats (`COPILOT_BRIDGE_SUBAGENT_LIMIT`, `0` turns subagents off). One more isn't started, and Copilot is told why. Admins' normal chats have no limit.
-- **Same model as the chat.** Only the `general-purpose` type is available, because other types can pick a model of their own. Subagents can't start more subagents.
+- **Any type and model.** The chat can choose both. Subagents can't start more subagents.
 - **How it's enforced.** These chats load the plugin in `assets/copilot-plugin`. Its hooks run `src/subagent-hook.ts` before each subagent and after it ends. If the check itself fails, no subagent starts. Running ones are counted as files in `.data/subagents/<userId>/`, because every check is its own process.
 - **When a reply ends or is stopped, or its thread is deleted,** its subagents end too, and Teto frees their places. After a crash, it frees those of chats that aren't answering anymore.
 
