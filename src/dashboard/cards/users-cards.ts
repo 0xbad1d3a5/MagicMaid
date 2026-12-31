@@ -9,7 +9,7 @@ import type { SessionContext } from "../session-context.js";
 import { describeContext, renderUsageBar } from "./bars.js";
 import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbeds } from "./card.js";
 
-/** Discord silently stops drawing a card somewhere above 330, so people get their own, and long lists more than one. */
+/** Discord silently stops drawing a card somewhere above 330, so everyone gets a card of their own. */
 const MAX_PIECES = 300;
 
 type User = CopilotBridgeStatus["users"][number];
@@ -45,33 +45,19 @@ function countPieces(text: string): number {
   return pieces.length + pieces.filter((piece) => piece.startsWith("**")).length;
 }
 
-function describePerson({ heading, threads, shown }: Person): string[] {
+function describePerson({ heading, threads, shown }: Person): string {
   const hidden = threads.length - shown;
-  return [...heading.split("\n"), ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])];
+  return [heading, ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])].join("\n");
 }
 
-/** Starts another card whenever one is full. */
-function splitIntoCards(lines: readonly string[]): string[] {
-  const cards: string[] = [];
-  for (const line of lines) {
-    const longer = cards.length > 0 ? `${cards.at(-1)}\n${line}` : null;
-    if (longer !== null && longer.length <= MAX_DESCRIPTION_LENGTH && countPieces(longer) <= MAX_PIECES) cards[cards.length - 1] = longer;
-    else cards.push(line);
-  }
-  return cards;
-}
-
-/** Shows as many threads as fit in one message, one more for each person in turn, so nobody's list takes all the room. */
+/** Shows as many threads as fit in everyone's card, one more for each person in turn, so nobody's list takes all the room. */
 function fillCards(people: readonly Person[], maxCards: number, maxLength: number): string[] {
   // With more people than cards, the last ones share theirs.
-  const own = people.slice(0, maxCards - 1);
-  const shared = people.slice(maxCards - 1);
-  const build = () => [
-    ...own.flatMap((person) => splitIntoCards(describePerson(person))),
-    ...splitIntoCards(shared.flatMap((person, i) => [...(i > 0 ? [""] : []), ...describePerson(person)])),
-  ];
+  const groups = [...people.slice(0, maxCards - 1).map((person) => [person]), people.slice(maxCards - 1)].filter((group) => group.length > 0);
+  const build = () => groups.map((group) => group.map(describePerson).join("\n\n"));
   const fits = (cards: readonly string[]) =>
-    cards.length <= maxCards && cards.reduce((sum, card) => sum + card.length, 0) <= maxLength;
+    cards.every((card) => card.length <= MAX_DESCRIPTION_LENGTH && countPieces(card) <= MAX_PIECES)
+    && cards.reduce((sum, card) => sum + card.length, 0) <= maxLength;
   let growing = [...people];
   while (growing.length > 0) {
     growing = growing.filter((person) => {

@@ -742,9 +742,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.deepEqual([custom.shown, custom.more], [[8, 25], [0, 0]]);
 
         const icons = new Map(["co_claude", "eff_max", "ctx_long", "co_unknown"].map((icon) => [icon, `<:${icon}:700000000000000001>`]));
-        const formatted = await cards([8, 15], { model: "claude-opus-5.6", reasoning_effort: "max" }, icons);
-        assert.deepEqual([formatted.shown, formatted.more], [[8, 15], [0, 0]], "that's how many there really are");
-        assert.ok(formatted.cards[1] <= 2, "more formatting than one card can show continues in the next");
+        const formatted = await cards([8, 40], { model: "claude-opus-5.6", reasoning_effort: "max" }, icons);
+        assert.deepEqual(formatted.cards, [1, 1], "one card per person, even with more formatting than it can show");
+        assert.deepEqual([formatted.shown[0], formatted.more[0]], [8, 0]);
+        assert.ok(formatted.shown[1] >= 15 && formatted.more[1] > 0, "the rest is counted");
+        assert.equal(formatted.shown[1] + formatted.more[1], 40);
 
         const crowded = await cards([5, 200]);
         assert.deepEqual([crowded.shown[0], crowded.more[0]], [5, 0], "a long list doesn't push out a short one");
