@@ -209,6 +209,11 @@ export function describeSandboxLimits({ memory, cpus, pidsLimit, diskLimitMb }: 
   );
 }
 
+/** Tells Copilot where it is. */
+export function describeSandbox(sandbox: SandboxLimits): string {
+  return `(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC. ${describeSandboxLimits(sandbox)})`;
+}
+
 function bytesToMb(bytes: number): number {
   return Math.round((bytes / (1024 * 1024)) * 100) / 100;
 }

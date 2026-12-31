@@ -1033,6 +1033,7 @@ describe("CopilotBridge behavior", () => {
       assert.ok(locked.availableTools?.includes("sandbox-run_command"));
       assert.deepEqual(locked.availableTools?.filter((tool) => !/^(sandbox|teto)-/.test(tool)), ["task"], "of Copilot's own tools, only subagents");
       assert.ok(locked.prefixArgs.includes("--plugin-dir") && locked.env.TETO_SUBAGENT_LIMIT === "10", "and never without the limit");
+      assert.match(locked.env.TETO_SUBAGENT_NOTE, /Docker sandbox at \/workspace/);
       assert.ok(!adminRun.spec.prefixArgs.includes("--plugin-dir"), "admins have no limit");
       assert.deepEqual(readdirSync(locked.env.TETO_SUBAGENT_SLOTS), [], "its places are free again after the reply");
       for (const tool of ["shell", "write", "read"]) assert.ok(locked.denyTools?.includes(tool), tool);

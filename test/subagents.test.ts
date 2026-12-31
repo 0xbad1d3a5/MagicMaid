@@ -18,8 +18,8 @@ function setup(t: TestContext, limit = 10) {
   const root = mkdtempSync(path.join(os.tmpdir(), "teto-subagents-"));
   t.after(() => removeTestDir(root));
   const folder = path.join(root, "person");
-  /** Runs the plugin's hook the way Copilot does. Returns why it refused, or null. */
-  const hook = async (event: string, chat: string, input: object, env = {}): Promise<string | null> => {
+  /** Runs the plugin's hook the way Copilot does. */
+  const run = async (event: string, chat: string, input: object, env = {}) => {
     const [{ exec, args }] = HOOKS[event];
     const child = spawn(exec, args, {
       env: {
@@ -30,11 +30,15 @@ function setup(t: TestContext, limit = 10) {
     });
     child.stdin.end(JSON.stringify(input));
     const [output, code] = await Promise.all([text(child.stdout), new Promise((resolve) => child.on("close", resolve))]);
-    if (code !== 0) return "failed";
-    return output ? JSON.parse(output).permissionDecisionReason : null;
+    return { failed: code !== 0, answer: output ? JSON.parse(output) : {} };
+  };
+  /** Why it refused, or null. */
+  const hook = async (...args: Parameters<typeof run>): Promise<string | null> => {
+    const { failed, answer } = await run(...args);
+    return failed ? "failed" : (answer.permissionDecisionReason ?? null);
   };
   const start = (chat: string, toolCallId: string, input: object = START) => hook("preToolUse", chat, { ...input, toolCallId });
-  return { root, folder, hook, start, running: () => readdirSync(folder).length };
+  return { root, folder, run, hook, start, running: () => readdirSync(folder).length };
 }
 
 describe("subagents of sandboxed chats", () => {
@@ -65,6 +69,17 @@ describe("subagents of sandboxed chats", () => {
     assert.equal(running(), 1);
     await hook("postToolUseFailure", "main", { toolName: "task", toolCallId: "1" });
     assert.equal(running(), 0);
+  });
+
+  it("gives each one its owner's instructions and the sandbox note", async (t) => {
+    const { root, run } = setup(t);
+    const file = path.join(root, "owner.md");
+    writeFileSync(file, "Work on the big box. \u5927\n");
+    const env = { TETO_USER_INSTRUCTIONS_FILE: file, TETO_SUBAGENT_NOTE: "(1 GB memory)" };
+    const { answer } = await run("subagentStart", "main", { agentId: "a" }, env);
+    assert.match(answer.additionalContext, /^Standing preferences[^]*Work on the big box\. \u5927\n\n\(1 GB memory\)\n\nYour task:$/);
+    const without = await run("subagentStart", "main", { agentId: "a" }, { ...env, TETO_USER_INSTRUCTIONS_FILE: "" });
+    assert.equal(without.answer.additionalContext, "(1 GB memory)\n\nYour task:");
   });
 
   it("starts nothing if the check can't run", async (t) => {

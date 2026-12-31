@@ -14,6 +14,18 @@
         "timeoutSec": 30
       }
     ],
+    "subagentStart": [
+      {
+        "type": "command",
+        "exec": "node",
+        "args": [
+          "-e",
+          "import(require('node:url').pathToFileURL(process.env.TETO_SUBAGENT_HOOK))",
+          "subagentStart"
+        ],
+        "timeoutSec": 30
+      }
+    ],
     "postToolUseFailure": [
       {
         "type": "command",

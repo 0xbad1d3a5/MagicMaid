@@ -17,6 +17,7 @@ import { JOBS_ADMIN_RUN_TOOL_NAME, JOBS_MCP_TOOL_NAMES, TETO_MCP_SERVER_NAME } f
 import { DISCORD_MCP_SERVER_NAME } from "../mcp/server.js";
 import type { ModelController } from "../models/model-controller.js";
 import { readModelOptions, type ModelOptions } from "../models/model-options.js";
+import { describeSandbox } from "../sandbox/docker-sandbox.js";
 import { releaseStaleSubagents, SubagentSlots } from "../subagents/subagent-slots.js";
 import { buildSideQuestionWorkerSpec, resolveSideQuestionDisabledMcpServers } from "./ask.js";
 import type { Chat } from "./chat.js";
@@ -180,8 +181,8 @@ export class Workers {
   }
 
   /**
-   * Lets sandboxed chats start subagents, which get the same tools as the chat. The plugin asks Teto before each one
-   * (src/subagent-hook.ts), so the tool is never there without the limit.
+   * Lets sandboxed chats start subagents, which get the same tools and instructions as the chat. The plugin asks Teto
+   * before each one (src/subagent-hook.ts), so the tool is never there without the limit.
    */
   private subagentSetup({ access, person, key }: Chat): { tools: string[]; args: string[]; env: Record<string, string> } {
     const limit = this.deps.config.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT;
@@ -194,6 +195,8 @@ export class Workers {
         TETO_SUBAGENT_SLOTS: path.join(this.subagentsFolder, person.userId),
         TETO_SUBAGENT_CHAT: key,
         TETO_SUBAGENT_LIMIT: String(limit),
+        TETO_SUBAGENT_NOTE: describeSandbox(access.sandbox),
+        ...(this.deps.instructions ? { TETO_USER_INSTRUCTIONS_FILE: this.deps.instructions.pathFor(person.userId) } : {}),
       },
     };
   }

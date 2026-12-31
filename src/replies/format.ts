@@ -5,7 +5,7 @@ import type { AcpProgressUpdate } from "../acp/copilot-acp.js";
 import { MAX_MESSAGE_LENGTH } from "../discord/rest-client.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import { formatDuration } from "../jobs/job-types.js";
-import { describeSandboxLimits, type SandboxLimits } from "../sandbox/docker-sandbox.js";
+import { describeSandbox, type SandboxLimits } from "../sandbox/docker-sandbox.js";
 import { SCHEDULE_NO_REPLY } from "../scheduler/automation.js";
 
 export interface ProgressState {
@@ -202,9 +202,7 @@ export function formatBridgePrompt(
     }),
   );
   if (sandbox) {
-    blocks.push(
-      `(Environment note: You are running inside this user's isolated Linux Docker sandbox at /workspace with Python, Node.js, Git, and Bash via the sandbox-* tools. You do not have access to the host PC. ${describeSandboxLimits(sandbox)})`,
-    );
+    blocks.push(describeSandbox(sandbox));
   }
   blocks.push(
     scheduled
