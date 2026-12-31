@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import path from "node:path";
 import type { AcpClientLike, AcpWorkerSpec } from "../acp/acp-daemon-protocol.js";
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec } from "../acp/copilot-acp.js";
 import { RemoteAcpClient, type AcpDaemonClient } from "../acp/remote-acp-client.js";
@@ -10,12 +11,13 @@ import {
   resolveCopilotCliInvocation,
   type RolePermissionProfile,
 } from "../access/roles.js";
-import type { CopilotBridgeConfig } from "../core/config.js";
-import { resolveDistEntrypoint } from "../core/paths.js";
+import { DEFAULT_SUBAGENT_LIMIT, type CopilotBridgeConfig } from "../core/config.js";
+import { resolveAssetsPath, resolveDistEntrypoint } from "../core/paths.js";
 import { JOBS_ADMIN_RUN_TOOL_NAME, JOBS_MCP_TOOL_NAMES, TETO_MCP_SERVER_NAME } from "../jobs/job-tools.js";
 import { DISCORD_MCP_SERVER_NAME } from "../mcp/server.js";
 import type { ModelController } from "../models/model-controller.js";
 import { readModelOptions, type ModelOptions } from "../models/model-options.js";
+import { releaseStaleSubagents, SubagentSlots } from "../subagents/subagent-slots.js";
 import { buildSideQuestionWorkerSpec, resolveSideQuestionDisabledMcpServers } from "./ask.js";
 import type { Chat } from "./chat.js";
 import type { OneOffRequest } from "./helpers.js";
@@ -145,11 +147,12 @@ export class Workers {
     }
     const settings = this.deps.models().settingsFor(chat);
     const policy = this.chatPolicy(chat);
+    const subagents = this.subagentSetup(chat);
     return {
       command: invocation.command,
-      prefixArgs: invocation.prefixArgs,
+      prefixArgs: [...invocation.prefixArgs, ...subagents.args],
       cwd,
-      env: envRecord,
+      env: { ...envRecord, ...subagents.env },
       allowAll: permissions.allowAll,
       allowAllTools: permissions.allowAllTools,
       autoApprovePermissions: permissions.autoApprovePermissions,
@@ -162,7 +165,7 @@ export class Workers {
       disableMcpServers: permissions.disableMcpServers
         ? [...permissions.disableMcpServers]
         : undefined,
-      availableTools: policy.availableTools,
+      availableTools: policy.availableTools && [...policy.availableTools, ...subagents.tools],
       allowTools: policy.allowTools,
       denyTools: policy.denyTools,
       initialModel: settings.model,
@@ -170,6 +173,47 @@ export class Workers {
       initialContextTier: settings.contextTier,
       logLabel,
     };
+  }
+
+  private get subagentsFolder(): string {
+    return path.join(path.dirname(this.deps.config.sessionIdFilePath), "subagents");
+  }
+
+  /**
+   * Lets sandboxed chats start subagents, which get the same tools as the chat. The plugin asks Teto before each one
+   * (src/subagent-hook.ts), so the tool is never there without the limit.
+   */
+  private subagentSetup({ access, person, key }: Chat): { tools: string[]; args: string[]; env: Record<string, string> } {
+    const limit = this.deps.config.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT;
+    if (!access.restricted || !access.sandbox || limit === 0) return { tools: [], args: [], env: {} };
+    return {
+      tools: ["task"],
+      args: ["--plugin-dir", resolveAssetsPath("copilot-plugin")],
+      env: {
+        TETO_SUBAGENT_HOOK: resolveDistEntrypoint("subagent-hook.js"),
+        TETO_SUBAGENT_SLOTS: path.join(this.subagentsFolder, person.userId),
+        TETO_SUBAGENT_CHAT: key,
+        TETO_SUBAGENT_LIMIT: String(limit),
+      },
+    };
+  }
+
+  /** The chat's reply or its process has ended, and its subagents with it. Copilot doesn't report the ones it stopped. */
+  subagentsEnded({ person, key }: Chat): void {
+    try {
+      new SubagentSlots(path.join(this.subagentsFolder, person.userId)).releaseChat(key);
+    } catch (err) {
+      this.deps.log(`[${key}] Couldn't clear its subagents: ${errorText(err)}`);
+    }
+  }
+
+  /** Clears what a crash left behind. */
+  keepSubagentsOf(runningChats: ReadonlySet<string>): void {
+    try {
+      releaseStaleSubagents(this.subagentsFolder, runningChats);
+    } catch (err) {
+      this.deps.log(`Couldn't clear old subagents: ${errorText(err)}`);
+    }
   }
 
   /**

@@ -17,6 +17,7 @@ Built with TypeScript (ESM), `@modelcontextprotocol/sdk`, `zod`, and Node's buil
 ```text
 MagicMaid/
 ├── assets/
+│   ├── copilot-plugin/    # Copilot hooks that limit the subagents of sandboxed chats
 │   ├── emojis/            # Tracked custom Discord Application Emoji PNGs (company/effort/context/sandbox state)
 │   ├── wakeword/          # Your own hey_teto.onnx (git-ignored, optional)
 │   └── local/             # Git-ignored persona media: banner/, prompts/, gifs/
@@ -28,6 +29,7 @@ MagicMaid/
 │   ├── desktop-helper.ts  # Entrypoint: starts programs on the Windows desktop for http.js
 │   ├── sandbox-mcp.ts     # Entrypoint: restricted per-user Docker sandbox MCP
 │   ├── teto-mcp.ts        # Entrypoint: per-chat MCP for custom instructions and background job tools
+│   ├── subagent-hook.ts   # Entrypoint: run by Copilot around each subagent of a sandboxed chat
 │   ├── core/              # Settings, project paths, file helpers
 │   ├── service/           # Startup checks, planned restarts, crash handling, LoL tracker process
 │   ├── desktop/           # Desktop helper and the connection to it
@@ -40,6 +42,7 @@ MagicMaid/
 │   ├── acp/               # Copilot ACP protocol, client for the manager, session pruner
 │   ├── models/            # Model choice, options, outages, icons
 │   ├── sandbox/           # Per-user Docker sandboxes
+│   ├── subagents/         # Limits for the subagents of sandboxed chats
 │   ├── jobs/              # Background jobs: request ledger, wake timing, Docker/PowerShell executors
 │   ├── scheduler/         # Scheduled messages and prompts, checks that run before them
 │   ├── voice/             # Discord VC audio, local ASR, TTS, wake word
@@ -318,6 +321,15 @@ This governs what people can ask Teto to do. What Copilot can touch is limited s
 
 **What it can't protect against:** if you ask an unsandboxed chat to use something the sandbox made, it's back on the host with full access.
 
+### Subagents
+
+Sandboxed chats can split up work with Copilot's `task` tool. A subagent gets the same tools as its chat, so it works in the same container and reaches nothing else.
+
+- **At most 10 at once per person,** counting all their chats (`COPILOT_BRIDGE_SUBAGENT_LIMIT`, `0` turns subagents off). One more isn't started, and Copilot is told why. Admins' normal chats have no limit.
+- **Same model as the chat.** Only the `general-purpose` type is available, because other types can pick a model of their own. Subagents can't start more subagents.
+- **How it's enforced.** These chats load the plugin in `assets/copilot-plugin`. Its hooks run `src/subagent-hook.ts` before each subagent and after it ends. If the check itself fails, no subagent starts. Running ones are counted as files in `.data/subagents/<userId>/`, because every check is its own process.
+- **When a reply ends or is stopped, or its thread is deleted,** its subagents end too, and Teto frees their places. After a crash, it frees those of chats that aren't answering anymore.
+
 ### Discord Text in Prompts
 
 Everything Copilot gets from Discord is marked, so a message can't pass itself off as Teto or someone else (`src/replies/discord-text.ts`):
@@ -509,6 +521,7 @@ In any Copilot Project or chat, ask Copilot to:
 | `COPILOT_BRIDGE_SANDBOX_MEMORY` | No | `2g` | Memory limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_CPUS` | No | `2` | CPU limit per user sandbox container. |
 | `COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT` | No | `256` | Max process count inside each user sandbox container. |
+| `COPILOT_BRIDGE_SUBAGENT_LIMIT` | No | `10` | Max [subagents](#subagents) running at once per person with a sandbox (`0` turns them off). |
 | `COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB` | No | `1024` | Persistent `/workspace` disk quota in MB (default 1 GB), paired with `--read-only` rootfs, bounded tmpfs (`/tmp` 256 MB, `/home/sandbox` 128 MB), and `--ulimit fsize`. Teto measures this while commands run, so it can be exceeded for a while. Then it stops the command that keeps filling the disk, and everything else in the sandbox keeps running. If the disk still fills up by another 10% of the limit after five tries, it recreates the container. For a hard limit with the `wsl` backend and `volume` mode, run `wsl -d Ubuntu -u root -- bash scripts/limit-sandbox-disk.sh <user-id>` once per user while their chats are idle. It moves their files to their own 1280 MB disk and keeps a backup. |
 | `COPILOT_BRIDGE_SESSION_ID` | No | *(auto UUID)* | Optional legacy/initial session UUID for the primary user. |
 | `COPILOT_BRIDGE_CLI_PATH` | No | *(auto-detected)* | Explicit path to Copilot CLI script (`.js`/`.mjs`/`.cjs`) or executable. |

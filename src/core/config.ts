@@ -31,6 +31,7 @@ export const VALID_REASONING_EFFORTS = [
 
 export type ReasoningEffort = (typeof VALID_REASONING_EFFORTS)[number];
 
+export const DEFAULT_SUBAGENT_LIMIT = 10;
 export const VALID_CONTEXT_TIERS = ["default", "long_context"] as const;
 
 export type ContextTier = (typeof VALID_CONTEXT_TIERS)[number];
@@ -117,6 +118,8 @@ export interface CopilotBridgeConfig {
   sandboxMemory?: string;
   sandboxCpus?: string;
   sandboxPidsLimit?: number;
+  /** How many subagents someone with a sandbox can have running, in all their chats together. 0 turns them off. */
+  subagentLimit?: number;
   sandboxDiskLimitMb?: number;
   settingsFilePath: string;
   cliPath?: string;
@@ -725,6 +728,7 @@ export function loadConfig(options: LoadConfigOptions = {}): DiscordMcpConfig {
     sandboxMemory: readSetting("COPILOT_BRIDGE_SANDBOX_MEMORY")?.trim() || "2g",
     sandboxCpus: readSetting("COPILOT_BRIDGE_SANDBOX_CPUS")?.trim() || "2",
     sandboxPidsLimit: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_PIDS_LIMIT"), 256),
+    subagentLimit: parseNonNegativeInt(readSetting("COPILOT_BRIDGE_SUBAGENT_LIMIT"), DEFAULT_SUBAGENT_LIMIT),
     sandboxDiskLimitMb: parsePositiveInt(readSetting("COPILOT_BRIDGE_SANDBOX_DISK_LIMIT_MB"), 1024),
     settingsFilePath,
     cliPath: readSetting("COPILOT_BRIDGE_CLI_PATH")?.trim() || undefined,

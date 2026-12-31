@@ -261,7 +261,7 @@ export class TurnRunner {
     afterwards?: () => Promise<void>,
   ): Promise<void> {
     const { chat, guildId, channelId, triggerMessageId, scheduled, voiceOnly, jobRequestId, resumed } = turn;
-    const { outbox, delivery, schedules, status, config } = this.deps;
+    const { outbox, delivery, schedules, status, config, workers } = this.deps;
     const jobs = this.deps.jobs();
     const showsActivity = !scheduled && (!resumed || resumed.status === "running");
     const live: LiveTurn = {
@@ -325,7 +325,10 @@ export class TurnRunner {
       await delivery.failure({ ...turn, turnId: live.id }, err);
       if (!this.deps.isStopped()) await acknowledge();
     } finally {
-      if (!detached) await afterwards?.();
+      if (!detached) {
+        workers.subagentsEnded(chat);
+        await afterwards?.();
+      }
       stopTyping();
       endJob({ interrupted: true });
       if (chat.activeTurn === live) chat.activeTurn = null;

@@ -508,11 +508,12 @@ export class RemoteAcpClient implements AcpClientLike {
   /**
    * Permanently stops and removes the worker in `acp-daemon.js` (e.g. thread deleted/reaped).
    */
-  destroy(): void {
+  /** Resolves once the process is gone. */
+  destroy(): Promise<void> {
     this.stop();
     this._connected = false;
     this._pid = null;
-    void this.daemon.deleteWorker(this.workerKey).catch((err) => {
+    return this.daemon.deleteWorker(this.workerKey).catch((err) => {
       this.onLog?.(
         `Failed to delete daemon worker ${this.workerKey}: ${err instanceof Error ? err.message : String(err)}`,
       );

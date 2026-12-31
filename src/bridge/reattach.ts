@@ -48,6 +48,7 @@ export class Reattacher {
     let turns: AcpTurnSummary[];
     try {
       workers = await daemon.listWorkers();
+      this.deps.workers.keepSubagentsOf(new Set(workers.filter((worker) => worker.busy).map((worker) => worker.workerKey)));
       for (const worker of workers) this.syncWorker(worker);
       turns = await daemon.listPendingTurns();
     } catch (err) {

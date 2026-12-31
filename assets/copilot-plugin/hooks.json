@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "matcher": "^(task|write_agent)$",
+        "exec": "node",
+        "args": [
+          "-e",
+          "import(require('node:url').pathToFileURL(process.env.TETO_SUBAGENT_HOOK))",
+          "preToolUse"
+        ],
+        "timeoutSec": 30
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "matcher": "^task$",
+        "exec": "node",
+        "args": [
+          "-e",
+          "import(require('node:url').pathToFileURL(process.env.TETO_SUBAGENT_HOOK))",
+          "postToolUseFailure"
+        ],
+        "timeoutSec": 30
+      }
+    ],
+    "subagentStop": [
+      {
+        "type": "command",
+        "exec": "node",
+        "args": [
+          "-e",
+          "import(require('node:url').pathToFileURL(process.env.TETO_SUBAGENT_HOOK))",
+          "subagentStop"
+        ],
+        "timeoutSec": 30
+      }
+    ]
+  }
+}

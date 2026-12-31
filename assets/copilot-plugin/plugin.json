@@ -1,0 +1,5 @@
+{
+  "name": "teto-subagents",
+  "version": "1.0.0",
+  "description": "Limits the subagents of sandboxed chats."
+}

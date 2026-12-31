@@ -82,7 +82,7 @@ export interface AcpClientLike {
    * Permanently terminates the underlying ACP child process (used on thread delete,
    * archive, nuke, or idle reap). Falls back to `stop()` for in-process clients.
    */
-  destroy?(): void;
+  destroy?(): Promise<void> | void;
 }
 
 export interface AcpWorkerSpec extends CopilotAcpRestrictionOptions {

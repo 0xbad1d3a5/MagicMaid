@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -18,6 +18,7 @@ import {
 import type { DiscordEventRecord } from "../dist/discord/events.js";
 import { readPrompt } from "../dist/replies/discord-text.js";
 import { formatBridgePrompt } from "../dist/replies/format.js";
+import { SubagentSlots } from "../dist/subagents/subagent-slots.js";
 import { createTestBridge, until, type FakeAnswer, type FakePrompt, offering } from "./support/fake-copilot.ts";
 import { within } from "./support/timing.ts";
 
@@ -981,6 +982,8 @@ describe("CopilotBridge behavior", () => {
         const prompt = req.prompt;
         const uid = prompt.includes(OTHER_USER) ? OTHER_USER : ALLOWED_USER;
         recorded.push({ userId: uid, spec: req.spec, sessionId: sid });
+        const { TETO_SUBAGENT_SLOTS: slots, TETO_SUBAGENT_CHAT: chat } = req.spec.env;
+        if (slots) assert.ok(new SubagentSlots(slots).take(10, chat, "call"));
         return `ok:${uid}:${sid}`;
       };
 
@@ -1028,7 +1031,10 @@ describe("CopilotBridge behavior", () => {
       assert.deepEqual([locked.restricted, locked.disallowTempDir, locked.noCustomInstructions, locked.disableBuiltinMcps], [true, true, true, true]);
       for (const server of ["computer-use", "browser-use", "discord"]) assert.ok(locked.disableMcpServers?.includes(server), server);
       assert.ok(locked.availableTools?.includes("sandbox-run_command"));
-      assert.deepEqual(locked.availableTools?.filter((tool) => !/^(sandbox|teto)-/.test(tool)), [], "none of Copilot's own tools");
+      assert.deepEqual(locked.availableTools?.filter((tool) => !/^(sandbox|teto)-/.test(tool)), ["task"], "of Copilot's own tools, only subagents");
+      assert.ok(locked.prefixArgs.includes("--plugin-dir") && locked.env.TETO_SUBAGENT_LIMIT === "10", "and never without the limit");
+      assert.ok(!adminRun.spec.prefixArgs.includes("--plugin-dir"), "admins have no limit");
+      assert.deepEqual(readdirSync(locked.env.TETO_SUBAGENT_SLOTS), [], "its places are free again after the reply");
       for (const tool of ["shell", "write", "read"]) assert.ok(locked.denyTools?.includes(tool), tool);
 
       // Non-admin user can change their OWN !model independently without changing admin's model

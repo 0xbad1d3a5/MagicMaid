@@ -241,6 +241,7 @@ export class CopilotBridge {
         createWorker: (chat) => this.workers.forChat(chat),
         saveSession: (chat) => (chat.thread ? this.threads.persistSessions() : this.saveMainSessions()),
         settled,
+        processEnded: (chat) => this.workers.subagentsEnded(chat),
         log,
       },
     });

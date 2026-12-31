@@ -86,6 +86,8 @@ export interface ChatHost {
   /** The chat stopped running things, for now. */
   settled(chat: Chat): void;
   closed(chat: Chat): void;
+  /** After closing, once its Copilot process is gone. */
+  processEnded(chat: Chat): void;
   log(message: string): void;
 }
 
@@ -373,8 +375,8 @@ export class Chat implements ChatRef {
     this.currentWorker = null;
     this.closed = true;
     this.host.queueChanged();
-    if (worker?.destroy) worker.destroy();
-    else worker?.stop();
+    const ended = worker?.destroy ? worker.destroy() : worker?.stop();
+    void Promise.resolve(ended).then(() => this.host.processEnded(this));
     this.host.closed(this);
     if (worker) this.host.log(`${this.label} Stopped the chat's Copilot process (${reason})`);
   }

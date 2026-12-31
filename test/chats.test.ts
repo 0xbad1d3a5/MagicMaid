@@ -31,7 +31,7 @@ function setup(idleTimeoutMs = 0) {
       dropped: () => {},
       createWorker: () => ({ stop: () => {} }) as never,
       saveSession: () => {},
-      settled: () => {},
+      settled: () => {}, processEnded: () => {},
       log: () => {},
     },
   });
