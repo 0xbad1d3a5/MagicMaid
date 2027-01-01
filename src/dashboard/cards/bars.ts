@@ -21,14 +21,12 @@ const ROUNDED_DOWN = "\u033f";
 const ROUNDED_UP = "\u0333";
 const THOUSAND_CREDITS = "ℂ";
 
-/** Whole thousands. The last digit has a bar above it if it's really up to 0.5 more, or below it if it's a bit less. */
+/** Whole thousands. The last digit has a bar above it if it's really over 100 more, or below it if it's over 100 less. */
 function formatThousands(credits: number): string {
-  const tenths = Math.round(credits / 100);
-  const whole = Math.floor(tenths / 10);
-  const rest = tenths % 10;
-  // Any use at all is more than 0.
-  if (rest === 0 && whole > 0) return `${whole}${THOUSAND_CREDITS}`;
-  return rest <= 5 ? `${whole}${ROUNDED_DOWN}${THOUSAND_CREDITS}` : `${whole + 1}${ROUNDED_UP}${THOUSAND_CREDITS}`;
+  const rest = credits % 1_000;
+  const whole = Math.floor(credits / 1_000) + (rest > 500 ? 1 : 0);
+  const bar = rest <= 100 || rest >= 900 ? "" : rest <= 500 ? ROUNDED_DOWN : ROUNDED_UP;
+  return `${whole}${bar}${THOUSAND_CREDITS}`;
 }
 
 function formatCredits(credits: number): string {
