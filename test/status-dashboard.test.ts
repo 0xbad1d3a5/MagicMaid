@@ -454,9 +454,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       assert.doesNotMatch(status.fields?.[1]?.value ?? "", /GPU server:/);
       assert.equal(status.fields?.[2]?.name, "GPU Services");
       assert.match(status.fields?.[2]?.value ?? "", /GPU server:/);
-      assert.match(person.description ?? "", /82\.0k AIℂ/);
+      assert.match(person.description ?? "", /82\.0k ＡＩ\u200aℂ/);
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
-      assert.match(person.description ?? "", / ⚠️ · `82\.0k AIℂ`/);
+      assert.match(person.description ?? "", / ⚠️ · `82\.0k ＡＩ\u200aℂ`/);
       assert.doesNotMatch(person.description ?? "", /outage/);
       assert.match(person.description ?? "", /🟢 <#1581926000000000087> · `3d`/);
       assert.doesNotMatch(person.description ?? "", /aaaaaaaa/);
@@ -649,7 +649,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         ctx.mock.timers.tick(2_500);
         const sqlMiss = await sqlWait;
         assert.match(cardOf(sqlMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description!, /^🟡 .*65\.0%/m);
-        assert.match(peopleOf(sqlMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k AIℂ/, "the last numbers stay");
+        assert.match(peopleOf(sqlMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k ＡＩ\u200aℂ/, "the last numbers stay");
         assert.equal(chartOf(sqlMiss), "outdated");
         assert.equal(cardOf(sqlMiss.flatMap(({ embeds }) => embeds), "✦ MagicMaid Status").color, cardOf(initial.flatMap(({ embeds }) => embeds), "✦ MagicMaid Status").color);
         assert.equal(calls, 1);
@@ -659,7 +659,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         await new Promise<void>((resolve) => setImmediate(resolve));
         ctx.mock.timers.tick(2_500);
         const quotaMiss = await quotaWait;
-        assert.match(peopleOf(quotaMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k AIℂ/);
+        assert.match(peopleOf(quotaMiss.flatMap(({ embeds }) => embeds))[0].description!, /82\.0k ＡＩ\u200aℂ/);
         assert.equal(cardOf(quotaMiss.flatMap(({ embeds }) => embeds), "Usage & Quota").description, "⚪ **Account Quota:** unknown");
         assert.equal(chartOf(quotaMiss), "outdated");
         const restarted = new StatusDashboard({ ...options, usageProvider: async () => ({ local: null, quota: null }) });
@@ -777,7 +777,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.deepEqual(asked, [["aaaaaaaa-0000-4000-8000-000000000001", "cccccccc-0000-4000-8000-000000000003"]]);
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
-        assert.match(plain(lines[0]), / AIℂ` · `███` `1×`$/);
+        assert.match(plain(lines[0]), / ＡＩ\u200aℂ` · `███` `1×`$/);
         assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* · `3d`$/);
         bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
         const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
