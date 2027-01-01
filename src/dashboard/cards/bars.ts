@@ -16,20 +16,33 @@ function progressBar(share: number): string {
   return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(CONTEXT_WIDTH);
 }
 
-/** At most 4 characters, like `87`, `1.2k` or `156k`, and padded to that. */
+/** Double bars above and below the character before them. They take up no room of their own. */
+const ROUNDED_DOWN = "\u033f";
+const ROUNDED_UP = "\u0333";
+
+/** Whole thousands. The last digit has a bar above it if it's really up to 0.5 more, or below it if it's a bit less. */
+function formatThousands(credits: number): string {
+  const tenths = Math.round(credits / 100);
+  const whole = Math.floor(tenths / 10);
+  const rest = tenths % 10;
+  if (rest === 0) return `${whole}k`;
+  return rest <= 5 ? `${whole}${ROUNDED_DOWN}k` : `${whole + 1}${ROUNDED_UP}k`;
+}
+
+/** At most 4 characters, like `87`, `7k` or `156k`, and padded to that. */
 function formatCredits(credits: number): string {
   const text =
     credits < 0.5 ? "–"
     : credits < 999.5 ? credits.toFixed(0)
-    : credits < 9_950 ? `${(credits / 1e3).toFixed(1)}k`
-    : credits < 999_500 ? `${(credits / 1e3).toFixed(0)}k`
+    : credits < 999_500 ? formatThousands(credits)
     : `${(credits / 1e6).toFixed(1)}M`;
-  return text.padStart(4);
+  const width = text.replace(/[\u033f\u0333]/, "").length;
+  return " ".repeat(Math.max(0, 4 - width)) + text;
 }
 
 /**
  * Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor and, if
- * given, the credits, like `██▋` `3× 1.2k`. Those share a box, because Discord only draws so many per card.
+ * given, the credits, like `██▋` `3×  87`. Those share a box, because Discord only draws so many per card.
  */
 export function describeContext(context: SessionContext | undefined, credits?: number): string {
   const { tokens, summarizedAt, costFactor = null } = context ?? {};
