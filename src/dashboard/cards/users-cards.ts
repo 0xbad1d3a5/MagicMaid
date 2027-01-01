@@ -160,7 +160,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     const used = usageByUser[user.user_id];
     const credits = used && (used.aiCredits > 0 || used.apiCalls > 0) ? ` · \`${formatCompactNumber(used.aiCredits)} ${CREDITS}\`` : "";
     const context = contextOf(user) ? ` · ${describeContext(contextOf(user))}` : "";
-    return `${icon} <@${user.user_id}> (\`${user.role}\`) — ${badge}${missing}${credits}${context}`;
+    return `${icon} <@${user.user_id}> ${user.role === "admin" ? "👑" : "👤"} — ${badge}${missing}${credits}${context}`;
   };
 
   /** Shows the model only if it's set up differently from its owner's main chat. */

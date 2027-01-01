@@ -714,7 +714,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             ...options,
             providers: {
               ...options.providers,
-              getBridgeStatus: () => ({ ...bridge, users: counts.map((_, i) => ({ ...bridge.users[0], user_id: userId(i) })) }),
+              getBridgeStatus: () => ({ ...bridge, users: counts.map((_, i) => ({ ...bridge.users[0], user_id: userId(i), role: i === 0 ? "admin" as const : "user" as const })) }),
               getThreadSessions: () => counts.flatMap((count, i) =>
                 Array.from({ length: count }, (_, n) => ({ ...thread, ...settings, thread_id: `158192600000000${i}${100 + n}`, owner_user_id: userId(i) }))),
             },
@@ -739,8 +739,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const { embeds } = all;
         assert.deepEqual(embeds.map(titleOf), ["✦ MagicMaid Status", undefined, "Available Models (4)", undefined, "Users & Threads", undefined, undefined, "Usage & Quota", undefined]);
         const [first, second] = peopleOf(embeds);
-        assert.match(first.description!, /<@200000000000000001>/);
-        assert.match(second.description!, /<@200000000000000002>/);
+        assert.match(first.description!, /<@200000000000000001> 👑 —/, "an admin");
+        assert.match(second.description!, /<@200000000000000002> 👤 —/, "a user");
 
         const custom = await cards([8, 25], { model: "claude-opus-5.6", reasoning_effort: "max" });
         assert.deepEqual([custom.shown, custom.more], [[8, 25], [0, 0]]);
