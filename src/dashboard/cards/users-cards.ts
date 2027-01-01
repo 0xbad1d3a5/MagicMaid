@@ -156,7 +156,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     });
     const missing = user.model_outage ? " ⚠️" : missingMark(user.model);
     const used = usageByUser[user.user_id];
-    const credits = used && (used.aiCredits > 0 || used.apiCalls > 0) ? ` · \`${formatCompactNumber(used.aiCredits)} AIC\`` : "";
+    const credits = used && (used.aiCredits > 0 || used.apiCalls > 0) ? ` · \`${formatCompactNumber(used.aiCredits)} AIℂ\`` : "";
     const context = contextOf(user) ? ` · ${describeContext(contextOf(user))}` : "";
     return `${icon} <@${user.user_id}> (\`${user.role}\`) — ${badge}${missing}${credits}${context}`;
   };
