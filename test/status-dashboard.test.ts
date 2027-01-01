@@ -58,6 +58,7 @@ describe("Teto's share of the quota", () => {
   const local = (teto: number[]) => ({
     dailyMonth: [{ date: "2026-01-05", aiCredits: 80_000, apiCalls: 10 }],
     byUserMonth: Object.fromEntries(teto.map((aiCredits, i) => [String(i), { aiCredits, apiCalls: 1 }])),
+    bySessionMonth: {},
   });
 
   it("follows what GitHub counted and never exceeds the total", () => {
@@ -289,6 +290,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         );
       }) as typeof fetch;
 
+      const bySessionMonth: Record<string, number> = {};
       const options: StatusDashboardOptions = {
         channelId: STATUS_CH,
         stateFilePath: path.join(tmpDir, "status-dashboard.json"),
@@ -328,6 +330,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             byUserMonth: {
               "200000000000000001": { aiCredits: sessions["200000000000000001"]?.includes("reset-chat") ? 82_000 : 1, apiCalls: 4000 },
             },
+            bySessionMonth,
           },
         }),
         usageChartRenderer: async () => ({ png: Buffer.from("current"), outdatedPng: Buffer.from("outdated") }),
@@ -619,7 +622,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       });
 
       await t.test("combines usage health without hiding independent data or changing the service headline", async (ctx) => {
-        ctx.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+        ctx.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-15T00:00:00.000Z") });
         const { quota, local } = await options.usageProvider!(options.providers.getSessionsByUser());
         let calls = 0;
         let slowRead = false;
@@ -774,10 +777,16 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / AIC` · `███` `1×`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9×` <#1581926000000000087>.* · `3d`$/);
+        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9×    –` <#1581926000000000087>.* · `3d`$/);
+        for (const [credits, shown] of [[0.4, "   –"], [87.4, "  87"], [999.6, "1.0k"], [1_234, "1.2k"], [9_960, " 10k"], [156_080, "156k"], [1_240_000, "1.2M"]] as const) {
+          bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = credits;
+          const all = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
+          assert.ok(threadLine(all).includes(` \`9× ${shown}\` <#`), `${credits} is shown as ${shown}, always equally wide: ${threadLine(all)}`);
+        }
+        delete bySessionMonth["cccccccc-0000-4000-8000-000000000003"];
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
         assert.match(plain(partly[0]), /`   ` `!×`$/);
-        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –` <#/, "it still lines up");
+        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –    –` <#/, "it still lines up");
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out");
       });
@@ -960,6 +969,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       const signal = new AbortController().signal;
       const next = await reader.read({ ...opts, userSessionIds: { user: ["b"] } }, signal);
       assert.deepEqual(next?.byUserMonth.user, { aiCredits: 3, apiCalls: 1 });
+      assert.deepEqual(next?.bySessionMonth, { a: 1, b: 3 });
       const following = await reader.read({ ...opts, userSessionIds: { user: ["a"] } }, signal);
       assert.deepEqual(following?.byUserMonth.user, { aiCredits: 1, apiCalls: 1 });
     } finally {
@@ -1057,6 +1067,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             { date: "2026-12-14", aiCredits: 20_000, apiCalls: 1000 },
           ],
           byUserMonth: {},
+          bySessionMonth: {},
         },
       },
       now,

@@ -16,12 +16,26 @@ function progressBar(share: number): string {
   return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(CONTEXT_WIDTH);
 }
 
-/** Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor, like `██▋` `3×`. */
-export function describeContext(context: SessionContext | undefined): string {
+/** At most 4 characters, like `87`, `1.2k` or `156k`, and padded to that. */
+function formatCredits(credits: number): string {
+  const text =
+    credits < 0.5 ? "–"
+    : credits < 999.5 ? credits.toFixed(0)
+    : credits < 9_950 ? `${(credits / 1e3).toFixed(1)}k`
+    : credits < 999_500 ? `${(credits / 1e3).toFixed(0)}k`
+    : `${(credits / 1e6).toFixed(1)}M`;
+  return text.padStart(4);
+}
+
+/**
+ * Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor and, if
+ * given, the credits, like `██▋` `3× 1.2k`. Those share a box, because Discord only draws so many per card.
+ */
+export function describeContext(context: SessionContext | undefined, credits?: number): string {
   const { tokens, summarizedAt, costFactor = null } = context ?? {};
   const bar = progressBar(tokens && summarizedAt ? tokens / summarizedAt : 0);
   const factor = costFactor === null ? null : Math.round(costFactor);
   const cost = factor === null ? " –" : `${factor > 9 ? "!" : factor}×`;
   // Discord could drop ordinary spaces at the start or end.
-  return [bar, cost].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
+  return [bar, credits === undefined ? cost : `${cost} ${formatCredits(credits)}`].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
 }

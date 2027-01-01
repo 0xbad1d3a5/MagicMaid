@@ -29,7 +29,9 @@ export interface UsersCardsInput {
   sandboxes: readonly SandboxReading[];
   /** By session ID. */
   contexts: ReadonlyMap<string, SessionContext> | null;
-  usageByUser: NonNullable<LocalCopilotUsage["byUserMonth"]>;
+  usageByUser: LocalCopilotUsage["byUserMonth"];
+  /** By session ID. Null if unknown. */
+  creditsBySession: LocalCopilotUsage["bySessionMonth"] | null;
   emojis: ReadonlyMap<string, string>;
 }
 
@@ -129,7 +131,7 @@ export function formatAge(iso: string, nowMs = Date.now()): string {
 
 /** One message: the "Users & Threads" title, then a card for each person. */
 export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
-  const { users, threads, contexts, emojis, usageByUser, runtimeOf, scheduleCount } = input;
+  const { users, threads, contexts, emojis, usageByUser, creditsBySession, runtimeOf, scheduleCount } = input;
 
   const staysOpen = (t: PersistedThreadSession) => Boolean(t.pinned) || scheduleCount(t.thread_id) > 0;
   const openThreads = threads
@@ -170,7 +172,8 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
       : "";
     const count = scheduleCount(thread.thread_id);
     const schedules = count > 0 ? ` · ${count} scheduled task${count === 1 ? "" : "s"}` : "";
-    const context = contexts?.size ? `${describeContext(contextOf(thread))} ` : "";
+    const credits = creditsBySession ? (creditsBySession[thread.session_id ?? ""] ?? 0) : undefined;
+    const context = contexts?.size ? `${describeContext(contextOf(thread), credits)} ` : "";
     const activity = runtime?.busy ? "working" : formatAge(thread.last_used_at);
     return `\u2003${icon} ${context}<#${thread.thread_id}>${badge}${schedules} · \`${activity}\``;
   };

@@ -17,6 +17,8 @@ export interface DailyUsagePoint {
 export interface LocalCopilotUsage {
   dailyMonth: DailyUsagePoint[];
   byUserMonth: Record<string, { aiCredits: number; apiCalls: number }>;
+  /** Credits per session, including subagents. Only sessions used this month. */
+  bySessionMonth: Record<string, number>;
 }
 
 /** GitHub's list price for one AI credit. */
@@ -161,29 +163,25 @@ export async function readLocalCopilotUsage(options: {
         apiCalls: Number(r.api_calls ?? 0) || 0,
       }));
 
-    const byUserMonth: Record<string, { aiCredits: number; apiCalls: number }> = {};
-    if (options.userSessionIds) {
-      for (const [userId, sids] of Object.entries(options.userSessionIds)) {
-        const unique = Array.from(new Set(sids.filter((s) => Boolean(s && s.trim()))));
-        if (unique.length === 0) continue;
-        const placeholders = unique.map(() => "?").join(",");
-        const uRow = db
-          .prepare(
-            `SELECT
-               count(*) AS api_calls,
-               sum(COALESCE(total_nano_aiu, 0)) / 1000000000.0 AS aic
-             FROM assistant_usage_events
-             WHERE substr(created_at, 1, 7) = ? AND session_id IN (${placeholders})`,
-          )
-          .get(monthPrefix, ...unique);
-        byUserMonth[userId] = {
-          aiCredits: Number(uRow?.aic ?? 0) || 0,
-          apiCalls: Number(uRow?.api_calls ?? 0) || 0,
-        };
-      }
+    const sessions = new Map(
+      db.prepare(
+        `SELECT session_id, count(*) AS api_calls, sum(COALESCE(total_nano_aiu, 0)) / 1000000000.0 AS aic
+         FROM assistant_usage_events
+         WHERE substr(created_at, 1, 7) = ?
+         GROUP BY session_id`,
+      ).all(monthPrefix).map((row) => [String(row.session_id), { aiCredits: Number(row.aic) || 0, apiCalls: Number(row.api_calls) || 0 }]),
+    );
+    const byUserMonth: LocalCopilotUsage["byUserMonth"] = {};
+    for (const [userId, sessionIds] of Object.entries(options.userSessionIds ?? {})) {
+      const used = [...new Set(sessionIds)].flatMap((id) => sessions.get(id) ?? []);
+      byUserMonth[userId] = {
+        aiCredits: used.reduce((sum, { aiCredits }) => sum + aiCredits, 0),
+        apiCalls: used.reduce((sum, { apiCalls }) => sum + apiCalls, 0),
+      };
     }
+    const bySessionMonth = Object.fromEntries([...sessions].map(([id, { aiCredits }]) => [id, aiCredits]));
 
-    return { dailyMonth, byUserMonth };
+    return { dailyMonth, byUserMonth, bySessionMonth };
   });
 }
 

@@ -706,6 +706,7 @@ export class StatusDashboard {
           sandboxes,
           contexts,
           usageByUser: usage.local?.byUserMonth ?? {},
+          creditsBySession: usage.local?.bySessionMonth ?? null,
           emojis: this.emojis,
         }),
       ),
