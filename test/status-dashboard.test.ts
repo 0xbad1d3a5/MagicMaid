@@ -22,6 +22,7 @@ import {
   type StatusDashboardOptions,
 } from "../dist/dashboard/status-dashboard.js";
 import { CardMessages, compareIds, type CardMessage } from "../dist/dashboard/card-messages.js";
+import { formatCreditsColumn } from "../dist/dashboard/cards/bars.js";
 import { formatAge } from "../dist/dashboard/cards/users-cards.js";
 import { readSessionContexts } from "../dist/dashboard/session-context.js";
 import { within } from "./support/timing.ts";
@@ -777,16 +778,23 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / AIC` · `███` `1×`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9×    –` <#1581926000000000087>.* · `3d`$/);
-        for (const [credits, shown] of [[0.4, "   –"], [25, "  0\u033fk"], [461, "  0\u033fk"], [743, "  1\u0333k"], [999.6, "  1k"], [7_140, "  7\u033fk"], [6_500, "  6\u033fk"], [6_600, "  7\u0333k"], [9_960, " 10k"], [33_402, " 33\u033fk"], [156_080, "156\u033fk"], [999_499, "999\u033fk"], [1_240_000, "1.2M"]] as const) {
-          bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = credits;
-          const all = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
-          assert.ok(threadLine(all).includes(` \`9× ${shown}\` <#`), `${credits} is shown as ${shown}, always equally wide: ${threadLine(all)}`);
-        }
+        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* · `3d`$/);
+        bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
+        const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
+        assert.match(threadLine(used), / `9× 7\u033fk` <#/);
         delete bySessionMonth["cccccccc-0000-4000-8000-000000000003"];
+        assert.deepEqual(
+          formatCreditsColumn([0.4, 25, 461, 743, 999.6, 6_500, 6_600, 9_960, 33_402]),
+          ["  –", " 0\u033fk", " 0\u033fk", " 1\u0333k", " 1k", " 6\u033fk", " 7\u0333k", "10k", "33\u033fk"],
+        );
+        assert.deepEqual(
+          formatCreditsColumn([0, 7_000, 156_080, 999_499, 1_240_000]),
+          ["   –", "  7k", "156\u033fk", "999\u033fk", "1.2M"],
+          "one longer number widens all of them",
+        );
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
         assert.match(plain(partly[0]), /`   ` `!×`$/);
-        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` –    –` <#/, "it still lines up");
+        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` – –` <#/, "it still lines up");
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out");
       });

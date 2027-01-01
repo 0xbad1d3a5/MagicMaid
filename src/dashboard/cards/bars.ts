@@ -30,25 +30,28 @@ function formatThousands(credits: number): string {
   return rest <= 5 ? `${whole}${ROUNDED_DOWN}k` : `${whole + 1}${ROUNDED_UP}k`;
 }
 
-/** At most 4 characters, like `7k` or `156k`, and padded to that. */
 function formatCredits(credits: number): string {
-  const text =
-    credits < 0.5 ? "–"
-    : credits < 999_500 ? formatThousands(credits)
-    : `${(credits / 1e6).toFixed(1)}M`;
-  const width = text.replace(/[\u033f\u0333]/, "").length;
-  return " ".repeat(Math.max(0, 4 - width)) + text;
+  if (credits < 0.5) return "–";
+  return credits < 999_500 ? formatThousands(credits) : `${(credits / 1e6).toFixed(1)}M`;
+}
+
+/** Like ` 7k` and `33k`: all as wide as the longest one, so they line up. */
+export function formatCreditsColumn(credits: readonly number[]): string[] {
+  const texts = credits.map(formatCredits);
+  const widths = texts.map((text) => text.replace(/[\u033f\u0333]/, "").length);
+  const widest = Math.max(0, ...widths);
+  return texts.map((text, i) => " ".repeat(widest - widths[i]) + text);
 }
 
 /**
  * Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor and, if
- * given, the credits, like `██▋` `3×  33k`. Those share a box, because Discord only draws so many per card.
+ * given, the credits from `formatCreditsColumn`, like `██▋` `3×  33k`. Those share a box, because Discord only draws so many per card.
  */
-export function describeContext(context: SessionContext | undefined, credits?: number): string {
+export function describeContext(context: SessionContext | undefined, credits?: string): string {
   const { tokens, summarizedAt, costFactor = null } = context ?? {};
   const bar = progressBar(tokens && summarizedAt ? tokens / summarizedAt : 0);
   const factor = costFactor === null ? null : Math.round(costFactor);
   const cost = factor === null ? " –" : `${factor > 9 ? "!" : factor}×`;
   // Discord could drop ordinary spaces at the start or end.
-  return [bar, credits === undefined ? cost : `${cost} ${formatCredits(credits)}`].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
+  return [bar, credits === undefined ? cost : `${cost} ${credits}`].map((part) => `\`${part.replaceAll(" ", "\u00a0")}\``).join(" ");
 }

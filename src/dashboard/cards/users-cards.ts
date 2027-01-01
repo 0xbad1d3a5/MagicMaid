@@ -6,7 +6,7 @@ import type { SandboxUsage } from "../../sandbox/docker-sandbox.js";
 import { formatCompactNumber, type LocalCopilotUsage } from "../copilot-usage.js";
 import type { Reading } from "../refresh-window.js";
 import type { SessionContext } from "../session-context.js";
-import { describeContext, renderUsageBar } from "./bars.js";
+import { describeContext, formatCreditsColumn, renderUsageBar } from "./bars.js";
 import { COLORS, MAX_CARDS, MAX_CARDS_LENGTH, MAX_DESCRIPTION_LENGTH, toEmbeds } from "./card.js";
 
 /** Discord silently stops drawing a card somewhere above 330, so everyone gets a card of their own. */
@@ -143,6 +143,9 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     model && listedModels.size > 0 && !listedModels.has(model.toLowerCase()) ? " ⚠️" : "";
   const contextOf = ({ session_id }: { session_id?: string | null }) => contexts?.get(session_id ?? "");
 
+  const column = creditsBySession ? formatCreditsColumn(openThreads.map((t) => creditsBySession[t.session_id ?? ""] ?? 0)) : [];
+  const credits = new Map(column.map((text, i) => [openThreads[i], text]));
+
   const describeUser = (user: User): string => {
     const icon = user.model_outage ? "🔴" : user.busy ? "⚡" : user.acp_connected ? "🟢" : "⚪";
     const badge = formatModelBadge({
@@ -172,8 +175,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
       : "";
     const count = scheduleCount(thread.thread_id);
     const schedules = count > 0 ? ` · ${count} scheduled task${count === 1 ? "" : "s"}` : "";
-    const credits = creditsBySession ? (creditsBySession[thread.session_id ?? ""] ?? 0) : undefined;
-    const context = contexts?.size ? `${describeContext(contextOf(thread), credits)} ` : "";
+    const context = contexts?.size ? `${describeContext(contextOf(thread), credits.get(thread))} ` : "";
     const activity = runtime?.busy ? "working" : formatAge(thread.last_used_at);
     return `\u2003${icon} ${context}<#${thread.thread_id}>${badge}${schedules} · \`${activity}\``;
   };
