@@ -778,7 +778,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / AIC` · `███` `1×`$/);
         assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9×    –` <#1581926000000000087>.* · `3d`$/);
-        for (const [credits, shown] of [[0.4, "   –"], [87.4, "  87"], [999.6, "  1k"], [7_140, "  7\u033fk"], [6_500, "  6\u033fk"], [6_600, "  7\u0333k"], [9_960, " 10k"], [33_402, " 33\u033fk"], [156_080, "156\u033fk"], [999_499, "999\u033fk"], [1_240_000, "1.2M"]] as const) {
+        for (const [credits, shown] of [[0.4, "   –"], [25, "  0\u033fk"], [461, "  0\u033fk"], [743, "  1\u0333k"], [999.6, "  1k"], [7_140, "  7\u033fk"], [6_500, "  6\u033fk"], [6_600, "  7\u0333k"], [9_960, " 10k"], [33_402, " 33\u033fk"], [156_080, "156\u033fk"], [999_499, "999\u033fk"], [1_240_000, "1.2M"]] as const) {
           bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = credits;
           const all = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
           assert.ok(threadLine(all).includes(` \`9× ${shown}\` <#`), `${credits} is shown as ${shown}, always equally wide: ${threadLine(all)}`);
