@@ -19,15 +19,17 @@ function progressBar(share: number): string {
 /** Double bars above and below the character before them. They take up no room of their own. */
 const ROUNDED_DOWN = "\u033f";
 const ROUNDED_UP = "\u0333";
+/** A thousand credits. */
+const THOUSAND = "ȼ";
 
 /** Whole thousands. The last digit has a bar above it if it's really up to 0.5 more, or below it if it's a bit less. */
 function formatThousands(credits: number): string {
   const tenths = Math.round(credits / 100);
   const whole = Math.floor(tenths / 10);
   const rest = tenths % 10;
-  // Any use at all is more than 0k.
-  if (rest === 0 && whole > 0) return `${whole}k`;
-  return rest <= 5 ? `${whole}${ROUNDED_DOWN}k` : `${whole + 1}${ROUNDED_UP}k`;
+  // Any use at all is more than 0.
+  if (rest === 0 && whole > 0) return `${whole}${THOUSAND}`;
+  return rest <= 5 ? `${whole}${ROUNDED_DOWN}${THOUSAND}` : `${whole + 1}${ROUNDED_UP}${THOUSAND}`;
 }
 
 function formatCredits(credits: number): string {
@@ -35,7 +37,7 @@ function formatCredits(credits: number): string {
   return credits < 999_500 ? formatThousands(credits) : `${(credits / 1e6).toFixed(1)}M`;
 }
 
-/** Like ` 7k` and `33k`: all as wide as the longest one, so they line up. */
+/** Like ` 7ȼ` and `33ȼ`: all as wide as the longest one, so they line up. */
 export function formatCreditsColumn(credits: readonly number[]): string[] {
   const texts = credits.map(formatCredits);
   const widths = texts.map((text) => text.replace(/[\u033f\u0333]/, "").length);
@@ -45,7 +47,7 @@ export function formatCreditsColumn(credits: readonly number[]): string[] {
 
 /**
  * Always equally wide, so whatever follows lines up: how close it is to being summarized, then the cost factor and, if
- * given, the credits from `formatCreditsColumn`, like `██▋` `3×  33k`. Those share a box, because Discord only draws so many per card.
+ * given, the credits from `formatCreditsColumn`, like `██▋` `3× 33ȼ`. Those share a box, because Discord only draws so many per card.
  */
 export function describeContext(context: SessionContext | undefined, credits?: string): string {
   const { tokens, summarizedAt, costFactor = null } = context ?? {};

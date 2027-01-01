@@ -781,15 +781,15 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* · `3d`$/);
         bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
         const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
-        assert.match(threadLine(used), / `9× 7\u033fk` <#/);
+        assert.match(threadLine(used), / `9× 7\u033fȼ` <#/);
         delete bySessionMonth["cccccccc-0000-4000-8000-000000000003"];
         assert.deepEqual(
           formatCreditsColumn([0.4, 25, 461, 743, 999.6, 6_500, 6_600, 9_960, 33_402]),
-          ["  –", " 0\u033fk", " 0\u033fk", " 1\u0333k", " 1k", " 6\u033fk", " 7\u0333k", "10k", "33\u033fk"],
+          ["  –", " 0\u033fȼ", " 0\u033fȼ", " 1\u0333ȼ", " 1ȼ", " 6\u033fȼ", " 7\u0333ȼ", "10ȼ", "33\u033fȼ"],
         );
         assert.deepEqual(
           formatCreditsColumn([0, 7_000, 156_080, 999_499, 1_240_000]),
-          ["   –", "  7k", "156\u033fk", "999\u033fk", "1.2M"],
+          ["   –", "  7ȼ", "156\u033fȼ", "999\u033fȼ", "1.2M"],
           "one longer number widens all of them",
         );
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
