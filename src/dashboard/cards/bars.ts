@@ -25,12 +25,14 @@ const THOUSAND_CREDITS = "ℂ";
 function formatThousands(credits: number): string {
   const rest = credits % 1_000;
   const whole = Math.floor(credits / 1_000) + (rest > 500 ? 1 : 0);
-  const bar = rest <= 100 || rest >= 900 ? "" : rest <= 500 ? ROUNDED_DOWN : ROUNDED_UP;
+  // Any use at all is more than 0.
+  const isClose = whole > 0 && (rest <= 100 || rest >= 900);
+  const bar = isClose ? "" : rest <= 500 ? ROUNDED_DOWN : ROUNDED_UP;
   return `${whole}${bar}${THOUSAND_CREDITS}`;
 }
 
 function formatCredits(credits: number): string {
-  if (credits < 0.5) return "–";
+  if (credits <= 0) return "–";
   return credits < 999_500 ? formatThousands(credits) : `${(credits / 1e6).toFixed(1)}M`;
 }
 
