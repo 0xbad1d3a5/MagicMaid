@@ -2,7 +2,7 @@
 Draws the squares in #status that say how long ago a thread was used, into assets/emojis.
 Teto uploads them by itself when they change.
 
-age_*:  grey, for threads whose Copilot isn't running, and for anything older
+age_*:  white, for threads whose Copilot isn't running, and for anything older
 warm_*: green, while it's still running
 
 Discord draws them only 18 pixels wide on a PC, where the strokes of a normal font fall between pixels and blur, and a D
@@ -17,8 +17,9 @@ SIZE = 128
 SCALE = 8
 GRID = 18
 PIXEL = SIZE * SCALE / GRID
-STROKE = 1.25
-GREY, GREEN, DARK = "#E3E5E8", "#3BA55D", "#4E5058"
+# Thicker strokes fill the holes in 6, 8 and D.
+STROKE = 1.45
+WHITE, GREEN, DARK = "#FFFFFF", "#1F8B4C", "#4E5058"
 
 # Lines through the middle of grid pixels, 7 high. Digits are 3 wide.
 GLYPHS = {
@@ -62,7 +63,7 @@ def draw(name: str, label: str, square: str, color: str) -> None:
 
 minutes = [f"{m}m" for m in (5, 10, 15, 20, 30, 45)]
 for age in [*minutes, *(f"{h}h" for h in range(1, 24)), *(f"{d}d" for d in range(1, 10))]:
-    draw(f"age_{age}", age.upper(), GREY, "#1E1F22")
+    draw(f"age_{age}", age.upper(), WHITE, "#000000")
 for age in minutes[:4]:
-    draw(f"warm_{age}", age.upper(), GREEN, "white")
-draw("age_old", "ZZ", DARK, "#B5BAC1")
+    draw(f"warm_{age}", age.upper(), GREEN, "#FFFFFF")
+draw("age_old", "ZZ", DARK, "#FFFFFF")
