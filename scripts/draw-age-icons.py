@@ -1,5 +1,5 @@
 """
-Draws the circles in #status that say how long ago a thread was used, into assets/emojis.
+Draws the squares in #status that say how long ago a thread was used, into assets/emojis.
 Teto uploads them by itself when they change. Needs Windows, for the Consolas font.
 
 age_*:  grey, for threads whose Copilot isn't running, and for anything older
@@ -16,11 +16,11 @@ SCALE = 8
 GREY, GREEN, DARK = "#E3E5E8", "#3BA55D", "#4E5058"
 
 
-def draw(name: str, label: str, font: ImageFont.FreeTypeFont, circle: str, text: str) -> None:
+def draw(name: str, label: str, font: ImageFont.FreeTypeFont, square: str, text: str) -> None:
     full = SIZE * SCALE
     image = Image.new("RGBA", (full, full))
     pen = ImageDraw.Draw(image)
-    pen.ellipse((2 * SCALE, 2 * SCALE, full - 2 * SCALE, full - 2 * SCALE), fill=circle)
+    pen.rounded_rectangle((2 * SCALE, 2 * SCALE, full - 2 * SCALE, full - 2 * SCALE), radius=26 * SCALE, fill=square)
     label = label.upper()
     # Every character is equally wide, so this lines up the same way in all of them.
     _, top, _, bottom = pen.textbbox((0, 0), "0", font=font)

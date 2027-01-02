@@ -135,7 +135,7 @@ export function formatAge(iso: string, nowMs = Date.now()): string {
 const MINUTE_ICONS = [45, 30, 20, 15, 10, 5];
 const OLDEST_GREEN_MINUTES = 20;
 
-/** Our own circle that says when a thread was last used, like (8h), green while Copilot is still running. Null without one. */
+/** Our own square that says when a thread was last used, like [8H], green while Copilot is still running. Null without one. */
 export function ageIcon(iso: string, isRunning: boolean, emojis: ReadonlyMap<string, string>, nowMs = Date.now()): string | null {
   const minutes = Math.floor((nowMs - Date.parse(iso)) / 60_000);
   if (Number.isNaN(minutes)) return null;
