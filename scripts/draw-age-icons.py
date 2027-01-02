@@ -1,6 +1,6 @@
 """
 Draws the circles in #status that say how long ago a thread was used, into assets/emojis.
-Teto uploads them by itself when they change. Needs Windows, for the Impact font.
+Teto uploads them by itself when they change. Needs Windows, for the Consolas font.
 
 age_*:  grey, for threads whose Copilot isn't running, and for anything older
 warm_*: green, while it's still running
@@ -10,7 +10,7 @@ import pathlib
 from PIL import Image, ImageDraw, ImageFont
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "assets" / "emojis"
-FONT = "C:/Windows/Fonts/impact.ttf"
+FONT = "C:/Windows/Fonts/consolab.ttf"
 SIZE = 128
 SCALE = 8
 GREY, GREEN, DARK = "#E3E5E8", "#3BA55D", "#4E5058"
@@ -21,17 +21,17 @@ def draw(name: str, label: str, font: ImageFont.FreeTypeFont, circle: str, text:
     image = Image.new("RGBA", (full, full))
     pen = ImageDraw.Draw(image)
     pen.ellipse((2 * SCALE, 2 * SCALE, full - 2 * SCALE, full - 2 * SCALE), fill=circle)
-    # Centred by the height of digits, so letters like "m" don't move them.
+    label = label.upper()
+    # Every character is equally wide, so this lines up the same way in all of them.
     _, top, _, bottom = pen.textbbox((0, 0), "0", font=font)
-    left, _, right, _ = pen.textbbox((0, 0), label, font=font)
-    pen.text(((full - left - right) / 2, (full - top - bottom) / 2), label, font=font, fill=text)
+    pen.text(((full - pen.textlength(label, font=font)) / 2, (full - top - bottom) / 2), label, font=font, fill=text)
     image.resize((SIZE, SIZE), Image.LANCZOS).save(OUT / f"{name}.png", optimize=True)
 
 
 def largest_font(labels: list[str]) -> ImageFont.FreeTypeFont:
     """One size for all of them, so they look alike: the largest at which the widest still fits."""
     size = SIZE * SCALE
-    while max(ImageFont.truetype(FONT, size).getlength(label) for label in labels) > 110 * SCALE:
+    while max(ImageFont.truetype(FONT, size).getlength(label) for label in labels) > 106 * SCALE:
         size -= SCALE // 2
     return ImageFont.truetype(FONT, size)
 
