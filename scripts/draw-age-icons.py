@@ -31,7 +31,7 @@ def draw(name: str, label: str, font: ImageFont.FreeTypeFont, square: str, text:
 def largest_font(labels: list[str]) -> ImageFont.FreeTypeFont:
     """One size for all of them, so they look alike: the largest at which the widest still fits."""
     size = SIZE * SCALE
-    while max(ImageFont.truetype(FONT, size).getlength(label) for label in labels) > 106 * SCALE:
+    while max(ImageFont.truetype(FONT, size).getlength(label) for label in labels) > 96 * SCALE:
         size -= SCALE // 2
     return ImageFont.truetype(FONT, size)
 
