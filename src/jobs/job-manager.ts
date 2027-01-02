@@ -309,6 +309,12 @@ export class JobManager {
     return Boolean(req && isOpenRequestState(req.state));
   }
 
+  /** True if the chat still has to answer something, not counting one request. */
+  hasUnfinished(laneKey: string, exceptRequestId: string | null): boolean {
+    return [...this.requests.values()].some((r) =>
+      r.laneKey === laneKey && r.id !== exceptRequestId && (isOpenRequestState(r.state) || r.state === "paused"));
+  }
+
   openRequestIds(laneKey: string): string[] {
     return Array.from(this.requests.values())
       .filter((r) => r.laneKey === laneKey && isOpenRequestState(r.state))

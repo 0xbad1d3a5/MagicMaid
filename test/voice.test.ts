@@ -676,6 +676,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "magicmaid-vc-fast-"));
     const spokenReplies: string[] = [];
     const mainPrompts: string[] = [];
+    const channelReads: string[] = [];
     const fastPrompts: string[] = [];
     const sentToText: Array<{ id: string; content: string; replyTo?: string }> = [];
     let fastCalls = 0;
@@ -723,6 +724,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
         emoji,
       }),
       triggerTyping: async () => {},
+      getMessages: async () => ({ messages: [] }) as never,
     };
 
     const fakeVoiceManager: BridgeVoiceController = {
@@ -803,6 +805,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
       voiceAcpClientFactory: () => fakeFastAcp,
       copilot: async (req) => {
         mainPrompts.push(req.prompt);
+        channelReads.push(await bridge.readOwnChannel(`main:${USER_ID}`, {}).then(() => "allowed", () => "refused"));
         await new Promise((r) => setTimeout(r, 25));
         return "Done! Render pipeline refactored and all tests pass.";
       },
@@ -849,6 +852,7 @@ describe("voice (DSP helpers, ASR/TTS, and CopilotBridge voice flow)", () => {
           (m) => m.replyTo === handoff.id && /Render pipeline refactored/i.test(m.content),
         );
         assert.ok(finalReply, "Expected receiving session to post final result");
+        assert.deepEqual(channelReads, ["refused"], "nobody wrote it in that channel");
         assert.deepEqual(spokenReplies, [
           "Loud and clear, Master!",
           "On it, Master! Passing that to my main session now.",

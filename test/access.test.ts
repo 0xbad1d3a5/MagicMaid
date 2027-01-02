@@ -153,6 +153,7 @@ describe("Permission policy", () => {
       "/jobs/": [401, 200, 200, 403],
       "/schedules": [401, 200, 200, 403],
       "/schedules/": [401, 200, 200, 403],
+      "/channel/messages": [401, 200, 200, 403],
       "/voice/speak": [401, 403, 200, 200],
       "/voice/prewarm": [401, 403, 200, 200],
       "/messages/send": [401, 403, 200, 200],

@@ -26,6 +26,8 @@ export interface AcpTurnMetadata {
   userId: string;
   guildId?: string | null;
   channelId: string;
+  /** Who wrote the message in that channel. Missing if nobody did, such as for schedules and voice. */
+  authorId?: string;
   triggerMessageId: string;
   threadId?: string | null;
   voiceOnly?: boolean;
@@ -36,6 +38,8 @@ export interface AcpTurnMetadata {
     language: string | null;
   } | null;
   scheduledContext?: AcpScheduledContext | null;
+  /** A small line for under the answer. */
+  footnote?: string;
   /** Background-job request the turn belongs to (lets a restarted http.js resume it). */
   jobRequestId?: string | null;
   /** The request text, so a request first persisted mid-turn can be rebuilt after a restart. */

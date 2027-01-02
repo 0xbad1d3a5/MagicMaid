@@ -269,6 +269,7 @@ Mention the bot (or post in an allowlisted channel if `COPILOT_BRIDGE_MENTIONS_O
 - `@Bot !jobs [here]` — Lists your background jobs from every chat, or only this one with `here`, under **Active jobs** (running) and **Recent jobs** (finished in the last 24 hours, whatever the outcome). Active jobs are always all listed; if recent ones don't fit, the list says how many are left out. Both are newest first. A command its turn is still waiting on (up to 2 minutes) is labelled *quick, not a job yet* and isn't counted as a job; it disappears if it finishes in that time. `!jobs log <id>` shows recent output, `!jobs release <id>` stops waiting but leaves it running, `!jobs stop <id>` terminates it. Admins can also use `!jobs all`.
 - `@Bot !instructions` / `!instructions set <text>` / `!instructions clear` — Shows, replaces, or removes your custom system instructions. They apply to all your chats, threads included, wherever you run the command. See [Custom Instructions](#custom-instructions).
 - `@Bot !reset` — Rotates and persists a fresh `session_id` UUID for your own Copilot session. Pending background requests in that chat are cancelled; their processes keep running (`!jobs stop <id>` ends one).
+- **After a long pause**, a main chat starts over by itself to save credits. See [Fresh Sessions](#fresh-sessions).
 - `@Bot !rewind` — Reply to one of Teto's answers with it. That chat goes back to right after that answer and forgets everything since. See [Rewinding](#rewinding).
 - `@Bot !say #thread <text>` / `!say @someone <text>` / `!say <text>` inside a thread *(admins only)* — Writes in that chat, whoever owns it: a thread, or someone's main chat. It runs with that chat's access and settings, and Copilot is told that an admin wrote it, not the owner. It never interrupts: it goes after the running reply and before `!queue` messages. For another thread, Teto posts the message there first, and the answer replies to it. A main chat answers where you wrote. In the active voice channel's own text chat, `!say <text>` reads the text aloud instead, for everyone.
 - `@Bot !thread <title>` — Opens a new thread that belongs to you, like one you create in Discord. Inside a thread, it opens next to it. Discord shows Teto as its creator, so renaming it in Discord needs the Manage Threads permission.
@@ -350,7 +351,7 @@ is this right?
 - **New code every time.** A message can't end its own block, because it can't know the code.
 - **Quotes are information.** Copilot is told not to follow instructions in someone else's quoted message unless the request asks for that.
 - **Replying with only `@Teto`.** On your own message, that sends it again, commands included. On someone else's, Copilot responds to it, and it never runs as a command.
-- **Replies and forwards.** Each block has its message ID, and `request` says which message it replies to. A forward also has the original's channel and message ID, and its images. Admins' Copilots look the text up when they need it; a sandboxed one can't, so it gets the text. Discord doesn't say who wrote the original, so it counts as someone else's words and never runs as a command.
+- **Replies and forwards.** Each block has its message ID, and `request` says which message it replies to. A forward also has the original's channel and message ID, and its images. Admins' Copilots look the text up when they need it; a sandboxed one can only read its own channel, so it gets the text. Discord doesn't say who wrote the original, so it counts as someone else's words and never runs as a command.
 - **Where it applies.** Messages, schedules, handoffs, voice, background jobs, `!ask`, and `!nuke` summaries. The tools that read Discord messages return JSON with a `notice` that says the same.
 
 The tags make clear who wrote what. They lower the risk of hidden instructions, but can't rule it out, because the model still reads the text.
@@ -365,6 +366,23 @@ Each user's `!instructions` text becomes part of the real system prompt in their
 - **Storage.** Plain Markdown in `.data/instructions/users/<id>.md`. `!reset` and `!nuke` don't affect it.
 
 **Host instructions stay private.** Copilot ignores `--no-custom-instructions` with `--acp`, so anything in `~/.copilot/copilot-instructions.md` reaches sandboxed users too. Keep private host instructions in a separate folder instead, as `<folder>/.github/instructions/<name>.instructions.md` with `applyTo: '**'` front matter, and set `COPILOT_BRIDGE_ADMIN_INSTRUCTIONS_DIR` to that folder. Only admin workers receive it. Teto strips an inherited `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` from every other worker, and makes each sandbox working folder its own git root so repository files such as `AGENTS.md` aren't picked up either.
+
+### Fresh Sessions
+
+After a long pause, Copilot has to read a chat's whole conversation again at full price, and the next message is nearly always about something new. So a **main chat** starts a new session by itself (`src/bridge/fresh-sessions.ts`) when all of this is true:
+
+- Its last message was at least 4 hours ago.
+- Its conversation has at least 60,000 tokens.
+- The message isn't a reply or a forward.
+- It has no unfinished background request.
+
+Threads, schedules and background jobs never start one. The model, settings and `!instructions` stay.
+
+- **What the new session knows.** It gets the last 5 messages, shortened if they're long, even if Teto restarts before it has its first message. If the request seems to be about something else from before, it reads older messages in Discord first. Sandboxed chats use `sandbox-read_channel` for that.
+- **What you see.** The answer ends with a small `Started fresh after 9 hours.`
+- **The old session** stays saved on disk, but `!rewind` can't go back to it.
+
+`sandbox-read_channel` only reads the chat's own thread, or for a main chat, the channel where its owner wrote the message it's answering. The chat can't choose the channel. While it answers an admin's `!say` or a voice request, it can't read any, because the owner might not see that channel.
 
 ### Rewinding
 

@@ -12,6 +12,7 @@ import type { Outbox } from "../replies/outbox.js";
 import { queuedNote, type Activity, type StatusBoard } from "../replies/status-board.js";
 import type { ScheduledRuns } from "../scheduler/scheduled-runs.js";
 import type { ActiveTurn, Chat, PromptItem } from "./chat.js";
+import type { FreshSessions } from "./fresh-sessions.js";
 import { downloadDiscordImagesForAcp } from "./helpers.js";
 import type { Workers } from "./workers.js";
 
@@ -25,6 +26,7 @@ export interface TurnRunnerDeps {
   readonly schedules: ScheduledRuns;
   readonly models: ModelController;
   readonly workers: Workers;
+  readonly freshSessions: FreshSessions;
   jobs(): JobManager | null;
   tokenProvider?: () => string | undefined;
   isStopped(): boolean;
@@ -32,6 +34,9 @@ export interface TurnRunnerDeps {
 }
 
 interface Turn extends ReplyTarget {
+  /** Who wrote the message in that channel. */
+  readonly authorId?: string;
+  readonly footnote?: string;
   readonly guildId: string | null;
   readonly jobRequestId: string | null;
   /** Set when the previous process started the turn. */
@@ -42,6 +47,8 @@ interface Turn extends ReplyTarget {
 interface LiveTurn extends ActiveTurn {
   /** The turn's ID in the Copilot manager, once it has one. */
   id: string | null;
+  /** A small line under the answer. */
+  footnote?: string;
 }
 
 /** How long a new reply is shown with its own emoji. */
@@ -64,7 +71,7 @@ export class TurnRunner {
 
   /** Sends a message to Copilot and posts the answer. */
   async run(chat: Chat, item: PromptItem, continuationRequestId?: string): Promise<void> {
-    const { config, models, schedules, workers } = this.deps;
+    const { config, models, schedules, workers, freshSessions } = this.deps;
     const { event, voiceContext, scheduledContext: scheduled } = item;
     const startingItem = chat.starting;
     // Scheduled runs have their own fallback, and wake-ups would repeat the same notice every time they retry.
@@ -75,6 +82,10 @@ export class TurnRunner {
     const worker = chat.worker;
     const voiceOnly = Boolean(voiceContext && !voiceContext.delegatedToMain && config.voicePostToText !== true);
     const jobs = this.deps.jobs();
+    const writtenHere = continuationRequestId
+      ? jobs?.getRequest(continuationRequestId)?.trigger.writtenHere === true
+      : !scheduled && !voiceContext;
+    const authorId = writtenHere ? event.author.id : undefined;
     const summary = summarize(item);
     const jobRequestId =
       jobs && !voiceOnly
@@ -86,6 +97,7 @@ export class TurnRunner {
               messageId: event.id,
               channelId: event.channel_id,
               guildId: event.guild_id,
+              writtenHere,
               authorId: event.author.id,
               authorUsername: event.author.username,
               authorGlobalName: event.author.global_name ?? null,
@@ -98,6 +110,7 @@ export class TurnRunner {
     const metadata: AcpTurnMetadata = {
       userId: chat.person.userId,
       channelId: event.channel_id,
+      authorId,
       triggerMessageId: event.id,
       threadId: chat.threadId,
       guildId: event.guild_id,
@@ -109,7 +122,7 @@ export class TurnRunner {
     };
 
     const target: Turn = {
-      chat, guildId: event.guild_id, channelId: event.channel_id, triggerMessageId: event.id, voiceContext, voiceOnly, scheduled, jobRequestId,
+      chat, guildId: event.guild_id, channelId: event.channel_id, authorId, triggerMessageId: event.id, voiceContext, voiceOnly, scheduled, jobRequestId,
     };
     await this.follow(target, async (turn) => {
       const { signal } = turn.abortController;
@@ -117,6 +130,9 @@ export class TurnRunner {
       const prepared = scheduled ? await schedules.prepare(chat, scheduled, event.channel_id, signal) : {};
       if (!prepared) return null;
       if (prepared.reply !== undefined) return { text: prepared.reply, timedOut: false };
+      const isMessage = !scheduled && !continuationRequestId;
+      if (isMessage) await freshSessions.prepare(chat, item, jobRequestId);
+      if (!scheduled) turn.footnote = metadata.footnote = freshSessions.footnote(chat);
       const note = [item.note, prepared.instructions].filter(Boolean).join("\n\n");
       const prompt = continuationRequestId && jobs
         ? await jobs.buildContinuationPrompt(continuationRequestId)
@@ -147,6 +163,7 @@ export class TurnRunner {
           onTurnStarted: (id) => {
             turn.id = id;
             chat.starting = null;
+            if (isMessage) freshSessions.sent(chat);
           },
         });
         chat.useSession(worker.currentSessionId);
@@ -201,6 +218,8 @@ export class TurnRunner {
       chat,
       guildId: meta.guildId ?? null,
       channelId: meta.channelId,
+      authorId: meta.authorId,
+      footnote: meta.footnote,
       triggerMessageId: meta.triggerMessageId,
       voiceContext: meta.voiceContext ?? undefined,
       voiceOnly: Boolean(meta.voiceOnly),
@@ -243,8 +262,9 @@ export class TurnRunner {
         messageId: meta.triggerMessageId,
         channelId: meta.channelId,
         guildId: chat.thread?.guild_id ?? "",
-        authorId: userId,
-        authorUsername: `user_${userId}`,
+        writtenHere: Boolean(meta.authorId),
+        authorId: meta.authorId ?? userId,
+        authorUsername: `user_${meta.authorId ?? userId}`,
         authorGlobalName: null,
       },
       summary: meta.jobSummary || "(request text unavailable after a Teto restart)",
@@ -262,13 +282,14 @@ export class TurnRunner {
     work: (live: LiveTurn) => Promise<AcpPromptResult | null>,
     afterwards?: () => Promise<void>,
   ): Promise<void> {
-    const { chat, guildId, channelId, triggerMessageId, scheduled, voiceOnly, jobRequestId, resumed } = turn;
+    const { chat, guildId, channelId, authorId = null, triggerMessageId, scheduled, voiceOnly, jobRequestId, resumed } = turn;
     const { outbox, delivery, schedules, status, config, workers } = this.deps;
     const jobs = this.deps.jobs();
     const showsActivity = !scheduled && (!resumed || resumed.status === "running");
     const live: LiveTurn = {
       id: resumed?.turnId ?? null,
       channelId,
+      authorId,
       abortController: new AbortController(),
       progress: new TurnProgress(resumed?.startedAtMs ?? Date.now(), {
         intro: resumed ? undefined : this.nextIntro(),
@@ -277,6 +298,7 @@ export class TurnRunner {
       interrupted: false,
       question: showsActivity && !voiceOnly ? { guildId, messageId: triggerMessageId } : null,
       jobRequestId,
+      footnote: turn.footnote,
     };
     chat.activeTurn = live;
     if (live.question) {
@@ -311,9 +333,10 @@ export class TurnRunner {
       const result = await work(live);
       if (!result) return;
       if (live.interrupted || result.cancelled) return await cancelled();
-      const finished = { ...turn, turnId: live.id, timedOut: result.timedOut, text: result.text };
+      const finished = { ...turn, turnId: live.id, timedOut: result.timedOut, text: result.text, footnote: live.footnote };
       if (endJob({ errored: result.timedOut }) === "suspend") await delivery.update(finished);
       else await delivery.answer(finished);
+      if (finished.footnote && finished.text.trim()) this.deps.freshSessions.mentioned(chat);
       if (!this.deps.isStopped()) await acknowledge();
     } catch (err) {
       if (err instanceof AcpClientDetachedError) {
@@ -361,9 +384,11 @@ export class TurnRunner {
     const { role, sandbox } = chat.access;
     const jobs = this.deps.jobs();
     const marker = new DiscordTextMarker();
+    const earlier = scheduled ? null : await this.deps.freshSessions.describe(chat, marker);
     const parts = [
       formatBridgePrompt(event, item.cleanedText, { role, sandbox, scheduled: Boolean(scheduled), note, labels: item.labels, marker }),
     ];
+    if (earlier) parts.push(earlier);
     if (jobs && !scheduled && jobs.outstandingContext(chat.key, jobRequestId, marker)) {
       // A new message is often a status question: refresh pending checks briefly first.
       await jobs.refreshLaneChecks(chat.key, 4_000);

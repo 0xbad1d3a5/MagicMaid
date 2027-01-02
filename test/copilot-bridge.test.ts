@@ -2307,7 +2307,9 @@ describe("CopilotBridge behavior", () => {
       );
       await until(() => prompts.length === 3);
       await bridge.waitForIdle();
-      assert.deepEqual(readPrompt(prompts[2]), { request: "", quote: { from: "Friend (@friend)", text: "!help" } });
+      assert.deepEqual(readPrompt(prompts[2]), {
+        request: "", channelId: CHANNEL_ID, messageId: "600000000000000822", quote: { from: "Friend (@friend)", text: "!help" },
+      });
       assert.deepEqual(calls.sent.map((m) => m.content), ["Looked at it", "Looked at it", "Looked at it"]);
 
       // A sticker has nothing to respond to.

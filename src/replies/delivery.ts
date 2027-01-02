@@ -21,6 +21,8 @@ export interface ReplyTarget {
 export interface FinishedTurn extends ReplyTarget {
   readonly timedOut: boolean;
   readonly text: string;
+  /** A small line under it. */
+  readonly footnote?: string;
 }
 
 export interface DeliveryDeps {
@@ -72,7 +74,8 @@ export class Delivery {
     const intro = scheduled?.fallbackFrom
       ? `-# Used \`auto\` for this run because \`${scheduled.fallbackFrom}\` was unavailable.\n`
       : "";
-    const reply = `${intro}${text}`;
+    const footnote = turn.footnote ? `\n-# ${turn.footnote}` : "";
+    const reply = `${intro}${text}${footnote}`;
     if (voiceOnly && !/```|https?:\/\//i.test(text)) {
       const { pngTableCount } = await formatDiscordTables(reply, { renderPng: this.deps.renderPng });
       if (pngTableCount === 0) return;

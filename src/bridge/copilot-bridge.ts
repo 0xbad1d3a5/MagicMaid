@@ -14,6 +14,7 @@ import {
   type RoleSandboxConfig,
 } from "../access/roles.js";
 import { redactToken, type CopilotBridgeConfig, type UserRole } from "../core/config.js";
+import { resolveSessionStoreDbPath } from "../dashboard/copilot-usage.js";
 import type { DiscordEventRecord } from "../discord/events.js";
 import type { GatewayThreadInfo, GatewayVoiceStateChangeEvent } from "../discord/gateway.js";
 import { JobApiError, JobManager } from "../jobs/job-manager.js";
@@ -25,6 +26,7 @@ import { ModelController, type ModelDisplay } from "../models/model-controller.j
 import { clearCopilotCliCaches, isModelUnavailableError, isModelUnavailableReplyText } from "../models/model-health.js";
 import { ModelOptionsStore } from "../models/model-options.js";
 import { Delivery } from "../replies/delivery.js";
+import { DISCORD_DATA_NOTICE } from "../replies/discord-text.js";
 import {
   extractConciseSentences,
   formatBridgePrompt,
@@ -47,6 +49,7 @@ import { Banners } from "./banners.js";
 import { ChatCommands } from "./chat-commands.js";
 import type { Chat, QueueItem } from "./chat.js";
 import { actorOf, Chats } from "./chats.js";
+import { FreshSessions } from "./fresh-sessions.js";
 import {
   DEFAULT_THREAD_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_BANNER_OPENING_WAIT_MS,
@@ -342,6 +345,9 @@ export class CopilotBridge {
       schedules: this.schedules,
       models: this.models,
       workers: this.workers,
+      freshSessions: new FreshSessions({
+        store: this.store, sessionStorePath: options.sessionStorePath ?? resolveSessionStoreDbPath(), jobs, log,
+      }),
       jobs,
       tokenProvider: this.tokenProvider,
       isStopped,
@@ -1074,6 +1080,18 @@ export class CopilotBridge {
   /** The Discord channel or thread a chat is being answered in right now. */
   currentChannelOf(laneKey: string): string | null {
     return this.chats.byKey(laneKey)?.activeTurn?.channelId ?? null;
+  }
+
+  /**
+   * Messages for chats without Discord tools. Only from their own thread, or from where their owner wrote what they're
+   * answering. An admin's `!say` can come from a channel the owner can't see.
+   */
+  async readOwnChannel(chatKey: string, options: { before?: string; around?: string; limit?: number }): Promise<unknown> {
+    const chat = this.chats.byKey(chatKey);
+    const turn = chat?.activeTurn;
+    const channelId = chat?.threadId ?? (turn && turn.authorId === chat.person.userId ? turn.channelId : null);
+    if (!channelId || !this.client.getMessages) throw new Error("There's no channel to read right now.");
+    return { notice: DISCORD_DATA_NOTICE, ...(await this.client.getMessages(channelId, options)) };
   }
 
   async handoffToThread(params: {

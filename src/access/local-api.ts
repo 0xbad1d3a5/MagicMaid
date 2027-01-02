@@ -23,6 +23,7 @@ export const LOCAL_ROUTES: Readonly<Record<string, RouteRule>> = {
   "/jobs/": "chat",
   "/schedules": "chat",
   "/schedules/": "chat",
+  "/channel/messages": "chat",
   "/voice/speak": "announce",
   "/voice/prewarm": "announce",
   "/messages/send": "announce",

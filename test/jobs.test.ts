@@ -712,6 +712,21 @@ describe("Background jobs end to end", () => {
     }
   });
 
+  it("knows which chats still have something to answer, paused requests included", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-jobs-unfinished-"));
+    const states = { waiting: "waiting", paused: "paused", done: "done", cancelled: "cancelled" };
+    const requests = Object.entries(states).map(([id, state]) => ({ id, state, laneKey: id, ownerUserId: USER, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
+    writeFileSync(path.join(tmpDir, "jobs.json"), JSON.stringify({ version: 1, requests, jobs: [] }));
+    const manager = new JobManager({ dataDir: tmpDir, tokens: new ChatTokens(), log: () => {} } as unknown as ConstructorParameters<typeof JobManager>[0]);
+    try {
+      assert.deepEqual(Object.keys(states).filter((lane) => manager.hasUnfinished(lane, null)), ["waiting", "paused"]);
+      assert.equal(manager.hasUnfinished("waiting", "waiting"), false, "a request doesn't count itself");
+    } finally {
+      manager.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("abandons an interrupted request when its command finishes during the initial wait", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "teto-jobs-interrupt-"));
     const discord = fakeDiscord();

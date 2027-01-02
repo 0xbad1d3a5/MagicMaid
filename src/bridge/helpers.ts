@@ -203,6 +203,8 @@ export interface CopilotBridgeOptions {
   tokens?: ChatTokens;
   fetchFn?: typeof fetch;
   tablePngRenderer?: TablePngRenderer;
+  /** Tests: replaces Copilot's database of sessions. */
+  sessionStorePath?: string;
   /** Tests: replaces copying a Copilot session with the real CLI. */
   forkSession?: RewindDeps["fork"];
   voiceManager?: BridgeVoiceController | DiscordVoiceManager;

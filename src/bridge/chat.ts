@@ -56,6 +56,8 @@ export type PromptItem = Extract<QueueItem, { kind: "prompt" }>;
 /** A reply in progress. */
 export interface ActiveTurn {
   channelId: string;
+  /** Who wrote the message there. Null if nobody did, such as for schedules and voice. */
+  authorId: string | null;
   abortController: AbortController;
   progress: TurnProgress;
   interrupted: boolean;

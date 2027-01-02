@@ -124,6 +124,10 @@ function handle(msg) {
   if (msg.method === "session/new") {
     const sid = randomUUID();
     const st = loadState();
+    if (st.failNewSessions) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "No new session" } });
+      return;
+    }
     st.sessions[sid] = { turns: 0 };
     saveState(st);
     send({
@@ -184,6 +188,9 @@ function handle(msg) {
   }
 
   if (msg.method === "session/close") {
+    const st = loadState();
+    (st.closed ??= []).push(msg.params.sessionId);
+    saveState(st);
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     return;
   }
@@ -805,6 +812,38 @@ describe("CopilotAcpClient & warm ACP CopilotBridge", () => {
         assert.equal(finalState.spawns, 2);
       } finally {
         bridge.stop();
+      }
+    } finally {
+      await removeTestDir(tmpDir);
+    }
+  });
+
+  it("keeps the old session open if a new one can't be started", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "discord-acp-reset-"));
+    try {
+      const statePath = path.join(tmpDir, "fake-acp-state.json");
+      const acp = new CopilotAcpClient({
+        command: process.execPath, prefixArgs: [writeFakeAcpServerScript(tmpDir)], cwd: tmpDir,
+        env: buildSanitizedChildEnv(process.env), allowAll: true, allowAllTools: true,
+      });
+      const readState = () => JSON.parse(readFileSync(statePath, "utf8"));
+      const failNewSessions = (fail: boolean) => writeFileSync(statePath, JSON.stringify({ ...readState(), failNewSessions: fail }));
+      try {
+        const starting = acp.ensureReady(null);
+        const first = await acp.resetSession();
+        assert.notEqual(first, await starting, "waits for the session that is still opening");
+        assert.equal(acp.currentSessionId, first);
+        writeFileSync(statePath, JSON.stringify({ ...readState(), closed: undefined }));
+        const old = first;
+        failNewSessions(true);
+        await assert.rejects(acp.resetSession(), /No new session/);
+        assert.deepEqual([acp.currentSessionId, readState().closed], [old, undefined]);
+        failNewSessions(false);
+        assert.notEqual(await acp.resetSession(), old);
+        assert.deepEqual(readState().closed, [old]);
+      } finally {
+        acp.stop();
+        await new Promise((r) => setTimeout(r, 100));
       }
     } finally {
       await removeTestDir(tmpDir);

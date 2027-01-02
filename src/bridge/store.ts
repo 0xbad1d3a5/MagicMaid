@@ -2,6 +2,7 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { OwedAnswer } from "../replies/owed-answers.js";
 import type { QueuedMessages } from "./chats.js";
+import type { StartedOver } from "./fresh-sessions.js";
 import {
   parseContextTier,
   parseReasoningEffort,
@@ -79,6 +80,7 @@ export class BridgeStore {
   private readonly owedAnswersFilePath: string;
   private readonly queuedMessagesFilePath: string;
   private readonly statusMessagesFilePath: string;
+  private readonly startedOverFilePath: string;
   private readonly pendingNukesFilePath: string;
   private readonly bannerVideoRefsFilePath: string;
   private readonly sessionOwnersFilePath: string;
@@ -111,6 +113,7 @@ export class BridgeStore {
     this.owedAnswersFilePath = options.owedAnswersFilePath;
     this.queuedMessagesFilePath = path.join(path.dirname(options.owedAnswersFilePath), "queued-messages.json");
     this.statusMessagesFilePath = path.join(path.dirname(options.owedAnswersFilePath), "status-messages.json");
+    this.startedOverFilePath = path.join(path.dirname(options.owedAnswersFilePath), "started-over.json");
     this.pendingNukesFilePath =
       options.pendingNukesFilePath ??
       path.join(path.dirname(options.owedAnswersFilePath), "pending-nukes.json");
@@ -519,6 +522,30 @@ export class BridgeStore {
       atomicWriteFileSync(this.queuedMessagesFilePath, `${JSON.stringify({ chats }, null, 2)}\n`);
     } catch (err) {
       this.onLog(`Failed to save queued messages: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** New sessions that no answer has mentioned yet, by chat. */
+  readStartedOver(): Record<string, StartedOver> {
+    try {
+      if (!existsSync(this.startedOverFilePath)) return {};
+      const parsed = JSON.parse(readFileSync(this.startedOverFilePath, "utf8")) as { chats?: Record<string, StartedOver> } | null;
+      return parsed?.chats ?? {};
+    } catch (err) {
+      this.onLog(`Failed to read which chats started over: ${err instanceof Error ? err.message : String(err)}`);
+      return {};
+    }
+  }
+
+  saveStartedOver(chats: Record<string, StartedOver>): void {
+    if (Object.keys(chats).length === 0) {
+      this.removeFileIfExists(this.startedOverFilePath, "file of chats that started over");
+      return;
+    }
+    try {
+      atomicWriteFileSync(this.startedOverFilePath, `${JSON.stringify({ chats }, null, 2)}\n`);
+    } catch (err) {
+      this.onLog(`Failed to save which chats started over: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

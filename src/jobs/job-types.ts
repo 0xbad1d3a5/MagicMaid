@@ -68,6 +68,8 @@ export interface JobRequestEventInfo {
   messageId: string;
   channelId: string;
   guildId: string;
+  /** The author really wrote it in that channel. False for voice. */
+  writtenHere?: boolean;
   authorId: string;
   authorUsername: string;
   authorGlobalName: string | null;

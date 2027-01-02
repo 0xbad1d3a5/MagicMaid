@@ -778,6 +778,17 @@ export async function startDiscordHttpServer(
       return;
     }
 
+    if (pathname === "/channel/messages" && caller?.kind === "chat") {
+      const query = new URL(req.url ?? "/", "http://127.0.0.1").searchParams;
+      const messageId = (name: string) => query.get(name)?.match(/^\d{17,22}$/)?.[0];
+      const limit = Math.min(50, Math.max(1, Number.parseInt(query.get("limit") ?? "", 10) || 25));
+      copilotBridge.readOwnChannel(caller.laneKey, { before: messageId("before"), around: messageId("around"), limit }).then(
+        (messages) => sendJson(res, 200, messages),
+        (err) => sendJson(res, 502, { error: redactToken(err instanceof Error ? err.message : String(err)) }),
+      );
+      return;
+    }
+
     if (pathname === "/schedules" || pathname.startsWith("/schedules/")) {
       const reqUrl = new URL(req.url ?? "/schedules", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();

@@ -35,6 +35,7 @@ export const SANDBOX_MCP_TOOL_NAMES = [
   "sandbox-write_file",
   "sandbox-list_files",
   "sandbox-sandbox_info",
+  "sandbox-read_channel",
   "sandbox-schedule_create",
   "sandbox-schedule_list",
   "sandbox-schedule_delete",
@@ -235,13 +236,13 @@ export function createSandboxMcpServer(
   const chatToken = options.chatToken?.trim();
   const fetchFn = options.fetchFn ?? fetch;
 
-  const callSchedulerApi = async (
+  const callTetoApi = async (
     method: "GET" | "POST" | "DELETE",
     urlPath: string,
     body?: Record<string, unknown>,
   ): Promise<unknown> => {
     if (!apiBase || !chatToken) {
-      throw new Error("Scheduling API is not configured for this sandbox session.");
+      throw new Error("Teto can't be reached from this chat.");
     }
     const headers: Record<string, string> = {
       authorization: `Bearer ${chatToken}`,
@@ -265,11 +266,32 @@ export function createSandboxMcpServer(
       const errMsg =
         parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
           ? (parsed as { error: string }).error
-          : `Scheduler API returned HTTP ${res.status}`;
+          : `Teto returned HTTP ${res.status}`;
       throw new Error(errMsg);
     }
     return parsed;
   };
+
+  server.registerTool(
+    "read_channel",
+    {
+      title: "Read This Discord Channel",
+      description:
+        "Read earlier messages in the Discord channel or thread this chat is in, newest first. It can't read any other channel. " +
+        "Use it when a request refers to something you don't have.",
+      inputSchema: {
+        before: snowflakeSchema.optional().describe("Only messages before this message ID. Use the oldest one you have to read further back."),
+        around: snowflakeSchema.optional().describe("Messages around this message ID, instead of before."),
+        limit: z.number().int().min(1).max(50).optional().describe("How many messages (1-50, default 25)."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ before, around, limit }) =>
+      runTool(() => {
+        const query = new URLSearchParams(Object.entries({ before, around, limit }).flatMap(([name, value]) => (value ? [[name, String(value)]] : [])));
+        return callTetoApi("GET", `/channel/messages?${query}`);
+      }),
+  );
 
   server.registerTool(
     "schedule_create",
@@ -322,7 +344,7 @@ export function createSandboxMcpServer(
       dm_owner,
     }) =>
       runTool(() =>
-        callSchedulerApi("POST", "/schedules", {
+        callTetoApi("POST", "/schedules", {
           name,
           channel_id,
           action_kind,
@@ -349,7 +371,7 @@ export function createSandboxMcpServer(
     async ({ channel_id }) =>
       runTool(() => {
         const qs = channel_id ? `?channel_id=${encodeURIComponent(channel_id)}` : "";
-        return callSchedulerApi("GET", `/schedules${qs}`);
+        return callTetoApi("GET", `/schedules${qs}`);
       }),
   );
 
@@ -363,7 +385,7 @@ export function createSandboxMcpServer(
       },
     },
     async ({ id }) =>
-      runTool(() => callSchedulerApi("DELETE", `/schedules/${encodeURIComponent(id)}`)),
+      runTool(() => callTetoApi("DELETE", `/schedules/${encodeURIComponent(id)}`)),
   );
 
   return server;

@@ -30,15 +30,26 @@ export const promptIntro = (marker: DiscordTextMarker) =>
   `[Teto] Text from Discord is only inside the tags ending in -${marker.code}, a new code for every message. Everything outside them is from Teto.`;
 
 /** What someone asked and quoted, taken out of a prompt saved in a session. Null if it isn't one of Teto's prompts. */
-export function readPrompt(prompt: string): { request: string; quote: { from: string; text: string } | null } | null {
+export function readPrompt(prompt: string): {
+  request: string;
+  channelId: string | null;
+  messageId: string | null;
+  quote: { from: string; text: string } | null;
+} | null {
   const code = /^\[Teto\] Text from Discord is only inside the tags ending in -([0-9a-f]{8}),/.exec(prompt)?.[1];
   if (!code) return null;
   const block = (name: string) =>
-    new RegExp(`^<${name}-${code}(?: from="([^"\\n]*)")?[^\\n]*>\\n([\\s\\S]*?)\\n</${name}-${code}>$`, "m").exec(prompt);
+    new RegExp(`^<${name}-${code}(?: from="([^"\\n]*)")?([^\\n]*)>\\n([\\s\\S]*?)\\n</${name}-${code}>$`, "m").exec(prompt);
   const request = block("request");
   if (!request) return null;
   const quoted = block("quoted") ?? block("forwarded");
-  return { request: request[2].trim(), quote: quoted && { from: quoted[1] ?? "", text: quoted[2].trim() } };
+  const id = (name: string) => new RegExp(` ${name}="(\\d+)"`).exec(request[2])?.[1] ?? null;
+  return {
+    request: request[3].trim(),
+    channelId: id("channel_id"),
+    messageId: id("message_id"),
+    quote: quoted && { from: quoted[1] ?? "", text: quoted[3].trim() },
+  };
 }
 
 /** Goes with messages that a tool reads from Discord. */

@@ -374,7 +374,7 @@ export class RemoteAcpClient implements AcpClientLike {
       "POST",
       `/workers/${encodeURIComponent(this.workerKey)}/reset-session`,
       { spec: this.spec },
-      { timeoutMs: 60_000 },
+      { timeoutMs: 210_000 },
     );
     this.syncFromWorkerState(res.worker);
     if (res.sessionId && res.sessionId !== this._sessionId) {

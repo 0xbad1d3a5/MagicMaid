@@ -556,6 +556,8 @@ export class CopilotAcpClient {
   }
 
   async resetSession(): Promise<string> {
+    // Otherwise a session that is still loading would replace the new one.
+    await this.ensurePromise?.catch(() => {});
     if (this.disposed) {
       throw new Error("Copilot ACP client has been stopped.");
     }
@@ -565,12 +567,12 @@ export class CopilotAcpClient {
       return this.ensureReady(null);
     }
 
+    // Closed last, so the chat can go on with it if opening a new one fails.
     const oldSessionId = this.sessionId;
+    const created = await this.openNewSession();
     if (oldSessionId) {
       await this.sendRequest("session/close", { sessionId: oldSessionId }, 5_000).catch(() => {});
     }
-
-    const created = await this.openNewSession();
     await this.syncDesiredSettingsToSession(created);
     return created;
   }
