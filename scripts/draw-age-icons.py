@@ -16,16 +16,11 @@ SCALE = 8
 GREY, GREEN, DARK = "#E3E5E8", "#3BA55D", "#4E5058"
 
 
-def draw(name: str, label: str, circle: str, text: str) -> None:
+def draw(name: str, label: str, font: ImageFont.FreeTypeFont, circle: str, text: str) -> None:
     full = SIZE * SCALE
     image = Image.new("RGBA", (full, full))
     pen = ImageDraw.Draw(image)
     pen.ellipse((2 * SCALE, 2 * SCALE, full - 2 * SCALE, full - 2 * SCALE), fill=circle)
-    # As large as fits, but short labels shouldn't look bigger than long ones by much.
-    size = 76 * SCALE
-    while pen.textlength(label, font=ImageFont.truetype(FONT, size)) > 104 * SCALE:
-        size -= SCALE
-    font = ImageFont.truetype(FONT, size)
     # Centred by the height of digits, so letters like "m" don't move them.
     _, top, _, bottom = pen.textbbox((0, 0), "0", font=font)
     left, _, right, _ = pen.textbbox((0, 0), label, font=font)
@@ -33,9 +28,19 @@ def draw(name: str, label: str, circle: str, text: str) -> None:
     image.resize((SIZE, SIZE), Image.LANCZOS).save(OUT / f"{name}.png", optimize=True)
 
 
+def largest_font(labels: list[str]) -> ImageFont.FreeTypeFont:
+    """One size for all of them, so they look alike: the largest at which the widest still fits."""
+    size = SIZE * SCALE
+    while max(ImageFont.truetype(FONT, size).getlength(label) for label in labels) > 110 * SCALE:
+        size -= SCALE // 2
+    return ImageFont.truetype(FONT, size)
+
+
 minutes = [f"{m}m" for m in (5, 10, 15, 20, 30, 45)]
-for label in [*minutes, *(f"{h}h" for h in range(1, 24)), *(f"{d}d" for d in range(1, 10))]:
-    draw(f"age_{label}", label, GREY, "#1E1F22")
+ages = [*minutes, *(f"{h}h" for h in range(1, 24)), *(f"{d}d" for d in range(1, 10))]
+font = largest_font(ages)
+for label in ages:
+    draw(f"age_{label}", label, font, GREY, "#1E1F22")
 for label in minutes[:4]:
-    draw(f"warm_{label}", label, GREEN, "white")
-draw("age_old", "zz", DARK, "#B5BAC1")
+    draw(f"warm_{label}", label, font, GREEN, "white")
+draw("age_old", "zz", font, DARK, "#B5BAC1")
