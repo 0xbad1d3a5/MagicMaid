@@ -1,0 +1,41 @@
+"""
+Draws the circles in #status that say how long ago a thread was used, into assets/emojis.
+Teto uploads them by itself when they change. Needs Windows, for the Impact font.
+
+age_*:  grey, for threads whose Copilot isn't running, and for anything older
+warm_*: green, while it's still running
+"""
+import pathlib
+
+from PIL import Image, ImageDraw, ImageFont
+
+OUT = pathlib.Path(__file__).resolve().parent.parent / "assets" / "emojis"
+FONT = "C:/Windows/Fonts/impact.ttf"
+SIZE = 128
+SCALE = 8
+GREY, GREEN, DARK = "#E3E5E8", "#3BA55D", "#4E5058"
+
+
+def draw(name: str, label: str, circle: str, text: str) -> None:
+    full = SIZE * SCALE
+    image = Image.new("RGBA", (full, full))
+    pen = ImageDraw.Draw(image)
+    pen.ellipse((2 * SCALE, 2 * SCALE, full - 2 * SCALE, full - 2 * SCALE), fill=circle)
+    # As large as fits, but short labels shouldn't look bigger than long ones by much.
+    size = 76 * SCALE
+    while pen.textlength(label, font=ImageFont.truetype(FONT, size)) > 104 * SCALE:
+        size -= SCALE
+    font = ImageFont.truetype(FONT, size)
+    # Centred by the height of digits, so letters like "m" don't move them.
+    _, top, _, bottom = pen.textbbox((0, 0), "0", font=font)
+    left, _, right, _ = pen.textbbox((0, 0), label, font=font)
+    pen.text(((full - left - right) / 2, (full - top - bottom) / 2), label, font=font, fill=text)
+    image.resize((SIZE, SIZE), Image.LANCZOS).save(OUT / f"{name}.png", optimize=True)
+
+
+minutes = [f"{m}m" for m in (5, 10, 15, 20, 30, 45)]
+for label in [*minutes, *(f"{h}h" for h in range(1, 24)), *(f"{d}d" for d in range(1, 10))]:
+    draw(f"age_{label}", label, GREY, "#1E1F22")
+for label in minutes[:4]:
+    draw(f"warm_{label}", label, GREEN, "white")
+draw("age_old", "zz", DARK, "#B5BAC1")

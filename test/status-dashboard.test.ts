@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -23,7 +23,7 @@ import {
 } from "../dist/dashboard/status-dashboard.js";
 import { CardMessages, compareIds, type CardMessage } from "../dist/dashboard/card-messages.js";
 import { formatCreditsColumn } from "../dist/dashboard/cards/bars.js";
-import { formatAge } from "../dist/dashboard/cards/users-cards.js";
+import { ageIcon, formatAge } from "../dist/dashboard/cards/users-cards.js";
 import { readSessionContexts } from "../dist/dashboard/session-context.js";
 import { within } from "./support/timing.ts";
 
@@ -82,6 +82,16 @@ describe("Thread activity label", () => {
     const ago = (minutes: number) => formatAge(new Date(now - minutes * 60_000).toISOString(), now);
     assert.deepEqual([-1, 0.5, 1, 59.9, 60, 1_439, 1_440, 9 * 1_440].map(ago), ["now", "now", "1m", "59m", "1h", "23h", "1d", "9d"]);
     assert.equal(formatAge("not a date", now), "?");
+
+    const icons = new Map(readdirSync("assets/emojis").map((file) => [path.parse(file).name, path.parse(file).name]));
+    const icon = (minutes: number, isRunning = false) => ageIcon(new Date(now - minutes * 60_000).toISOString(), isRunning, icons, now);
+    const hour = 60;
+    const day = 24 * hour;
+    assert.deepEqual([0, 9, 10, 19, 29, 30, 59].map((minutes) => icon(minutes)), ["age_5m", "age_5m", "age_10m", "age_15m", "age_20m", "age_30m", "age_45m"]);
+    assert.deepEqual([0, 10, 29, 30, hour].map((minutes) => icon(minutes, true)), ["warm_5m", "warm_10m", "warm_20m", "age_30m", "age_1h"]);
+    assert.deepEqual([hour, day - 1, day, 10 * day - 1, 10 * day].map((minutes) => icon(minutes)), ["age_1h", "age_23h", "age_1d", "age_9d", "age_old"]);
+    for (let minutes = 0; minutes < 12 * day; minutes++) assert.ok(icon(minutes) && icon(minutes, true), `${minutes} minutes has an icon`);
+    assert.equal(ageIcon(new Date(now).toISOString(), true, new Map(), now), null);
   });
 });
 

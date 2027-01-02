@@ -131,6 +131,22 @@ export function formatAge(iso: string, nowMs = Date.now()): string {
   return minutes < 1_440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1_440)}d`;
 }
 
+/** From `scripts/draw-age-icons.py`. Copilot is closed after 20 minutes without use, so older ones are never green. */
+const MINUTE_ICONS = [45, 30, 20, 15, 10, 5];
+const OLDEST_GREEN_MINUTES = 20;
+
+/** Our own circle that says when a thread was last used, like (8h), green while Copilot is still running. Null without one. */
+export function ageIcon(iso: string, isRunning: boolean, emojis: ReadonlyMap<string, string>, nowMs = Date.now()): string | null {
+  const minutes = Math.floor((nowMs - Date.parse(iso)) / 60_000);
+  if (Number.isNaN(minutes)) return null;
+  if (minutes < 60) {
+    const shown = MINUTE_ICONS.find((icon) => icon <= minutes) ?? 5;
+    return emojis.get(`${isRunning && shown <= OLDEST_GREEN_MINUTES ? "warm" : "age"}_${shown}m`) ?? null;
+  }
+  const days = Math.floor(minutes / 1_440);
+  return emojis.get(days > 9 ? "age_old" : days > 0 ? `age_${days}d` : `age_${Math.floor(minutes / 60)}h`) ?? null;
+}
+
 /** One message: the "Users & Threads" title, then a card for each person. */
 export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   const { users, threads, contexts, emojis, usageByUser, creditsBySession, runtimeOf, scheduleCount } = input;
@@ -166,7 +182,9 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   /** Shows the model only if it's set up differently from its owner's main chat. */
   const describeThread = (thread: PersistedThreadSession, owner: User): string => {
     const runtime = runtimeOf(thread.thread_id);
-    const icon = runtime?.busy ? "⚡" : runtime?.connected ? "🟢" : "⚪";
+    const isRunning = Boolean(runtime?.connected);
+    const age = runtime?.busy ? "⚡" : ageIcon(thread.last_used_at, isRunning, emojis);
+    const icon = age ?? (isRunning ? "🟢" : "⚪");
     const main = { model: owner.model ?? null, effort: owner.reasoning_effort ?? null, tier: owner.context_tier ?? null };
     const model = thread.model !== undefined ? thread.model : main.model;
     const effort = thread.reasoning_effort !== undefined ? thread.reasoning_effort : main.effort;
@@ -178,8 +196,9 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     const count = scheduleCount(thread.thread_id);
     const schedules = count > 0 ? ` \`${count} scheduled task${count === 1 ? "" : "s"}\`` : "";
     const context = contexts?.size ? `${describeContext(contextOf(thread), credits.get(thread))} ` : "";
-    const activity = runtime?.busy ? "working" : formatAge(thread.last_used_at);
-    return `${icon} ${context}<#${thread.thread_id}>${badge}${schedules} \`${activity}\``;
+    // Only until the icons are uploaded.
+    const time = age ? "" : ` \`${formatAge(thread.last_used_at)}\``;
+    return `${icon} ${context}<#${thread.thread_id}>${badge}${schedules}${time}`;
   };
 
   const sandboxes = new Map(input.sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, emojis)]));
