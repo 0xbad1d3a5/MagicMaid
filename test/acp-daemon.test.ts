@@ -241,8 +241,11 @@ describe("Detached ACP Daemon (zero-disruption http.js restarts)", () => {
       const saved = JSON.parse(readFileSync(path.join(tmpDir, "queued-messages.json"), "utf8"));
       assert.deepEqual(saved.chats.map((c: { items: unknown[] }) => c.items.length), [3, 1]);
 
+      const restartedAt = new Date().toISOString();
       bridge = makeBridge();
       await bridge.warmUp();
+      await until(() => answered().includes(id(4)), "the thread's reply");
+      assert.ok(bridge.getThreadSessions()[0].last_used_at >= restartedAt, "a reply that ends after the restart counts as use");
       // Discord's READY reattaches once more, by now with a restored message running.
       for (let i = 0; i < 200 && !answered().includes(id(1)); i++) await new Promise((r) => setTimeout(r, 10));
       for (let i = 0; i < 200 && daemon.getHealth().running_turns === 0; i++) await new Promise((r) => setTimeout(r, 5));

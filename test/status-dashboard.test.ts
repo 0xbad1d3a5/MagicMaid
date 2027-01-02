@@ -811,6 +811,24 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const scheduled = new StatusDashboard({ ...options, providers: { ...options.providers, getThreadScheduleCount: () => 2 } });
         assert.match(peopleOf(await allCards(scheduled))[0].description!, /<#1581926000000000087>.* `2 scheduled tasks` `3d`$/m);
         scheduled.stop();
+
+        const ids = { pinned: "158192600000000011", recent: "158192600000000012", working: "158192600000000013" };
+        const [{ pinned: _, ...unpinned }] = options.providers.getThreadSessions();
+        const sorted = new StatusDashboard({
+          ...options,
+          providers: {
+            ...options.providers,
+            getThreadSessions: () => [
+              { ...unpinned, thread_id: ids.working, last_used_at: new Date(Date.now() - 5 * 86_400_000).toISOString() },
+              { ...unpinned, thread_id: ids.recent, last_used_at: new Date().toISOString() },
+              { ...unpinned, thread_id: ids.pinned, pinned: true },
+            ],
+            getThreadRuntimeStatus: (id) => ({ connected: true, pid: 1111, busy: id === ids.working, queue_length: 0 }),
+          },
+        });
+        const order = [...peopleOf(await allCards(sorted))[0].description!.matchAll(/<#(\d+)>/g)].map(([, id]) => id);
+        sorted.stop();
+        assert.deepEqual(order, [ids.pinned, ids.working, ids.recent], "a working one counts as just used");
       });
 
       await t.test("keeps going when a refresh fails", async () => {

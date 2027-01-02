@@ -152,9 +152,14 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   const { users, threads, contexts, emojis, usageByUser, creditsBySession, runtimeOf, scheduleCount } = input;
 
   const staysOpen = (t: PersistedThreadSession) => Boolean(t.pinned) || scheduleCount(t.thread_id) > 0;
+  // Its time only changes when a reply ends, so a working one would be sorted by the reply before.
+  const isWorkingIn = (t: PersistedThreadSession) => Boolean(runtimeOf(t.thread_id)?.busy);
   const openThreads = threads
     .filter((t) => !t.archived || staysOpen(t))
-    .sort((a, b) => Number(staysOpen(b)) - Number(staysOpen(a)) || b.last_used_at.localeCompare(a.last_used_at));
+    .sort((a, b) =>
+      Number(staysOpen(b)) - Number(staysOpen(a))
+      || Number(isWorkingIn(b)) - Number(isWorkingIn(a))
+      || b.last_used_at.localeCompare(a.last_used_at));
 
   const listedModels = new Set(input.availableModels.map((m) => m.toLowerCase()));
   const missingMark = (model: string | null | undefined) =>
@@ -209,7 +214,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
   }));
 
   const fullestSandbox = Math.max(0, ...[...sandboxes.values()].map(({ fullness }) => fullness));
-  const isWorking = users.some((u) => u.busy) || openThreads.some((t) => runtimeOf(t.thread_id)?.busy);
+  const isWorking = users.some((u) => u.busy) || openThreads.some(isWorkingIn);
   const color = users.some((u) => u.model_outage) || fullestSandbox >= 0.9
     ? COLORS.degraded
     : fullestSandbox >= 0.75

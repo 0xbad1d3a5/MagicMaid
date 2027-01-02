@@ -217,6 +217,7 @@ export class TurnRunner {
   private async awaitResumed(chat: Chat, summary: AcpTurnSummary, live: LiveTurn): Promise<AcpPromptResult> {
     if (summary.status !== "running") {
       chat.useSession(summary.sessionId);
+      chat.touch();
       if (summary.status === "cancelled") return { text: "", timedOut: false, cancelled: true };
       if (summary.status === "failed") throw new Error(summary.error ?? "Turn failed while bridge was restarting");
       return summary.result ?? { text: "", timedOut: false };
@@ -228,6 +229,7 @@ export class TurnRunner {
       onProgress: (update) => live.progress.record(update),
     });
     chat.useSession(worker.currentSessionId);
+    chat.touch();
     return result;
   }
 
