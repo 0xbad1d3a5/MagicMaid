@@ -928,6 +928,10 @@ export class CopilotBridge {
     return this.threads.getThreadRuntimeStatus(threadId);
   }
 
+  hasBackgroundJobs(chatKey: string): boolean {
+    return this.jobs?.hasRunningJobs(chatKey) ?? false;
+  }
+
   async syncThreadPinState(threadId: string): Promise<void> {
     await this.threads.syncThreadPinState(threadId);
   }

@@ -27,6 +27,7 @@ import { createDiscordMcpServer, SERVER_NAME, SERVER_VERSION } from "./mcp/serve
 import { crash, listenWhenFree, runMain, type MainServices } from "./service/lifecycle.js";
 import { LolTracker } from "./service/lol-tracker.js";
 import { StatusDashboard } from "./dashboard/status-dashboard.js";
+import { laneKeyForThread } from "./jobs/job-types.js";
 import { fetchCopilotModels } from "./models/model-catalog.js";
 import {
   Scheduler,
@@ -544,6 +545,7 @@ export async function startDiscordHttpServer(
         getSandboxes: () => copilotBridge.getSandboxes(),
         getThreadRuntimeStatus: (tid) => copilotBridge.getThreadRuntimeStatus(tid),
         getThreadScheduleCount: (tid) => scheduler.countActiveSchedulesForThread(tid),
+        hasBackgroundJobs: (tid) => copilotBridge.hasBackgroundJobs(laneKeyForThread(tid)),
         getVoiceStatus: () => voiceManager.getStatus(),
         getBotRoleIds: (gid) => gateway.getBotRoleIds(gid),
       },

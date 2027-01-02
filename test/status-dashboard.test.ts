@@ -808,8 +808,8 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const unknown = await card(async () => { throw new Error("locked"); });
         assert.match(unknown.at(-1)!, /^\S+ <#1581926000000000087>.* `3d`$/, "it's left out");
 
-        const scheduled = new StatusDashboard({ ...options, providers: { ...options.providers, getThreadScheduleCount: () => 2 } });
-        assert.match(peopleOf(await allCards(scheduled))[0].description!, /<#1581926000000000087>.* `2 scheduled tasks` `3d`$/m);
+        const scheduled = new StatusDashboard({ ...options, providers: { ...options.providers, getThreadScheduleCount: () => 2, hasBackgroundJobs: () => true } });
+        assert.match(peopleOf(await allCards(scheduled))[0].description!, /<#1581926000000000087>.* `⏰\ufe0e` `⚙\ufe0e` `3d`$/m);
         scheduled.stop();
 
         const ids = { pinned: "158192600000000011", recent: "158192600000000012", working: "158192600000000013" };

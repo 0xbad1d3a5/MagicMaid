@@ -478,6 +478,7 @@ describe("Background jobs end to end", () => {
       const isWaiting = (m: { content: string }) => m.content.startsWith(HOURGLASS) && m.content.includes("Waiting for 1 background job");
       const waitingText = [...discord.sent, ...discord.edited].find(isWaiting)?.content;
       assert.match(waitingText ?? "", /\n-# `jbench01` Model X extended benchmark/, "the status message says what it's waiting for");
+      assert.equal(bridge.hasBackgroundJobs(LANE), true);
 
       // http.js restarts while the benchmark is still running.
       bridge.stop();
@@ -516,6 +517,7 @@ describe("Background jobs end to end", () => {
       const store = JSON.parse(readFileSync(path.join(tmpDir, "jobs.json"), "utf8"));
       assert.equal(existsSync(path.join(tmpDir, "status-messages.json")), false, "nothing is running, so nothing is shown");
       assert.equal(store.jobs[0].state, "succeeded");
+      assert.equal(bridge.hasBackgroundJobs(LANE), false);
     } finally {
       bridge.stop();
       rmSync(tmpDir, { recursive: true, force: true });

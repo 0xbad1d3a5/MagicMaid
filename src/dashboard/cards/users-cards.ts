@@ -14,6 +14,10 @@ const MAX_PIECES = 300;
 /** Wide letters and a hair space, because the C comes from another font than normal letters and sits badly next to them. */
 const CREDITS = "ＡＩ\u200aℂ";
 
+/** With a character that asks for plain text instead of a coloured emoji. */
+const SCHEDULED = "⏰\ufe0e";
+const BACKGROUND_JOB = "⚙\ufe0e";
+
 type User = CopilotBridgeStatus["users"][number];
 
 export interface SandboxReading {
@@ -27,7 +31,8 @@ export interface UsersCardsInput {
   availableModels: readonly string[];
   threads: readonly PersistedThreadSession[];
   runtimeOf(threadId: string): { connected: boolean; busy: boolean } | null;
-  scheduleCount(threadId: string): number;
+  isScheduled(threadId: string): boolean;
+  hasBackgroundJobs(threadId: string): boolean;
   sandboxes: readonly SandboxReading[];
   /** By session ID. */
   contexts: ReadonlyMap<string, SessionContext> | null;
@@ -149,9 +154,9 @@ export function ageIcon(iso: string, isRunning: boolean, emojis: ReadonlyMap<str
 
 /** One message: the "Users & Threads" title, then a card for each person. */
 export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
-  const { users, threads, contexts, emojis, usageByUser, creditsBySession, runtimeOf, scheduleCount } = input;
+  const { users, threads, contexts, emojis, usageByUser, creditsBySession, runtimeOf } = input;
 
-  const staysOpen = (t: PersistedThreadSession) => Boolean(t.pinned) || scheduleCount(t.thread_id) > 0;
+  const staysOpen = (t: PersistedThreadSession) => Boolean(t.pinned) || input.isScheduled(t.thread_id);
   // Its time only changes when a reply ends, so a working one would be sorted by the reply before.
   const isWorkingIn = (t: PersistedThreadSession) => Boolean(runtimeOf(t.thread_id)?.busy);
   const openThreads = threads
@@ -198,12 +203,12 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     const badge = isCustom
       ? ` ${formatModelBadge({ model, reasoningEffort: effort, contextTier: tier, emojiMap: emojis })}${missingMark(model)}`
       : "";
-    const count = scheduleCount(thread.thread_id);
-    const schedules = count > 0 ? ` \`${count} scheduled task${count === 1 ? "" : "s"}\`` : "";
+    const schedules = input.isScheduled(thread.thread_id) ? ` \`${SCHEDULED}\`` : "";
+    const jobs = input.hasBackgroundJobs(thread.thread_id) ? ` \`${BACKGROUND_JOB}\`` : "";
     const context = contexts?.size ? `${describeContext(contextOf(thread), credits.get(thread))} ` : "";
     // Only until the icons are uploaded.
     const time = age ? "" : ` \`${formatAge(thread.last_used_at)}\``;
-    return `${icon} ${context}<#${thread.thread_id}>${badge}${schedules}${time}`;
+    return `${icon} ${context}<#${thread.thread_id}>${badge}${schedules}${jobs}${time}`;
   };
 
   const sandboxes = new Map(input.sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, emojis)]));

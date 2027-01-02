@@ -94,6 +94,7 @@ export interface StatusDashboardProviders {
     queue_length: number;
   } | null;
   getThreadScheduleCount?: (threadId: string) => number;
+  hasBackgroundJobs?: (threadId: string) => boolean;
   getVoiceStatus: () => VoiceManagerStatus;
   getBotRoleIds?: (guildId: string) => readonly string[];
 }
@@ -702,7 +703,8 @@ export class StatusDashboard {
           availableModels: bridge.available_models ?? [],
           threads,
           runtimeOf: (id) => providers.getThreadRuntimeStatus(id),
-          scheduleCount: (id) => providers.getThreadScheduleCount?.(id) ?? 0,
+          isScheduled: (id) => (providers.getThreadScheduleCount?.(id) ?? 0) > 0,
+          hasBackgroundJobs: (id) => providers.hasBackgroundJobs?.(id) ?? false,
           sandboxes,
           contexts,
           usageByUser: usage.local?.byUserMonth ?? {},

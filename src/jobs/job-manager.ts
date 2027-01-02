@@ -326,6 +326,10 @@ export class JobManager {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
+  hasRunningJobs(laneKey: string): boolean {
+    return this.runningJobs(laneKey).length > 0;
+  }
+
   private describeRunning(jobs: readonly JobRecord[]): string[] {
     const oneLine = (text: string, max: number) => clampText(redactToken(text, this.deps.tokenProvider?.()).replace(/`/g, "'").replace(/\s+/g, " ").trim(), max);
     const lines = jobs
