@@ -173,13 +173,13 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     const tier = thread.context_tier !== undefined ? thread.context_tier : main.tier;
     const isCustom = model !== main.model || effort !== main.effort || tier !== main.tier;
     const badge = isCustom
-      ? ` · ${formatModelBadge({ model, reasoningEffort: effort, contextTier: tier, emojiMap: emojis })}${missingMark(model)}`
+      ? ` ${formatModelBadge({ model, reasoningEffort: effort, contextTier: tier, emojiMap: emojis })}${missingMark(model)}`
       : "";
     const count = scheduleCount(thread.thread_id);
-    const schedules = count > 0 ? ` · ${count} scheduled task${count === 1 ? "" : "s"}` : "";
+    const schedules = count > 0 ? ` \`${count} scheduled task${count === 1 ? "" : "s"}\`` : "";
     const context = contexts?.size ? `${describeContext(contextOf(thread), credits.get(thread))} ` : "";
     const activity = runtime?.busy ? "working" : formatAge(thread.last_used_at);
-    return `\u2003${icon} ${context}<#${thread.thread_id}>${badge}${schedules} · \`${activity}\``;
+    return `\u2003${icon} ${context}<#${thread.thread_id}>${badge}${schedules} \`${activity}\``;
   };
 
   const sandboxes = new Map(input.sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, emojis)]));

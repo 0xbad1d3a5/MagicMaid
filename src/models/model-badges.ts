@@ -40,13 +40,21 @@ function contextIcon(contextTier: string | null | undefined): string {
   return "ctx_unknown";
 }
 
+/** Small capitals and raised digits, in the order of `NORMAL`. There are none for q and x. */
+const NORMAL = "abcdefghijklmnoprstuvwyz0123456789.";
+const SMALL = "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ⁰¹²³⁴⁵⁶⁷⁸⁹·";
+
+/** "Opus 5.6" -> "ᴏᴘᴜꜱ⁵·⁶", which is narrow enough for phones and never breaks before the version. */
+function smallTitle(title: string): string {
+  return [...title.toLowerCase().replace(/ (?=\d)/g, "")].map((char) => SMALL[NORMAL.indexOf(char)] ?? char).join("");
+}
+
 export function formatModelBadge(options: {
   model: string | null | undefined;
   reasoningEffort?: string | null;
   contextTier?: string | null;
   emojiMap: ReadonlyMap<string, string>;
 }): string {
-  const shortName = modelTitle(options.model);
   const coKey = companyOf(options.model).icon;
   const effKey = effortIcon(options.reasoningEffort);
   const ctxKey = contextIcon(options.contextTier);
@@ -56,7 +64,7 @@ export function formatModelBadge(options: {
   const ctx = options.emojiMap.get(ctxKey) ?? options.emojiMap.get("ctx_unknown");
 
   if (co && eff && ctx) {
-    return `${co}${eff}${ctx} **${shortName}**`;
+    return `${co}${eff}${ctx} ${smallTitle(modelTitle(options.model))}`;
   }
 
   // Fallback when custom emojis haven't been synced (e.g. offline/tests)

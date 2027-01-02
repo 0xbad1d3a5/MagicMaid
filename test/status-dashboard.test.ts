@@ -458,7 +458,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
       // The configured model isn't in Copilot's list: warning sits right after the model badge.
       assert.match(person.description ?? "", / ⚠️ · `82\.0k ＡＩ\u200aℂ`/);
       assert.doesNotMatch(person.description ?? "", /outage/);
-      assert.match(person.description ?? "", /🟢 <#1581926000000000087> · `3d`/);
+      assert.match(person.description ?? "", /🟢 <#1581926000000000087> `3d`/);
       assert.doesNotMatch(person.description ?? "", /aaaaaaaa/);
       assert.doesNotMatch(person.description ?? "", /\(ElvenReader/);
       assert.doesNotMatch(person.description ?? "", /cccccccc/);
@@ -778,7 +778,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / ＡＩ\u200aℂ` · `███` `1×`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* · `3d`$/);
+        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* `3d`$/);
         bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
         const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
         assert.match(threadLine(used), / `9× 7\u033fℂ` <#/);
@@ -796,7 +796,11 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(plain(partly[0]), /`   ` `!×`$/);
         assert.match(threadLine(partly), /^\u2003\S+ `   ` ` – –` <#/, "it still lines up");
         const unknown = await card(async () => { throw new Error("locked"); });
-        assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* · `3d`$/, "it's left out");
+        assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* `3d`$/, "it's left out");
+
+        const scheduled = new StatusDashboard({ ...options, providers: { ...options.providers, getThreadScheduleCount: () => 2 } });
+        assert.match(peopleOf(await allCards(scheduled))[0].description!, /<#1581926000000000087>.* `2 scheduled tasks` `3d`$/m);
+        scheduled.stop();
       });
 
       await t.test("keeps going when a refresh fails", async () => {
@@ -1129,8 +1133,10 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     });
     assert.equal(
       neonBadge,
-      `${emojiMap.get("co_gemini")}${emojiMap.get("eff_high")}${emojiMap.get("ctx_long")} **Neon 4**`,
+      `${emojiMap.get("co_gemini")}${emojiMap.get("eff_high")}${emojiMap.get("ctx_long")} ɴᴇᴏɴ⁴`,
     );
+
+    assert.match(formatModelBadge({ model: "gpt-5.6-sol-fast", emojiMap }), / ꜱᴏʟ ꜰᴀꜱᴛ⁵·⁶$/);
 
     const unknownBadge = formatModelBadge({
       model: "deepseek-r2",
@@ -1140,7 +1146,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
     });
     assert.equal(
       unknownBadge,
-      `${emojiMap.get("co_unknown")}${emojiMap.get("eff_unknown")}${emojiMap.get("ctx_unknown")} **Deepseek R2**`,
+      `${emojiMap.get("co_unknown")}${emojiMap.get("eff_unknown")}${emojiMap.get("ctx_unknown")} ᴅᴇᴇᴘꜱᴇᴇᴋ ʀ²`,
     );
 
     const grouped = formatAvailableModelsList(
