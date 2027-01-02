@@ -16,28 +16,18 @@ function progressBar(share: number): string {
   return ("█".repeat(Math.floor(filled / 8)) + EIGHTHS[filled % 8]).padEnd(CONTEXT_WIDTH);
 }
 
-/** Double bars above and below the character before them. They take up no room of their own. */
-const ROUNDED_DOWN = "\u033f";
-const ROUNDED_UP = "\u0333";
-const THOUSAND_CREDITS = "ℂ";
-
-/** Whole thousands. Up to .6 is rounded down, with a bar above the last digit. From .7 it's rounded up, with a bar below. */
-function formatThousands(credits: number): string {
-  const whole = Math.floor(credits / 1_000);
-  return credits % 1_000 < 700 ? `${whole}${ROUNDED_DOWN}${THOUSAND_CREDITS}` : `${whole + 1}${ROUNDED_UP}${THOUSAND_CREDITS}`;
-}
-
+/** In thousands. Up to .6 is rounded down, and from .7 up. */
 function formatCredits(credits: number): string {
   if (credits <= 0) return "–";
-  return credits < 999_500 ? formatThousands(credits) : `${(credits / 1e6).toFixed(1)}M`;
+  const thousands = Math.floor((credits + 300) / 1_000);
+  return thousands < 1_000 ? `${thousands}ℂ` : `${(credits / 1e6).toFixed(1)}M`;
 }
 
 /** Like ` 7ℂ` and `33ℂ`: all as wide as the longest one, so they line up. */
 export function formatCreditsColumn(credits: readonly number[]): string[] {
   const texts = credits.map(formatCredits);
-  const widths = texts.map((text) => text.replace(/[\u033f\u0333]/, "").length);
-  const widest = Math.max(0, ...widths);
-  return texts.map((text, i) => " ".repeat(widest - widths[i]) + text);
+  const widest = Math.max(0, ...texts.map((text) => text.length));
+  return texts.map((text) => text.padStart(widest));
 }
 
 /**

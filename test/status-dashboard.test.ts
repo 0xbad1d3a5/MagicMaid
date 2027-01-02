@@ -791,15 +791,15 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         assert.match(threadLine(lines), /^\S+ `█▌ ` `9× –` <#1581926000000000087>.* `3d`$/);
         bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
         const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
-        assert.match(threadLine(used), / `9× 7\u033fℂ` <#/);
+        assert.match(threadLine(used), / `9× 7ℂ` <#/);
         delete bySessionMonth["cccccccc-0000-4000-8000-000000000003"];
         assert.deepEqual(
           formatCreditsColumn([0, 0.4, 699, 700, 1_000, 6_999, 7_000, 7_699, 33_402]),
-          ["  –", " 0\u033fℂ", " 0\u033fℂ", " 1\u0333ℂ", " 1\u033fℂ", " 7\u0333ℂ", " 7\u033fℂ", " 7\u033fℂ", "33\u033fℂ"],
+          ["  –", " 0ℂ", " 0ℂ", " 1ℂ", " 1ℂ", " 7ℂ", " 7ℂ", " 7ℂ", "33ℂ"],
         );
         assert.deepEqual(
           formatCreditsColumn([0, 7_000, 156_080, 999_499, 1_240_000]),
-          ["   –", "  7\u033fℂ", "156\u033fℂ", "999\u033fℂ", "1.2M"],
+          ["   –", "  7ℂ", "156ℂ", "999ℂ", "1.2M"],
           "one longer number widens all of them",
         );
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
