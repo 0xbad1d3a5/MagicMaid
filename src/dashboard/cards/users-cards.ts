@@ -51,7 +51,7 @@ function countPieces(text: string): number {
 
 function describePerson({ heading, threads, shown }: Person): string {
   const hidden = threads.length - shown;
-  return [heading, ...threads.slice(0, shown), ...(hidden > 0 ? [`\u2003…and ${hidden} more.`] : [])].join("\n");
+  return [heading, ...threads.slice(0, shown), ...(hidden > 0 ? [`…and ${hidden} more.`] : [])].join("\n");
 }
 
 /** Shows as many threads as fit in everyone's card, one more for each person in turn, so nobody's list takes all the room. */
@@ -179,7 +179,7 @@ export function buildUsersCards(input: UsersCardsInput): DiscordEmbed[] {
     const schedules = count > 0 ? ` \`${count} scheduled task${count === 1 ? "" : "s"}\`` : "";
     const context = contexts?.size ? `${describeContext(contextOf(thread), credits.get(thread))} ` : "";
     const activity = runtime?.busy ? "working" : formatAge(thread.last_used_at);
-    return `\u2003${icon} ${context}<#${thread.thread_id}>${badge}${schedules} \`${activity}\``;
+    return `${icon} ${context}<#${thread.thread_id}>${badge}${schedules} \`${activity}\``;
   };
 
   const sandboxes = new Map(input.sandboxes.map(({ userId, usage }) => [userId, describeSandbox(usage, emojis)]));

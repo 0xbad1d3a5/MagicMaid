@@ -731,7 +731,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
             return users.slice(from, next < 0 ? undefined : next).map(({ description }) => description!);
           });
           const shown = texts.map((own) => own.join("\n").match(/<#/g)?.length ?? 0);
-          const more = texts.map((own) => Number(/\n\u2003…and (\d+) more\.$/.exec(own.join("\n"))?.[1] ?? 0));
+          const more = texts.map((own) => Number(/\n…and (\d+) more\.$/.exec(own.join("\n"))?.[1] ?? 0));
           return { embeds, shown, more, cards: texts.map((own) => own.length) };
         };
         const all = await cards([0, 20]);
@@ -778,7 +778,7 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         const plain = (line: string) => line.replaceAll("\u00a0", " ");
         const threadLine = (all: string[]) => plain(all.find((line) => line.includes("<#1581926000000000087>"))!);
         assert.match(plain(lines[0]), / ＡＩ\u200aℂ` · `███` `1×`$/);
-        assert.match(threadLine(lines), /^\u2003\S+ `█▌ ` `9× –` <#1581926000000000087>.* `3d`$/);
+        assert.match(threadLine(lines), /^\S+ `█▌ ` `9× –` <#1581926000000000087>.* `3d`$/);
         bySessionMonth["cccccccc-0000-4000-8000-000000000003"] = 7_140;
         const used = await card(async (ids) => new Map([[ids[1], { tokens: 80_000, summarizedAt: 160_000, costFactor: 9.4 }]]));
         assert.match(threadLine(used), / `9× 7\u033fℂ` <#/);
@@ -794,9 +794,9 @@ describe("StatusDashboard (locked #status channel + live updating embed)", () =>
         );
         const partly = await card(async (ids) => new Map([[ids[0], { tokens: null, summarizedAt: 761_600, costFactor: 9.6 }]]));
         assert.match(plain(partly[0]), /`   ` `!×`$/);
-        assert.match(threadLine(partly), /^\u2003\S+ `   ` ` – –` <#/, "it still lines up");
+        assert.match(threadLine(partly), /^\S+ `   ` ` – –` <#/, "it still lines up");
         const unknown = await card(async () => { throw new Error("locked"); });
-        assert.match(unknown.at(-1)!, /^\u2003\S+ <#1581926000000000087>.* `3d`$/, "it's left out");
+        assert.match(unknown.at(-1)!, /^\S+ <#1581926000000000087>.* `3d`$/, "it's left out");
 
         const scheduled = new StatusDashboard({ ...options, providers: { ...options.providers, getThreadScheduleCount: () => 2 } });
         assert.match(peopleOf(await allCards(scheduled))[0].description!, /<#1581926000000000087>.* `2 scheduled tasks` `3d`$/m);
